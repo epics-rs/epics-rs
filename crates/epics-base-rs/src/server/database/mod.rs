@@ -2374,13 +2374,16 @@ impl PvDatabase {
     /// no build has initialised calls it itself, as a C test calls
     /// `testIocInitOk`; until then its external opens and puts wait queued.
     ///
-    /// Returns false, having started nothing, when this database captured no
-    /// reactor: the owner's network work has nowhere to run, which is the same
-    /// condition an external link open already refuses on.
+    /// Returns false, having started and installed nothing, when this
+    /// database captured no reactor: the owner's network work has nowhere to
+    /// run, which is the same condition an external link open already
+    /// refuses on.
     pub fn ca_link_init(&self) -> bool {
         if self.inner.link_puts.network().is_none() {
             return false;
         }
+        // `dbServiceIOInit` (`dbCa.c:331`), before the worker starts.
+        self.install_default_ca_service();
         if let Some(started) = self
             .inner
             .link_puts

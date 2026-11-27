@@ -131,11 +131,26 @@ pub struct CaClientContext {
     events: InProcessEvents,
 }
 
+/// libca's default service (`caInstallDefaultService`,
+/// `dbContext.cpp:59-66`). C installs one `dbServiceIO`, which serves
+/// whichever database is loaded; here that is the database whose
+/// [`PvDatabase::ca_link_init`] ran last.
+static DEFAULT_SERVICE: std::sync::Mutex<Weak<PvDatabaseInner>> =
+    std::sync::Mutex::new(Weak::new());
+
 impl PvDatabase {
     /// A new CA client context (`ca_context_create`) records of this
     /// database open channels on.
     pub fn ca_client(&self) -> CaClientContext {
         CaClientContext::from_weak(Arc::downgrade(&self.inner))
+    }
+
+    /// C `dbServiceIOInit`: this database serves every context
+    /// [`CaClientContext::create`] makes from now on.
+    pub(super) fn install_default_ca_service(&self) {
+        *DEFAULT_SERVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&self.inner);
     }
 }
 
@@ -145,6 +160,19 @@ impl CaClientContext {
             db,
             events: InProcessEvents::default(),
         }
+    }
+
+    /// `ca_context_create` inside an IOC, for code that holds no
+    /// [`PvDatabase`]: a new context on the database installed as libca's
+    /// default service. `None` before any database ran
+    /// [`PvDatabase::ca_link_init`], or once that one is gone, where C's
+    /// context has no `dbContext` and reaches only the network.
+    pub fn create() -> Option<Self> {
+        let db = DEFAULT_SERVICE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (db.strong_count() > 0).then(|| Self::from_weak(db))
     }
 
     /// The event context this context's in-process subscriptions deliver
@@ -1148,5 +1176,42 @@ mod tests {
         waiting(&running)
             .recv_timeout(fact_budget::FACT_BUDGET)
             .unwrap();
+    }
+
+    /// The default service is the database whose `ca_link_init` ran last,
+    /// and none once that one is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_opens_on_the_last_database_ca_link_init_installed() {
+        async fn opens(name: &str) -> bool {
+            let ctx = CaClientContext::create().expect("an installed service");
+            ctx.create_channel(name).await.is_some()
+        }
+        assert!(CaClientContext::create().is_none(), "nothing installed yet");
+        let a = PvDatabase::new();
+        a.add_pv("A:ONLY", EpicsValue::Double(1.0)).await.unwrap();
+        assert!(a.ca_link_init());
+        assert!(opens("A:ONLY").await);
+        let b = PvDatabase::new();
+        b.add_pv("B:ONLY", EpicsValue::Double(2.0)).await.unwrap();
+        assert!(b.ca_link_init());
+        assert!(opens("B:ONLY").await);
+        assert!(!opens("A:ONLY").await, "the first database still serves");
+        b.ca_link_shutdown();
+        drop(b);
+        assert!(
+            CaClientContext::create().is_none(),
+            "a gone database still serves"
+        );
+        drop(a);
+    }
+
+    /// A database whose `ca_link_init` refused (no reactor) is not installed.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_refused_ca_link_init_installs_nothing() {
+        let db = PvDatabase::new();
+        assert!(!db.ca_link_init());
+        assert!(CaClientContext::create().is_none());
     }
 }

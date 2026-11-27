@@ -825,7 +825,7 @@ impl PvaLink {
                         "pvalink: INP monitor failed, will retry"
                     ),
                 }
-                task::sleep(backoff).await;
+                task::sleep_background(backoff).await;
                 backoff = std::cmp::min(backoff * 2, max_backoff);
             }
         });

@@ -1016,11 +1016,10 @@ impl CaLinkResolver {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            // The `runtime::task` seam, not `tokio::time`: on the RTEMS
-            // target this loop runs on the callback pool with no tokio
-            // timer anywhere in the process, and a bare `tokio::time::sleep`
-            // panics the band worker it is polled on.
-            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(25)).await;
+            // The background timer exists on every thread; a tokio timer does
+            // not exist on a callback band or anywhere on the RTEMS target.
+            epics_base_rs::runtime::task::sleep_background(std::time::Duration::from_millis(25))
+                .await;
         }
     }
 

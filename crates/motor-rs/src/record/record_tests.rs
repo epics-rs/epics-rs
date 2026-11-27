@@ -2937,15 +2937,18 @@ fn test_stup_put_rejects_non_on_and_busy_retrigger() {
 fn test_idle_status_pass_blocks_implicit_get_info() {
     // C 2546: the implicit GET_INFO arm gates on `proc_ind ==
     // NOTHING_DONE` — a CALLBACK_DATA pass firing it would request a
-    // fresh status from every status, an unbounded poll loop. The
-    // one-pass mark from determine_event's Idle consume carries that
-    // discriminator.
+    // fresh status from every status, an unbounded poll loop.
     let mut rec = MotorRecord::new();
     let state = crate::device_state::new_shared_state();
     rec.set_device_state(state.clone());
     anchor(&mut rec, &state);
 
-    rec.internal.idle_status_pass = true;
+    rec.set_event(MotorEvent::DeviceUpdate(
+        asyn_rs::interfaces::motor::MotorStatus {
+            done: true,
+            ..asyn_rs::interfaces::motor::MotorStatus::default()
+        },
+    ));
     let effects = rec.do_process();
     assert!(
         !sends_get_info(&effects),
@@ -3291,6 +3294,31 @@ fn test_stup_busy_ack_callback_skips_completion() {
     rec.do_process();
     assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
+}
+
+#[test]
+fn test_stup_busy_ack_does_not_complete_an_external_move() {
+    // C 1345 holds whatever the record is doing: an external move seen
+    // from rest (MIP_EXTERNAL, 1316-1321) is still in flight after the
+    // callback that acknowledges a BUSY STUP; the next poll ends it.
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(2.0, true)));
+    assert!(rec.stat.mip.contains(MipFlags::EXTERNAL));
+    assert!(rec.stat.dmov == 0);
+
+    rec.put_field("STUP", EpicsValue::Short(1)).unwrap();
+    live_pass(&mut rec, &state, None);
+    assert_eq!(rec.stat.stup, 2);
+    live_pass(&mut rec, &state, Some(status_at(5.0, false)));
+    assert_eq!(rec.stat.stup, 0);
+    assert!(rec.stat.dmov == 0, "the ack callback does not end the move");
+    assert!(rec.stat.mip.contains(MipFlags::EXTERNAL));
+
+    live_pass(&mut rec, &state, Some(status_at(5.0, false)));
+    assert!(rec.stat.dmov != 0);
+    assert_eq!(rec.pos.val, 5.0);
 }
 
 /// Drive `rec` from rest on a struck limit switch through a put of `target`

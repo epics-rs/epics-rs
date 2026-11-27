@@ -1857,6 +1857,11 @@ impl MotorRecord {
 
     /// Process the motor record (called by EPICS record support).
     pub fn do_process(&mut self) -> ProcessEffects {
+        let event = self.pending_event.take();
+        self.process_event(event)
+    }
+
+    pub(super) fn process_event(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
         // C: do_work calls enforceMinRetryDeadband every pass.
         self.enforce_min_retry_deadband();
 
@@ -1866,7 +1871,7 @@ impl MotorRecord {
         // same cycle is not dropped. The data callback returns BUSY to OFF
         // (process_exit 1498-1502, ported in determine_event).
         let stup_fired = self.stat.stup == 1 && self.request_get_info();
-        let mut effects = self.do_process_inner();
+        let mut effects = self.do_process_inner(event);
         if stup_fired {
             // Sent before the rest of the pass, as C's do_work top does.
             effects.commands.insert(0, MotorCommand::Poll);
@@ -1896,23 +1901,20 @@ impl MotorRecord {
         sent
     }
 
-    fn do_process_inner(&mut self) -> ProcessEffects {
+    fn do_process_inner(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
         // One-pass STUP acknowledgement mark from determine_event (C
         // process_exit 1498-1502); consumed here so it never outlives
         // the pass that carried the callback.
         let stup_ack = std::mem::take(&mut self.internal.stup_ack);
-        // One-pass CALLBACK_DATA mark from determine_event's Idle
-        // consume — the C process_reason discriminator.
-        let idle_status_pass = std::mem::take(&mut self.internal.idle_status_pass);
 
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
         // put processed the record; a put that rode it gets do_work at the
         // callback block's exit (callback_do_work).
-        match self.pending_event.take() {
-            Some(MotorEvent::UserWrite(cmd_src)) => self.plan_motion(cmd_src),
+        match &event {
+            Some(MotorEvent::UserWrite(cmd_src)) => self.plan_motion(*cmd_src),
             Some(MotorEvent::DeviceUpdate(status)) => {
-                self.process_motor_info(&status);
+                self.process_motor_info(status);
                 // C 1345: the callback acknowledging a BUSY STUP skips
                 // the motor-stopped branch — it is the GET_INFO
                 // response, not a motion completion. The moving branch
@@ -1965,14 +1967,10 @@ impl MotorRecord {
                 }
                 effects
             }
-            None if idle_status_pass || self.stat.mip.contains(MipFlags::DELAY_ACK) => {
-                // C process (1301-1409): a CALLBACK_DATA pass on an idle
-                // record runs the stopped branch — LOAD_P collapse
-                // (1405-1409), the pp pass (1382-1402) — before falling
-                // into do_work; determine_event consumed the status in
-                // place and left the one-pass mark. A DELAY_ACK enters
-                // the block on any pass (1280), so the pass after the ACK
-                // pass ends the wait whatever processed the record.
+            None if self.stat.mip.contains(MipFlags::DELAY_ACK) => {
+                // A DELAY_ACK enters the callback block on any pass (C
+                // 1280), so the pass after the ACK pass ends the wait
+                // whatever processed the record.
                 self.check_completion()
             }
             None => {

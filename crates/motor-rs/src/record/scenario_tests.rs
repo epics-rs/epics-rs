@@ -791,11 +791,9 @@ fn idle_status_at(seq: u64, pos: f64) -> crate::device_state::StampedStatus {
 #[test]
 fn set_mode_load_pos_collapses_through_live_path() {
     // C process (1405-1409): the GET_INFO callback after a LOAD_POS
-    // collapses MIP_LOAD_P to MIP_DONE and DMOV returns TRUE. In the
-    // live IOC that callback lands at phase Idle, where
-    // determine_event consumes the status in place — the pass must
-    // still reach the idle completion pipeline, or the SET-mode load
-    // wedges with DMOV stuck low.
+    // collapses MIP_LOAD_P to MIP_DONE and DMOV returns TRUE, or the
+    // SET-mode load wedges with DMOV stuck low. SET is not pp, so its
+    // put processes nothing.
     use crate::device_state::new_shared_state;
 
     let state = new_shared_state();
@@ -806,7 +804,6 @@ fn set_mode_load_pos_collapses_through_live_path() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -853,7 +850,6 @@ fn frozen_load_on_low_limit(cdir: bool) -> (MotorRecord, crate::device_state::Sh
     rec.stat.cdir = i16::from(cdir);
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("VAL", EpicsValue::Double(-6.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -944,7 +940,6 @@ fn load_pos_leaves_rbv_in_old_frame_until_get_info_callback() {
     rec.process().unwrap(); // startup: drbv=0, off=0, rbv=0
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     let rbv_before = rec.pos.rbv;
     assert_eq!(rbv_before, 0.0);
 
@@ -988,7 +983,6 @@ fn parked_set_redefinition_replays_at_load_pos_collapse() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));
@@ -1042,7 +1036,6 @@ fn latent_sync_latched_during_load_pos_applies_at_collapse() {
     rec.process().unwrap(); // startup
 
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.process().unwrap();
     rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();
     rec.process().unwrap();
     assert!(rec.stat.mip.contains(MipFlags::LOAD_P));

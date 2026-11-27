@@ -22,53 +22,40 @@ impl MotorRecord {
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let (cdir, delay_id, new_status) = self.device_state.as_ref().and_then(|state| {
+        let (cdir, delay_id, update) = self.device_state.as_ref().and_then(|state| {
             let mut ds = state.lock().ok()?;
             Some((
                 ds.driver_cdir.take(),
                 ds.expired_delay_id.take(),
-                ds.update_values(),
+                ds.update_values().map(MotorEvent::DeviceUpdate),
             ))
         })?;
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }
-        self.trace_update_values(new_status.is_some());
+        self.trace_update_values(update.is_some());
         // A stale delay (its wait rescinded by a later dispatch) is ignored.
         let delay = delay_id.is_some_and(|id| id == self.next_delay_id.wrapping_sub(1));
 
-        if let Some(status) = &new_status {
-            // C process_exit (1498-1502): a CALLBACK_DATA pass returns a
-            // BUSY STUP to OFF — the GET_INFO response has arrived. The
-            // pre-clear value is latched one pass so the done branch can
-            // apply the C 1345 gate (the ack is not a motion completion).
-            if self.stat.stup == 2 {
-                self.stat.stup = 0;
-                self.mark(m::STUP);
-                self.internal.stup_ack = true;
-            }
-            // The callback block reads the status before the delay's ACK
-            // (C 1300, 1416).
-            if delay || self.stat.phase == MotionPhase::Idle {
-                self.process_motor_info(status);
-            }
+        // C process_exit (1498-1502): a CALLBACK_DATA pass returns a BUSY
+        // STUP to OFF — the GET_INFO response has arrived. The pre-clear
+        // value is latched one pass so the done branch can apply the C 1345
+        // gate (the ack is not a motion completion).
+        if update.is_some() && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+            self.internal.stup_ack = true;
         }
         if delay {
+            // The callback block reads the status before the delay's ACK
+            // (C 1300, 1416).
+            if let Some(MotorEvent::DeviceUpdate(status)) = &update {
+                self.process_motor_info(status);
+            }
             return Some(MotorEvent::DelayExpired);
         }
-
-        let status = new_status?;
-        if self.stat.phase == MotionPhase::Idle {
-            // C process_reason: this pass IS a CALLBACK_DATA pass even
-            // though no event is reported — mark it so do_process_inner
-            // routes it through the idle completion pipeline (LOAD_P
-            // collapse, pp sync, C 1396-1409) and keeps the implicit
-            // GET_INFO (C 2546) off, which is C's status-refresh loop
-            // prevention.
-            self.internal.idle_status_pass = true;
-            return None;
-        }
-        Some(MotorEvent::DeviceUpdate(status))
+        // C process_reason == CALLBACK_DATA, whatever the record is doing.
+        update
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.

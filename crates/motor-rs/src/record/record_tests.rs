@@ -221,21 +221,6 @@ fn test_spmg_blocks_commands() {
 }
 
 #[test]
-fn test_compute_dmov() {
-    let mut rec = MotorRecord::new();
-    rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::Idle;
-    assert!(rec.compute_dmov());
-
-    rec.stat.msta = MstaFlags::MOVING;
-    assert!(!rec.compute_dmov());
-
-    rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
-    assert!(!rec.compute_dmov());
-}
-
-#[test]
 fn test_process_motor_info() {
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.001;

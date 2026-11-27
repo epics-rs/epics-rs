@@ -75,14 +75,6 @@ impl MotorRecord {
         }
     }
 
-    /// Compute DMOV from current state.
-    pub fn compute_dmov(&self) -> bool {
-        let driver_done =
-            self.stat.msta.contains(MstaFlags::DONE) && !self.stat.msta.contains(MstaFlags::MOVING);
-        let no_pending = self.stat.phase == MotionPhase::Idle;
-        driver_done && no_pending
-    }
-
     /// Update readback positions from driver status. The runtime poll path
     /// uses this (`initcall = false`).
     ///

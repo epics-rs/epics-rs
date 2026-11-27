@@ -21,6 +21,7 @@ use crate::ndarray::{NDArray, NDArrayMut};
 use crate::ndarray_pool::{DriverArray, DriverPool, NDArrayPool, PersistentArray, PublishedArray};
 use crate::params::ndarray_driver::NDArrayDriverParams;
 use crate::plugin::channel::{NDArrayOutput, NDArraySender, QueuedArrayCounter};
+use crate::xml::{Front, Token};
 
 /// An octet parameter read back as text.
 ///
@@ -65,19 +66,13 @@ pub fn check_path_str(file_path: &mut String) -> bool {
     exists
 }
 
-/// Extract the value of an XML attribute `key="..."` from a single tag body.
-fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("{key}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')? + start;
-    Some(&tag[start..end])
-}
-
 /// Parse the areaDetector `NDAttributesFile` XML schema.
 ///
-/// Recognizes a root `<Attributes>` element containing
-/// `<Attribute name="..." source="..." type="..." description="..." .../>`
-/// children. The `type` attribute selects the [`NDAttrSource`]; C++
+/// C `readNDAttributesFile` (asynNDArrayDriver.cpp:389-401) reads the
+/// document with libxml, requires the root element `<Attributes>`, and takes
+/// each of its element children, whatever their name, as one
+/// `<Attribute name="..." source="..." type="..." description="..." .../>`.
+/// The `type` attribute selects the [`NDAttrSource`]; C++
 /// `NDAttribute::attrSourceString` defines the canonical uppercase names
 /// `PARAM`, `EPICS_PV`, `FUNCTION`, `CONST` — the match is case-insensitive so
 /// historic lowercase forms still parse.
@@ -93,30 +88,56 @@ fn xml_attr<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
 ///   see [`NDArrayDriverBase::read_nd_attributes_file`].
 /// - `CONST` → static value carrying the literal `source` string.
 fn parse_attributes_xml(
-    xml: &str,
+    xml: impl AsRef<[u8]>,
     registry: &std::sync::Arc<NDAttributeFunctionRegistry>,
 ) -> Result<Vec<NDAttribute>, String> {
-    if !xml.contains("<Attributes>") {
-        return Err("missing <Attributes> root element".into());
-    }
+    let doc = crate::xml::parse(xml.as_ref(), Front::Tree).map_err(|e| e.0)?;
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(open) = rest.find("<Attribute ") {
-        let after = &rest[open + 1..];
-        let close = after
-            .find("/>")
-            .or_else(|| after.find('>'))
-            .ok_or_else(|| "unterminated <Attribute> tag".to_string())?;
-        let tag = &after[..close];
+    let mut depth = 0usize;
+    for token in doc.tokens() {
+        let tag = match token {
+            Token::Open(tag) => tag,
+            Token::Close(_) => {
+                depth -= 1;
+                continue;
+            }
+        };
+        let at = depth;
+        if !tag.self_closing() {
+            depth += 1;
+        }
+        if at == 0 && tag.name() != "Attributes" {
+            return Err("cannot find Attributes element".into());
+        }
+        if at != 1 {
+            continue;
+        }
 
-        let name = xml_attr(tag, "name")
+        // One pass over the props, keeping the first of each name as
+        // `xmlGetProp` does: `name` and `a:name` with `a` bound both are.
+        let [mut name, mut description, mut source, mut kind] = [None; 4];
+        let [mut dbrtype, mut addr, mut datatype, mut param] = [None; 4];
+        for (key, value) in tag.attrs() {
+            let slot = match key {
+                "name" => &mut name,
+                "description" => &mut description,
+                "source" => &mut source,
+                "type" => &mut kind,
+                "dbrtype" => &mut dbrtype,
+                "addr" => &mut addr,
+                "datatype" => &mut datatype,
+                "param" => &mut param,
+                _ => continue,
+            };
+            slot.get_or_insert(value);
+        }
+        let name = name
             .ok_or_else(|| "Attribute missing name".to_string())?
             .to_string();
-        let description = xml_attr(tag, "description").unwrap_or("").to_string();
-        let source_str =
-            xml_attr(tag, "source").ok_or_else(|| format!("Attribute {name} missing source"))?;
+        let description = description.unwrap_or("").to_string();
+        let source_str = source.ok_or_else(|| format!("Attribute {name} missing source"))?;
         // C++ default attribute type is EPICS_PV.
-        let attr_type = xml_attr(tag, "type").unwrap_or("EPICS_PV");
+        let attr_type = kind.unwrap_or("EPICS_PV");
 
         let attr = match attr_type.to_ascii_uppercase().as_str() {
             "EPICS_PV" => {
@@ -124,7 +145,7 @@ fn parse_attributes_xml(
                 // is not one of its nine (asynNDArrayDriver.cpp:421-436), so a
                 // typo fails the whole file rather than silently producing an
                 // attribute of the wrong type.
-                let dbrtype = xml_attr(tag, "dbrtype").unwrap_or("DBR_NATIVE");
+                let dbrtype = dbrtype.unwrap_or("DBR_NATIVE");
                 let dbr_type = PvAttrDbrType::from_xml(dbrtype)
                     .ok_or_else(|| format!("Attribute {name} unknown dbrType {dbrtype}"))?;
                 let src = EpicsPvAttributeSource::new(source_str, dbr_type);
@@ -137,15 +158,13 @@ fn parse_attributes_xml(
             }
             "PARAM" => {
                 // C++ paramAttribute: optional `addr` (default 0).
-                let addr = xml_attr(tag, "addr")
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(0);
+                let addr = addr.and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 // The `datatype` attr selects the read/publish type, NOT the
                 // param's runtime type (asynNDArrayDriver.cpp:445-446 →
                 // paramAttribute.cpp:80-95). Omitted → C substitutes the
                 // lower-case `"int"`, which matches no upper-case branch and
                 // leaves the attribute un-typed / never-updated.
-                let datatype = xml_attr(tag, "datatype").unwrap_or("int");
+                let datatype = datatype.unwrap_or("int");
                 let src = ParamAttributeSource::new(
                     source_str,
                     addr,
@@ -164,7 +183,7 @@ fn parse_attributes_xml(
             "FUNCTION" => {
                 // C++ functAttribute: `source` is the function name, optional
                 // `param` is the string passed to the function.
-                let func_param = xml_attr(tag, "param").unwrap_or("");
+                let func_param = param.unwrap_or("");
                 let src = FunctionAttributeSource::new(registry.clone(), source_str, func_param);
                 NDAttribute::new_with_source(
                     name,
@@ -187,7 +206,6 @@ fn parse_attributes_xml(
         };
 
         out.push(attr);
-        rest = &after[close..];
     }
     Ok(out)
 }
@@ -864,9 +882,9 @@ impl DriverAttributes {
 
         // The parameter is inline XML if it contains the root element.
         let xml = if file_param.contains("<Attributes>") {
-            file_param
+            file_param.into_bytes()
         } else {
-            match std::fs::read_to_string(&file_param) {
+            match std::fs::read(&file_param) {
                 Ok(s) => s,
                 Err(_) => {
                     port_base.set_int32_param(
@@ -1149,11 +1167,14 @@ fn read_as(
 
 /// The macro pass of C++ `readNDAttributesFile` (asynNDArrayDriver.cpp:345-381):
 /// `macParseDefns` on `NDAttributesMacros`, then `macExpandString` over the
-/// whole file against a handle with no environment behind it. Any failure —
-/// an undefined macro included — is traced and the text goes on to the XML
-/// parser unexpanded, as C's `goto done_macros` leaves `buffer` alone.
-fn expand_attribute_macros(port_base: &PortDriverBase, xml: String, macros: &str) -> String {
-    use epics_libcom_rs::runtime::mac_lib::{MacroExpandOptions, expand_macros, macro_defn_pairs};
+/// whole file against a handle with no environment behind it. Any failure is
+/// traced and the text goes on to the XML parser unexpanded; for an
+/// undefined macro C instead fails the load with NDAttributesMacroError
+/// (:382-384). `macExpandString` reads `buffer.c_str()`, so only the bytes
+/// before the first NUL are expanded and passed on.
+fn expand_attribute_macros(port_base: &PortDriverBase, xml: Vec<u8>, macros: &str) -> Vec<u8> {
+    use epics_libcom_rs::runtime::log::errlog_printf;
+    use epics_libcom_rs::runtime::mac_lib::{MacroExpandOptions, MacroTable, macro_defn_pairs};
 
     if macros.is_empty() {
         return xml;
@@ -1164,7 +1185,12 @@ fn expand_attribute_macros(port_base: &PortDriverBase, xml: String, macros: &str
         .into_iter()
         .filter_map(|(name, value)| value.map(|v| (name, v)))
         .collect();
-    let expansion = expand_macros(&xml, defs, MacroExpandOptions::default());
+    let c_str = &xml[..xml.iter().position(|&b| b == 0).unwrap_or(xml.len())];
+    let (expansion, notices) =
+        MacroTable::new(defs, MacroExpandOptions::default()).expand_bytes_deferred(c_str);
+    for notice in &notices {
+        errlog_printf(notice);
+    }
     if expansion.errored() {
         port_base.trace_print(
             asyn_rs::trace::TraceMask::ERROR,
@@ -3280,6 +3306,163 @@ pub(crate) mod tests {
         );
     }
 
+    fn attribute_names(xml: &str) -> Result<Vec<String>, String> {
+        parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new())
+            .map(|attrs| attrs.into_iter().map(|a| a.name).collect())
+    }
+
+    /// ADCore's own example file, whose root `<Attributes` carries namespace
+    /// attributes.
+    #[test]
+    fn test_parse_attributes_xml_reads_the_adcore_example() {
+        let attrs = parse_attributes_xml(
+            include_str!("testdata/example_attributes.xml"),
+            &NDAttributeFunctionRegistry::new(),
+        )
+        .unwrap();
+        let names: Vec<&str> = attrs.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "AcquireTime",
+                "ImageCounter",
+                "calc1_val",
+                "calc2_val",
+                "MaxSizeX",
+                "MaxSizeY",
+                "CameraModel",
+                "CameraManufacturer",
+            ]
+        );
+        assert!(matches!(attrs[0].source, NDAttrSource::EpicsPV(_)));
+        assert_eq!(attrs[1].source.source_string(), "ARRAY_COUNTER");
+        assert_eq!(attrs[7].description, "Camera manufacturer");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_skips_a_commented_out_attribute() {
+        assert_eq!(
+            attribute_names(
+                r#"<Attributes>
+                    <!-- <Attribute name="Dead" type="CONST" source="x"/> -->
+                    <Attribute name="Live" type="CONST" source="y"/>
+                </Attributes>"#
+            )
+            .unwrap(),
+            ["Live"]
+        );
+    }
+
+    /// `type` is its own attribute, not the tail of `dbrtype` or `datatype`.
+    #[test]
+    fn test_parse_attributes_xml_reads_attributes_in_any_order() {
+        let attrs = parse_attributes_xml(
+            r#"<Attributes>
+                <Attribute name="T" dbrtype="DBR_DOUBLE" type="EPICS_PV" source="pv"/>
+                <Attribute name="G" datatype="INT" type="PARAM" source="GAIN"/>
+            </Attributes>"#,
+            &NDAttributeFunctionRegistry::new(),
+        )
+        .unwrap();
+        assert!(matches!(attrs[0].source, NDAttrSource::EpicsPV(_)));
+        assert!(matches!(attrs[1].source, NDAttrSource::Param { .. }));
+    }
+
+    /// Values as libxml hands them over: either quote, entities replaced, a
+    /// `>` inside a value, a line break before the first attribute.
+    #[test]
+    fn test_parse_attributes_xml_reads_values_as_libxml_does() {
+        let attrs = parse_attributes_xml(
+            "<Attributes>\
+                <Attribute\n name='A' type='CONST' source='a&amp;b' description='x &lt; y'/>\
+                <Attribute name=\"B\" type=\"CONST\" source=\"a>b\"/>\
+            </Attributes>",
+            &NDAttributeFunctionRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(attrs[0].source.source_string(), "a&b");
+        assert_eq!(attrs[0].description, "x < y");
+        assert_eq!(attrs[1].source.source_string(), "a>b");
+    }
+
+    /// C takes every element child of the root, whatever its name, and none
+    /// of their children.
+    #[test]
+    fn test_parse_attributes_xml_takes_only_the_roots_element_children() {
+        assert_eq!(
+            attribute_names(
+                r#"<Attributes>
+                    <Attr name="A" type="CONST" source="x">
+                        <Attribute name="Nested" type="CONST" source="y"/>
+                    </Attr>
+                    <Attribute name="B" type="CONST" source="z"/>
+                </Attributes>"#
+            )
+            .unwrap(),
+            ["A", "B"]
+        );
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_root_other_than_attributes() {
+        let err = attribute_names(
+            r#"<Config><Attributes>
+                <Attribute name="A" type="CONST" source="x"/>
+            </Attributes></Config>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot find Attributes element"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_document_libxml_refuses() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute name="A" type="CONST" source="x"></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("not well-formed"), "{err}");
+    }
+
+    /// C hands the whole buffer, NULs too, to `xmlReadMemory`
+    /// (asynNDArrayDriver.cpp:389), whose input ends at the first NUL.
+    #[test]
+    fn test_parse_attributes_xml_reads_a_file_up_to_a_nul_after_the_root() {
+        for tail in ["\n\0", "\n\0junk"] {
+            let xml = format!(
+                "<Attributes><Attribute name=\"A\" type=\"CONST\" source=\"x\"/></Attributes>{tail}"
+            );
+            assert_eq!(attribute_names(&xml).unwrap(), ["A"], "{tail:?}");
+        }
+    }
+
+    /// `xmlGetProp` (asynNDArrayDriver.cpp:402) finds `a:name` by its local
+    /// part once `a` is bound, on the root or on the element itself.
+    #[test]
+    fn test_parse_attributes_xml_reads_a_bound_prefixed_prop_as_xmlgetprop() {
+        for xml in [
+            r#"<Attributes xmlns:a="urn:x"><Attribute a:name="A" type="CONST" source="x"/></Attributes>"#,
+            r#"<Attributes><Attribute xmlns:a="urn:x" a:name="A" type="CONST" source="x"/></Attributes>"#,
+            r#"<a:Attributes xmlns:a="urn:x"><a:Attribute a:name="A" a:type="CONST" source="x"/></a:Attributes>"#,
+        ] {
+            assert_eq!(attribute_names(xml).unwrap(), ["A"], "{xml}");
+        }
+    }
+
+    /// An unbound prefix leaves the QName as the prop's name, and the first
+    /// of two props with one name is the one `xmlGetProp` returns.
+    #[test]
+    fn test_parse_attributes_xml_matches_props_by_tree_name_first_wins() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute a:name="A" type="CONST" source="x"/></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing name"), "{err}");
+        let names = attribute_names(
+            r#"<Attributes xmlns:a="urn:x"><Attribute a:name="A" name="B" type="CONST" source="x"/></Attributes>"#,
+        );
+        assert_eq!(names.unwrap(), ["A"]);
+    }
+
     fn load_with_macros(xml: &str, macros: &str) -> NDArrayDriverBase {
         let mut drv = NDArrayDriverBase::new(
             "TEST",
@@ -3338,9 +3521,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Boundary: a reference the macro string does not define. C's
-    /// `goto done_macros` parses the unexpanded buffer, so the defined macro
-    /// in the same file is not applied either.
+    /// Boundary: a reference the macro string does not define leaves the
+    /// file unexpanded, the defined macro included. C fails the load with
+    /// NDAttributesMacroError here (asynNDArrayDriver.cpp:382-384).
     #[test]
     fn test_an_undefined_attributes_macro_leaves_the_file_unexpanded() {
         let drv = load_with_macros(
@@ -3920,5 +4103,21 @@ pub(crate) mod tests {
                 .unwrap(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod review_c3 {
+    use super::*;
+
+    // C: the defaulted xmlns:p binds p on each <Attribute>, so xmlGetProp
+    // (asynNDArrayDriver.cpp:402) reads p:name as name. Base's xml_attr read
+    // it too.
+    #[test]
+    fn review_parse_attributes_xml_reads_a_dtd_bound_prefix_as_xmlgetprop() {
+        let xml = r#"<!DOCTYPE Attributes [<!ATTLIST Attribute xmlns:p CDATA "u">]>
+<Attributes><Attribute p:name="A" type="CONST" source="1"/></Attributes>"#;
+        let attrs = parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new()).unwrap();
+        assert_eq!(attrs[0].name, "A");
     }
 }

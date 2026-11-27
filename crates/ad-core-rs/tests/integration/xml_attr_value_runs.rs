@@ -3,7 +3,7 @@
 //! space wherever it falls, and multi-byte chars come through whole.
 //! End-of-line handling reads `\r\n` as one `\n`.
 
-use ad_core_rs::xml::{self, Token};
+use ad_core_rs::xml::{self, Front, Token};
 
 /// Value pieces and what each reads as.
 const PIECES: [(&str, &str); 10] = [
@@ -20,7 +20,8 @@ const PIECES: [(&str, &str); 10] = [
 ];
 
 fn value(doc: &str) -> String {
-    let doc = xml::parse(doc.as_bytes()).unwrap_or_else(|e| panic!("{doc:?}: {}", e.0));
+    let doc =
+        xml::parse(doc.as_bytes(), Front::Reader).unwrap_or_else(|e| panic!("{doc:?}: {}", e.0));
     let Some(Token::Open(e)) = doc.tokens().next() else {
         panic!("no start tag");
     };

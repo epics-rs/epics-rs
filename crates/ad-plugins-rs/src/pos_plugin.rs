@@ -7,6 +7,7 @@ use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ParamUpdate, ProcessResult};
+use ad_core_rs::xml::{self, Front, Token};
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -89,12 +90,12 @@ impl PosPluginProcessor {
 
     /// Load positions from an XML string (C++ NDPosPlugin `pos_layout` format).
     pub fn load_positions_xml(&self, xml_str: &str) -> Result<usize, String> {
-        self.state.lock().load_positions_xml(xml_str)
+        self.state.lock().load_positions_xml(xml_str.as_bytes())
     }
 
     /// Load positions from a string, auto-detecting format.
     pub fn load_positions_auto(&self, content: &str) -> Result<usize, String> {
-        self.state.lock().load_positions_auto(content)
+        self.state.lock().load_positions_auto(content.as_bytes())
     }
 
     /// Load positions directly.
@@ -173,21 +174,20 @@ impl PosPluginState {
     /// value (parsed as f64) is stored under the dimension name. A position
     /// missing any declared dimension's attribute is rejected (matching C
     /// `addPosition` returning `asynError`).
-    fn load_positions_xml(&mut self, xml_str: &str) -> Result<usize, String> {
-        Ok(self.append(parse_positions_xml(xml_str)?))
+    fn load_positions_xml(&mut self, xml: &[u8]) -> Result<usize, String> {
+        Ok(self.append(parse_positions_xml(xml)?))
     }
 
-    /// Load positions from a string, auto-detecting format.
-    ///
-    /// If the content starts with '<' (after trimming whitespace), it is treated as XML.
-    /// Otherwise, it is treated as JSON.
-    fn load_positions_auto(&mut self, content: &str) -> Result<usize, String> {
-        if content.trim_start().starts_with('<') {
-            self.load_positions_xml(content)
-        } else {
-            self.load_positions_json(content)
-                .map_err(|e| format!("JSON parse error: {}", e))
+    /// Load positions from a JSON object, this port's format, or from
+    /// `pos_layout` XML, which C reads from every file.
+    fn load_positions_auto(&mut self, content: &[u8]) -> Result<usize, String> {
+        if !content.trim_ascii_start().starts_with(b"{") {
+            return self.load_positions_xml(content);
         }
+        std::str::from_utf8(content)
+            .map_err(|e| e.to_string())
+            .and_then(|json| self.load_positions_json(json).map_err(|e| e.to_string()))
+            .map_err(|e| format!("JSON parse error: {e}"))
     }
 
     /// Load the positions `NDPos_Filename` names. C reads a value holding
@@ -195,10 +195,10 @@ impl PosPluginState {
     /// (NDPosPluginFileReader.cpp:34-38).
     fn load_filename(&mut self, value: &str) -> Result<usize, String> {
         if value.contains("<pos_layout>") {
-            return self.load_positions_xml(value);
+            return self.load_positions_xml(value.as_bytes());
         }
-        let text = std::fs::read_to_string(value).map_err(|e| format!("{value}: {e}"))?;
-        self.load_positions_auto(&text)
+        let bytes = std::fs::read(value).map_err(|e| format!("{value}: {e}"))?;
+        self.load_positions_auto(&bytes)
     }
 
     /// Load positions directly.
@@ -304,136 +304,30 @@ fn push_str(updates: &mut Vec<ParamUpdate>, idx: Option<usize>, value: String) {
 
 /// Parse positions from the C++ NDPosPlugin `pos_layout` XML format.
 ///
-/// Mirrors `NDPosPluginFileReader`: ordered dimension names are collected from
-/// `<dimension name="N"/>` elements, then each `<position .../>` element is read
-/// for one attribute per declared dimension, building a `map<dimension, value>`.
-/// A position missing any declared dimension's attribute — or whose attribute
-/// value does not parse as f64 — is rejected entirely (C `addPosition` returns
-/// `asynError` and does not push that position).
-///
-/// This is a minimal hand-written parser for this trivial XML format, avoiding
-/// the need for an external XML crate dependency.
-fn parse_positions_xml(xml: &str) -> Result<Vec<HashMap<String, f64>>, String> {
-    // Collect ordered dimension names from <dimension name="N"/> elements.
-    let dimensions: Vec<String> = element_tag_contents(xml, "dimension")
-        .into_iter()
-        .filter_map(|content| parse_tag_attributes(content).remove("name"))
-        .collect();
-
-    let mut positions: Vec<HashMap<String, f64>> = Vec::new();
-    for content in element_tag_contents(xml, "position") {
-        let attrs = parse_tag_attributes(content);
-        // C addPosition first requires the element to carry attributes at all.
-        if attrs.is_empty() {
-            continue;
-        }
-        let mut pos = HashMap::new();
-        let mut ok = true;
-        for dim in &dimensions {
-            match attrs.get(dim).and_then(|v| v.parse::<f64>().ok()) {
-                Some(value) => {
-                    pos.insert(dim.clone(), value);
-                }
-                None => {
-                    // Missing or unparseable dimension attribute → reject position.
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            positions.push(pos);
+/// Mirrors `NDPosPluginFileReader::loadXML` over a document libxml accepts
+/// (`validateXML` refuses any other): each `<dimension name="N"/>` appends a
+/// dimension, and each `<position .../>` with attributes builds a
+/// `map<dimension, value>` over the dimensions declared before it. A position
+/// missing a dimension's attribute, or whose value does not parse as f64, is
+/// dropped (C `addPosition` returns `asynError` and pushes nothing).
+fn parse_positions_xml(xml: &[u8]) -> Result<Vec<HashMap<String, f64>>, String> {
+    let doc = xml::parse(xml, Front::Reader).map_err(|e| e.0)?;
+    let mut dimensions: Vec<&str> = Vec::new();
+    let mut positions = Vec::new();
+    for token in doc.tokens() {
+        let Token::Open(e) = token else { continue };
+        match e.name() {
+            "dimension" => dimensions.extend(e.attr("name")),
+            "position" if e.attrs().next().is_some() => positions.extend(
+                dimensions
+                    .iter()
+                    .map(|&d| Some((d.to_string(), e.attr(d)?.parse::<f64>().ok()?)))
+                    .collect::<Option<HashMap<_, _>>>(),
+            ),
+            _ => {}
         }
     }
-
     Ok(positions)
-}
-
-/// True if `c` validly terminates the element name in `<name` of an opening tag:
-/// whitespace (attributes follow), '>' (tag end), or '/' (self-closing). Used to
-/// reject the longer-named sibling — e.g. `<positions`/`<dimensions` when
-/// scanning for `<position`/`<dimension`.
-fn is_tag_boundary(c: char) -> bool {
-    c.is_ascii_whitespace() || c == '>' || c == '/'
-}
-
-/// Collect the attribute-region slice (the text between `<name` and `>`) of
-/// every `<name ...>` opening tag, skipping any longer-named sibling
-/// (`<names ...>`).
-fn element_tag_contents<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
-    let prefix = format!("<{}", name);
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(rel) = xml[from..].find(&prefix) {
-        let open = from + rel;
-        let after = open + prefix.len();
-        match xml[after..].chars().next() {
-            Some(c) if is_tag_boundary(c) => {}
-            _ => {
-                // <names ...> or end of string — not this element.
-                from = after;
-                continue;
-            }
-        }
-        let Some(rel_end) = xml[after..].find('>') else {
-            break;
-        };
-        let end = after + rel_end;
-        out.push(&xml[after..end]);
-        from = end + 1;
-    }
-    out
-}
-
-/// Parse `key="value"` / `key='value'` attribute pairs from a tag's
-/// attribute region.
-fn parse_tag_attributes(content: &str) -> HashMap<String, String> {
-    let mut attrs = HashMap::new();
-    let bytes = content.as_bytes();
-    let mut i = 0;
-    while let Some(eq_rel) = content[i..].find('=') {
-        let eq = i + eq_rel;
-        // Key: the identifier immediately preceding '=' (skipping whitespace).
-        let mut k_end = eq;
-        while k_end > i && bytes[k_end - 1].is_ascii_whitespace() {
-            k_end -= 1;
-        }
-        let mut k_start = k_end;
-        while k_start > i
-            && !bytes[k_start - 1].is_ascii_whitespace()
-            && bytes[k_start - 1] != b'/'
-            && bytes[k_start - 1] != b'='
-        {
-            k_start -= 1;
-        }
-        let key = &content[k_start..k_end];
-        // Value: quoted string after '='.
-        let mut j = eq + 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            break;
-        }
-        let quote = bytes[j];
-        if quote != b'"' && quote != b'\'' {
-            i = eq + 1;
-            continue;
-        }
-        j += 1;
-        let val_start = j;
-        while j < bytes.len() && bytes[j] != quote {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            break; // unterminated quote
-        }
-        if !key.is_empty() {
-            attrs.insert(key.to_string(), content[val_start..j].to_string());
-        }
-        i = j + 1;
-    }
-    attrs
 }
 
 impl NDPluginProcess for PosPluginProcessor {
@@ -1307,6 +1201,103 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(loaded, Ok(3));
         assert_eq!(proc.remaining_positions(), 3);
+    }
+
+    fn loaded_xml(xml: &str) -> Result<Vec<HashMap<String, f64>>, String> {
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        proc.load_positions_xml(xml)?;
+        Ok(proc.state.lock().positions.iter().cloned().collect())
+    }
+
+    fn x(v: f64) -> HashMap<String, f64> {
+        HashMap::from([("x".to_string(), v)])
+    }
+
+    #[test]
+    fn xml_libxml_refuses_loads_nothing() {
+        // C validateXML runs the reader to the end first; "Extra content at
+        // the end of the document" fails it.
+        let xml = r#"<pos_layout><dimensions><dimension name="x"/></dimensions><positions><position x="1"/></positions></pos_layout><position x="2"/>"#;
+        assert!(loaded_xml(xml).is_err());
+    }
+
+    #[test]
+    fn a_commented_out_position_is_not_loaded() {
+        let xml = r#"<pos_layout><dimensions><dimension name="x"/></dimensions><positions><!-- <position x="9"/> --><position x="1"/></positions></pos_layout>"#;
+        assert_eq!(loaded_xml(xml), Ok(vec![x(1.0)]));
+    }
+
+    #[test]
+    fn a_position_value_reads_through_its_references() {
+        let xml = r#"<pos_layout><dimensions><dimension name="&#120;"/></dimensions><positions><position x="&#49;.5"/></positions></pos_layout>"#;
+        assert_eq!(loaded_xml(xml), Ok(vec![x(1.5)]));
+    }
+
+    #[test]
+    fn a_position_uses_the_dimensions_declared_before_it() {
+        // C processNode handles each element as the reader reaches it; with
+        // no dimension yet, addPosition pushes an empty map.
+        let xml = r#"<pos_layout><positions><position x="1"/></positions><dimensions><dimension name="x"/></dimensions><positions><position x="2"/></positions></pos_layout>"#;
+        assert_eq!(loaded_xml(xml), Ok(vec![HashMap::new(), x(2.0)]));
+    }
+
+    #[test]
+    fn a_position_file_loads_in_any_encoding_libxml_reads() {
+        let dir = std::env::temp_dir().join(format!("ndpos-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = r#"<pos_layout><dimensions><dimension name="x"/></dimensions><positions><position x="1"/></positions></pos_layout>"#;
+        let utf8_bom = [&b"\xef\xbb\xbf"[..], xml.as_bytes()].concat();
+        let utf16 = [0xfeff_u16]
+            .into_iter()
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>();
+        let mut loaded = Vec::new();
+        for (name, bytes) in [("bom.xml", utf8_bom), ("utf16.xml", utf16)] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let proc = PosPluginProcessor::new(PosMode::Discard);
+            loaded.push(proc.state.lock().load_filename(path.to_str().unwrap()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded, [Ok(1), Ok(1)]);
+    }
+
+    /// A UTF-16 positions file whose surrogate pair straddles byte 90, at
+    /// bytes 88-91. C validateXML (NDPosPluginFileReader.cpp:37, :46-56)
+    /// fails the big-endian one, where UTF16BEToUTF8 returns -2 on the high
+    /// surrogate that ends libxml2's first 90 bytes; the byte order mark
+    /// decides here and both byte orders load.
+    fn load_pair_across_byte_90(le: bool) -> Result<usize, String> {
+        let text = format!(
+            "<!--{}\u{10000}--><pos_layout><dimensions><dimension name=\"x\"/></dimensions>\
+             <positions><position x=\"1\"/></positions></pos_layout>",
+            "x".repeat(39)
+        );
+        let mut b = if le {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for u in text.encode_utf16() {
+            b.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        let path = std::env::temp_dir().join(format!("r3_pos_{le}_{}.xml", std::process::id()));
+        std::fs::write(&path, b).unwrap();
+        let proc = PosPluginProcessor::new(PosMode::Discard);
+        let loaded = proc.state.lock().load_filename(path.to_str().unwrap());
+        std::fs::remove_file(&path).ok();
+        loaded
+    }
+
+    #[test]
+    fn review_r3_positions_load_a_big_endian_surrogate_pair_across_byte_90() {
+        assert_eq!(load_pair_across_byte_90(false), Ok(1));
+    }
+
+    #[test]
+    fn review_r3_positions_load_the_little_endian_twin() {
+        assert_eq!(load_pair_across_byte_90(true), Ok(1));
     }
 
     fn pos_port() -> (PosPluginProcessor, asyn_rs::port::PortDriverBase) {

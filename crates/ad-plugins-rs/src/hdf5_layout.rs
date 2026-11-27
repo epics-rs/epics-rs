@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use ad_core_rs::xml::{self, Element, Token};
+use ad_core_rs::xml::{self, Element, Front, Token};
 
 /// Data source kind for a layout node (schema `dsetSourceEnum`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,7 +264,7 @@ impl Hdf5Layout {
 
     fn from_bytes(bytes: &[u8]) -> Result<Hdf5Layout, LayoutError> {
         let mut b = Builder::default();
-        for token in xml::parse(bytes)?.tokens() {
+        for token in xml::parse(bytes, Front::Reader)?.tokens() {
             b.token(token);
         }
         b.finish()

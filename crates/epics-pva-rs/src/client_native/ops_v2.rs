@@ -3180,7 +3180,7 @@ struct Deliver<'a, F> {
     on: &'a DeliveryTask,
 }
 
-async fn run_raw_monitor_loop<F>(
+fn run_raw_monitor_loop<F>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
@@ -3188,15 +3188,13 @@ async fn run_raw_monitor_loop<F>(
     flow: MonitorFlow,
     deliver: Deliver<'_, F>,
     state: Option<Arc<SubscriptionState>>,
-) -> Result<(), MonitorEnd>
+) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
 where
     F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
 {
     let Deliver { callback, on } = deliver;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
     // Flow control and the wire request share one origin. A caller-
     // supplied pvRequest is encoded verbatim, and `flow` was derived from
     // that SAME request's `record._options` (see `spawn_raw_frames_handle`
@@ -3235,6 +3233,235 @@ where
         None if fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
         None => std::borrow::Cow::Owned(build_pv_request_fields(&refs, big_endian)),
     };
+    run_monitor_engine(
+        server,
+        sid,
+        pv_req,
+        flow,
+        on,
+        state,
+        RawFrameSink { callback },
+    )
+}
+
+/// What one post-START MONITOR frame produced.
+enum FrameStep {
+    /// An update reached the subscriber. `srv_squash`: the server's overrun
+    /// bitset was non-empty. `last`: the update rode on the FINISH frame, so
+    /// the stream ends after it.
+    Delivered { srv_squash: bool, last: bool },
+    /// The subscription ended, already routed through the teardown owner.
+    End(Result<(), MonitorEnd>),
+}
+
+/// The per-frame classify-and-deliver step: the only part of a MONITOR cycle
+/// the typed and raw paths do not share.
+trait FrameSink {
+    fn on_frame(
+        &mut self,
+        frame: &Frame,
+        intro: &FieldDesc,
+        order: ByteOrder,
+        td: &MonitorTeardown<'_>,
+    ) -> FrameStep;
+}
+
+/// Relays each update's `changed | value | overrun` body undecoded.
+struct RawFrameSink<'a, F> {
+    callback: &'a mut F,
+}
+
+impl<F> FrameSink for RawFrameSink<'_, F>
+where
+    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
+{
+    #[inline]
+    fn on_frame(
+        &mut self,
+        frame: &Frame,
+        intro: &FieldDesc,
+        order: ByteOrder,
+        td: &MonitorTeardown<'_>,
+    ) -> FrameStep {
+        // classify the frame through the single control-frame
+        // owner. A too-short frame and a FINISH with a missing/malformed
+        // Status are INVALID — never silently skipped (`continue`) nor
+        // degraded to a clean end (`Ok(())`), which would hide upstream
+        // protocol corruption from a forwarding gateway.
+        // `body_start` is where this frame's `changed | value | overrun` body
+        // begins; `last` marks the FINISH that ends the stream after it.
+        let (body_start, last) = match classify_raw_monitor_frame(&frame.payload, order) {
+            // subcmd 0x00: DATA — body follows ioid+subcmd directly.
+            RawMonitorFrameKind::Data => (5, false),
+            // FINISH carrying a last update: relay the body, then end — pvxs
+            // queues the update before its `Finished()` marker
+            // (`clientmon.cpp:504-511,692-707`), so a downstream subscriber
+            // must see it rather than have it dropped with the frame.
+            RawMonitorFrameKind::FinishData { body_start } => (body_start, true),
+            // The owner's release clears the handle's `active` tuple on FINISH
+            // so a later `pause()` / `resume()` / `drop()` doesn't act on a
+            // (sid, ioid) the client has already unregistered and the server
+            // has already finalised. pvxs `clientmon.cpp:720-729` treats
+            // FINISH as the operation-owner cleanup path: state→Done, IOID
+            // maps erased, no DESTROY sent.
+            RawMonitorFrameKind::FinishOk => return FrameStep::End(td.finished()),
+            // Remote error status on a well-formed FINISH — op-local, the
+            // circuit keeps serving its other channels.
+            RawMonitorFrameKind::FinishError(e) => return FrameStep::End(Err(td.remote(e))),
+            // Invalid MONITOR frame — pvxs `bev.reset()` (clientmon.cpp:601-605).
+            RawMonitorFrameKind::Invalid(e) => return FrameStep::End(Err(td.invalid(e))),
+        };
+        // Body = changed | value | overrun (raw). Wrap in `Bytes` so the
+        // broadcast fan-out shares this allocation refcount-style.
+        let body = bytes::Bytes::copy_from_slice(&frame.payload[body_start..]);
+        (self.callback)(intro, body, order);
+        // this raw forwarding path's contract is to relay
+        // the body (changed | value | overrun) downstream WITHOUT an
+        // intermediate decode, so it does not parse the trailing
+        // overrun bitset and `n_srv_squash` is not derived here.
+        // The overrun travels intact in `body` and is decoded by the
+        // downstream consumer; the typed `run_monitor_loop` path
+        // populates `n_srv_squash`. Adding a full value decode purely
+        // to read the overrun would defeat this path's purpose.
+        FrameStep::Delivered {
+            srv_squash: false,
+            last,
+        }
+    }
+}
+
+/// Decodes each update and merges it over the previous one.
+struct TypedFrameSink<'a, F> {
+    callback: &'a mut F,
+    // pvxs cc5d382: track the most-recently-delivered "complete"
+    // value so partial updates (bitset with only some fields marked)
+    // can be merged with prior state before the user callback runs.
+    // Without this, unmarked leaves would land at the consumer as
+    // zero-filled defaults — sparse delta semantics — which loses
+    // the cumulative state pvxs guarantees.
+    prior: Option<PvField>,
+}
+
+impl<F> FrameSink for TypedFrameSink<'_, F>
+where
+    F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
+{
+    #[inline]
+    fn on_frame(
+        &mut self,
+        frame: &Frame,
+        intro: &FieldDesc,
+        _order: ByteOrder,
+        td: &MonitorTeardown<'_>,
+    ) -> FrameStep {
+        // Decode DATA with no shared cache. The reader side
+        // (`flatten_type_cache_markers`) has already flattened every
+        // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
+        // any `any`/`variant` value markers — into a single self-contained
+        // frame in wire order, so this DATA frame embeds its own inline types
+        // and needs no connection-level registry to resolve.
+        match decode_op_response(frame, Some(intro)) {
+            Ok(OpResponse::Data(d)) => {
+                // a non-empty overrun bitset means the server
+                // coalesced updates because we fell behind. Capture it
+                // before `d.value` is moved below.
+                let srv_squash = !d.overrun.is_empty();
+                // A FINISH frame that carried a trailing update decodes as
+                // DATA with the final bit still set. pvxs queues that update
+                // and then appends the `Finished()` marker
+                // (`clientmon.cpp:504-511,701-707`): the subscriber sees the
+                // last value, then end-of-stream.
+                let last = d.subcmd & 0x10 != 0;
+                // pvxs renders a monitor delta from the update's own changed
+                // set (`Value::imarked()`, datafmt.cpp:112-120). The first
+                // post of a connect cycle is a complete snapshot with no
+                // prior to delta against, so surface marked=None (every leaf
+                // shown); later posts carry only the server-marked changed
+                // leaves. A non-structure top has no addressable leaves —
+                // the value itself is the datum, always shown — so leave it
+                // None too (the delta formatter hides a struct-less top when
+                // a marked subset is supplied). Resolve before `d.value`
+                // moves; `d.changed` is still borrowable afterwards.
+                let marked = if self.prior.is_some() && matches!(intro, FieldDesc::Structure { .. })
+                {
+                    Some(changed_bitset_to_marked_paths(intro, &d.changed))
+                } else {
+                    None
+                };
+                let value = if let Some(prev) = self.prior.as_ref() {
+                    crate::pvdata::encode::fill_unmarked_from_prior(
+                        intro, &d.changed, 0, d.value, prev,
+                    )
+                } else {
+                    d.value
+                };
+                self.prior = Some(value.clone());
+                (self.callback)(intro, &value, marked.as_ref());
+                FrameStep::Delivered { srv_squash, last }
+            }
+            Ok(OpResponse::Status(s)) => {
+                if s.status.is_success() {
+                    return FrameStep::End(td.finished());
+                }
+                // A non-success Status on a well-formed frame is data, not a
+                // wire fault: pvxs delivers it as a per-subscription
+                // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
+                FrameStep::End(Err(td.remote(PvaError::RemoteError(s.status))))
+            }
+            Ok(OpResponse::Init(_)) => {
+                // A second INIT while the monitor is already Running is a
+                // state-machine violation. pvxs accepts only Creating+INIT,
+                // Idle+non-INIT, or Running+non-INIT, and resets the
+                // connection otherwise (clientmon.cpp:568-605) — so this goes
+                // through the same `invalid` owner the raw path's
+                // `RawMonitorFrameKind::Invalid` uses, instead of being
+                // treated as harmless.
+                FrameStep::End(Err(td.invalid(PvaError::Protocol(
+                    "MONITOR: unexpected second INIT on a running subscription".into(),
+                ))))
+            }
+            Err(e) => {
+                // A decode fault on a post-INIT MONITOR frame (truncated DATA
+                // body, missing trailing overrun bitset, malformed FINISH
+                // Status) is a CONNECTION-level protocol fault: pvxs logs
+                // "sends invalid MONITOR.  Disconnecting..." and drops the
+                // circuit — `bev.reset()` (clientmon.cpp:601-605). The frame
+                // was decoded against the connection's shared reader type
+                // cache, so a half-decoded frame can leave that cache
+                // mutated; ending only THIS subscription would leave the
+                // circuit serving its other channels from it. Route it
+                // through the teardown owner, which closes the circuit first.
+                // (Ending only the subscription also desyncs pipeline ACK
+                // accounting — the skipped frame's credit is never returned,
+                // stalling a window-limited server.)
+                FrameStep::End(Err(
+                    td.invalid(PvaError::Protocol(format!("MONITOR decode error: {e}")))
+                ))
+            }
+        }
+    }
+}
+
+/// One MONITOR subscription cycle on one connection: INIT, START, then the
+/// frame loop, with the per-frame step supplied by `sink`. The typed and raw
+/// paths share it, so a lifecycle rule lands on both at once.
+async fn run_monitor_engine<S>(
+    server: Arc<super::server_conn::ServerConn>,
+    sid: u32,
+    pv_req: std::borrow::Cow<'_, [u8]>,
+    flow: MonitorFlow,
+    on: &DeliveryTask,
+    state: Option<Arc<SubscriptionState>>,
+    mut sink: S,
+) -> Result<(), MonitorEnd>
+where
+    S: FrameSink + Send,
+{
+    let order = server.byte_order();
+    let codec = PvaCodec {
+        big_endian: matches!(order, ByteOrder::Big),
+    };
+    let ioid = alloc_ioid();
     // MONITOR is the one server-driven slot, so it is the one slot that
     // needs a bound: `queueSize` deep, squashing the tail on overflow
     // (pvxs `clientmon.cpp:52,683-699`). Armed with the INIT
@@ -3253,6 +3480,11 @@ where
         ioid,
         state: state.as_ref(),
     };
+
+    // INIT — the pipeline bit + initial `nack` (credit window) trailer
+    // are written iff `flow.pipeline`, carrying the negotiated
+    // `queue_size` (pvxs `clientmon.cpp:333-348` writes `queueSize` only
+    // `if(pipeline)`).
     let init_req =
         codec.build_monitor_init(sid, ioid, &pv_req, flow.pipeline.then_some(flow.queue_size));
     server
@@ -3295,10 +3527,9 @@ where
     // protocol handshake, not by timing: the server may not send DATA
     // before it receives the START below.
     stream.arm(Arc::new(intro.clone()));
-    // raw-path Pauser support: honour the handle's prior
-    // pause state so a SubscriptionHandle::pause() called before
-    // reconnect stays paused after the resubscribe. Mirrors the
-    // typed `run_monitor_loop` path.
+    // START with pipeline ack window — unless the handle was paused
+    // before this reconnect cycle, in which case start in STOP state
+    // so the server doesn't begin emitting until resume() is called.
     let initially_paused = state
         .as_ref()
         .map(|s| s.paused.load(std::sync::atomic::Ordering::Relaxed))
@@ -3351,52 +3582,19 @@ where
                 None => return Err(td.lost()),
             },
         };
-        // classify the frame through the single control-frame
-        // owner. A too-short frame and a FINISH with a missing/malformed
-        // Status are INVALID — never silently skipped (`continue`) nor
-        // degraded to a clean end (`Ok(())`), which would hide upstream
-        // protocol corruption from a forwarding gateway.
-        // `body_start` is where this frame's `changed | value | overrun` body
-        // begins; `final_frame` marks the FINISH that ends the stream after it.
-        let (body_start, final_frame) = match classify_raw_monitor_frame(&frame.payload, order) {
-            // subcmd 0x00: DATA — body follows ioid+subcmd directly.
-            RawMonitorFrameKind::Data => (5, false),
-            // FINISH carrying a last update: relay the body, then end — pvxs
-            // queues the update before its `Finished()` marker
-            // (`clientmon.cpp:504-511,692-707`), so a downstream subscriber
-            // must see it rather than have it dropped with the frame.
-            RawMonitorFrameKind::FinishData { body_start } => (body_start, true),
-            // The owner's release clears the handle's `active` tuple on FINISH
-            // so a later `pause()` / `resume()` / `drop()` doesn't act on a
-            // (sid, ioid) the client has already unregistered and the server
-            // has already finalised. pvxs `clientmon.cpp:720-729` treats
-            // FINISH as the operation-owner cleanup path: state→Done, IOID
-            // maps erased, no DESTROY sent.
-            RawMonitorFrameKind::FinishOk => return td.finished(),
-            // Remote error status on a well-formed FINISH — op-local, the
-            // circuit keeps serving its other channels.
-            RawMonitorFrameKind::FinishError(e) => return Err(td.remote(e)),
-            // Invalid MONITOR frame — pvxs `bev.reset()` (clientmon.cpp:601-605).
-            RawMonitorFrameKind::Invalid(e) => return Err(td.invalid(e)),
+        let (srv_squash, last) = match sink.on_frame(&frame, &intro, order, &td) {
+            FrameStep::Delivered { srv_squash, last } => (srv_squash, last),
+            FrameStep::End(end) => return end,
         };
-        // Body = changed | value | overrun (raw). Wrap in `Bytes` so the
-        // broadcast fan-out shares this allocation refcount-style.
-        let body = bytes::Bytes::copy_from_slice(&frame.payload[body_start..]);
-        callback(&intro, body, order);
         drop(delivered);
         events_since_ack += 1;
         if let Some(s) = &state {
             let (n_cli_squash, max_queue, n_queue) = stream.counters();
             let mut st = s.stats.lock();
             st.n_delivered += 1;
-            // this raw forwarding path's contract is to relay
-            // the body (changed | value | overrun) downstream WITHOUT an
-            // intermediate decode, so it does not parse the trailing
-            // overrun bitset and `n_srv_squash` is not derived here.
-            // The overrun travels intact in `body` and is decoded by the
-            // downstream consumer; the typed `run_monitor_loop` path
-            // populates `n_srv_squash`. Adding a full value decode purely
-            // to read the overrun would defeat this path's purpose.
+            if srv_squash {
+                st.n_srv_squash += 1;
+            }
             st.n_cli_squash = n_cli_squash;
             st.max_queue = max_queue;
             st.n_queue = n_queue;
@@ -3404,9 +3602,9 @@ where
                 st.max_events_per_ack = events_since_ack;
             }
         }
-        if final_frame {
-            // The relayed update was this stream's last; finish exactly as the
-            // status-only FINISH above does (no ACK — the op is over).
+        if last {
+            // The update was this stream's last; finish exactly as a
+            // status-only FINISH does (no ACK — the op is over).
             return td.finished();
         }
         if flow.pipeline && events_since_ack >= flow.ack_at {
@@ -3932,7 +4130,7 @@ fn changed_bitset_to_marked_paths(
     out
 }
 
-async fn run_monitor_loop<F>(
+fn run_monitor_loop<F>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
@@ -3940,15 +4138,12 @@ async fn run_monitor_loop<F>(
     flow: MonitorFlow,
     deliver: Deliver<'_, F>,
     state: Option<Arc<SubscriptionState>>,
-) -> Result<(), MonitorEnd>
+) -> impl std::future::Future<Output = Result<(), MonitorEnd>>
 where
     F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
 {
     let Deliver { callback, on } = deliver;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
+    let big_endian = matches!(server.byte_order(), ByteOrder::Big);
 
     // A caller-supplied `raw_pv_req` is sent verbatim — `flow` was
     // derived from that same request's `record._options`, so the wire
@@ -3975,245 +4170,11 @@ where
             std::borrow::Cow::Owned(build_pv_request_fields(&refs, big_endian))
         }
     };
-
-    // MONITOR is the one server-driven slot, so it is the one slot that
-    // needs a bound: `queueSize` deep, squashing the tail on overflow
-    // (pvxs `clientmon.cpp:52,683-699`). Armed with the INIT
-    // introspection below, before START — a squash is a changed-bitset
-    // merge and needs the descriptor.
-    let stream = server.register_ioid_monitor(
-        sid,
-        ioid,
-        Command::Monitor.code(),
-        flow.queue_size as usize,
-        flow.pipeline,
-    );
-    // Single teardown owner for every exit below (see `MonitorTeardown`).
-    let td = MonitorTeardown {
-        server: &server,
-        ioid,
-        state: state.as_ref(),
+    let sink = TypedFrameSink {
+        callback,
+        prior: None,
     };
-
-    // INIT — the pipeline bit + initial `nack` (credit window) trailer
-    // are written iff `flow.pipeline`, carrying the negotiated
-    // `queue_size` (pvxs `clientmon.cpp:333-348` writes `queueSize` only
-    // `if(pipeline)`).
-    let init_req =
-        codec.build_monitor_init(sid, ioid, &pv_req, flow.pipeline.then_some(flow.queue_size));
-    server
-        .send_for_channel(sid, init_req)
-        .await
-        .map_err(|_| td.lost())?;
-    // Cancel-aware INIT receive (see `recv_monitor_init`). `active` is not
-    // yet published, so a teardown here only unregisters the local IOID
-    // and ends ChannelClosed — no DESTROY, matching pvxs `_cancel()` in
-    // the Creating phase (clientmon.cpp:810-824).
-    let init_frame = match recv_monitor_init(&state, &stream).await {
-        MonitorInit::Reply(f) => f,
-        MonitorInit::Cancelled => return Err(td.cancelled()),
-        MonitorInit::Lost => return Err(td.lost()),
-    };
-    let init = match decode_op_response(&init_frame, None) {
-        Ok(OpResponse::Init(i)) => i,
-        // A reply that is not the INIT this Creating monitor expects is a
-        // state-machine violation: pvxs faults the buffer and resets the
-        // circuit (clientmon.cpp:581-605).
-        Ok(other) => {
-            return Err(td.invalid(PvaError::Protocol(format!(
-                "expected MONITOR INIT, got {other:?}"
-            ))));
-        }
-        // Decode fault in the INIT body — circuit-fatal, exactly as for the
-        // one-shot ops (`decode_op_or_reset`).
-        Err(e) => return Err(td.invalid(e)),
-    };
-    if !init.status.is_success() {
-        // A non-success INIT Status is data, not a wire fault: pvxs sets
-        // `update.exc = RemoteError` and leaves the circuit alive
-        // (clientmon.cpp:612-614).
-        return Err(td.remote(PvaError::RemoteError(init.status)));
-    }
-    let intro = init.introspection;
-    // Same arming point as the raw loop: after the INIT reply, before
-    // START, so a squashable DATA frame always finds the descriptor.
-    stream.arm(Arc::new(intro.clone()));
-
-    // START with pipeline ack window — unless the handle was paused
-    // before this reconnect cycle, in which case start in STOP state
-    // so the server doesn't begin emitting until resume() is called.
-    let initially_paused = state
-        .as_ref()
-        .map(|s| s.paused.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    let start = if initially_paused {
-        codec.build_monitor_pause(sid, ioid)
-    } else {
-        codec.build_monitor_start(sid, ioid)
-    };
-    server
-        .send_for_channel(sid, start)
-        .await
-        .map_err(|_| MonitorEnd::ConnectionLost)?;
-
-    if let Some(s) = &state {
-        *s.active.lock() = Some((server.clone(), sid, ioid));
-    }
-
-    let mut events_since_ack: u32 = 0;
-    // pvxs cc5d382: track the most-recently-delivered "complete"
-    // value so partial updates (bitset with only some fields marked)
-    // can be merged with prior state before the user callback runs.
-    // Without this, unmarked leaves would land at the consumer as
-    // zero-filled defaults — sparse delta semantics — which loses
-    // the cumulative state pvxs guarantees.
-    let mut prior: Option<PvField> = None;
-    loop {
-        let (frame, delivered) = match &state {
-            // Handle present: race the next frame against an explicit
-            // cancel so a stop issued while no server data is arriving
-            // wakes the loop immediately instead of parking forever on an
-            // idle monitor. pvxs wakes the worker the same way — `_cancel`
-            // runs through `loop.tryInvoke` (clientmon.cpp:810-824).
-            Some(s) => {
-                if s.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(td.cancelled());
-                }
-                tokio::select! {
-                    biased;
-                    _ = s.cancel.notified() => {
-                        // The handle's teardown may already have taken
-                        // `active` and unregistered the IOID; the owner's
-                        // release is idempotent, so both this path and the
-                        // no-handle path converge on the same cleanup.
-                        return Err(td.cancelled());
-                    }
-                    f = stream.recv_in_turn(on) => match f {
-                        Some(f) => f,
-                        None => return Err(td.lost()),
-                    },
-                }
-            }
-            // No handle: nothing can cancel this loop, so just await the
-            // next frame.
-            None => match stream.recv_in_turn(on).await {
-                Some(f) => f,
-                None => return Err(td.lost()),
-            },
-        };
-        // Decode DATA with no shared cache. The reader side
-        // (`flatten_type_cache_markers`) has already flattened every
-        // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
-        // any `any`/`variant` value markers — into a single self-contained
-        // frame in wire order, so this DATA frame embeds its own inline types
-        // and needs no connection-level registry to resolve.
-        let decoded = decode_op_response(&frame, Some(&intro));
-        match decoded {
-            Ok(OpResponse::Data(d)) => {
-                // a non-empty overrun bitset means the server
-                // coalesced updates because we fell behind. Capture it
-                // before `d.value` is moved below.
-                let srv_squash = !d.overrun.is_empty();
-                // pvxs renders a monitor delta from the update's own changed
-                // set (`Value::imarked()`, datafmt.cpp:112-120). The first
-                // post of a connect cycle is a complete snapshot with no
-                // prior to delta against, so surface marked=None (every leaf
-                // shown); later posts carry only the server-marked changed
-                // leaves. A non-structure top has no addressable leaves —
-                // the value itself is the datum, always shown — so leave it
-                // None too (the delta formatter hides a struct-less top when
-                // a marked subset is supplied). Resolve before `d.value`
-                // moves; `d.changed` is still borrowable afterwards.
-                let marked = if prior.is_some() && matches!(intro, FieldDesc::Structure { .. }) {
-                    Some(changed_bitset_to_marked_paths(&intro, &d.changed))
-                } else {
-                    None
-                };
-                let value = if let Some(prev) = prior.as_ref() {
-                    crate::pvdata::encode::fill_unmarked_from_prior(
-                        &intro, &d.changed, 0, d.value, prev,
-                    )
-                } else {
-                    d.value
-                };
-                prior = Some(value.clone());
-                callback(&intro, &value, marked.as_ref());
-                drop(delivered);
-                events_since_ack += 1;
-                if let Some(s) = &state {
-                    let (n_cli_squash, max_queue, n_queue) = stream.counters();
-                    let mut st = s.stats.lock();
-                    st.n_delivered += 1;
-                    if srv_squash {
-                        st.n_srv_squash += 1;
-                    }
-                    st.n_cli_squash = n_cli_squash;
-                    st.max_queue = max_queue;
-                    st.n_queue = n_queue;
-                    if events_since_ack > st.max_events_per_ack {
-                        st.max_events_per_ack = events_since_ack;
-                    }
-                }
-                // (d was destructured above when computing `value`.)
-                // A FINISH frame that carried a trailing update decodes as
-                // DATA with the final bit still set. pvxs queues that update
-                // and then appends the `Finished()` marker
-                // (`clientmon.cpp:504-511,701-707`): the subscriber sees the
-                // last value, then end-of-stream. Deliver-then-end here, with
-                // no ACK — the operation is over.
-                if d.subcmd & 0x10 != 0 {
-                    return td.finished();
-                }
-                if flow.pipeline && events_since_ack >= flow.ack_at {
-                    let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);
-                    if server.send_for_channel(sid, ack).await.is_err() {
-                        return Err(td.lost());
-                    }
-                    if let Some(s) = &state {
-                        s.stats.lock().n_acks += 1;
-                    }
-                    events_since_ack = 0;
-                }
-            }
-            Ok(OpResponse::Status(s)) => {
-                if s.status.is_success() {
-                    return td.finished();
-                }
-                // A non-success Status on a well-formed frame is data, not a
-                // wire fault: pvxs delivers it as a per-subscription
-                // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
-                return Err(td.remote(PvaError::RemoteError(s.status)));
-            }
-            Ok(OpResponse::Init(_)) => {
-                // A second INIT while the monitor is already Running is a
-                // state-machine violation. pvxs accepts only Creating+INIT,
-                // Idle+non-INIT, or Running+non-INIT, and resets the
-                // connection otherwise (clientmon.cpp:568-605) — so this goes
-                // through the same `invalid` owner the raw path's
-                // `RawMonitorFrameKind::Invalid` uses, instead of being
-                // treated as harmless.
-                return Err(td.invalid(PvaError::Protocol(
-                    "MONITOR: unexpected second INIT on a running subscription".into(),
-                )));
-            }
-            Err(e) => {
-                // A decode fault on a post-INIT MONITOR frame (truncated DATA
-                // body, missing trailing overrun bitset, malformed FINISH
-                // Status) is a CONNECTION-level protocol fault: pvxs logs
-                // "sends invalid MONITOR.  Disconnecting..." and drops the
-                // circuit — `bev.reset()` (clientmon.cpp:601-605). The frame
-                // was decoded against the connection's shared reader type
-                // cache, so a half-decoded frame can leave that cache
-                // mutated; ending only THIS subscription would leave the
-                // circuit serving its other channels from it. Route it
-                // through the teardown owner, which closes the circuit first.
-                // (Ending only the subscription also desyncs pipeline ACK
-                // accounting — the skipped frame's credit is never returned,
-                // stalling a window-limited server.)
-                return Err(td.invalid(PvaError::Protocol(format!("MONITOR decode error: {e}"))));
-            }
-        }
-    }
+    run_monitor_engine(server, sid, pv_req, flow, on, state, sink)
 }
 
 // ── RPC ────────────────────────────────────────────────────────────────

@@ -2746,7 +2746,7 @@ impl PortActor {
         } else {
             connect
         };
-        if base.queue_gate().check(connect).is_err() {
+        if base.check_gate(connect).is_err() {
             return Scan::Settle(Settle::Park);
         }
         if let Err(e) = base.check_queue(msg.user.addr, connect) {
@@ -3064,8 +3064,7 @@ impl PortActor {
     ) -> AsynResult<()> {
         let addr = user.addr;
         let base = self.driver.base();
-        base.queue_gate()
-            .check(connect)
+        base.check_gate(connect)
             .map_err(|r| AsynError::from(r).into_queue_refusal())?;
         if connect != ConnectCheck::SynchronousLock {
             // :1561 sits between the port-level refusals and the device-level

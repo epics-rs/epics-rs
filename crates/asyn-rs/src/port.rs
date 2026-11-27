@@ -539,17 +539,27 @@ impl QueueGate {
         }
     }
 
-    /// `!pport->dpc.enabled → asynDisabled`, then, unless waived,
-    /// `!pport->dpc.connected → asynDisconnected`.
     pub(crate) fn check(&self, connect: ConnectCheck) -> Result<(), QueueRefusal<'_>> {
-        if !self.enabled.load(Ordering::Acquire) {
-            return Err(QueueRefusal::PortDisabled(&self.port_name));
-        }
-        if connect == ConnectCheck::Required && !self.connected.load(Ordering::Acquire) {
-            return Err(QueueRefusal::PortNotConnected(&self.port_name));
-        }
-        Ok(())
+        gate_check(&self.port_name, &self.enabled, &self.connected, connect)
     }
+}
+
+/// `!pport->dpc.enabled → asynDisabled`, then, unless waived,
+/// `!pport->dpc.connected → asynDisconnected` — the one rule behind
+/// [`QueueGate::check`] and [`PortDriverBase::check_gate`].
+fn gate_check<'a>(
+    port_name: &'a str,
+    enabled: &AtomicBool,
+    connected: &AtomicBool,
+    connect: ConnectCheck,
+) -> Result<(), QueueRefusal<'a>> {
+    if !enabled.load(Ordering::Acquire) {
+        return Err(QueueRefusal::PortDisabled(port_name));
+    }
+    if connect == ConnectCheck::Required && !connected.load(Ordering::Acquire) {
+        return Err(QueueRefusal::PortNotConnected(port_name));
+    }
+    Ok(())
 }
 
 /// Runs on every Int32 store of one reason, before the value lands: what a C
@@ -1636,6 +1646,17 @@ impl PortDriverBase {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// [`QueueGate::check`] read in place, for the actor that owns the cells:
+    /// no `QueueGate` clone per request.
+    pub(crate) fn check_gate(&self, connect: ConnectCheck) -> Result<(), QueueRefusal<'_>> {
+        gate_check(
+            &self.port_name,
+            &self.enabled,
+            self.connected.cell(),
+            connect,
+        )
+    }
+
     /// The port-level queue gate over this port's cells — see [`QueueGate`].
     pub(crate) fn queue_gate(&self) -> QueueGate {
         QueueGate {
@@ -1781,7 +1802,7 @@ impl PortDriverBase {
     /// A SyncIO call on a synchronous port ([`ConnectCheck::SynchronousLock`])
     /// never reaches `queueRequest`: C `queueLockPort` refuses only block 1.
     fn check_queue_inner(&self, addr: i32, connect: ConnectCheck) -> AsynResult<()> {
-        self.queue_gate().check(connect)?;
+        self.check_gate(connect)?;
         if !self.flags.can_block && connect != ConnectCheck::SynchronousLock {
             // C :1563-1569 — the device-enabled refusal in the synchronous block
             // is *not* conditioned on `checkPortConnect`. The connected one
@@ -1857,8 +1878,7 @@ impl PortDriverBase {
     /// `defunct ⟹ !enabled` (see the field doc) lets the one check answer for
     /// both.
     pub fn check_ready(&self) -> AsynResult<()> {
-        self.queue_gate()
-            .check(ConnectCheck::Required)
+        self.check_gate(ConnectCheck::Required)
             .map_err(|refusal| AsynError::Status {
                 status: refusal.status(),
                 message: refusal.to_string(),

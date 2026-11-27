@@ -116,9 +116,8 @@ fact-budget = { path = "../fact-budget" }
 tempfile = "3"
 serial_test = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
-# Test-only: captures the `errlog` `tracing` sink so
-# `tests/integration/stdio_device.rs` can assert the `stdio` "errlog" stream
-# actually printed the record's VAL.
+# Test-only: `server::db_loader::substitution`'s tests capture its `tracing`
+# warnings through a `fmt` subscriber.
 tracing-subscriber = "0.3"
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }

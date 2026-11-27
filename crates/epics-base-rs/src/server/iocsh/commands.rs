@@ -10313,23 +10313,14 @@ record(lso, "SOD") { field(SIZV, "128") }
         let good = run_cmd(&ctx, "dbpf", &["P:W.VAL", "[1,2]"]);
         assert_eq!(good, "DBF_LONG[2]:        1 = 0x1   2 = 0x2   \n");
 
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let (printed, failed) = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            run_cmd_outcome(&ctx, "dbpf", &["P:W.VAL", "[1,2,zz]"])
-        };
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        let (printed, failed) = run_cmd_outcome(&ctx, "dbpf", &["P:W.VAL", "[1,2,zz]"]);
         assert_eq!(
             printed, "",
             "C prints the refusal on the errlog, not stdout"
         );
         assert!(failed, "a refused JSON literal fails the line");
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("dbConvertJSON: "),
             "the converter's own line must survive, got: {logged:?}"
@@ -10340,28 +10331,6 @@ record(lso, "SOD") { field(SIZV, "128") }
             run_cmd(&ctx, "dbgf", &["P:W.VAL"]),
             "DBF_LONG[2]:        1 = 0x1   2 = 0x2   \n"
         );
-    }
-
-    /// A `tracing` writer that keeps every formatted event, so a test
-    /// can read back what the `errlog` sink received.
-    #[derive(Clone, Default)]
-    struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CaptureBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureBuf {
-        type Writer = CaptureBuf;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
     }
 
     /// `astac` on a record the database does not hold answers through
@@ -10375,20 +10344,11 @@ record(lso, "SOD") { field(SIZV, "128") }
     #[test]
     fn astac_on_an_unknown_record_answers_on_errlog_in_c_s_shape() {
         let (_db, ctx) = make_ctx();
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let printed = {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            run_cmd(&ctx, "astac", &["NOSUCH:REC", "user", "host"])
-        };
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        let printed = run_cmd(&ctx, "astac", &["NOSUCH:REC", "user", "host"]);
         assert_eq!(printed, "", "C writes this to the errlog, not stdout");
 
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("Record Not Found filename=\"")
                 && logged.contains("access_commands.rs\" line number=")

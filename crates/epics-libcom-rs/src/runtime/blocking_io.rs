@@ -1757,51 +1757,11 @@ mod tests {
 
     // ── loss announcements ──────────────────────────────────────────────
 
-    /// A subscriber that keeps what was emitted, so a test can assert an
-    /// announcement actually happened.
-    ///
-    /// `errlog_sev_printf` routes through `tracing` on the
-    /// `epics_base_rs::errlog` target *and* to the console fallback; the
-    /// `tracing` half is the observable one from in-process, and installing
-    /// this for the duration of a drop is how these tests read it.
-    #[derive(Clone, Default)]
-    struct CapturedLines(Arc<Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for CapturedLines {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Fields<'a>(&'a mut String);
-            impl tracing::field::Visit for Fields<'_> {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    use std::fmt::Write;
-                    let _ = write!(self.0, " {}={value:?}", field.name());
-                }
-            }
-            let mut line = event.metadata().target().to_string();
-            event.record(&mut Fields(&mut line));
-            self.0.lock().expect("captured lines").push(line);
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// Everything emitted on the calling thread while `f` runs.
+    /// Every errlog line posted while `f` runs.
     fn lines_while(f: impl FnOnce()) -> Vec<String> {
-        let captured = CapturedLines::default();
-        tracing::subscriber::with_default(captured.clone(), f);
-        let lines = captured.0.lock().expect("captured lines");
-        lines.clone()
+        let capture = crate::runtime::log::ErrlogCapture::start();
+        f();
+        capture.finish()
     }
 
     /// The guards made a lost pump *survivable*; this is what makes it
@@ -1824,10 +1784,7 @@ mod tests {
             };
         });
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("epics_base_rs::errlog")
-                    && l.contains("reader thread panicked")),
+            lines.iter().any(|l| l.contains("reader thread panicked")),
             "a panicked reader must reach errlog, which prints whatever the log \
              configuration is — including an RTEMS console. Captured: {lines:?}"
         );
@@ -1847,10 +1804,7 @@ mod tests {
             };
         });
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("epics_base_rs::errlog")
-                    && l.contains("writer thread panicked")),
+            lines.iter().any(|l| l.contains("writer thread panicked")),
             "a panicked writer dropped whatever frames were still queued; that \
              must not be silent. Captured: {lines:?}"
         );
@@ -1867,14 +1821,16 @@ mod tests {
         let lines = lines_while(|| {
             let _guard = ReaderPumpGuard {
                 sock: Arc::new(client),
-                label: "PVA connection 127.0.0.1:0".to_string(),
+                label: "PVA connection 127.0.0.1:1".to_string(),
                 job: Some(reader_worker.run(|| {})),
             };
         });
+        // Its own label: errlog is process-wide, and a test beside this one
+        // may be announcing its own loss.
         assert!(
             !lines
                 .iter()
-                .any(|l| l.contains("was lost") || l.contains("panicked")),
+                .any(|l| l.starts_with("PVA connection 127.0.0.1:1:")),
             "an ordinary connection teardown must print nothing: {lines:?}"
         );
         drop(lease);

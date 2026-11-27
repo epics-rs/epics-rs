@@ -14,68 +14,17 @@
 //! reads `pvt.sevToLog` either — `errlogSetSevToLog`/`errlogGetSevToLog`
 //! are a stored setting and no more. A C IOC therefore prints every
 //! `errlogSevPrintf` line whatever the setting says, and so does this.
+//!
+//! `errlog` is not a `tracing` event. Its queue alone writes its console, as
+//! C's does, whatever subscriber is installed: an event carries neither
+//! `errlogPrintfNoConsole` nor `eltc(0)`, so a subscriber that also printed
+//! errlog would print what C keeps off the console, behind a prefix C does not
+//! write. Readers of errlog are listeners ([`errlog_add_listener`],
+//! [`ErrlogCapture`]).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex};
-
-/// True when no `tracing` subscriber would take an event — i.e. when
-/// everything this module emits is being discarded.
-///
-/// Every diagnostic in this workspace funnels into `tracing`, and installing a
-/// subscriber is the *application's* job. The hosted binaries do it; the RTEMS
-/// IOC entry points do not, because `tracing-subscriber` sits behind an
-/// optional feature that also drags in a Prometheus exporter. The result on
-/// target was an IOC that emitted **nothing at all** on its console — not a
-/// quiet IOC, a mute one, with every `errlog` line dropped on the floor.
-///
-/// C cannot reach that state: `errlogPrintf` ends at the console writer, which
-/// always exists. This restores that property without duplicating output when
-/// a subscriber *is* installed.
-///
-/// [`tracing::level_filters::LevelFilter::current`] reads the active
-/// dispatcher's max-level hint and is `OFF` exactly when there is no
-/// dispatcher (or one that has declared it wants nothing). It sees a
-/// scoped `with_default` subscriber as well as a global one, so a test that
-/// captures events does not also get console noise.
-fn nothing_is_listening() -> bool {
-    tracing::level_filters::LevelFilter::current() == tracing::level_filters::LevelFilter::OFF
-}
-
-/// The `tracing` target every `errlog` entry point publishes on.
-///
-/// The `tracing` macros take a literal, so this constant cannot be used at the
-/// emit sites; `the_errlog_target_is_the_one_the_macros_publish_on` asserts the
-/// two spellings agree, so the subscriber's skip cannot drift from them.
-const ERRLOG_TARGET: &str = "epics_base_rs::errlog";
-
-/// True when the dispatcher that would take this event is this crate's own
-/// [`ConsoleSubscriber`] — i.e. when the errlog console is ours to write.
-///
-/// A fact about the process, not a guess: [`ConsoleSubscriber`] exists to give
-/// an IOC C's console, so when it is the one installed, C's bytes are what the
-/// console must get, and [`write_console`] is what writes them. An application
-/// that installed its OWN subscriber asked for its own formatting instead, and
-/// gets it — errlog stays a `tracing` event for exactly that reason.
-fn console_subscriber_is_current() -> bool {
-    tracing::dispatcher::get_default(|d| d.is::<ConsoleSubscriber>())
-}
-
-/// Whether this process's errlog console is ours to write — asked on the
-/// posting thread, so a scoped `tracing` subscriber still decides it, and
-/// carried with the message to the worker that writes it.
-///
-/// The console is ours in the two states an IOC runs in: nothing listening at
-/// all ([`nothing_is_listening`]), and [`ConsoleSubscriber`] installed — which
-/// then skips `epics_base_rs::errlog` events precisely so these bytes are
-/// written once, verbatim, instead of a second time behind a `LEVEL target:`
-/// prefix. Routing errlog's console through the queue rather than through the
-/// subscriber is also what keeps `errlogPrintfNoConsole` off the console and
-/// makes `eltc(0)` mean what C means by it: both are decisions about *these*
-/// bytes, and a `tracing` event carries neither.
-fn console_is_ours() -> bool {
-    nothing_is_listening() || console_subscriber_is_current()
-}
 
 /// The one place errlog bytes become console bytes, and it adds nothing.
 ///
@@ -136,23 +85,6 @@ impl Message<'_> {
 /// A sink an errlog message is written into byte for byte.
 trait WriteBytes: std::fmt::Write {
     fn write_bytes(&mut self, bytes: &[u8]);
-}
-
-/// Bytes as text for the consumers that take `&str` — listeners and the
-/// `tracing` record: U+FFFD for a byte that is not UTF-8. The one place this
-/// port cuts what C passes through; the arena and the console keep the byte.
-struct Lossy<'a>(&'a [&'a [u8]]);
-
-impl std::fmt::Display for Lossy<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for chunk in self.0.iter().flat_map(|p| p.utf8_chunks()) {
-            f.write_str(chunk.valid())?;
-            if !chunk.invalid().is_empty() {
-                std::fmt::Write::write_char(f, char::REPLACEMENT_CHARACTER)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// `line` to `out` in one `write_all`, at any length: a deliberate deviation
@@ -408,58 +340,6 @@ fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
     stream.is_terminal() && std::env::var_os("TERM").is_some_and(|t| !t.is_empty())
 }
 
-/// The same bytes as a `tracing` record, which is one event and not a byte
-/// stream.
-///
-/// A subscriber terminates an event itself, so handing it the caller's
-/// trailing newline as well puts a blank line after every errlog line. The
-/// console that shows is an *application's* formatter — `qsrv-rs`,
-/// `pva-gateway-rs`, `procserv-rs` and the example IOCs all install
-/// `tracing_subscriber::fmt` — and the capture tests that read the errlog sink
-/// through one. This crate's own [`ConsoleSubscriber`] no longer renders these
-/// events at all ([`ConsoleSubscriber::line_for`]); [`write_console`] writes
-/// C's bytes for it, so the two consoles do not disagree. Only the
-/// *trailing* newline is framing: the ones inside a multi-line message
-/// (`dbScan`'s over-run report, `iocBuild`'s two-line `asInit` failure) are
-/// content and stay.
-fn as_record(line: &str) -> &str {
-    line.strip_suffix('\n').unwrap_or(line)
-}
-
-/// [`as_record`] for a message still in `format_args!` form: the text with
-/// one trailing newline held back, without formatting it anywhere first.
-struct Record<'a>(std::fmt::Arguments<'a>);
-
-impl std::fmt::Display for Record<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        /// Writes everything but a final `\n`, which waits for a later piece.
-        struct HoldNewline<'f, 'g> {
-            out: &'f mut std::fmt::Formatter<'g>,
-            held: bool,
-        }
-        impl std::fmt::Write for HoldNewline<'_, '_> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                if s.is_empty() {
-                    return Ok(());
-                }
-                if std::mem::take(&mut self.held) {
-                    self.out.write_str("\n")?;
-                }
-                let body = s.strip_suffix('\n').unwrap_or(s);
-                self.held = body.len() != s.len();
-                self.out.write_str(body)
-            }
-        }
-        std::fmt::write(
-            &mut HoldNewline {
-                out: f,
-                held: false,
-            },
-            self.0,
-        )
-    }
-}
-
 /// A `tracing` subscriber that writes events to the console and nothing else.
 ///
 /// Deliberately not `tracing_subscriber::fmt`: that crate is an optional
@@ -469,22 +349,6 @@ impl std::fmt::Display for Record<'_> {
 /// RTEMS — is wanted on an IOC console. What is wanted is C's property: a
 /// diagnostic reaches the console.
 struct ConsoleSubscriber;
-
-impl ConsoleSubscriber {
-    /// The line this subscriber writes for `event`, or `None` when the event is
-    /// errlog's.
-    ///
-    /// An errlog event's bytes are C's, and [`write_console`] has already put
-    /// them on the console exactly as `fprintf(console, "%s", …)` does
-    /// (`errlog.c:795`). Rendering them here as well would print each line
-    /// twice, the second copy behind a `LEVEL target:` prefix C does not write
-    /// — and would re-frame a caller that deliberately composes one console
-    /// line out of several unterminated `errlogPrintf` calls, which is what C's
-    /// own `dumpInfo` does (`epicsStackTrace.c:46-57`).
-    fn line_for(event: &tracing::Event<'_>) -> Option<String> {
-        (event.metadata().target() != ERRLOG_TARGET).then(|| render_event(event))
-    }
-}
 
 /// Renders one event as `LEVEL target: message key=value …`.
 struct ConsoleLine {
@@ -528,8 +392,6 @@ impl tracing::Subscriber for ConsoleSubscriber {
         *metadata.level() <= tracing::Level::INFO
     }
 
-    /// Declared so [`nothing_is_listening`] is false once this is installed —
-    /// without it the `errlog` console fallback would double every line.
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
         Some(tracing::level_filters::LevelFilter::INFO)
     }
@@ -538,20 +400,16 @@ impl tracing::Subscriber for ConsoleSubscriber {
     /// the one [`errlog_set_console`] names.
     ///
     /// These are the lines whose C originals are `errlogPrintf` calls in the
-    /// servers — `pvt.console`'s bytes there — and while this subscriber is
-    /// the installed one, the errlog console is ours by the same test
-    /// [`console_is_ours`] applies ([`console_subscriber_is_current`]). An
-    /// application that redirects errlog to a file and then reads only errlog
-    /// lines in it would otherwise be missing half of what C puts there. The
-    /// subscriber frames the event, so the newline is added here: C's
-    /// `errlogPrintf` callers carry one in their own format string.
+    /// servers — `pvt.console`'s bytes there. An application that redirects
+    /// errlog to a file and then reads only errlog lines in it would otherwise
+    /// be missing half of what C puts there. The subscriber frames the event,
+    /// so the newline is added here: C's `errlogPrintf` callers carry one in
+    /// their own format string.
     ///
     /// `eltc` does not gate it, and that is C's line too: `pvt.toConsole`
     /// gates messages that went through errlog's queue, and these did not.
     fn event(&self, event: &tracing::Event<'_>) {
-        if let Some(line) = Self::line_for(event) {
-            console().write(format_args!("{line}\n"));
-        }
+        console().write(format_args!("{}\n", render_event(event)));
     }
 
     // Spans are not rendered: this crate's diagnostics are events, and storing
@@ -567,10 +425,10 @@ impl tracing::Subscriber for ConsoleSubscriber {
 
 /// Make this process's diagnostics reach the console, if nothing else has.
 ///
-/// Every diagnostic in this workspace — `errlog`, the `rt_*` macros, and the
-/// `tracing::{warn,error,info}!` calls in the CA and PVA servers — funnels into
-/// `tracing`, and an event with no subscriber installed is *discarded*, not
-/// buffered. An IOC binary that never installs one is therefore mute: measured
+/// Every diagnostic in this workspace but `errlog` — the `rt_*` macros, and
+/// the `tracing::{warn,error,info}!` calls in the CA and PVA servers — funnels
+/// into `tracing`, and an event with no subscriber installed is *discarded*,
+/// not buffered. An IOC binary that never installs one is therefore mute: measured
 /// on target, a CA server refusing clients at its memory ceiling produced no
 /// console output of any kind, which is indistinguishable from a network fault.
 ///
@@ -659,9 +517,7 @@ fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// 1. **The output would be doubled.** The line below already carries the
 ///    thread, the panic site and the payload — everything the default hook
 ///    prints — so chaining puts the same panic on the console twice. It reaches
-///    the console either way: it is written with nothing listening and with
-///    [`install_console_subscriber`] in place alike, and an
-///    application that installed its own subscriber gets it through that.
+///    the console whatever subscriber is installed, if any.
 /// 2. **The `RUST_BACKTRACE` note is advice that cannot be taken.** There is no
 ///    environment on the target to set that variable in, so a backtrace is off
 ///    by construction; printing "run with `RUST_BACKTRACE=1`" on a serial
@@ -711,7 +567,6 @@ pub fn install_panic_hook() -> bool {
             ErrlogSevEnum::Fatal.as_str(),
             panic_announcement(thread.name(), &location, &panic_payload(info))
         );
-        tracing::error!(target: "epics_base_rs::errlog", "{}", as_record(&line));
         // Written by the panicking thread itself: it may be about to abort
         // the process, and it may not wait for the worker.
         errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
@@ -919,8 +774,7 @@ pub fn errlog_console_paints() -> bool {
 ///
 /// C parity: `errlogSevVprintf`/`errlogSevPrintf` (`errlog.c:366-388`)
 /// — the C code prefixes `"sevr=%s "` and routes to the message queue,
-/// unconditionally. Here the prefix is preserved and the message is
-/// routed through `tracing` at a level mapped from the severity.
+/// unconditionally, and so does this.
 ///
 /// Unconditionally is the whole point: `errlogSevVprintf` tests no
 /// threshold, so an `errlogInfo` line reaches a C console whatever
@@ -934,18 +788,6 @@ pub fn errlog_sev_printf(severity: ErrlogSevEnum, message: &str) {
 /// so posting allocates nothing.
 pub fn errlog_sev_vprintf(severity: ErrlogSevEnum, message: std::fmt::Arguments<'_>) {
     let line = format_args!("sevr={} {}", severity.as_str(), message);
-    let record = Record(line);
-    match severity {
-        ErrlogSevEnum::Info => {
-            tracing::info!(target: "epics_base_rs::errlog", "{record}")
-        }
-        ErrlogSevEnum::Minor => {
-            tracing::warn!(target: "epics_base_rs::errlog", "{record}")
-        }
-        ErrlogSevEnum::Major | ErrlogSevEnum::Fatal => {
-            tracing::error!(target: "epics_base_rs::errlog", "{record}")
-        }
-    }
     errlog_post(line.into(), ConsoleEcho::Yes);
 }
 
@@ -955,9 +797,7 @@ pub fn errlog_sev_vprintf(severity: ErrlogSevEnum, message: std::fmt::Arguments<
 ///
 /// Unlike [`errlog_sev_printf`] this carries no `sevr=` prefix (C
 /// `errlogVprintf` enqueues the caller's bytes verbatim). Neither call
-/// is gated: see [`errlog_set_sev_to_log`]. Routed through `tracing` at info
-/// level on the same `epics_base_rs::errlog` target, so an application's
-/// subscriber sees it on the errlog sink. Used by `stdio` device support
+/// is gated: see [`errlog_set_sev_to_log`]. Used by `stdio` device support
 /// for the `"errlog"` output stream (`devStdio.c` `logPrintf`).
 pub fn errlog_printf(message: &str) {
     errlog_vprintf(format_args!("{message}"));
@@ -967,7 +807,6 @@ pub fn errlog_printf(message: &str) {
 /// `format_args!`, which is formatted straight into the errlog arena, so
 /// posting allocates nothing.
 pub fn errlog_vprintf(message: std::fmt::Arguments<'_>) {
-    tracing::info!(target: "epics_base_rs::errlog", "{}", Record(message));
     errlog_post(message.into(), ConsoleEcho::Yes);
 }
 
@@ -975,9 +814,8 @@ pub fn errlog_vprintf(message: std::fmt::Arguments<'_>) {
 /// one message: C's `errlogPrintf("%.*s\n", n, buffer)` of a device's reply
 /// (asynManager.c:3175). The arena, the console and a
 /// [`errlog_add_listener_bytes`] listener take the bytes as C's do; a text
-/// listener and the `tracing` record get U+FFFD for a byte that is not UTF-8.
+/// listener gets U+FFFD for a byte that is not UTF-8.
 pub fn errlog_printf_bytes(parts: &[&[u8]]) {
-    tracing::info!(target: "epics_base_rs::errlog", "{}", Record(format_args!("{}", Lossy(parts))));
     errlog_post(Message::Bytes(parts), ConsoleEcho::Yes);
 }
 
@@ -985,7 +823,6 @@ pub fn errlog_printf_bytes(parts: &[&[u8]]) {
 /// but the console echo is suppressed for this line whatever `eltc` says.
 /// Listeners — the IOC log client among them — still receive it.
 pub fn errlog_printf_no_console(message: std::fmt::Arguments<'_>) {
-    tracing::info!(target: "epics_base_rs::errlog", "{}", Record(message));
     errlog_post(message.into(), ConsoleEcho::No);
 }
 
@@ -1077,7 +914,7 @@ type ErrlogListeners = parking_lot::ReentrantMutex<std::cell::RefCell<Vec<Listen
 /// C `ERL_STATE_READY` (`errlog.c:56`): the flag byte of a committed message.
 const ERL_STATE_READY: u8 = 0x40;
 /// C `ERL_LOCALECHO` (`errlog.c:58`): the worker writes this one to the
-/// console. The port folds the poster's [`console_is_ours`] into it.
+/// console.
 const ERL_LOCALECHO: u8 = 0x20;
 
 /// C `buffer_t` (`errlog.c:74-77`): a flat arena of `[flag][text][NUL]`
@@ -1478,16 +1315,14 @@ fn errlog_post(message: Message<'_>, echo: ConsoleEcho) {
     let errlog = errlog_pvt();
     // C reads it before the lock (`errlog.c:147`); it is this thread's own.
     let ok_to_block = crate::runtime::task::thread_is_ok_to_block();
-    // The poster's dispatcher, not the worker's, says whose console it is.
-    let ours = echo != ConsoleEcho::No && console_is_ours();
 
     let mut q = errlog.queue.lock();
     let was_empty = q.log.pos == 0;
     let at_exit = q.at_exit;
     // One read of `eltc` per message, under the same lock that admits it.
     let local_echo = echo == ConsoleEcho::Yes && q.to_console;
-    let immediate = echo == ConsoleEcho::Immediate && q.to_console && ours;
-    let accepted = q.accept(message, local_echo && ours);
+    let immediate = echo == ConsoleEcho::Immediate && q.to_console;
+    let accepted = q.accept(message, local_echo);
     drop(q);
 
     if accepted && was_empty {
@@ -1495,7 +1330,7 @@ fn errlog_post(message: Message<'_>, echo: ConsoleEcho) {
     }
     // C `msgbufCommit` (`errlog.c:166-170`): with the worker gone, a poster
     // that may block prints its own line and the rest are dropped.
-    if immediate || (at_exit && local_echo && ours && ok_to_block) {
+    if immediate || (at_exit && local_echo && ok_to_block) {
         console().write(message);
     }
 
@@ -1856,11 +1691,9 @@ pub fn errlog_show(level: u32) -> Vec<String> {
 /// C `eltc(yesno)` (`errlog.c:465-473`) — "error log to console". Returns the
 /// previous setting.
 ///
-/// C's console lives in the errlog worker, so `eltc` gates the worker's
-/// `fprintf`. The port's console is the `tracing` facade, emitted on the
-/// thread that logged the message so a scoped subscriber and the caller's span
-/// still see it; `eltc` therefore gates that call site instead. The setting
-/// and its observable — a quiet console — are the same either way.
+/// The setting is read twice, as in C: by the poster, which marks the message
+/// for the console (`errlog.c:335`), and by the worker on each pass, which
+/// writes only a marked message while the setting still holds (`:761`).
 pub fn eltc(yesno: bool) -> bool {
     let errlog = errlog_pvt();
     let previous = {
@@ -1981,7 +1814,6 @@ fn strip_ansi_in_place(b: &mut [u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::fresh_process::with_a_process_of_its_own;
     use serial_test::serial;
 
     // One `#[serial]` key for this whole module, because there is one piece of
@@ -2003,60 +1835,13 @@ mod tests {
         rt_error!("error: {} {}", "bad", "thing");
     }
 
-    /// The condition the console fallback keys on. With no subscriber the
-    /// `tracing` dispatcher reports `OFF`, and every errlog line in the
-    /// process is being discarded — the state each RTEMS IOC binary runs in,
-    /// because installing a subscriber is the application's job and those
-    /// entry points do not do it (`tracing-subscriber` sits behind an
-    /// optional feature that also pulls a Prometheus exporter).
-    #[test]
-    #[serial(errlog)]
-    fn with_no_subscriber_nothing_is_listening() {
-        with_a_process_of_its_own(
-            "runtime::log::tests::with_no_subscriber_nothing_is_listening",
-            || {
-                assert!(
-                    nothing_is_listening(),
-                    "a process with no global subscriber discards every errlog \
-                     line, so the console fallback must engage"
-                );
-            },
-        );
-    }
-
-    /// …and with one installed the fallback must stand down, or every hosted
-    /// IOC gets each errlog line twice: once through its own sink and once on
-    /// stderr.
-    #[test]
-    #[serial(errlog)]
-    fn with_a_subscriber_the_fallback_stands_down() {
-        use tracing::subscriber::with_default;
-        let captured = with_default(tracing_subscriber::registry(), nothing_is_listening);
-        assert!(
-            !captured,
-            "a scoped subscriber is listening, so the console fallback must not fire"
-        );
-    }
-
-    /// The console subscriber must be one of the subscribers that stands the
-    /// fallback down. It is not automatic: a `Subscriber` whose
-    /// `max_level_hint` is left at the default reports no hint, and this file's
-    /// own fallback would then print every errlog line a second time on the
-    /// very target the subscriber exists for.
     #[test]
     #[serial(errlog)]
     fn the_console_subscriber_declares_itself_to_the_dispatcher() {
         use tracing::level_filters::LevelFilter;
         use tracing::subscriber::with_default;
 
-        let (still_mute, level) = with_default(ConsoleSubscriber, || {
-            (nothing_is_listening(), LevelFilter::current())
-        });
-        assert!(
-            !still_mute,
-            "the console subscriber is listening, so the errlog fallback must \
-             not also print — that is every line twice"
-        );
+        let level = with_default(ConsoleSubscriber, LevelFilter::current);
         assert_eq!(
             level,
             LevelFilter::INFO,
@@ -2168,16 +1953,14 @@ mod tests {
     #[test]
     #[serial(errlog)]
     fn sev_printf_emits_every_severity_whatever_sev_to_log_says() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = ErrlogCapture::start();
         errlog_set_sev_to_log(ErrlogSevEnum::Fatal);
-        tracing::subscriber::with_default(CapturingSubscriber(seen.clone()), || {
-            errlog_sev_printf(ErrlogSevEnum::Info, "creating new db state 'mystate'");
-            errlog_sev_printf(ErrlogSevEnum::Minor, "a minor complaint");
-            errlog_sev_printf(ErrlogSevEnum::Major, "a major complaint");
-        });
+        errlog_sev_printf(ErrlogSevEnum::Info, "creating new db state 'mystate'");
+        errlog_sev_printf(ErrlogSevEnum::Minor, "a minor complaint");
+        errlog_sev_printf(ErrlogSevEnum::Major, "a major complaint");
         errlog_set_sev_to_log(ErrlogSevEnum::Info);
 
-        let lines = seen.lock().expect("sink").clone();
+        let lines = capture.finish();
         assert!(
             lines
                 .iter()
@@ -2711,9 +2494,7 @@ mod tests {
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&heard);
         let id = errlog_add_listener(move |m: &str| sink.lock().unwrap().push(m.to_string()));
-        tracing::subscriber::with_default(ConsoleSubscriber, || {
-            errlog_printf_bytes(&[b"reply \xfe", b"\n"])
-        });
+        errlog_printf_bytes(&[b"reply \xfe", b"\n"]);
         errlog_flush();
         assert!(errlog_remove_listener(id));
         let bytes = std::fs::read(console.path("bytes")).unwrap();
@@ -2951,12 +2732,8 @@ mod tests {
             std::fs::read_to_string(self.path(name)).unwrap_or_default()
         }
 
-        /// Log through our own subscriber rather than whatever the process
-        /// has: `console_is_ours` asks the ambient dispatcher, and a
-        /// test that scoped a subscriber earlier in this process has already
-        /// latched `nothing_is_listening` false for good.
         fn log(&self, message: &str) {
-            tracing::subscriber::with_default(ConsoleSubscriber, || errlog_printf(message));
+            errlog_printf(message);
         }
     }
 
@@ -2983,9 +2760,8 @@ mod tests {
         );
     }
 
-    /// A line this crate's own subscriber renders is `pvt.console`'s too: its
-    /// C original is an `errlogPrintf` in a server, and while that subscriber
-    /// is installed the errlog console is ours.
+    /// A line this crate's own subscriber renders goes to `pvt.console` too: its
+    /// C original is an `errlogPrintf` in a server.
     #[test]
     #[serial(errlog)]
     fn our_subscribers_own_lines_go_to_the_set_console() {
@@ -3139,68 +2915,48 @@ mod tests {
         );
     }
 
-    /// The subscriber's skip is keyed on a target the `tracing` macros spell as
-    /// a literal, so this is what stops the two spellings drifting apart.
+    /// errlog is not a `tracing` event, under any dispatcher: our subscriber
+    /// would print it twice, a foreign one behind its own prefix, and either
+    /// would print the `errlogPrintfNoConsole` and `eltc(0)` lines C keeps off
+    /// the console. The queue alone writes it, and every listener hears it.
     #[test]
     #[serial(errlog)]
-    fn the_errlog_target_is_the_one_the_macros_publish_on() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(CapturingSubscriber(seen.clone()), || {
-            errlog_printf("x\n");
-        });
-        let lines = seen.lock().expect("sink").clone();
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains(&format!("{ERRLOG_TARGET}:"))),
-            "{lines:?}"
-        );
-    }
-
-    /// `ConsoleSubscriber` is not the errlog console. Rendering an errlog event
-    /// would print C's bytes a second time behind a `LEVEL target:` prefix C
-    /// never writes, so it declines them and takes every other target.
-    #[test]
-    #[serial(errlog)]
-    fn the_console_subscriber_declines_errlog_events_and_takes_the_rest() {
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&seen);
-        struct Probe(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
-        impl tracing::Subscriber for Probe {
-            fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-                *m.level() <= tracing::Level::INFO
-            }
-            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-                Some(tracing::level_filters::LevelFilter::INFO)
-            }
-            fn event(&self, event: &tracing::Event<'_>) {
-                self.0
-                    .lock()
-                    .expect("sink")
-                    .push(ConsoleSubscriber::line_for(event));
-            }
-            fn new_span(&self, _s: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _s: &tracing::span::Id, _v: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _s: &tracing::span::Id, _f: &tracing::span::Id) {}
-            fn enter(&self, _s: &tracing::span::Id) {}
-            fn exit(&self, _s: &tracing::span::Id) {}
-        }
-        tracing::subscriber::with_default(Probe(sink), || {
+    fn no_dispatcher_hears_errlog_and_the_queue_alone_writes_its_console() {
+        fn post() {
             errlog_printf("iocPause: IOC suspended\n");
-            tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
-        });
-
-        let lines = seen.lock().expect("sink").clone();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert_eq!(lines[0], None, "an errlog event is write_console's");
-        assert_eq!(
-            lines[1].as_deref(),
-            Some("WARN  epics_base_rs::runtime: a runtime line"),
-            "every other target still renders"
-        );
+            errlog_printf_no_console(format_args!("dbCa: no console\n"));
+            eltc(false);
+            errlog_printf("posted under eltc(0)\n");
+            eltc(true);
+        }
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dispatchers = [
+            (
+                "none",
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ),
+            ("ours", tracing::Dispatch::new(ConsoleSubscriber)),
+            (
+                "foreign",
+                tracing::Dispatch::new(CapturingSubscriber(events.clone())),
+            ),
+        ];
+        for (name, dispatch) in dispatchers {
+            let console = ConsoleUnderTest::new(name);
+            let capture = ErrlogCapture::start();
+            tracing::dispatcher::with_default(&dispatch, post);
+            assert_eq!(
+                capture.finish(),
+                [
+                    "iocPause: IOC suspended\n",
+                    "dbCa: no console\n",
+                    "posted under eltc(0)\n"
+                ],
+                "{name}"
+            );
+            assert_eq!(console.text(name), "iocPause: IOC suspended\n", "{name}");
+        }
+        assert_eq!(*events.lock().expect("events"), Vec::<String>::new());
     }
 
     /// The exit handler drains a queued line from a context where
@@ -3211,6 +2967,7 @@ mod tests {
     #[test]
     #[serial(errlog)]
     fn the_exit_handler_drains_after_the_threads_locals_are_gone() {
+        use crate::runtime::fresh_process::with_a_process_of_its_own;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static DRAINED: AtomicBool = AtomicBool::new(false);
         static KEY: AtomicU32 = AtomicU32::new(0);
@@ -3271,60 +3028,9 @@ mod tests {
         );
     }
 
-    /// The console is ours in the two states an IOC runs in and nobody else's.
-    /// An application that installed its own subscriber asked for its own
-    /// formatting, so `write_console` must stay silent under one.
-    #[test]
-    #[serial(errlog)]
-    fn the_errlog_console_is_ours_only_with_nothing_listening_or_our_subscriber() {
-        with_a_process_of_its_own(
-            "runtime::log::tests::the_errlog_console_is_ours_only_with_nothing_listening_or_our_subscriber",
-            || {
-                // The first row is the one that needs the fresh process: the
-                // two below raise the global max level themselves, which is
-                // what makes this row unobservable afterwards.
-                assert!(nothing_is_listening(), "no subscriber yet in this process");
-                assert!(!console_subscriber_is_current());
-
-                tracing::subscriber::with_default(ConsoleSubscriber, || {
-                    assert!(!nothing_is_listening());
-                    assert!(
-                        console_subscriber_is_current(),
-                        "our own subscriber leaves the console to write_console"
-                    );
-                });
-
-                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                tracing::subscriber::with_default(CapturingSubscriber(seen), || {
-                    assert!(!nothing_is_listening());
-                    assert!(
-                        !console_subscriber_is_current(),
-                        "a foreign subscriber owns its own console"
-                    );
-                });
-            },
-        );
-    }
-
-    /// The `tracing` half of the same bytes. An event is a record and its
-    /// subscriber frames it, so exactly one trailing newline comes off and the
-    /// newlines *inside* a multi-line message stay — `dbScan`'s over-run report
-    /// (`dbScan.c:832-835`) is four lines and one errlog message.
-    #[test]
-    fn a_tracing_record_drops_one_trailing_newline_and_no_more() {
-        assert_eq!(as_record("Starting iocInit\n"), "Starting iocInit");
-        assert_eq!(as_record("dbConvertJSON: "), "dbConvertJSON: ");
-        assert_eq!(as_record("a\n\n"), "a\n");
-        assert_eq!(
-            as_record("\ndbScan WARNING from 'x':\n\tOver-runs.\n"),
-            "\ndbScan WARNING from 'x':\n\tOver-runs."
-        );
-    }
-
     /// The invariant end to end: one `errlog_printf` reaches its listeners with
     /// the caller's bytes exactly (C hands `base+1u` to every listener,
-    /// `errlog.c:687`) while the `tracing` record carries the same line once,
-    /// unframed. Not asserted here: the process console itself, which cannot be
+    /// `errlog.c:687`). Not asserted here: the process console itself, which cannot be
     /// read back in-process without redirecting `stderr` — the byte-exactness
     /// of its writer is pinned by
     /// [`the_console_writes_the_callers_bytes_and_appends_nothing`].
@@ -3335,11 +3041,8 @@ mod tests {
         let sink = std::sync::Arc::clone(&heard);
         let id = errlog_add_listener(move |m| sink.lock().expect("sink").push(m.to_string()));
 
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(CapturingSubscriber(events.clone()), || {
-            errlog_printf("iocPause: IOC suspended\n");
-            errlog_printf("dbConvertJSON: ");
-        });
+        errlog_printf("iocPause: IOC suspended\n");
+        errlog_printf("dbConvertJSON: ");
         errlog_flush();
         assert!(errlog_remove_listener(id));
 
@@ -3351,20 +3054,6 @@ mod tests {
         assert!(
             lines.iter().any(|l| l == "dbConvertJSON: "),
             "and gains none when the caller supplied none: {lines:?}"
-        );
-
-        let records = events.lock().expect("events").clone();
-        assert!(
-            records
-                .iter()
-                .any(|r| r == "INFO  epics_base_rs::errlog: iocPause: IOC suspended"),
-            "the tracing record is framed by its subscriber, not by the caller: {records:?}"
-        );
-        assert!(
-            records
-                .iter()
-                .any(|r| r == "INFO  epics_base_rs::errlog: dbConvertJSON: "),
-            "{records:?}"
         );
     }
 
@@ -3529,7 +3218,7 @@ mod tests {
 
         /// Post `line` with echo and return once the worker is held on it.
         fn hold_on(&self, line: &str) {
-            tracing::subscriber::with_default(ConsoleSubscriber, || errlog_printf(line));
+            errlog_printf(line);
             self.entered
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("the worker reaches the console write");

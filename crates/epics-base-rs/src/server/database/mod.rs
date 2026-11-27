@@ -4699,38 +4699,9 @@ mod tests {
     #[test]
     fn apply_timestamp_below_best_time_keeps_the_stale_stamp_and_errlogs() {
         use crate::server::record::CommonFields;
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use tracing_subscriber::fmt::MakeWriter;
 
-        #[derive(Clone, Default)]
-        struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
-        impl Write for CaptureBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> MakeWriter<'a> for CaptureBuf {
-            type Writer = CaptureBuf;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let buf = CaptureBuf::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::INFO)
-            .with_target(false)
-            .without_time()
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
+        let capture = crate::runtime::log::ErrlogCapture::start();
         let stale = crate::types::WallTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let mut common = CommonFields::default();
         common.set_tse(-3);
@@ -4742,7 +4713,7 @@ mod tests {
             common.time, stale,
             "TSE below epicsTimeEventBestTime must leave TIME alone, not stamp now"
         );
-        let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let logged = capture.finish().concat();
         assert!(
             logged.contains("recGblGetTimeStampSimm: epicsTimeGetEvent failed, X.TSE = -3"),
             "C errlogs the failed event lookup; captured: {logged:?}"

@@ -4,9 +4,6 @@
 //! set once per image and never put back, because that is what the C original
 //! does too:
 //!
-//! - `tracing`'s global max level, a one-way latch raised by the first
-//!   subscriber installed (a scoped `with_default` counts) and never lowered,
-//!   which is what [`log::nothing_is_listening`](super::log) reads.
 //! - [`log_client::ioc_log_init`](super::log_client)'s `CLIENT`, C's
 //!   `iocLogInit` calling `logClientCreate` once per IOC.
 //!

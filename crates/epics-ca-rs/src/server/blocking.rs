@@ -1923,34 +1923,26 @@ fn handle_client_blocking(
                     // per-channel cap consults the blocking driver's own map
                     // (`c.subs`), not the async `subscriptions`.
                     let sid = hdr.cid;
-                    let outcome = block_on_sync(register_subscription(
+                    let outcome = register_subscription(
                         &hdr,
                         &payload,
                         &c.state,
                         &outbox,
                         SubscriptionDelivery::HandOff,
                         || c.subs.values().filter(|s| s.channel_sid == sid).count(),
-                    ));
+                    );
                     match outcome {
-                        Ok(Ok(SubscriptionOutcome::HandedOff(r))) => {
+                        Ok(SubscriptionOutcome::HandedOff(r)) => {
                             hand_off_subscription(&mut c.state, &mut c.subs, &ev_tx, r);
                         }
-                        Ok(Ok(SubscriptionOutcome::Circuit(_))) => {
+                        Ok(SubscriptionOutcome::Circuit(_)) => {
                             unreachable!("HandOff mode never spawns a task")
                         }
-                        Ok(Ok(SubscriptionOutcome::Refused | SubscriptionOutcome::ChannelGone)) => {
-                        }
-                        Ok(Err(e)) => {
+                        Ok(SubscriptionOutcome::Refused | SubscriptionOutcome::ChannelGone) => {}
+                        Err(e) => {
                             let _ = drain_outbox_locked(&send_lock, &mut c.drain);
                             print_forcing_disconnect(peer);
                             return Err(e);
-                        }
-                        Err(_not_blockable) => {
-                            return Err(CaError::Protocol(
-                                "blocking CA driver: EVENT_ADD register not blockable in this \
-                             thread context"
-                                    .into(),
-                            ));
                         }
                     }
                 } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
@@ -5069,15 +5061,14 @@ mod tests {
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&f, state.client_minor_version()).unwrap();
         let payload = f[hdr_size..].to_vec();
-        let outcome = block_on_sync(register_subscription(
+        let outcome = register_subscription(
             &hdr,
             &payload,
             &state,
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0usize,
-        ))
-        .expect("blockable");
+        );
         assert!(
             outcome.is_err(),
             "truncated mon_info must be RSRV_ERROR, not an installed subscription"
@@ -5492,15 +5483,14 @@ mod tests {
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&add, state.client_minor_version()).unwrap();
         let payload = add[hdr_size..].to_vec();
-        let outcome = block_on_sync(register_subscription(
+        let outcome = register_subscription(
             &hdr,
             &payload,
             &state,
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0usize,
-        ))
-        .expect("blockable")
+        )
         .expect("register ok");
         let r = match outcome {
             SubscriptionOutcome::HandedOff(r) => r,

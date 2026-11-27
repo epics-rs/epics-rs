@@ -1670,7 +1670,7 @@ impl ClientState {
     /// The type-state-wrapped access token for a SID, which every op
     /// handler checks through: [`ChannelRights::access`] for its channel
     /// (`camessage.c:2608-2617`). A SID with no channel is denied.
-    async fn current_access(&self, sid: u32) -> crate::server::access_token::CaAccessChecked {
+    fn current_access(&self, sid: u32) -> crate::server::access_token::CaAccessChecked {
         use crate::server::access_token::CaAccessChecked;
         let Some(entry) = self.channels.get(&sid) else {
             return CaAccessChecked::denied();
@@ -2716,7 +2716,7 @@ where
                             // Lagged is fine — even one missed notification still
                             // means "rules changed", so we always recompute. A
                             // re-push failure must still pass through teardown.
-                            if let Err(e) = reeval_access_rights(&mut state, &outbox).await {
+                            if let Err(e) = reeval_access_rights(&mut state, &outbox) {
                                 break 'client_loop Err(e);
                             }
                             // reeval pushed the ACCESS_RIGHTS / denial frames into
@@ -3380,7 +3380,7 @@ pub(crate) async fn dispatch_message(
             let claimed = payload[..end].to_vec();
             if state.update_identity(|id| id.hostname.claim(claimed.clone())) {
                 // Re-evaluate access rights for all existing channels.
-                reeval_access_rights(state, writer).await?;
+                reeval_access_rights(state, writer)?;
             } else {
                 let claimed = String::from_utf8_lossy(&claimed);
                 tracing::debug!(
@@ -3499,7 +3499,7 @@ pub(crate) async fn dispatch_message(
                 state.update_identity(|id| id.username = raw);
             }
             // Re-evaluate access rights for all existing channels
-            reeval_access_rights(state, writer).await?;
+            reeval_access_rights(state, writer)?;
         }
 
         CA_PROTO_CREATE_CHAN => {
@@ -3878,7 +3878,7 @@ pub(crate) async fn dispatch_message(
             // success and an `AccessDenied` carrying the matching
             // ECA code on failure — no `if access ==` ad-hoc
             // comparison, no missing-entry default to argue about.
-            let _read_grant = match state.current_access(sid).await.require_read() {
+            let _read_grant = match state.current_access(sid).require_read() {
                 Ok(g) => g,
                 Err(denied) => {
                     if is_notify {
@@ -4019,9 +4019,7 @@ pub(crate) async fn dispatch_message(
                 writer,
                 delivery.clone(),
                 channel_sub_count,
-            )
-            .await?
-            {
+            )? {
                 SubscriptionOutcome::HandedOff(_) => {
                     unreachable!(
                         "a driver that passes HandOff must not route EVENT_ADD through \
@@ -4721,7 +4719,7 @@ pub(crate) async fn serve_write_head(
         // `require_write` returns the matching ECA code on
         // denial.
         let entry_cid = entry.cid;
-        let write_grant = match state.current_access(sid).await.require_write() {
+        let write_grant = match state.current_access(sid).require_write() {
             Ok(g) => g,
             Err(denied) => {
                 if is_notify {
@@ -4946,7 +4944,7 @@ pub(crate) async fn serve_write_head(
     };
 
     let write_grant = if is_notify {
-        let write_grant = match state.current_access(sid).await.require_write() {
+        let write_grant = match state.current_access(sid).require_write() {
             Ok(g) => g,
             Err(denied) => {
                 // route through the refinement helper so
@@ -4982,7 +4980,7 @@ pub(crate) async fn serve_write_head(
         // `cac::exception` never fired, so a `caput` from a read-only
         // peer looked like it had succeeded even though the value never
         // reached the DB.
-        match state.current_access(sid).await.require_write() {
+        match state.current_access(sid).require_write() {
             Ok(g) => g,
             Err(denied) => {
                 send_ca_error(
@@ -6101,7 +6099,7 @@ pub(crate) struct CancelInfo {
 /// has no async runtime to spawn onto). `channel_sub_count` is read from the
 /// caller's own subscription registry so the per-channel cap consults the
 /// right map.
-pub(crate) async fn register_subscription(
+pub(crate) fn register_subscription(
     hdr: &CaHeader,
     payload: &[u8],
     state: &ClientState,
@@ -6692,10 +6690,7 @@ impl<C: LockedClient> ChannelTable for ClientTable<C> {
 
     async fn reevaluate_access(&mut self) -> bool {
         let mut client = self.client.lock().await;
-        reeval_access_rights(client.state(), &self.outbox)
-            .await
-            .is_ok()
-            && client.send_queued()
+        reeval_access_rights(client.state(), &self.outbox).is_ok() && client.send_queued()
     }
 }
 
@@ -7148,7 +7143,7 @@ fn send_monitor_snapshot(
 /// left an orphaned camonitor: the C-equivalent re-arm never
 /// happened, and the subscriber's callback receiver went silent
 /// until the client noticed and re-subscribed manually.
-async fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
+fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
     if state.channels.is_empty() {
         return Ok(());
     }
@@ -17362,8 +17357,7 @@ mod destroyed_channel_teardown_tests {
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0,
-        )
-        .await;
+        );
         assert!(matches!(outcome, Ok(SubscriptionOutcome::ChannelGone)));
         assert!(drain.try_next().is_none(), "nothing on the wire");
     }
@@ -18763,9 +18757,7 @@ mod access_change_walk_tests {
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0,
-        )
-        .await
-        else {
+        ) else {
             panic!("EVENT_ADD refused");
         };
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18780,7 +18772,7 @@ mod access_change_walk_tests {
 
         // Revoke: AR 0, then one post, delivered as `no_read_access_event`.
         state.update_identity(|id| id.username = "nobody".into());
-        reeval_access_rights(&mut state, &outbox).await.unwrap();
+        reeval_access_rights(&mut state, &outbox).unwrap();
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 0));
@@ -18792,7 +18784,7 @@ mod access_change_walk_tests {
 
         // Restore: AR 3, then the current value.
         state.update_identity(|id| id.username = "ops".into());
-        reeval_access_rights(&mut state, &outbox).await.unwrap();
+        reeval_access_rights(&mut state, &outbox).unwrap();
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 3));
@@ -19188,9 +19180,7 @@ mod access_change_tests {
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0,
-        )
-        .await
-        else {
+        ) else {
             panic!("EVENT_ADD refused");
         };
         let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -19590,9 +19580,7 @@ mod clear_channel_revoke_tests {
             &outbox,
             SubscriptionDelivery::HandOff,
             || 0,
-        )
-        .await
-        else {
+        ) else {
             panic!("EVENT_ADD refused");
         };
         let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();

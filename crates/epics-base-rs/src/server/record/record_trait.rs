@@ -8884,37 +8884,42 @@ pub(crate) mod tests {
             .unwrap_or_else(|e| panic!("{record_type}: {e}"))
     }
 
-    /// A DBF_FLOAT or unsigned field reads in its own variant: C's dbAddr
-    /// carries the declared type, so transformRecord.dbd:17 VERS answers the
+    /// A field reads in the variant its `.dbd` declares: C's dbAddr carries
+    /// the declared type, so transformRecord.dbd:17 VERS answers the
     /// float-rounded 5.800000190734863 on a DOUBLE get; likewise
     /// sCalcoutRecord.dbd:420 DLYA, busyRecord.dbd:64/117/122,
     /// aCalcoutRecord.dbd:813 and aSubRecord.dbd:749 for the unsigned types.
+    /// Two storage conventions answer otherwise, with `dbf_type` carrying the
+    /// served type: a menu field kept as an `i16` its Short index, and a
+    /// long-string field (lsi/lso VAL and OVAL, printf VAL) its Char buffer.
     #[test]
-    fn a_float_or_unsigned_field_reads_in_its_declared_variant() {
-        let mut checked = 0usize;
+    fn a_field_reads_in_its_declared_variant() {
+        let (mut checked, mut menus, mut long_strings) = (0usize, 0usize, 0usize);
         for record_type in super::super::dbd_generated::RECORD_TYPES {
             let r = any_record(record_type);
             for d in r.field_list() {
-                if d.runtime_typed
-                    || d.unreadable()
-                    || !matches!(
-                        d.dbf_type,
-                        DbFieldType::Float
-                            | DbFieldType::UChar
-                            | DbFieldType::UShort
-                            | DbFieldType::ULong
-                    )
-                {
+                if d.runtime_typed || d.unreadable() {
                     continue;
                 }
                 let Some(v) = r.get_field(d.name) else {
                     continue;
                 };
-                assert_eq!(v.db_field_type(), d.dbf_type, "{record_type}.{}", d.name);
+                let read = v.db_field_type();
+                if d.declared_dbf == DbfCode::Menu && read == DbFieldType::Short {
+                    menus += 1;
+                } else if d.long_string {
+                    long_strings += 1;
+                    assert_eq!(read, DbFieldType::Char, "{record_type}.{}", d.name);
+                } else {
+                    assert_eq!(read, d.dbf_type, "{record_type}.{}", d.name);
+                }
                 checked += 1;
             }
         }
-        assert!(checked > 100, "{checked} float and unsigned fields");
+        assert!(
+            checked > 1800 && menus > 200 && long_strings >= 5,
+            "{checked} fields, {menus} i16 menus, {long_strings} long strings"
+        );
     }
 
     /// Every field of `record` as `get_field` reads it, NaN-safe.

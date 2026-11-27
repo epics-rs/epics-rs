@@ -101,8 +101,7 @@ async fn handle_client(
 
 ```rust
 struct ClientState {
-    channels:        HashMap<sid, ChannelEntry>,
-    subscriptions:   HashMap<AttachId, SubscriptionEntry>,
+    channels:        HashMap<sid, ChannelEntry>,  // each with its subscriptions
     channel_access:  HashMap<sid, AccessLevel>,
     retired:         HashMap<sid, cid>,  // never reissued while a request can name it
     hostname:        HostIdentity,  // Claimed(name) by default; Pinned(ip|cert) otherwise

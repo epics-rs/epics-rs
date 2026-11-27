@@ -935,35 +935,81 @@ struct ChannelEntry {
     /// autosize request reads, whatever the filters make of the log
     /// (`camessage.c:512-514`).
     field_element_count: u32,
-    /// The subscriptions installed on this channel, by monitor id — C
-    /// `pciu->eventq`, the per-channel `event_ext` list `clear_channel_reply`
-    /// drains (`camessage.c:1890-1903`).
-    ///
-    /// The channel, not a driver's own registry, owns this association: the
-    /// async server keeps its producers in `ClientState::subscriptions` and
-    /// the blocking driver keeps its own map, so deriving "which monitors
-    /// does this channel have" from either one made CLEAR_CHANNEL a no-op for
-    /// the other driver's subscriptions. The [`MonitorGate`](crate::server::outbox::MonitorGate)
-    /// is stored with the id because revoking it is the one teardown step
-    /// that must happen before the delete-confirmed echo is queued, and it is
-    /// driver-neutral.
-    /// In install order, as C `pciu->eventq`: a sub_id may be installed twice
-    /// and EVENT_CANCEL takes the first.
+    /// The subscriptions installed on this channel, and their one owner on
+    /// either driver — C `pciu->eventq`, the per-channel `event_ext` list
+    /// `clear_channel_reply` drains (`camessage.c:1945-1958`). In install
+    /// order: a sub_id may be installed twice and EVENT_CANCEL takes the first.
     subscriptions: Vec<ChannelMonitor>,
 }
 
-/// One monitor as its channel knows it: what CLEAR_CHANNEL and an access
-/// re-evaluation need, whichever driver holds the producer.
+/// One subscription as its channel owns it, C's `event_ext`. Taking it off
+/// the channel is its whole teardown, whatever takes it: the drop revokes the
+/// gate, then the fields go in declaration order.
 pub(crate) struct ChannelMonitor {
-    pub sub_id: u32,
-    /// Its gate and read-access flag.
+    /// What its updates are framed from, and its gate.
     pub monitor: Arc<CircuitMonitor>,
-    pub id: epics_base_rs::server::event_queue::AttachId,
-    /// Private, so [`ClientState::link_subscription`] is the only way in.
+    /// Its slot on the circuit's queue (C `evSubscrip`). Dropping it is C
+    /// `db_cancel_event`: the slot and its queued entries go at once.
+    reader: epics_base_rs::server::event_queue::EventReader,
+    _producer: ProducerRow,
     _counted: TableCount,
 }
 
+impl ChannelMonitor {
+    pub(crate) fn id(&self) -> epics_base_rs::server::event_queue::AttachId {
+        self.reader.id()
+    }
+}
+
+impl Drop for ChannelMonitor {
+    /// Before whatever the removal confirms is queued, so no frame for this
+    /// monitor follows it: see [`MonitorGate`](crate::server::outbox::MonitorGate).
+    fn drop(&mut self) {
+        self.monitor.gate.revoke();
+    }
+}
+
+/// A monitor's subscriber row on its record or PV, removed on drop.
+struct ProducerRow {
+    target: ChannelTarget,
+    id: epics_base_rs::server::event_queue::AttachId,
+}
+
+impl Drop for ProducerRow {
+    fn drop(&mut self) {
+        match &self.target {
+            ChannelTarget::SimplePv(pv) => {
+                pv.remove_subscriber(self.id);
+            }
+            ChannelTarget::RecordField { record, .. } => {
+                record.write().remove_subscriber(self.id);
+            }
+        }
+    }
+}
+
 impl ChannelEntry {
+    /// Cancel every subscription on this channel, as C walks `pciu->eventq`
+    /// (`clear_channel_reply`, `camessage.c:1945-1958`; `destroyAllChannels`,
+    /// `caservertask.c:1163-1179`).
+    fn cancel_subscriptions(
+        &mut self,
+        peer: SocketAddr,
+        conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
+    ) {
+        for sub in std::mem::take(&mut self.subscriptions) {
+            let sub_id = sub.monitor.sub_id;
+            drop(sub);
+            if let Some(tx) = conn_events {
+                let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
+                    peer,
+                    pv_name: self.pv_name.clone(),
+                    sub_id,
+                });
+            }
+        }
+    }
+
     fn refusal_channel(&self) -> RefusalChannel<'_> {
         RefusalChannel::new(&self.cid, &self.target)
     }
@@ -993,26 +1039,6 @@ impl ChannelEntry {
     }
 }
 
-struct SubscriptionEntry {
-    sub_id: u32,
-    target: ChannelTarget,
-    channel_sid: u32,
-    data_type: u16,
-    /// Original requested element count from the EVENT_ADD that
-    /// installed this subscription. C `event_add_action` stores
-    /// `pevext->msg.m_count`; monitor delivery and the
-    /// EVENT_CANCEL ack both echo it.
-    data_count: u32,
-    /// Its gate is revoked before this subscription's cancel confirmation is
-    /// queued, so no monitor frame for it can follow that confirmation — C's
-    /// `db_cancel_event` barrier, minus the wait. See
-    /// [`MonitorGate`](crate::server::outbox::MonitorGate).
-    monitor: Arc<CircuitMonitor>,
-    /// The monitor's slot on the circuit's queue (C `evSubscrip`). Dropping
-    /// it is C `db_cancel_event`: the slot and its queued entries go at once.
-    reader: epics_base_rs::server::event_queue::EventReader,
-}
-
 /// The circuit's minor version, C `client->minor_version_number`: VERSION and
 /// CREATE_CHAN write it, and every frame reads it as it is built
 /// (`cas_copy_in_header`, `caserverio.c:266-270`), a deferred one included.
@@ -1040,18 +1066,10 @@ impl CircuitMinor {
 /// front-ends share this state and the dispatch handlers verbatim.
 pub(crate) struct ClientState {
     channels: HashMap<u32, ChannelEntry>,
-    /// Keyed by slot, never sub_id, which a client may install twice.
-    subscriptions: HashMap<epics_base_rs::server::event_queue::AttachId, SubscriptionEntry>,
     /// Per SID, the rights the client was last sent in
     /// `CA_PROTO_ACCESS_RIGHTS`. Only [`reeval_access_rights`] compares
     /// against it, to send a notice on a transition; no check reads it.
     advertised_access: HashMap<u32, AccessLevel>,
-    /// Monitor ids [`destroy_channel`] retired but could not finish tearing
-    /// down, because the delivery machinery lives in the driver's own
-    /// registry. Drained by the driver after each dispatch — see
-    /// [`ClientState::take_retired_subscriptions`]. Empty for the async
-    /// server, which owns `subscriptions` and finishes in place.
-    retired_subscriptions: Vec<epics_base_rs::server::event_queue::AttachId>,
     /// Each sid [`retire_destroyed_channels`] retired with
     /// `CA_PROTO_SERVER_DISCONN`, and its channel's element count. A request
     /// still naming one crossed that frame, and gets [`answer_pcas_refusal`];
@@ -1398,72 +1416,17 @@ impl ChannelRights {
 }
 
 impl ClientState {
-    /// Link a new subscription onto its channel — C `event_add_action`
-    /// appending the `event_ext` to `pciu->eventq` (`camessage.c:1846`).
-    ///
-    /// The single owner of the channel→monitor association, so both drivers
-    /// register through it and [`destroy_channel`] can cancel a cleared
-    /// channel's monitors without knowing which registry holds them, and so
-    /// both count their subscriptions here.
-    pub(crate) fn link_subscription(
+    /// The circuit is ending: cancel every subscription it holds before its
+    /// event task is told to exit, C `destroy_tcp_client`
+    /// (`caservertask.c:1221-1226`).
+    pub(crate) fn cancel_all_subscriptions(
         &mut self,
-        sid: u32,
-        sub_id: u32,
-        monitor: Arc<CircuitMonitor>,
-        id: epics_base_rs::server::event_queue::AttachId,
+        peer: SocketAddr,
+        conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
     ) {
-        if let Some(chan) = self.channels.get_mut(&sid) {
-            chan.subscriptions.push(ChannelMonitor {
-                sub_id,
-                monitor,
-                id,
-                _counted: TableCount::subscription(&self.stats),
-            });
+        for entry in self.channels.values_mut() {
+            entry.cancel_subscriptions(peer, conn_events);
         }
-    }
-
-    /// The monitor EVENT_CANCEL addresses: the first on the channel's eventq
-    /// with this sub_id (C `event_cancel_reply`, `camessage.c:2057-2063`).
-    pub(crate) fn find_subscription(
-        &self,
-        sid: u32,
-        sub_id: u32,
-    ) -> Option<epics_base_rs::server::event_queue::AttachId> {
-        self.channels
-            .get(&sid)?
-            .subscriptions
-            .iter()
-            .find(|m| m.sub_id == sub_id)
-            .map(|m| m.id)
-    }
-
-    /// Unlink a cancelled subscription from its channel — C
-    /// `event_cancel_reply`'s `ellDelete` on `pciu->eventq`
-    /// (`camessage.c:2019`).
-    pub(crate) fn unlink_subscription(
-        &mut self,
-        sid: u32,
-        id: epics_base_rs::server::event_queue::AttachId,
-    ) {
-        if let Some(chan) = self.channels.get_mut(&sid)
-            && let Some(at) = chan.subscriptions.iter().position(|m| m.id == id)
-        {
-            chan.subscriptions.remove(at);
-        }
-    }
-
-    /// Take the monitor ids a channel retirement cancelled that this
-    /// `ClientState` could not finish tearing down.
-    ///
-    /// [`destroy_channel`] revokes every gate and completes the teardown for
-    /// the subscriptions it owns (`self.subscriptions`, the async server's).
-    /// A driver that keeps its producers elsewhere — the blocking one hands
-    /// readers to its event thread — drains this after every dispatch and
-    /// finishes its own half. Empty for the async server.
-    pub(crate) fn take_retired_subscriptions(
-        &mut self,
-    ) -> Vec<epics_base_rs::server::event_queue::AttachId> {
-        std::mem::take(&mut self.retired_subscriptions)
     }
 
     pub(crate) fn new(
@@ -1474,9 +1437,7 @@ impl ClientState {
     ) -> Self {
         Self {
             channels: HashMap::new(),
-            subscriptions: HashMap::new(),
             advertised_access: HashMap::new(),
-            retired_subscriptions: Vec::new(),
             retired: HashMap::new(),
             rights: Arc::new(CircuitRights::new(acf)),
             db,
@@ -2999,34 +2960,7 @@ where
     // explicit EVENT_CANCEL (TCP RST, network drop, panic). Without
     // this, `active_subscriptions` reports a permanent leak after
     // every ungraceful disconnect.
-    let pending_subs: Vec<SubscriptionEntry> =
-        state.subscriptions.drain().map(|(_, s)| s).collect();
-    for sub in pending_subs {
-        let sub_id = sub.sub_id;
-        sub.monitor.gate.revoke();
-        let id = sub.reader.id();
-        drop(sub.reader);
-        match &sub.target {
-            ChannelTarget::SimplePv(pv) => {
-                pv.remove_subscriber(id);
-            }
-            ChannelTarget::RecordField { record, .. } => {
-                record.write().remove_subscriber(id);
-            }
-        }
-        if let Some(tx) = &conn_events {
-            let pv_name = state
-                .channels
-                .get(&sub.channel_sid)
-                .map(|e| e.pv_name.clone())
-                .unwrap_or_default();
-            let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
-                peer,
-                pv_name,
-                sub_id,
-            });
-        }
-    }
+    state.cancel_all_subscriptions(peer, conn_events.as_ref());
 
     // Stop the circuit's put-callback completion owner here rather than at
     // the end of the scope, so the owner is gone before the events below are
@@ -3083,7 +3017,7 @@ fn destroy_channel(
     peer: SocketAddr,
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
 ) -> Option<ChannelEntry> {
-    let entry = state.channels.remove(&sid)?;
+    let mut entry = state.channels.remove(&sid)?;
     state.advertised_access.remove(&sid);
     if let Some(tx) = conn_events {
         let _ = tx.send(ServerConnectionEvent::ChannelCleared {
@@ -3104,49 +3038,10 @@ fn destroy_channel(
     #[cfg(tokio_backend)]
     state.parked_reads.free_channel(sid);
 
-    // Clean up subscriptions that belong to this channel. The list comes
-    // from the channel itself (C walks `pciu->eventq`), so this holds for
-    // whichever driver installed them; the async server finds each one in
-    // `state.subscriptions` and finishes here, and what it does not find is
-    // left for the driver that owns it via `retired_subscriptions`.
-    for monitor in &entry.subscriptions {
-        // Before the caller queues CLEAR_CHANNEL's delete-confirmed echo
-        // (or SERVER_DISCONN): `task.abort()` only lands at the task's next
-        // await point, so without this a delivery already past `recv()`
-        // would be enqueued after the confirmation. C `clear_channel_reply`
-        // calls `db_cancel_event` for every pevext on the channel before
-        // SEND_LOCK (`camessage.c:1890-1903`).
-        monitor.monitor.gate.revoke();
-    }
-    for monitor in &entry.subscriptions {
-        let Some(sub) = state.subscriptions.remove(&monitor.id) else {
-            // Not this registry's: the blocking driver holds the producer.
-            // It drains this after the dispatch that retired the channel and
-            // before the echo reaches the socket.
-            state.retired_subscriptions.push(monitor.id);
-            continue;
-        };
-        {
-            let sub_id = sub.sub_id;
-            let id = sub.reader.id();
-            drop(sub.reader);
-            match &sub.target {
-                ChannelTarget::SimplePv(pv) => {
-                    pv.remove_subscriber(id);
-                }
-                ChannelTarget::RecordField { record, .. } => {
-                    record.write().remove_subscriber(id);
-                }
-            }
-            if let Some(tx) = conn_events {
-                let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
-                    peer,
-                    pv_name: entry.pv_name.clone(),
-                    sub_id,
-                });
-            }
-        }
-    }
+    // Before the caller queues CLEAR_CHANNEL's delete-confirmed echo (or
+    // SERVER_DISCONN), as C `clear_channel_reply` calls `db_cancel_event` for
+    // every pevext on the channel before SEND_LOCK (`camessage.c:1945-1958`).
+    entry.cancel_subscriptions(peer, conn_events);
     Some(entry)
 }
 
@@ -4005,118 +3900,45 @@ pub(crate) async fn dispatch_message(
 
         CA_PROTO_EVENT_ADD => {
             // Thin caller: the parity logic lives in `register_subscription`
-            // (shared with the blocking RTEMS driver). Async mode enables the
-            // monitor on the circuit's event task and this arm records it in
-            // `state.subscriptions`.
-            let sid = hdr.cid;
+            // (shared with the blocking RTEMS driver), which installs the
+            // monitor on its channel; the circuit's event task delivers it.
             if let Some(reactor) = delivery.spawn_on() {
                 state.start_circuit_monitors(writer, reactor);
             }
-            let channel_sub_count = || {
-                state
-                    .subscriptions
-                    .values()
-                    .filter(|s| s.channel_sid == sid)
-                    .count()
-            };
-            match register_subscription(
-                hdr,
-                payload,
-                state,
-                writer,
-                delivery.clone(),
-                channel_sub_count,
-            )? {
-                SubscriptionOutcome::HandedOff(_) => {
-                    unreachable!(
-                        "a driver that passes HandOff must not route EVENT_ADD through \
-                         dispatch_message; it has no event thread here to multiplex on"
-                    )
-                }
-                // The destruction's wake-up runs the sweep that retires it.
-                SubscriptionOutcome::Refused | SubscriptionOutcome::ChannelGone => {}
-                SubscriptionOutcome::Circuit(s) => {
-                    // C `event_add_action` links the new `event_ext` onto
-                    // `pciu->eventq` (`camessage.c:1846`): the channel is what
-                    // knows its monitors, so CLEAR_CHANNEL can cancel them.
-                    state.link_subscription(
-                        s.channel_sid,
-                        s.sub_id,
-                        s.monitor.clone(),
-                        s.reader.id(),
-                    );
-                    state.subscriptions.insert(
-                        s.reader.id(),
-                        SubscriptionEntry {
-                            sub_id: s.sub_id,
-                            target: s.target,
-                            channel_sid: s.channel_sid,
-                            data_type: s.data_type,
-                            data_count: s.data_count,
-                            monitor: s.monitor,
-                            reader: s.reader,
-                        },
-                    );
-                    if let Some(tx) = conn_events {
-                        let pv_name = state
-                            .channels
-                            .get(&s.channel_sid)
-                            .map(|e| e.pv_name.clone())
-                            .unwrap_or_default();
-                        let _ = tx.send(ServerConnectionEvent::SubscriptionOpened {
-                            peer,
-                            pv_name,
-                            sub_id: s.sub_id,
-                            mask: s.mask,
-                        });
-                    }
-                }
+            // The destruction's wake-up runs the sweep that retires a gone one.
+            if let SubscriptionOutcome::Installed { mask } =
+                register_subscription(hdr, payload, state, writer)?
+                && let Some(tx) = conn_events
+            {
+                let pv_name = state
+                    .channels
+                    .get(&hdr.cid)
+                    .map(|e| e.pv_name.clone())
+                    .unwrap_or_default();
+                let _ = tx.send(ServerConnectionEvent::SubscriptionOpened {
+                    peer,
+                    pv_name,
+                    sub_id: hdr.available,
+                    mask,
+                });
             }
         }
 
         CA_PROTO_EVENT_CANCEL => {
-            // Thin caller: the bad-SID / bad-mon-id / cancel-ACK wire logic lives
+            // Thin caller: the bad-SID / bad-mon-id / cancel / ACK logic lives
             // in `cancel_subscription_reply` (shared with the blocking driver).
-            // On success this arm performs the async teardown (abort the producer
-            // task, drop the subscriber, emit the close event).
-            let sub_id = hdr.available;
-            let sub_info = state
-                .find_subscription(hdr.cid, sub_id)
-                .and_then(|id| state.subscriptions.get(&id).map(|s| (id, s)))
-                .map(|(id, s)| CancelInfo {
-                    id,
-                    channel_sid: s.channel_sid,
-                    data_type: s.data_type,
-                    data_count: s.data_count,
-                    monitor: s.monitor.clone(),
+            cancel_subscription_reply(hdr, state, writer)?;
+            if let Some(tx) = conn_events {
+                let pv_name = state
+                    .channels
+                    .get(&hdr.cid)
+                    .map(|e| e.pv_name.clone())
+                    .unwrap_or_default();
+                let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
+                    peer,
+                    pv_name,
+                    sub_id: hdr.available,
                 });
-            let id = cancel_subscription_reply(hdr, state, writer, sub_info)?;
-            // C `event_cancel_reply` unlinks the `event_ext` from
-            // `pciu->eventq` before `db_cancel_event` (`camessage.c:2061`).
-            state.unlink_subscription(hdr.cid, id);
-            if let Some(sub) = state.subscriptions.remove(&id) {
-                let id = sub.reader.id();
-                drop(sub.reader);
-                match &sub.target {
-                    ChannelTarget::SimplePv(pv) => {
-                        pv.remove_subscriber(id);
-                    }
-                    ChannelTarget::RecordField { record, .. } => {
-                        record.write().remove_subscriber(id);
-                    }
-                }
-                if let Some(tx) = conn_events {
-                    let pv_name = state
-                        .channels
-                        .get(&sub.channel_sid)
-                        .map(|e| e.pv_name.clone())
-                        .unwrap_or_default();
-                    let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
-                        peer,
-                        pv_name,
-                        sub_id,
-                    });
-                }
             }
         }
 
@@ -5991,10 +5813,10 @@ impl PendingWriteNotify {
     }
 }
 
-/// How [`register_subscription`] wires delivery of a freshly-registered
-/// subscription. The async TCP server enables it on the circuit's event task
-/// ([`run_circuit_monitors`]); the blocking (RTEMS) driver has no async runtime, so it takes the raw
-/// [`EventReader`](epics_base_rs::server::event_queue::EventReader) and multiplexes every subscription on one event thread.
+/// Who delivers a circuit's monitors. The async TCP server starts the
+/// circuit's event task ([`run_circuit_monitors`]); the blocking (RTEMS)
+/// driver has no async runtime, so its one event thread drains the circuit's
+/// queue.
 #[derive(Clone)]
 pub(crate) enum SubscriptionDelivery {
     /// C `event_add_action` async path: the circuit's event task, started on
@@ -6007,13 +5829,12 @@ pub(crate) enum SubscriptionDelivery {
     /// neither does this variant there, and the same rule ("no async
     /// front-end, no spawn") holds by construction on both.
     ///
-    /// Which is also why `spawn_on`, `SubscriptionOutcome::Circuit` and
-    /// `register_subscription` name it in a code span rather than linking it:
-    /// all three are compiled on every target and this variant is not, so an
-    /// intra-doc link to it resolves in no embedded configuration.
+    /// Which is also why `spawn_on` names it in a code span rather than
+    /// linking it: it is compiled on every target and this variant is not, so
+    /// an intra-doc link to it resolves in no embedded configuration.
     #[cfg(tokio_backend)]
     AsyncSpawn(epics_base_rs::runtime::task::Reactor),
-    /// Blocking driver: return the reader; the caller drives delivery.
+    /// Blocking driver: its own event thread delivers.
     HandOff,
 }
 
@@ -6032,12 +5853,9 @@ impl SubscriptionDelivery {
 
 /// The result of [`register_subscription`].
 pub(crate) enum SubscriptionOutcome {
-    /// `SubscriptionDelivery::AsyncSpawn`: the monitor is attached to the
-    /// circuit's event queue; the caller records it in its subscription map.
-    Circuit(CircuitSubscription),
-    /// [`SubscriptionDelivery::HandOff`]: the live reader plus the metadata the
-    /// caller needs to frame deliveries; no task was spawned.
-    HandedOff(RegisteredSubscription),
+    /// The monitor is on its channel, which owns it from here; the circuit's
+    /// event task delivers it.
+    Installed { mask: u16 },
     /// PCAS `verifyRequest` refused it; [`answer_pcas_refusal`] has answered
     /// and the circuit stays.
     Refused,
@@ -6049,70 +5867,17 @@ pub(crate) enum SubscriptionOutcome {
     ChannelGone,
 }
 
-/// Everything the async caller needs to record a spawned subscription and emit
-/// its `SubscriptionOpened` event.
-pub(crate) struct CircuitSubscription {
-    pub reader: epics_base_rs::server::event_queue::EventReader,
-    pub monitor: Arc<CircuitMonitor>,
-    pub target: ChannelTarget,
-    pub channel_sid: u32,
-    pub sub_id: u32,
-    pub data_type: u16,
-    pub data_count: u32,
-    pub mask: u16,
-}
-
-/// A registered-but-not-spawned subscription handed to the blocking driver's
-/// event thread. Carries the live [`EventReader`](epics_base_rs::server::event_queue::EventReader) plus everything
-/// [`run_event_task`] needs to frame deliveries byte-identically to the async
-/// producer.
-pub(crate) struct RegisteredSubscription {
-    pub reader: epics_base_rs::server::event_queue::EventReader,
-    pub target: ChannelTarget,
-    pub channel_sid: u32,
-    pub sub_id: u32,
-    pub data_type: u16,
-    pub data_count: u32,
-    pub monitor: Arc<CircuitMonitor>,
-}
-
-/// The subscription metadata [`cancel_subscription_reply`] needs, looked up by
-/// the caller in its own registry (`state.subscriptions` for async,
-/// the blocking-side map for the RTEMS driver).
-pub(crate) struct CancelInfo {
-    /// The install the cancel found, handed back on confirmation.
-    pub id: epics_base_rs::server::event_queue::AttachId,
-    pub channel_sid: u32,
-    pub data_type: u16,
-    pub data_count: u32,
-    /// Its gate is revoked by [`cancel_subscription_reply`] immediately
-    /// before it queues the delete-confirmed echo, so the revoke-then-confirm
-    /// order lives in the shared helper and neither driver can get it wrong
-    /// on its own.
-    pub monitor: Arc<CircuitMonitor>,
-}
-
-/// Validate and register a CA subscription (C `event_add_action`,
-/// `rsrv/camessage.c:1762-1866`): the caps / dedup / DBR-type / mask /
-/// PR-#934 count-clamp / access / filter-chain parity logic plus the
-/// initial `db_post_single_event` snapshot, extracted so the async TCP
-/// dispatch and the blocking (RTEMS) driver share ONE copy. It performs
-/// no `state.subscriptions` mutation and emits no connection events — the
-/// caller owns those. In `SubscriptionDelivery::AsyncSpawn` mode it returns
-/// [`SubscriptionOutcome::Circuit`]; in [`SubscriptionDelivery::HandOff`]
-/// mode it returns the live
-/// [`EventReader`](epics_base_rs::server::event_queue::EventReader) as [`SubscriptionOutcome::HandedOff`], so
-/// the blocking driver's single event thread can multiplex it (the driver
-/// has no async runtime to spawn onto). `channel_sub_count` is read from the
-/// caller's own subscription registry so the per-channel cap consults the
-/// right map.
+/// Validate and install a CA subscription on its channel (C
+/// `event_add_action`, `rsrv/camessage.c:1812-1920`): the caps / dedup /
+/// DBR-type / mask / PR-#934 count-clamp / access / filter-chain parity logic
+/// plus the initial `db_post_single_event` snapshot, shared by the async TCP
+/// dispatch and the blocking (RTEMS) driver. It emits no connection events —
+/// the caller owns those.
 pub(crate) fn register_subscription(
     hdr: &CaHeader,
     payload: &[u8],
-    state: &ClientState,
+    state: &mut ClientState,
     writer: &Outbox,
-    mode: SubscriptionDelivery,
-    channel_sub_count: impl Fn() -> usize,
 ) -> CaResult<SubscriptionOutcome> {
     let sid = hdr.cid;
     let sub_id = hdr.available;
@@ -6188,11 +5953,9 @@ pub(crate) fn register_subscription(
     // allocation fails: after `MPTOPCIU`, with `RECORD_NAME(dbch)`
     // (`camessage.c:1840-1851`). Default-unbounded
     // (`None`) — C `event_add_action` imposes no per-channel
-    // subscription count limit (see `max_subs_per_channel`). The
-    // O(n) count is only paid when an opt-in cap is configured.
+    // subscription count limit (see `max_subs_per_channel`).
     if let Some(cap) = max_subs_per_channel() {
-        let subs_for_channel = channel_sub_count();
-        if subs_for_channel >= cap {
+        if entry.subscriptions.len() >= cap {
             return Err(refuse_install(
                 writer,
                 hdr,
@@ -6205,7 +5968,7 @@ pub(crate) fn register_subscription(
 
     // PR #934 (epics-base) parity: clamp the wire element count to
     // the channel's final element count BEFORE it is stored on the
-    // subscription (`SubscriptionEntry::data_count`), so neither the
+    // subscription (`CircuitMonitor::data_count`), so neither the
     // initial snapshot (`size_dbr_reply`) nor every
     // steady-state monitor delivery (the producer in `monitor.rs`)
     // can zero-fill past the channel's real capacity. C
@@ -6247,9 +6010,7 @@ pub(crate) fn register_subscription(
         entry.field_element_count,
         requested_type,
     );
-    // Captured with them and for the same reason: the blocking driver's event
-    // thread addresses its retirement frame by the CLIENT's cid, and the
-    // `entry` borrow is released before the hand-off is built.
+    // Each delivery's retirement frame is addressed by the CLIENT's cid.
     let entry_cid = entry.cid;
 
     // EVENT_ADD must also consult the
@@ -6279,8 +6040,7 @@ pub(crate) fn register_subscription(
     // monitor, the initial one included, is framed from it. C stores the
     // EVENT_ADD request (`pevext->msg`) with it, so each delivery is framed for
     // this client's negotiated version and echoes this header if unbuildable.
-    // Its gate is revoked by whichever teardown confirms the cancellation
-    // (C `db_cancel_event`).
+    // Its gate is revoked when its channel drops it (C `db_cancel_event`).
     let monitor = Arc::new(CircuitMonitor {
         gate: crate::server::outbox::MonitorGate::open(),
         rights: entry.rights.clone(),
@@ -6323,49 +6083,37 @@ pub(crate) fn register_subscription(
         ));
     };
 
-    if mode.spawn_on().is_none() {
-        return Ok(SubscriptionOutcome::HandedOff(RegisteredSubscription {
-            reader: rx,
-            target,
-            channel_sid: sid,
-            sub_id,
-            data_type: requested_type,
-            data_count: requested_count,
-            monitor,
-        }));
-    }
-    Ok(SubscriptionOutcome::Circuit(CircuitSubscription {
-        reader: rx,
+    // C `event_add_action` links the new `event_ext` onto `pciu->eventq`
+    // (`camessage.c:1863`).
+    let id = rx.id();
+    let sub = ChannelMonitor {
         monitor,
-        target,
-        channel_sid: sid,
-        sub_id,
-        data_type: requested_type,
-        data_count: requested_count,
-        mask,
-    }))
+        reader: rx,
+        _producer: ProducerRow { target, id },
+        _counted: TableCount::subscription(&state.stats),
+    };
+    if let Some(chan) = state.channels.get_mut(&sid) {
+        chan.subscriptions.push(sub);
+    }
+    Ok(SubscriptionOutcome::Installed { mask })
 }
 
-/// Shared EVENT_CANCEL wire logic (C `event_cancel_reply`,
-/// `rsrv/camessage.c:2035-2102`): validates the addressed channel and monitor
-/// id and queues the cancel acknowledgement. Returns the install's id once
-/// the ACK is queued — the caller then performs its (driver-specific)
-/// teardown. Bad SID / bad mon-id already pushed the
+/// Shared EVENT_CANCEL (C `event_cancel_reply`, `rsrv/camessage.c:2035-2102`):
+/// validates the addressed channel and monitor id, cancels the monitor and
+/// queues the cancel acknowledgement. Bad SID / bad mon-id already pushed the
 /// CA_PROTO_ERROR frame and return `Err` (C `RSRV_ERROR` → the circuit ends).
-/// `sub_info` is the addressed subscription as seen in the caller's registry.
 pub(crate) fn cancel_subscription_reply(
     hdr: &CaHeader,
-    state: &ClientState,
+    state: &mut ClientState,
     writer: &Outbox,
-    sub_info: Option<CancelInfo>,
-) -> CaResult<epics_base_rs::server::event_queue::AttachId> {
+) -> CaResult<()> {
     let sub_id = hdr.available;
     let req_channel_sid = hdr.cid;
+    let minor = state.client_minor_version();
     // C `event_cancel_reply` resolves the channel first (`MPTOPCIU`); an unknown
     // channel id draws `logBadId` (ECA_INTERNAL "Bad Resource ID") + RSRV_ERROR.
-    let (entry_cid, entry_pv_name) = match state.channels.get(&req_channel_sid) {
-        Some(entry) => (entry.cid, entry.target.rsrv_record_name()),
-        None if state.retired.contains_key(&req_channel_sid) => {
+    let Some(entry) = state.channels.get_mut(&req_channel_sid) else {
+        if state.retired.contains_key(&req_channel_sid) {
             // PCAS `eventCancelAction` (`casStrmClient.cc:2252-2258`): unlike
             // the other requests, `logBadId` and the end of the circuit.
             pcas_log_bad_id(writer, hdr, state, 2257)?;
@@ -6374,19 +6122,20 @@ pub(crate) fn cancel_subscription_reply(
                  S_cas_badResourceId)"
             )));
         }
-        None => {
-            send_bad_resource_id(writer, hdr, LogBadId::EventCancel, state)?;
-            return Err(epics_base_rs::error::CaError::Protocol(format!(
-                "EVENT_CANCEL on unknown SID {} (matches C event_cancel_reply \
-                 logBadId + RSRV_ERROR)",
-                req_channel_sid
-            )));
-        }
+        send_bad_resource_id(writer, hdr, LogBadId::EventCancel, state)?;
+        return Err(epics_base_rs::error::CaError::Protocol(format!(
+            "EVENT_CANCEL on unknown SID {} (matches C event_cancel_reply \
+             logBadId + RSRV_ERROR)",
+            req_channel_sid
+        )));
     };
-    // C walks the channel's eventq for a matching sub-id, which is where the
-    // caller found `sub_info` ([`ClientState::find_subscription`]); one not on
-    // it draws ECA_BADMONID + RSRV_ERROR.
-    let Some(info) = sub_info else {
+    // C walks the channel's eventq for the first matching sub-id
+    // (`camessage.c:2057-2063`); one not on it draws ECA_BADMONID + RSRV_ERROR.
+    let Some(at) = entry
+        .subscriptions
+        .iter()
+        .position(|m| m.monitor.sub_id == sub_id)
+    else {
         tracing::debug!(
             sub_id,
             sid = req_channel_sid,
@@ -6396,9 +6145,9 @@ pub(crate) fn cancel_subscription_reply(
             writer,
             hdr,
             ECA_BADMONID,
-            entry_cid,
-            entry_pv_name,
-            state.client_minor_version(),
+            entry.cid,
+            entry.target.rsrv_record_name(),
+            minor,
         )?;
         return Err(epics_base_rs::error::CaError::Protocol(format!(
             "EVENT_CANCEL sub-id {} not on sid {} (matches C event_cancel_reply \
@@ -6406,55 +6155,39 @@ pub(crate) fn cancel_subscription_reply(
             sub_id, req_channel_sid
         )));
     };
-    // Stop the producer BEFORE the confirmation is queued. C
-    // `event_cancel_reply` calls `db_cancel_event` (`camessage.c:2081`), which
-    // nulls `user_sub` under LOCKEVQUE and waits out any in-flight callback,
-    // and only then takes SEND_LOCK for the echo — so no monitor frame for
-    // this subscription can follow it. Revoking here is that ordering, and it
-    // is in the shared helper so both drivers get it from the one place; the
-    // caller's own teardown (abort the task, drop the subscriber) may then run
-    // at its leisure, because nothing it races with can still emit.
-    info.monitor.gate.revoke();
+    // C unlinks it, then `db_cancel_event` (`camessage.c:2061-2087`), and only
+    // then takes SEND_LOCK for the echo, so no monitor frame for it can follow.
+    let sub = entry.subscriptions.remove(at);
+    let (data_type, data_count) = (sub.monitor.data_type, sub.monitor.data_count);
+    drop(sub);
     // C `event_cancel_reply` (`camessage.c:2089-2095`): echo the stored
     // EVENT_ADD request — m_dataType / m_count / m_cid (the SID) / m_available —
     // with a zero payload. A pre-V49 client's 16-bit count of 0xffff needs the
     // extended form, which ends the circuit.
     let Ok(frame) = copy_in_header(
         CA_PROTO_EVENT_ADD,
-        info.data_type,
-        info.data_count,
-        info.channel_sid,
+        data_type,
+        data_count,
+        req_channel_sid,
         sub_id,
         &[],
-        state.client_minor_version(),
+        minor,
     ) else {
         return Err(epics_base_rs::error::CaError::Protocol(format!(
             "EVENT_CANCEL count {} needs an extended header (C event_cancel_reply RSRV_ERROR)",
-            info.data_count
+            data_count
         )));
     };
     writer.push(frame);
-    Ok(info.id)
-}
-
-/// One subscription's delivery context for the blocking driver's event thread —
-/// the fields [`run_event_task`] needs to frame updates byte-identically to the
-/// async server's event task ([`run_circuit_monitors`]).
-pub(crate) struct MonitorDelivery {
-    pub reader: epics_base_rs::server::event_queue::EventReader,
-    pub target: ChannelTarget,
+    Ok(())
 }
 
 /// Control messages from the blocking dispatch thread to its single event
-/// thread. Mirrors C: `event_add` hands the new subscription to the client's
-/// one `event_task`, `event_cancel` removes it. Dropping the sender is the
-/// disconnect signal (C `db_close_events`).
+/// thread. Dropping the sender is the disconnect signal (C `db_close_events`).
 pub(crate) enum EventTaskControl {
-    Add(Box<MonitorDelivery>),
-    Cancel(epics_base_rs::server::event_queue::AttachId),
     /// A WRITE_NOTIFY whose record chain went async ([`serve_write_head`]
     /// returned [`WriteHeadOutcome::AsyncPending`]). The event thread awaits its
-    /// completion receiver alongside the monitor readers and sends the deferred
+    /// completion receiver alongside the circuit's queue and sends the deferred
     /// reply under the send lock — so the message thread never blocks on the
     /// put-callback (C `camsgtask`) and there is ONE owner of async socket
     /// writes (the event thread), never a third writer.
@@ -6473,8 +6206,6 @@ enum EventStep {
     /// `eventsRemaining`. Not boxed: a step lives on this task's stack for
     /// one turn, and a box is one allocation per delivered event.
     Delivered(bool),
-    /// Subscription `idx`'s producer is gone and its entries are delivered.
-    Ended(usize),
     /// The database destroyed something since the last sweep.
     Destroyed,
     /// Access security changed since the last re-evaluation.
@@ -6534,19 +6265,17 @@ fn take_owed_writes(
         .collect()
 }
 
-/// Await the next event across every active subscription, every pending
-/// write-completion, and the control channel, in one `select`. C's `event_task`
-/// blocks on one semaphore per `event_user`; here the per-subscription
-/// [`EventReader`](epics_base_rs::server::event_queue::EventReader)s and the WRITE_NOTIFY completion oneshots are multiplexed with
-/// `select_all`, and the control channel lets the dispatch thread add/cancel
-/// subscriptions, hand over write completions, and signal shutdown.
-/// `EventReader::recv` is cancel-safe and an unfired oneshot polled by `&mut`
-/// retains its state, so the losing futures are simply dropped and rebuilt next
-/// cycle. An empty collection is stood in for by a never-ready `pending()` so the
-/// `select` shape stays uniform.
+/// Await the next entry on the circuit's queue, every pending write-completion,
+/// and the control channel, in one `select`. C's `event_task` blocks on one
+/// semaphore per `event_user`; here the circuit's queue and the WRITE_NOTIFY
+/// completion oneshots are multiplexed, and the control channel lets the
+/// dispatch thread hand over write completions, ask for a sweep, and signal
+/// shutdown. An unfired oneshot polled by `&mut` retains its state, so the
+/// losing futures are simply dropped and rebuilt next cycle. An empty
+/// collection is stood in for by a never-ready `pending()` so the `select`
+/// shape stays uniform.
 async fn next_event_step(
     events: &epics_base_rs::server::event_queue::EventUser,
-    subs: &mut [MonitorDelivery],
     pending_writes: &mut [PendingWriteNotify],
     table: &mut impl ChannelTable,
     control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
@@ -6556,9 +6285,8 @@ async fn next_event_step(
     use futures_util::future::{Either, select};
 
     // C `event_read`: the circuit's oldest entry, whichever monitor it is for,
-    // framed from its slot's context — its `Add` may still be in the control
-    // queue. A monitor not in `subs` yet has no end to report: `Add` drops a
-    // destroyed target's reader.
+    // framed from its slot's context. An ended monitor needs nothing here: its
+    // channel owns its reader, and drops it when it cancels or retires it.
     let readers = std::future::poll_fn(|cx| {
         loop {
             std::task::ready!(events.poll_next_into(cx, slot));
@@ -6569,13 +6297,7 @@ async fn next_event_step(
                 Some(CircuitEvent::Reply { .. }) => {
                     return std::task::Poll::Ready(EventStep::Reply);
                 }
-                Some(CircuitEvent::Ended(id)) => {
-                    let id = *id;
-                    *slot = None;
-                    if let Some(idx) = subs.iter().position(|s| s.reader.id() == id) {
-                        return std::task::Poll::Ready(EventStep::Ended(idx));
-                    }
-                }
+                Some(CircuitEvent::Ended(_)) => *slot = None,
                 None => unreachable!("a ready poll fills the slot"),
             }
         }
@@ -6645,10 +6367,6 @@ pub(crate) trait LockedClient {
     fn state(&mut self) -> &mut ClientState;
     /// Send the replies queued in the outbox. `false` reports the peer gone.
     fn send_queued(&mut self) -> bool;
-    /// Channels were just retired: send the replies queued ahead of their
-    /// `CA_PROTO_SERVER_DISCONN`s and drop their subscriptions. `false`
-    /// reports the peer gone.
-    fn channels_retired(&mut self) -> bool;
 }
 
 /// The blocking driver's [`ChannelTable`]: the client lock, and the wake-ups
@@ -6689,7 +6407,8 @@ impl<C: LockedClient> ChannelTable for ClientTable<C> {
     async fn retire(&mut self, stage: impl FnOnce(Vec<u32>) -> bool) -> bool {
         let mut client = self.client.lock().await;
         let cids = retire_destroyed_channels(client.state(), self.peer, None).await;
-        if !cids.is_empty() && !client.channels_retired() {
+        // The replies queued ahead of their `CA_PROTO_SERVER_DISCONN`s.
+        if !cids.is_empty() && !client.send_queued() {
             return false;
         }
         stage(cids)
@@ -6740,18 +6459,9 @@ impl ChannelTable for DestroyedCids {
 /// [`EventTaskControl::Sweep`] is handed back, to be answered after the sweep.
 fn take_control(
     msg: EventTaskControl,
-    subs: &mut Vec<MonitorDelivery>,
     pending_writes: &mut Vec<PendingWriteNotify>,
 ) -> Option<tokio::sync::oneshot::Sender<()>> {
     match msg {
-        // Accepted against a live PV that may have died since: the reader
-        // has no stream left, and the sweep retires its channel.
-        EventTaskControl::Add(d) => {
-            if !d.target.is_destroyed() {
-                subs.push(*d);
-            }
-        }
-        EventTaskControl::Cancel(id) => subs.retain(|s| s.reader.id() != id),
         EventTaskControl::WriteComplete(p) => pending_writes.push(*p),
         EventTaskControl::Sweep(ack) => return Some(ack),
     }
@@ -6766,7 +6476,6 @@ fn take_control(
 async fn retire_destroyed(
     table: &mut impl ChannelTable,
     control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
-    subs: &mut Vec<MonitorDelivery>,
     pending_writes: &mut Vec<PendingWriteNotify>,
     sink: &mut impl EventSink,
     events: &epics_base_rs::server::event_queue::EventUser,
@@ -6776,7 +6485,7 @@ async fn retire_destroyed(
         .retire(|cids| {
             let mut acks = Vec::new();
             while let Ok(msg) = control.try_recv() {
-                acks.extend(take_control(msg, subs, pending_writes));
+                acks.extend(take_control(msg, pending_writes));
             }
             for cid in cids {
                 if !retire_channel(cid, pending_writes, sink, events, client_minor) {
@@ -6915,9 +6624,8 @@ impl<S: EventSink> Drop for FlushOnExit<S> {
 /// `db_post_events` stays enqueue-only; this thread is the sole consumer.
 ///
 /// It takes the circuit's queued entries in post order
-/// ([`EventUser::poll_next`](epics_base_rs::server::event_queue::EventUser::poll_next)) for the subscriptions the dispatch thread
-/// adds via the control channel on EVENT_ADD and removes on EVENT_CANCEL, and
-/// frames each delivery with [`super::monitor::send_event`] — the same builder
+/// ([`EventUser::poll_next`](epics_base_rs::server::event_queue::EventUser::poll_next)) for the subscriptions the circuit's
+/// channels hold, and frames each delivery with [`super::monitor::send_event`] — the same builder
 /// the async `deliver_monitor_event` uses — so a blocking-driver monitor update
 /// is byte-identical to the async server's. The record-field DBR_CLASS_NAME
 /// override (C `event_add_action` populates `record_type` per event) is applied
@@ -6944,7 +6652,6 @@ pub(crate) async fn run_event_task(
     sink: impl EventSink,
     minor: CircuitMinor,
 ) {
-    let mut subs: Vec<MonitorDelivery> = Vec::new();
     // WRITE_NOTIFYs whose record chain went async, awaiting completion.
     let mut pending_writes: Vec<PendingWriteNotify> = Vec::new();
     // The shared `send_event` / `send_put_notify_response` builders stage
@@ -6962,7 +6669,6 @@ pub(crate) async fn run_event_task(
         let step = {
             let next = next_event_step(
                 &events,
-                &mut subs,
                 &mut pending_writes,
                 &mut table,
                 &mut control,
@@ -6983,13 +6689,12 @@ pub(crate) async fn run_event_task(
             // Dispatch thread dropped the control sender: clean disconnect.
             EventStep::Control(None) => break,
             EventStep::Control(Some(msg)) => {
-                let Some(ack) = take_control(msg, &mut subs, &mut pending_writes) else {
+                let Some(ack) = take_control(msg, &mut pending_writes) else {
                     continue;
                 };
                 if !retire_destroyed(
                     &mut table,
                     &mut control,
-                    &mut subs,
                     &mut pending_writes,
                     &mut sink.0,
                     &events,
@@ -7005,7 +6710,6 @@ pub(crate) async fn run_event_task(
                 if !retire_destroyed(
                     &mut table,
                     &mut control,
-                    &mut subs,
                     &mut pending_writes,
                     &mut sink.0,
                     &events,
@@ -7020,12 +6724,6 @@ pub(crate) async fn run_event_task(
                 if !table.reevaluate_access().await {
                     break;
                 }
-            }
-            // The subscription went away — EVENT_CANCEL, CLEAR_CHANNEL — or
-            // the PV behind it was destroyed, whose channel the sweep that
-            // destruction wakes retires. Either way only the reader goes.
-            EventStep::Ended(idx) => {
-                subs.remove(idx);
             }
             EventStep::Delivered(remaining) => {
                 use epics_base_rs::server::event_queue::CircuitEvent;
@@ -7061,10 +6759,8 @@ pub(crate) async fn run_event_task(
                 slot = None;
                 let Some(step) = step else { continue };
                 match step {
-                    // Cancelled mid-flight: the frame is dropped and the
-                    // reader stays in `subs` until the `Cancel` control
-                    // message that follows the confirmation removes it. C
-                    // runs no callback for it, so it sends nothing either.
+                    // Cancelled mid-flight: the frame is dropped. C runs no
+                    // callback for it, so it sends nothing either.
                     None => {}
                     Some(DeliverStep::Delivered) => {
                         if !remaining && sink.0.send().is_err() {
@@ -7203,8 +6899,6 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         if old_read == new_read {
             continue;
         }
-        // The channel's own monitor list, so a monitor the blocking driver
-        // holds is re-armed as well as one on the async circuit.
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
@@ -7217,7 +6911,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         // enabled and then posts the current value. Both posts take the
         // monitor's pre-chain and ring like any update.
         for monitor in &entry.subscriptions {
-            let id = monitor.id;
+            let id = monitor.id();
             match &entry.target {
                 ChannelTarget::SimplePv(pv) => {
                     if new_read {
@@ -8828,7 +8522,7 @@ fn deliver_update(
 }
 
 /// What one gated monitor delivery decided, so the decision can leave the
-/// gate's critical section before `subs` is mutated (`deliver` borrows it).
+/// gate's critical section.
 enum DeliverStep {
     /// The frame went out, or was suppressed by the read-access gate.
     Delivered,
@@ -16808,36 +16502,36 @@ mod destroyed_channel_teardown_tests {
         handle.abort();
     }
 
-    /// A subscription handed to the event thread AFTER its channel was
-    /// retired stages nothing: the sweep retired the channel, once.
+    /// A stream that ends after its channel was retired stages nothing: the
+    /// sweep retired the channel, once.
     ///
     /// A client can see an EVENT_ADD's initial snapshot, destroy the PV, and
-    /// have the `Add` reach the event thread after the retirement. A second
-    /// `CA_PROTO_SERVER_DISCONN` for one cid makes libca re-run
+    /// have the stream's end reach the event thread after the retirement. A
+    /// second `CA_PROTO_SERVER_DISCONN` for one cid makes libca re-run
     /// `cac::disconnectChannel` on a channel already moved to its search
-    /// list. Forced here by sending the second `Add` only once the first
-    /// frame is out.
-    // RTEMS-EXEC-MODEL-ALLOW(1): the late-hand race is driven entirely through
-    // the server's own frame path on the test runtime; green on the exec
-    // backend.
-    #[tokio::test]
-    async fn a_late_handed_subscription_does_not_retire_the_channel_again() {
+    /// list. Forced here by ending the streams only once the first frame is
+    /// out.
+    #[test]
+    fn a_stream_ended_after_retirement_does_not_retire_the_channel_again() {
+        use epics_base_rs::runtime::task::block_on_sync;
         use epics_base_rs::server::event_queue::EventUser;
         use epics_base_rs::server::recgbl::EventMask;
         use epics_base_rs::types::DbFieldType;
+        use std::task::{Context, Waker};
 
         const CID: u32 = 0x0BAD_1A7E;
         let db = Arc::new(PvDatabase::new());
-        db.add_pv("BR3:LATEADD", EpicsValue::Double(1.0))
-            .await
+        block_on_sync(db.add_pv("BR3:LATEEND", EpicsValue::Double(1.0)))
+            .unwrap()
             .expect("add_pv");
-        let pv = db.find_pv("BR3:LATEADD").expect("just added");
+        let pv = db.find_pv("BR3:LATEEND").expect("just added");
 
         let user = Arc::new(EventUser::new());
         let mask = (EventMask::VALUE | EventMask::LOG).bits();
-        let mut readers = Vec::new();
-        for sub_id in [1u32, 2] {
-            readers.push(
+        // Held as the channel would hold them.
+        let _readers: Vec<_> = [1u32, 2]
+            .into_iter()
+            .map(|sub_id| {
                 pv.add_subscriber_on(
                     &user,
                     sub_id,
@@ -16845,21 +16539,9 @@ mod destroyed_channel_teardown_tests {
                     mask,
                     epics_base_rs::server::event_queue::no_context(),
                 )
-                .expect("under the per-PV cap"),
-            );
-        }
-        // Both readers exist before the death, which is the only order that
-        // can produce one: `add_subscriber_on` refuses a destroyed PV.
-        db.remove_simple_pv("BR3:LATEADD")
-            .await
-            .expect("was registered");
-
-        let delivery = |reader: epics_base_rs::server::event_queue::EventReader| {
-            Box::new(MonitorDelivery {
-                reader,
-                target: ChannelTarget::SimplePv(pv.clone()),
+                .expect("under the per-PV cap")
             })
-        };
+            .collect();
         let destroyed = DestroyedCids::default();
         destroyed.destroy(CID);
 
@@ -16875,35 +16557,28 @@ mod destroyed_channel_teardown_tests {
                 Ok(())
             }
         }
-        let task = tokio::spawn(run_event_task(
+        let mut task = std::pin::pin!(run_event_task(
             user.clone(),
             ctl_rx,
             destroyed,
             Frames(frame_tx),
             crate::server::tcp::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
         ));
+        let mut cx = Context::from_waker(Waker::noop());
 
-        let mut readers = readers.into_iter();
-        ctl_tx
-            .send(EventTaskControl::Add(delivery(readers.next().unwrap())))
-            .expect("event task is running");
-
-        // Wait for the retirement, so the second `Add` is guaranteed to
-        // arrive after it.
-        let first = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
-            .await
-            .expect("the sweep retires the channel")
-            .expect("the event task holds the sender");
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        let first = frame_rx.try_recv().expect("the sweep retires the channel");
         assert_eq!(
             u16::from_be_bytes([first[0], first[1]]),
             CA_PROTO_SERVER_DISCONN
         );
 
-        ctl_tx
-            .send(EventTaskControl::Add(delivery(readers.next().unwrap())))
-            .expect("event task is running");
+        block_on_sync(db.remove_simple_pv("BR3:LATEEND"))
+            .unwrap()
+            .expect("was registered");
+        assert!(task.as_mut().poll(&mut cx).is_pending());
         drop(ctl_tx);
-        task.await.expect("event task ends when the sender drops");
+        assert!(task.as_mut().poll(&mut cx).is_ready());
 
         let mut extra: Vec<Vec<u8>> = Vec::new();
         while let Ok(frame) = frame_rx.try_recv() {
@@ -16911,7 +16586,7 @@ mod destroyed_channel_teardown_tests {
         }
         assert!(
             extra.is_empty(),
-            "a channel is retired once, whenever its subscriptions turn up: {extra:?}"
+            "a channel is retired once, whenever its streams end: {extra:?}"
         );
     }
 
@@ -16956,29 +16631,26 @@ mod destroyed_channel_teardown_tests {
             let mask = (EventMask::VALUE | EventMask::LOG).bits();
             let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
             let destroyed = DestroyedCids::default();
+            // Held as their channels would hold them.
+            let mut readers = Vec::new();
             for cid in 0..k {
                 let name = format!("BATCH:{k}:{cid}");
                 db.add_pv(&name, EpicsValue::Double(1.0))
                     .await
                     .expect("add_pv");
                 let pv = db.find_pv(&name).expect("just added");
-                let reader = pv
-                    .add_subscriber_on(
+                readers.push(
+                    pv.add_subscriber_on(
                         &user,
                         cid + 1,
                         DbFieldType::Double,
                         mask,
                         epics_base_rs::server::event_queue::no_context(),
                     )
-                    .expect("under the per-PV cap");
+                    .expect("under the per-PV cap"),
+                );
                 db.remove_simple_pv(&name).await.expect("was registered");
                 destroyed.destroy(cid);
-                ctl_tx
-                    .send(EventTaskControl::Add(Box::new(MonitorDelivery {
-                        reader,
-                        target: ChannelTarget::SimplePv(pv),
-                    })))
-                    .expect("receiver is held");
             }
 
             let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -17399,12 +17071,11 @@ mod destroyed_channel_teardown_tests {
         let outcome = register_subscription(
             &CaHeader::from_bytes(&add).expect("header"),
             &add[CaHeader::SIZE..],
-            &state,
+            &mut state,
             &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0,
         );
         assert!(matches!(outcome, Ok(SubscriptionOutcome::ChannelGone)));
+        assert!(state.channels[&sid].subscriptions.is_empty());
         assert!(drain.try_next().is_none(), "nothing on the wire");
     }
 
@@ -18746,14 +18417,14 @@ mod access_change_walk_tests {
         )
     }
 
-    /// Through `hand_off_subscription`, not `handle_client_blocking`: nothing
+    /// Through `register_subscription`, not `handle_client_blocking`: nothing
     /// reaches `reeval_access_rights` on that driver once a channel exists
     /// (HOST_NAME and CLIENT_NAME are refused after the first channel, and it
     /// has no ACF-reload listener), so this pins its link, not the wire.
     // RTEMS-EXEC-MODEL-ALLOW(5): all five run and pass under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
     #[tokio::test]
-    async fn an_access_change_reaches_a_monitor_held_outside_the_async_registry() {
+    async fn an_access_change_reaches_a_monitor_on_its_channel() {
         let db = Arc::new(PvDatabase::new());
         db.add_pv("AR:VAL", EpicsValue::Double(1.5)).await.unwrap();
         let acf = epics_base_rs::server::access_security::new_acf_cell(Some(
@@ -18787,8 +18458,6 @@ mod access_change_walk_tests {
         }
         let sid = *state.channels.keys().next().unwrap();
 
-        // The blocking driver's registration: linked on the channel, the
-        // reader kept by the caller rather than in `state.subscriptions`.
         let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
         add.data_type = epics_base_rs::types::DBR_DOUBLE;
         add.count = 1;
@@ -18796,23 +18465,11 @@ mod access_change_walk_tests {
         add.available = 0xAB;
         let mut mon_info = vec![0u8; 16];
         mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
-        let Ok(SubscriptionOutcome::HandedOff(r)) = register_subscription(
-            &add,
-            &mon_info,
-            &state,
-            &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0,
-        ) else {
+        let Ok(SubscriptionOutcome::Installed { .. }) =
+            register_subscription(&add, &mon_info, &mut state, &outbox)
+        else {
             panic!("EVENT_ADD refused");
         };
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut blk_subs = std::collections::HashMap::new();
-        crate::server::blocking::hand_off_subscription(&mut state, &mut blk_subs, &ev_tx, r);
-        let Some(EventTaskControl::Add(_delivery)) = ev_rx.recv().await else {
-            panic!("the reader goes to the event thread");
-        };
-        assert!(state.subscriptions.is_empty());
         let _ = frames(&mut drain);
         assert_eq!(next_event(&state), Some((false, 1.5)), "initial value");
 
@@ -19200,9 +18857,6 @@ mod access_change_tests {
             }
             true
         }
-        fn channels_retired(&mut self) -> bool {
-            self.send_queued()
-        }
     }
 
     /// An access change that lands with monitor updates queued is sent
@@ -19219,19 +18873,11 @@ mod access_change_tests {
         add.available = 0xAB;
         let mut mon_info = vec![0u8; 16];
         mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
-        let Ok(SubscriptionOutcome::HandedOff(r)) = register_subscription(
-            &add,
-            &mon_info,
-            &state,
-            &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0,
-        ) else {
+        let Ok(SubscriptionOutcome::Installed { .. }) =
+            register_subscription(&add, &mon_info, &mut state, &outbox)
+        else {
             panic!("EVENT_ADD refused");
         };
-        let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut blk_subs = std::collections::HashMap::new();
-        crate::server::blocking::hand_off_subscription(&mut state, &mut blk_subs, &ctl_tx, r);
         // The initial value, then two updates.
         let pv = db.find_pv("AR:LIVE").unwrap();
         pv.set(EpicsValue::Double(2.0));
@@ -19255,9 +18901,6 @@ mod access_change_tests {
             peer: PEER.parse().unwrap(),
         };
         let (task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
-        while let Ok(msg) = ctl_rx.try_recv() {
-            task_tx.send(msg).unwrap();
-        }
         let mut task = std::pin::pin!(run_event_task(
             events,
             task_rx,
@@ -19619,19 +19262,11 @@ mod clear_channel_revoke_tests {
         add.available = 0xAB;
         let mut mon_info = vec![0u8; 16];
         mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
-        let Ok(SubscriptionOutcome::HandedOff(r)) = register_subscription(
-            &add,
-            &mon_info,
-            &state,
-            &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0,
-        ) else {
+        let Ok(SubscriptionOutcome::Installed { .. }) =
+            register_subscription(&add, &mon_info, &mut state, &outbox)
+        else {
             panic!("EVENT_ADD refused");
         };
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut blk_subs = std::collections::HashMap::new();
-        crate::server::blocking::hand_off_subscription(&mut state, &mut blk_subs, &ev_tx, r);
         let monitor = state.channels[&sid].subscriptions[0].monitor.clone();
         assert!(monitor.gate.deliver(|| ()).is_some(), "a live monitor");
         while drain.try_next().is_some() {}

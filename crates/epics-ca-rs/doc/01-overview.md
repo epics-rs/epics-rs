@@ -151,8 +151,7 @@ The server is built around the same Tokio task model:
 
 ```rust
 struct ClientState {
-    channels:       HashMap<sid, ChannelEntry>,     // PV bindings
-    subscriptions:  HashMap<AttachId, SubscriptionEntry>,
+    channels:       HashMap<sid, ChannelEntry>,     // PV bindings and their subscriptions
     channel_access: HashMap<sid, AccessLevel>,
     retired:        HashMap<sid, cid>,  // never reissued while a request can name it
     hostname:       HostIdentity,  // Claimed(client name) unless asCheckClientIP / mTLS
@@ -232,7 +231,7 @@ Per-channel allocations:
 
 - Client: 1 `ChannelInner` (~256 B) + 1 broadcast::Sender + 1 search
   state record. ~1 KB total.
-- Server: 1 `ChannelEntry` + per-subscription `SubscriptionEntry` +
+- Server: 1 `ChannelEntry` + per-subscription `ChannelMonitor` +
   one `tokio::task` per subscription.
 
 A typical IOC with 10⁴ channels uses ≪ 50 MB.

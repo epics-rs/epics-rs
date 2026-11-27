@@ -79,12 +79,12 @@
 //! create/clear), MONITORS (S1c part a), and — as of S1c part (b) — WRITE /
 //! WRITE_NOTIFY. EVENT_ADD / EVENT_CANCEL are served by dedicated branches
 //! (ahead of the allowlist) that share the async server's
-//! `register_subscription` / `send_event` parity logic and hand each
-//! subscription's live reader to a second per-client event thread
-//! (`run_event_task`, the C `dbEvent` `event_task` analogue) instead of
-//! spawning a task per subscription. EVENTS_ON / EVENTS_OFF flow-control the
-//! shared `EventUser` the event thread's readers consult, so gating matches the
-//! async server.
+//! `register_subscription` / `send_event` parity logic; each subscription
+//! stays on its channel and a second per-client event thread
+//! (`run_event_task`, the C `dbEvent` `event_task` analogue) delivers the
+//! circuit's queue instead of a task per subscription. EVENTS_ON / EVENTS_OFF
+//! flow-control the shared `EventUser` that queue belongs to, so gating
+//! matches the async server.
 //!
 //! WRITE / WRITE_NOTIFY (S1c part b) run the shared `serve_write_head` — the
 //! SAME SID/type/access gates, payload convert, DB write, trap-write bracket,
@@ -130,7 +130,6 @@
 //! ARE handled (the loop waits for the rest). A future increment factors the
 //! shared sans-io frame parser both loops call.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::Ordering;
@@ -160,9 +159,8 @@ use crate::server::outbox::{self, OutboxDrain};
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
-    AdmittedPut, Blocked, CancelInfo, ChannelTarget, CircuitActivity, ClientState, ClientTable,
-    Dispatched, EventTaskControl, LockedClient, MonitorDelivery, ReadStep, RegisteredSubscription,
-    SubscriptionDelivery, SubscriptionOutcome, WriteHeadOutcome, cancel_subscription_reply,
+    AdmittedPut, Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl,
+    LockedClient, ReadStep, SubscriptionDelivery, WriteHeadOutcome, cancel_subscription_reply,
     dispatch_message, is_peer_disconnect, log_circuit, on_read, print_forcing_disconnect,
     refuse_bad_tcp_command, register_subscription, report_gate_error, resume_dispatch,
     resume_write, run_event_task, serve_write_head,
@@ -1466,86 +1464,12 @@ fn drain_outbox_locked(send_lock: &Mutex<SendBuf>, drain: &mut OutboxDrain) -> s
     sb.send()
 }
 
-/// The blocking driver's per-subscription cancel handle. This is a SEPARATE
-/// map from the async server's `SubscriptionEntry` (which stores a
-/// `tokio::task::JoinHandle` the blocking driver has no runtime to produce):
-/// the live producer runs on the one event thread, so here we keep only what
-/// EVENT_CANCEL and disconnect teardown need — the owning channel SID, the sub
-/// id (echoed in the cancel ACK, and the key the event thread drops on cancel),
-/// the framed type/count for the cancel ACK, and the target so the producer
-/// subscriber can be removed from its record/PV.
-pub(crate) struct BlockingSub {
-    channel_sid: u32,
-    data_type: u16,
-    data_count: u32,
-    target: ChannelTarget,
-    /// Shared with the event thread; revoking its gate here is what stops
-    /// that thread before the dispatch thread queues a cancel confirmation.
-    /// See [`MonitorGate`](crate::server::outbox::MonitorGate).
-    monitor: Arc<crate::server::tcp::CircuitMonitor>,
-}
-
-/// C `event_add_action` past its checks (`camessage.c:1863-1866`): the one
-/// path from a handed-off EVENT_ADD to delivery. The link onto the channel is
-/// what CLEAR_CHANNEL and `casAccessRightsCB` find the monitor by; the event
-/// thread then owns the reader and its teardown, and a reader sent after that
-/// thread is gone is dropped, the client being on its way out.
-pub(crate) fn hand_off_subscription(
-    state: &mut ClientState,
-    blk_subs: &mut HashMap<epics_base_rs::server::event_queue::AttachId, BlockingSub>,
-    ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
-    r: RegisteredSubscription,
-) {
-    blk_subs.insert(
-        r.reader.id(),
-        BlockingSub {
-            channel_sid: r.channel_sid,
-            data_type: r.data_type,
-            data_count: r.data_count,
-            target: r.target.clone(),
-            monitor: r.monitor.clone(),
-        },
-    );
-    state.link_subscription(r.channel_sid, r.sub_id, r.monitor, r.reader.id());
-    let _ = ev_tx.send(EventTaskControl::Add(Box::new(MonitorDelivery {
-        reader: r.reader,
-        target: r.target,
-    })));
-}
-
-/// Finish the monitors a channel retirement in the shared handlers cancelled
-/// (`ClientState::take_retired_subscriptions`): their gates are revoked, but
-/// the producers are this driver's. `cancel` drops each reader from the event
-/// thread.
-fn finish_retired_subscriptions(
-    state: &mut ClientState,
-    blk_subs: &mut HashMap<epics_base_rs::server::event_queue::AttachId, BlockingSub>,
-    mut cancel: impl FnMut(epics_base_rs::server::event_queue::AttachId),
-) {
-    for id in state.take_retired_subscriptions() {
-        if let Some(sub) = blk_subs.remove(&id) {
-            cancel(id);
-            match &sub.target {
-                ChannelTarget::SimplePv(pv) => {
-                    pv.remove_subscriber(id);
-                }
-                ChannelTarget::RecordField { record, .. } => {
-                    record.write().remove_subscriber(id);
-                }
-            }
-        }
-    }
-}
-
 /// One client's channel table and what changes with it, under the lock pcas
 /// calls `casClientMutex`: the dispatch thread holds it for each batch of
 /// requests (`casStrmClient.cc:117`), the event thread to retire what a
 /// destroy left (`eventSysProcess`, `casCoreClient.h:173-177`).
 struct BlockingClient {
     state: ClientState,
-    /// The blocking driver's own subscription registry (see [`BlockingSub`]).
-    /// Keyed by slot, never sub_id, which a client may install twice.
-    subs: HashMap<epics_base_rs::server::event_queue::AttachId, BlockingSub>,
     /// The dispatch thread's queued replies. A retirement drains them first,
     /// so they keep their place ahead of its `CA_PROTO_SERVER_DISCONN`: pcas
     /// has one `out` buffer.
@@ -1597,15 +1521,6 @@ impl LockedClient for BlockingClient {
 
     fn send_queued(&mut self) -> bool {
         drain_outbox_locked(&self.send_lock, &mut self.drain).is_ok()
-    }
-
-    fn channels_retired(&mut self) -> bool {
-        if !self.send_queued() {
-            return false;
-        }
-        // The destroy ended their readers on the event thread.
-        finish_retired_subscriptions(&mut self.state, &mut self.subs, |_| {});
-        true
     }
 }
 
@@ -1763,7 +1678,6 @@ fn handle_client_blocking(
     let event_minor = state.circuit_minor();
     let client = Arc::new(tokio::sync::Mutex::new(BlockingClient {
         state,
-        subs: HashMap::new(),
         drain,
         send_lock: send_lock.clone(),
     }));
@@ -1914,73 +1828,22 @@ fn handle_client_blocking(
                 };
 
                 if hdr.cmmd == CA_PROTO_EVENT_ADD {
-                    // Register the subscription with the SHARED parity logic in
-                    // `HandOff` mode: it validates caps/dedup/type/mask/count/ACF,
-                    // queues the initial value on the circuit's ring, and hands back
-                    // the live reader WITHOUT spawning (this thread has no runtime). The
-                    // per-channel cap consults the blocking driver's own map
-                    // (`c.subs`), not the async `subscriptions`.
-                    let sid = hdr.cid;
-                    let outcome = register_subscription(
-                        &hdr,
-                        &payload,
-                        &c.state,
-                        &outbox,
-                        SubscriptionDelivery::HandOff,
-                        || c.subs.values().filter(|s| s.channel_sid == sid).count(),
-                    );
-                    match outcome {
-                        Ok(SubscriptionOutcome::HandedOff(r)) => {
-                            hand_off_subscription(&mut c.state, &mut c.subs, &ev_tx, r);
-                        }
-                        Ok(SubscriptionOutcome::Circuit(_)) => {
-                            unreachable!("HandOff mode never spawns a task")
-                        }
-                        Ok(SubscriptionOutcome::Refused | SubscriptionOutcome::ChannelGone) => {}
-                        Err(e) => {
-                            let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                            print_forcing_disconnect(peer);
-                            return Err(e);
-                        }
+                    // The SHARED parity logic installs the subscription on its
+                    // channel; the event thread delivers it from the circuit's
+                    // queue.
+                    if let Err(e) = register_subscription(&hdr, &payload, &mut c.state, &outbox) {
+                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                        print_forcing_disconnect(peer);
+                        return Err(e);
                     }
                 } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
-                    // Shared cancel wire logic (bad-SID / bad-mon-id / ACK), reading
-                    // the addressed subscription from the blocking driver's own map.
-                    let sub_info = c
-                        .state
-                        .find_subscription(hdr.cid, hdr.available)
-                        .and_then(|id| c.subs.get(&id).map(|s| (id, s)))
-                        .map(|(id, s)| CancelInfo {
-                            id,
-                            channel_sid: s.channel_sid,
-                            data_type: s.data_type,
-                            data_count: s.data_count,
-                            monitor: s.monitor.clone(),
-                        });
-                    match cancel_subscription_reply(&hdr, &c.state, &outbox, sub_info) {
-                        Ok(id) => {
-                            c.state.unlink_subscription(hdr.cid, id);
-                            if let Some(sub) = c.subs.remove(&id) {
-                                // Stop the producer: drop the reader on the event
-                                // thread, then remove the subscriber from record/PV.
-                                let _ = ev_tx.send(EventTaskControl::Cancel(id));
-                                match &sub.target {
-                                    ChannelTarget::SimplePv(pv) => {
-                                        pv.remove_subscriber(id);
-                                    }
-                                    ChannelTarget::RecordField { record, .. } => {
-                                        record.write().remove_subscriber(id);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // The CA_PROTO_ERROR is queued; ship it, then end the
-                            // circuit (C `event_cancel_reply` RSRV_ERROR).
-                            let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                            print_forcing_disconnect(peer);
-                            return Err(e);
-                        }
+                    // Shared cancel (bad-SID / bad-mon-id / cancel / ACK).
+                    if let Err(e) = cancel_subscription_reply(&hdr, &mut c.state, &outbox) {
+                        // The CA_PROTO_ERROR is queued; ship it, then end the
+                        // circuit (C `event_cancel_reply` RSRV_ERROR).
+                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                        print_forcing_disconnect(peer);
+                        return Err(e);
                     }
                 } else if hdr.cmmd == CA_PROTO_WRITE || hdr.cmmd == CA_PROTO_WRITE_NOTIFY {
                     // Drive the SYNCHRONOUS head of the write on this dispatch
@@ -2112,19 +1975,7 @@ fn handle_client_blocking(
                                 postponed = Some(blocked);
                                 continue;
                             }
-                            Ok(Ok(Dispatched::Done)) => {
-                                // CLEAR_CHANNEL retires a channel's monitors in the
-                                // shared handler, which revoked their gates before it
-                                // queued the delete-confirmed echo but cannot reach
-                                // this driver's producers. Finish that teardown here,
-                                // BEFORE the echo is drained to the socket, so the
-                                // whole `db_cancel_event`-then-confirm order of C
-                                // `clear_channel_reply` (`camessage.c:1890-1912`)
-                                // holds on this driver too.
-                                finish_retired_subscriptions(&mut c.state, &mut c.subs, |id| {
-                                    let _ = ev_tx.send(EventTaskControl::Cancel(id));
-                                });
-                            }
+                            Ok(Ok(Dispatched::Done)) => {}
                             Ok(Err(e)) => {
                                 // Ship anything an earlier handler in this burst (or
                                 // this handler's own error frame) queued, then end.
@@ -2169,21 +2020,11 @@ fn handle_client_blocking(
         Ok(())
     })();
 
-    // Producer teardown (runs on every exit path): drop each subscriber from
-    // its record/PV so no dangling `EvQue` post target survives this client —
-    // the blocking analogue of `dispatch_message`'s disconnect drain. Not
-    // blockable here only inside a runtime, which this thread never enters.
+    // Every exit path cancels the circuit's subscriptions before its event
+    // task is told to exit, C `destroy_tcp_client` (`caservertask.c:1221-1226`).
+    // Not blockable here only inside a runtime, which this thread never enters.
     if let Ok(mut c) = lock_client(&client) {
-        for (id, sub) in c.subs.drain() {
-            match &sub.target {
-                ChannelTarget::SimplePv(pv) => {
-                    pv.remove_subscriber(id);
-                }
-                ChannelTarget::RecordField { record, .. } => {
-                    record.write().remove_subscriber(id);
-                }
-            }
-        }
+        c.state.cancel_all_subscriptions(peer, None);
     }
     // Dropping the control sender ends `run_event_task`; join so the event
     // worker is finished with this client before its set can be handed to
@@ -2204,6 +2045,7 @@ mod send_buf_tests;
 mod tests {
     use super::*;
     use crate::protocol::ECA_TOLARGE;
+    use crate::server::tcp::SubscriptionOutcome;
     use source_guard::{Comments, production};
     use std::sync::atomic::AtomicUsize;
 
@@ -5077,14 +4919,7 @@ mod tests {
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&f, state.client_minor_version()).unwrap();
         let payload = f[hdr_size..].to_vec();
-        let outcome = register_subscription(
-            &hdr,
-            &payload,
-            &state,
-            &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0usize,
-        );
+        let outcome = register_subscription(&hdr, &payload, &mut state, &outbox);
         assert!(
             outcome.is_err(),
             "truncated mon_info must be RSRV_ERROR, not an installed subscription"
@@ -5493,36 +5328,35 @@ mod tests {
         run(&mut state, version_frame());
         run(&mut state, create_chan_frame(0x1234, "REF:MON")); // -> sid 1
 
-        // EVENT_ADD via the shared register in HandOff mode: the initial value
-        // is queued on the monitor's ring like the update after it.
+        // EVENT_ADD via the shared register: the initial value is queued on
+        // the circuit's queue like the update after it.
         let add = event_add_double_frame(1, sub_id);
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&add, state.client_minor_version()).unwrap();
         let payload = add[hdr_size..].to_vec();
-        let outcome = register_subscription(
-            &hdr,
-            &payload,
-            &state,
-            &outbox,
-            SubscriptionDelivery::HandOff,
-            || 0usize,
-        )
-        .expect("register ok");
-        let r = match outcome {
-            SubscriptionOutcome::HandedOff(r) => r,
-            _ => panic!("HandOff must hand off the reader"),
-        };
-        let mut reader = r.reader;
-        // Frame each entry with the SAME `send_event` the event thread uses.
-        let mut next_frame = |reader: &mut epics_base_rs::server::event_queue::EventReader| {
-            let event = block_on_sync(reader.recv())
-                .expect("blockable")
-                .expect("a queued entry");
+        assert!(matches!(
+            register_subscription(&hdr, &payload, &mut state, &outbox).expect("register ok"),
+            SubscriptionOutcome::Installed { .. }
+        ));
+        let events = state.event_user();
+        // Frame each entry from its monitor with the SAME `send_event` the
+        // event thread uses.
+        let mut next_frame = || {
+            let entry =
+                block_on_sync(std::future::poll_fn(|cx| events.poll_next(cx))).expect("blockable");
+            let epics_base_rs::server::event_queue::CircuitEvent::Event { context, event, .. } =
+                entry
+            else {
+                panic!("a queued entry");
+            };
+            let m = context
+                .downcast_ref::<crate::server::tcp::CircuitMonitor>()
+                .expect("a CA monitor");
             crate::server::monitor::send_event(
                 crate::server::tcp::RefusalChannel::UNNAMED,
-                r.data_type,
-                r.data_count,
-                r.sub_id,
+                m.data_type,
+                m.data_count,
+                m.sub_id,
                 crate::server::monitor::Update::log(std::borrow::Cow::Owned(event)),
                 &outbox,
                 crate::server::outbox::Credit::none(),
@@ -5532,14 +5366,9 @@ mod tests {
             );
             drain_one_event_add(&mut drain)
         };
-        let initial = next_frame(&mut reader);
-        match &r.target {
-            ChannelTarget::SimplePv(pv) => {
-                pv.set(EpicsValue::Double(update));
-            }
-            _ => panic!("REF:MON must be a simple PV"),
-        }
-        let update_frame = next_frame(&mut reader);
+        let initial = next_frame();
+        simple_pv(&db, "REF:MON").set(EpicsValue::Double(update));
+        let update_frame = next_frame();
         (initial, update_frame)
     }
 

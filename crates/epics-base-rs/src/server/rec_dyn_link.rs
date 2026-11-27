@@ -25,8 +25,6 @@
 //! and every add start a new one, and an event of an older lifetime is
 //! dropped, which is what `ca_set_puser(chid, NULL)` does for C.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,8 +34,8 @@ use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
 use epics_base_rs::server::database::{
-    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection,
-    InProcessChannel, InProcessSubscription, PutCompletion,
+    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot,
+    InProcessChannel, InProcessSubscription, IssuedGet, PutCompletion,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -917,16 +915,19 @@ impl Served {
                 }
             },
             Request::GetCallback(count) => {
-                // Polled once in the dispatcher's order; the answer is
-                // awaited off the dispatcher, so it holds up nothing.
-                let channel = self.channel.clone();
-                let mut got = Box::pin(async move { channel.get(ca_type.time_dbr(), count).await });
-                match poll_once(&mut got).await {
-                    Some(got) => deliver(LinkEvent::GetDone(got.map(|s| values_of(ca_type, s)))),
-                    None => {
+                // Sent in the dispatcher's order; the answer is awaited off
+                // the dispatcher, so it holds up nothing.
+                match self
+                    .channel
+                    .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
+                {
+                    IssuedGet::Ready(got) => deliver(LinkEvent::GetDone(
+                        got.take().map(|s| values_of(ca_type, s)),
+                    )),
+                    IssuedGet::Pending(reply) => {
                         let deliver = deliver.clone();
                         drop(ctx.spawn(async move {
-                            let got = got.await;
+                            let got = reply.await;
                             deliver(LinkEvent::GetDone(got.map(|s| values_of(ca_type, s))))
                         }));
                     }
@@ -934,17 +935,6 @@ impl Served {
             }
         }
     }
-}
-
-/// `fut` polled once, with the caller's waker.
-async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Option<F::Output> {
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *fut).poll(cx) {
-            Poll::Ready(out) => Some(out),
-            Poll::Pending => None,
-        })
-    })
-    .await
 }
 
 type MonitorSlot = Arc<std::sync::Mutex<Option<ClientSubscription>>>;

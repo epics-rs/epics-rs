@@ -65,8 +65,10 @@ pub trait ClientChannel: Send + Sync {
     /// is in when it is first asked; `None` once the channel is gone.
     async fn next_connection(&self) -> Option<Connection>;
 
-    /// `ca_array_get_callback` of `count` elements of `dbr_type`.
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String>;
+    /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
+    /// when this returns. An answer made on the calling thread
+    /// (`iosSynch`, as an in-process channel reads it) lands in `slot`.
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s>;
 
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type`: each
     /// value reaches `callback` until the subscription drops, one callback
@@ -88,6 +90,81 @@ pub trait ClientChannel: Send + Sync {
     /// on any other is queued on the caller's executor in the channel's
     /// order, its completion then returned for a plain put too.
     fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String>;
+}
+
+/// The caller's place for an answer [`ClientChannel::issue_get`] makes on
+/// the calling thread, kept out of [`IssuedGet`] so a pending get does not
+/// carry its size.
+#[derive(Default)]
+pub struct GetSlot(Option<Result<Snapshot, String>>);
+
+impl GetSlot {
+    /// The get answered with `got` on the calling thread.
+    pub fn ready(&mut self, got: Result<Snapshot, String>) -> IssuedGet<'_> {
+        IssuedGet::Ready(Answered(self.0.insert(got)))
+    }
+}
+
+/// An issued `ca_array_get_callback`.
+pub enum IssuedGet<'s> {
+    /// `iosSynch`: answered on the calling thread.
+    Ready(Answered<'s>),
+    /// The reply.
+    Pending(ClientFuture<Result<Snapshot, String>>),
+}
+
+/// A [`GetSlot`]'s answer; only [`GetSlot::ready`] makes one.
+pub struct Answered<'s>(&'s mut Result<Snapshot, String>);
+
+impl Answered<'_> {
+    pub fn take(self) -> Result<Snapshot, String> {
+        std::mem::replace(self.0, Err(String::new()))
+    }
+}
+
+impl dyn ClientChannel + '_ {
+    /// [`issue_get`](ClientChannel::issue_get) on the first poll, waited for.
+    #[inline]
+    pub fn get(&self, dbr_type: u16, count: u32) -> ClientGet<'_> {
+        ClientGet {
+            channel: self,
+            dbr_type,
+            count,
+            reply: None,
+        }
+    }
+}
+
+/// The future of `dyn ClientChannel`'s `get`.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct ClientGet<'a> {
+    channel: &'a dyn ClientChannel,
+    dbr_type: u16,
+    count: u32,
+    /// Set once issued, when the answer is not synchronous.
+    reply: Option<ClientFuture<Result<Snapshot, String>>>,
+}
+
+impl Future for ClientGet<'_> {
+    type Output = Result<Snapshot, String>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        // Forwarded, not awaited: an async wrapper would copy the answer
+        // once more on its way out.
+        let reply = match &mut this.reply {
+            Some(reply) => reply,
+            None => match this
+                .channel
+                .issue_get(this.dbr_type, this.count, &mut GetSlot::default())
+            {
+                IssuedGet::Ready(got) => return Poll::Ready(got.take()),
+                IssuedGet::Pending(reply) => this.reply.insert(reply),
+            },
+        };
+        reply.as_mut().poll(cx)
+    }
 }
 
 /// One `evid`: dropping it is `ca_clear_subscription`. Outside every
@@ -1082,8 +1159,8 @@ impl ClientChannel for LocalClientChannel {
         std::future::pending().await
     }
 
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
-        self.local.chan.get(dbr_type, count)
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        slot.ready(self.local.chan.get(dbr_type, count))
     }
 
     async fn subscribe(

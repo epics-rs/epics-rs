@@ -27,8 +27,9 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection,
-    EvDisallow, InProcessChannel, InProcessEvents, InProcessSubscription, PutCompletion,
+    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientGet,
+    ClientSubscription, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
+    InProcessSubscription, IssuedGet, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use field_io::{

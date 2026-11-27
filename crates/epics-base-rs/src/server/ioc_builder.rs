@@ -15,7 +15,9 @@ use crate::types::EpicsValue;
 use super::cvt_bpt::BrkTable;
 use super::database::PvDatabase;
 use super::device_support;
-use super::ioc_app::{BuildWalk, DeviceSupportContext, DynamicDeviceSupportFactory, InitHookState};
+use super::ioc_app::{
+    BoundServerInit, BuildSteps, BuildWalk, DeviceSupportContext, DynamicDeviceSupportFactory,
+};
 use super::{DeviceSupportFactory, RecordFactory};
 use super::{autosave, db_loader};
 
@@ -54,17 +56,10 @@ pub struct IocBuilder {
     /// load.
     database: Option<Arc<PvDatabase>>,
     /// [`Self::register_server_init`], in registration order.
-    server_inits: Vec<(&'static str, BuilderServerInit)>,
+    server_inits: Vec<(&'static str, BoundServerInit)>,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
 }
-
-/// A server's `dbServer.init` for [`IocBuilder::build_ioc`].
-type BuilderServerInit = Box<
-    dyn FnOnce() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = CaResult<Box<dyn std::any::Any + Send>>> + Send>,
-        > + Send,
->;
 
 /// Whether the build runs the link passes of C `initDatabase`.
 enum LinkInit {
@@ -460,7 +455,7 @@ impl IocBuilder {
     pub async fn build_ioc(mut self) -> CaResult<BareIoc> {
         let server_inits = std::mem::take(&mut self.server_inits);
         let mode = self.build_mode;
-        let (db, autosave_config, mut build) = self
+        let (db, autosave_config, build) = self
             .build_through(
                 || {
                     crate::server::ioc_app::BuildSequence::begin_mode(mode, |line| {
@@ -470,17 +465,7 @@ impl IocBuilder {
                 LinkInit::Build,
             )
             .await?;
-        build.reach(InitHookState::AfterScanInit);
-        crate::server::ioc_app::initial_process(&db);
-        build.reach(InitHookState::AfterInitialProcess);
-        let mut servers = crate::server::ioc_app::InitializedServers::default();
-        // C `iocBuildIsolated` has no `dbInitServers` (`iocInit.c:232-247`).
-        if mode == crate::server::ioc_app::BuildMode::Servers {
-            for (name, init) in server_inits {
-                servers.push(name, init().await?);
-            }
-        }
-        build.finish();
+        let servers = build.finish(&db, server_inits).await?;
         Ok(BareIoc {
             db,
             autosave_config,
@@ -615,34 +600,31 @@ impl IocBuilder {
                 "IOC can only be initialized from uninitialized or stopped state".into(),
             ));
         };
-        // C `iocBuild` runs `dbCaLinkInit` right after `iocBuild_1`
-        // (`iocInit.c:217`), so a link set exists before `init_record` and the
-        // link passes below.
-        begun.reach(InitHookState::AfterCallbackInit);
-        begun.ca_link_init(&db, self.link_set_installers).await;
-        begun.reach(InitHookState::AfterInitDevSup);
-
-        // 5. C `initDatabase`, through the owner every `iocBuild` shares;
-        // `build` leaves the links to its caller. Link status is FINAL when
-        // `build` returns, as it is when C's `iocInit` returns.
-        crate::server::ioc_app::init_database(&db, matches!(link_init, LinkInit::Build), &|line| {
-            crate::stderr_println!("{line}")
-        })
-        .await;
-        begun.reach(InitHookState::AfterInitDatabase);
-
         // 6. Autosave restore at `initHookAfterInitDatabase`, in pass 1 as
         // `IocApplication` restores the same file: arrays and DBF_NOACCESS
         // fields are pass-1 only in C.
+        let mut hooks = crate::server::ioc_app::BuildHooks::default();
         if let Some((ref autosave_cfg, _)) = self.autosave_config {
-            autosave::restore_from_file(&db, &autosave_cfg.save_path, autosave::RestorePass::One)
-                .await?;
+            let (db, path) = (db.clone(), autosave_cfg.save_path.clone());
+            hooks.after_init_database.push(Box::new(move || {
+                Box::pin(async move {
+                    autosave::restore_from_file(&db, &path, autosave::RestorePass::One)
+                        .await
+                        .map(drop)
+                })
+            }));
         }
-
-        db.scan_control().finish_dev_sup();
-        begun.reach(InitHookState::AfterFinishDevSup);
-        crate::server::ioc_app::scan_init(&db).await;
-
+        // `build` leaves the links to its caller. Link status is FINAL when
+        // `build` returns, as it is when C's `iocInit` returns.
+        crate::server::ioc_app::ioc_build(
+            &mut begun,
+            &db,
+            self.link_set_installers,
+            matches!(link_init, LinkInit::Build),
+            &|line: &str| crate::stderr_println!("{line}"),
+            hooks,
+        )
+        .await?;
         Ok((db, self.autosave_config, begun))
     }
 }
@@ -657,46 +639,6 @@ impl IocBuilder {
 fn begin_unsequenced() -> Option<BuildWalk> {
     crate::runtime::task::background_arm();
     Some(BuildWalk::new())
-}
-
-/// What a build reaches its init hook states through: one walk for every
-/// build, announcing for [`IocBuilder::build_ioc`]'s `iocBuild` and not for
-/// [`IocBuilder::build`], which is none.
-trait BuildSteps {
-    fn reach(&mut self, state: InitHookState);
-    fn ca_link_init(
-        &mut self,
-        db: &Arc<PvDatabase>,
-        installers: Vec<crate::server::ioc_app::LinkSetInstaller>,
-    ) -> impl std::future::Future<Output = ()> + Send;
-}
-
-impl BuildSteps for BuildWalk {
-    fn reach(&mut self, state: InitHookState) {
-        self.until(state).for_each(drop);
-    }
-    async fn ca_link_init(
-        &mut self,
-        db: &Arc<PvDatabase>,
-        installers: Vec<crate::server::ioc_app::LinkSetInstaller>,
-    ) {
-        // `dbCaLinkInit` precedes `initDatabase` here too (`iocInit.c:216`).
-        db.ca_link_init();
-        crate::server::ioc_app::install_link_sets(db, installers).await;
-    }
-}
-
-impl BuildSteps for crate::server::ioc_app::BuildSequence {
-    fn reach(&mut self, state: InitHookState) {
-        crate::server::ioc_app::BuildSequence::reach(self, state);
-    }
-    async fn ca_link_init(
-        &mut self,
-        db: &Arc<PvDatabase>,
-        installers: Vec<crate::server::ioc_app::LinkSetInstaller>,
-    ) {
-        crate::server::ioc_app::BuildSequence::ca_link_init(self, db, installers).await;
-    }
 }
 
 /// An IOC [`IocBuilder::build_ioc`] built: C's `iocBuilt`, quiescent.

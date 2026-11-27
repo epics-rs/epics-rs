@@ -1084,7 +1084,11 @@ impl Served {
                 if id.is_some_and(|id| !shared.is_pending(id)) {
                     return;
                 }
-                match (chan.put(value, id.is_some()).await, id) {
+                let put = match (chan.put(value, id.is_some()), id) {
+                    (Ok(Some(queued)), None) => queued.await.map(|()| None),
+                    (put, _) => put,
+                };
+                match (put, id) {
                     (Ok(Some(done)), Some(id)) => {
                         let shared = shared.clone();
                         drop(
@@ -1700,7 +1704,7 @@ mod tests {
             Err("refused".into())
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
@@ -1789,8 +1793,7 @@ mod tests {
         );
     }
 
-    /// A channel that logs each get and put as it sends it, a put on its
-    /// second poll.
+    /// A channel that logs each get and put as it sends it.
     struct Recording {
         name: &'static str,
         log: Log,
@@ -1829,20 +1832,11 @@ mod tests {
             unreachable!()
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
         ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            let mut polled = false;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut polled, true) {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })
-            .await;
             self.log.lock().push(format!("put {}", self.name));
             Ok(None)
         }

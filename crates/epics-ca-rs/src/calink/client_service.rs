@@ -125,16 +125,11 @@ impl ClientChannel for NetChannel {
             .subscribe_network(Box::new(move |cx| values.poll_next_unpin(cx)), callback)
     }
 
-    async fn put(
-        &self,
-        value: EpicsValue,
-        callback: bool,
-    ) -> Result<Option<PutCompletion>, String> {
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
         if !callback {
             return self
                 .channel
-                .put_nowait(&value)
-                .await
+                .put_no_callback(&value)
                 .map(|()| None)
                 .map_err(|e| e.to_string());
         }

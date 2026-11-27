@@ -21,9 +21,11 @@ use super::ca_link::StateNotify;
 use super::{PvDatabase, PvDatabaseInner};
 use crate::error::CaError;
 use crate::error::eca::{ECA_EVDISALLOW, eca_message};
+use crate::runtime::sync::oneshot;
 use crate::runtime::task::{
-    BlockingBridge, NotBlockable, StackSizeClass, TaskHandle, ThreadPriority, block_on_sync,
-    current_thread_id, spawn_dedicated_thread, thread_by_id,
+    BlockingBridge, CallbackPriority, NotBlockable, Reactor, StackSizeClass, TaskHandle,
+    ThreadPriority, block_on_sync, current_thread_id, on_plain_thread, spawn_background,
+    spawn_dedicated_thread, thread_by_id,
 };
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::MonitorEvent;
@@ -78,11 +80,14 @@ pub trait ClientChannel: Send + Sync {
         callback: Box<dyn Fn(Snapshot) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
 
-    /// `ca_array_put` (`callback == false`, completion `None`) or
-    /// `ca_array_put_callback`: the put is issued when this returns, and its
-    /// completion is the returned future.
-    async fn put(&self, value: EpicsValue, callback: bool)
-    -> Result<Option<PutCompletion>, String>;
+    /// `ca_array_put` (`callback == false`) or `ca_array_put_callback`: the
+    /// put is issued when this returns, and its completion is the returned
+    /// future, `None` for a plain put done. An in-process put runs on the
+    /// calling thread, as `dbContext` runs it; one that must wait there (a put
+    /// callback behind the channel's in flight) waits on a plain thread, and
+    /// on any other is queued on the caller's executor in the channel's
+    /// order, its completion then returned for a plain put too.
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String>;
 }
 
 /// One `evid`: dropping it is `ca_clear_subscription`. Outside every
@@ -160,7 +165,12 @@ impl CaClientContext {
         let db = self.db()?;
         if let Some(chan) = ContextChannel::create(&db, name, &self.events).await {
             return Some(Arc::new(LocalClientChannel {
-                chan,
+                local: Arc::new(LocalPuts {
+                    chan,
+                    queue: Default::default(),
+                    queued: AtomicBool::new(false),
+                }),
+                bridge: db.inner.link_puts.network().cloned(),
                 announced: std::sync::atomic::AtomicBool::new(false),
             }));
         }
@@ -631,9 +641,10 @@ struct Running {
 }
 
 impl Running {
-    /// `put` to `record`, each poll of it a run.
-    async fn run<F: Future>(&self, record: RecordKey, put: F) -> F::Output {
-        let mut put = std::pin::pin!(put);
+    /// The put `start` makes to `record`, each poll of it a run. Made here,
+    /// the put is stored once, not once as an argument and again as a local.
+    async fn run<F: Future>(&self, record: RecordKey, start: impl FnOnce() -> F) -> F::Output {
+        let mut put = std::pin::pin!(start());
         std::future::poll_fn(|cx| {
             let _run = Run::start(self, record);
             put.as_mut().poll(cx)
@@ -878,15 +889,15 @@ mod context_channel {
         }
 
         /// `dbChannelIO::write`, run as a put of its context: a plain put is
-        /// done when this returns (`None`); a put callback returns its
+        /// done when the future ends (`None`); a put callback ends with its
         /// completion.
-        pub(super) async fn put(
+        pub(super) fn put(
             &self,
             value: EpicsValue,
             callback: bool,
-        ) -> Result<Option<PutCompletion>, String> {
+        ) -> impl Future<Output = Result<Option<PutCompletion>, String>> + '_ {
             let value = self.put_value(value);
-            self.run(self.channel.issue_put(value, callback)).await
+            self.run(move || self.channel.issue_put(value, callback))
         }
 
         /// `dbChannelIO::write` with a notify, run as a put of its context,
@@ -898,14 +909,15 @@ mod context_channel {
             issued: impl FnOnce(PutCompletion) -> R,
         ) -> Result<R, CaError> {
             let value = self.put_value(value);
-            self.run(async { self.channel.put_callback(value).await.map(issued) })
+            self.run(|| async { self.channel.put_callback(value).await.map(issued) })
                 .await
         }
 
-        /// `put` as a put of the context, each poll of it a run.
-        async fn run<F: Future>(&self, put: F) -> F::Output {
+        /// The put `start` makes as a put of the context, each poll of it a
+        /// run.
+        fn run<F: Future>(&self, start: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
             let record = RecordKey::of(&self.channel);
-            self.events.0.0.running.run(record, put).await
+            self.events.0.0.running.run(record, start)
         }
 
         /// `value` as the channel's native type and element count.
@@ -930,18 +942,102 @@ mod context_channel {
 /// An in-process channel: connected from creation, never disconnected,
 /// full access (`dbChannelIO`).
 struct LocalClientChannel {
-    chan: ContextChannel,
+    local: Arc<LocalPuts>,
+    /// The database's reactor, `None` when it captured none.
+    bridge: Option<BlockingBridge>,
     announced: std::sync::atomic::AtomicBool,
+}
+
+struct LocalPuts {
+    chan: ContextChannel,
+    /// Puts from threads that cannot wait, in the channel's order: C's caller
+    /// blocks in `dbPutNotifyBlocker` (`dbPutNotifyBlocker.cpp:135-161`)
+    /// before its next put, so none is issued ahead of one queued before it.
+    queue: parking_lot::Mutex<PutQueue>,
+    /// Whether `queue` holds an unissued put; written only under its lock.
+    queued: AtomicBool,
+}
+
+#[derive(Default)]
+struct PutQueue {
+    unissued: usize,
+    /// Told when the last queued put and those before it are issued.
+    last: Option<oneshot::Receiver<()>>,
+}
+
+impl LocalPuts {
+    /// The next place in the channel's order.
+    fn take_turn(self: &Arc<Self>) -> Turn {
+        let (issued, last) = oneshot::channel();
+        let mut queue = self.queue.lock();
+        queue.unissued += 1;
+        let before = queue.last.replace(last);
+        self.queued.store(true, Ordering::Release);
+        Turn {
+            local: Arc::clone(self),
+            before,
+            _issued: issued,
+        }
+    }
+
+    /// Run `put` on the caller's executor, as base awaited it in the caller's
+    /// task: what a first poll bound (a timer) belongs to that executor.
+    fn queue(
+        put: impl Future<Output = Result<Option<PutCompletion>, String>> + Send + 'static,
+    ) -> PutCompletion {
+        match Reactor::current() {
+            Some(reactor) => Box::pin(queued_put(reactor.spawn(put))),
+            None => Box::pin(queued_put(spawn_background(CallbackPriority::Medium, put))),
+        }
+    }
+}
+
+/// A queued put's place in its channel's order. Dropping it tells the next
+/// one, so it is dropped once its put and those before it are issued.
+struct Turn {
+    local: Arc<LocalPuts>,
+    before: Option<oneshot::Receiver<()>>,
+    _issued: oneshot::Sender<()>,
+}
+
+impl Turn {
+    /// Until the puts queued before this one are issued.
+    async fn wait_before(&mut self) {
+        if let Some(before) = self.before.take() {
+            let _ = before.await;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut queue = self.local.queue.lock();
+        queue.unissued -= 1;
+        if queue.unissued == 0 {
+            queue.last = None;
+            self.local.queued.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// A queued put's completion: the issue, then what it returned.
+async fn queued_put<E: std::fmt::Display>(
+    task: impl Future<Output = Result<Result<Option<PutCompletion>, String>, E>>,
+) -> Result<(), String> {
+    match task.await.map_err(|e| e.to_string())?? {
+        Some(done) => done.await,
+        None => Ok(()),
+    }
 }
 
 #[async_trait::async_trait]
 impl ClientChannel for LocalClientChannel {
     fn native_type(&self) -> Option<DbFieldType> {
-        Some(self.chan.native_type())
+        Some(self.local.chan.native_type())
     }
 
     fn element_count(&self) -> Option<u32> {
-        Some(self.chan.element_count())
+        Some(self.local.chan.element_count())
     }
 
     fn access(&self) -> (bool, bool) {
@@ -959,7 +1055,7 @@ impl ClientChannel for LocalClientChannel {
     }
 
     async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
-        self.chan.get(dbr_type, count)
+        self.local.chan.get(dbr_type, count)
     }
 
     async fn subscribe(
@@ -969,17 +1065,38 @@ impl ClientChannel for LocalClientChannel {
         mask: u16,
         callback: Box<dyn Fn(Snapshot) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
-        self.chan
+        self.local
+            .chan
             .subscribe(dbr_type, count, mask, callback)
             .map(ClientSubscription::new)
     }
 
-    async fn put(
-        &self,
-        value: EpicsValue,
-        callback: bool,
-    ) -> Result<Option<PutCompletion>, String> {
-        self.chan.put(value, callback).await
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
+        if on_plain_thread() {
+            let put = self.local.chan.put(value, callback);
+            return match &self.bridge {
+                Some(bridge) => bridge.block_on(put),
+                None => block_on_sync(put).map_err(|e| e.to_string())?,
+            };
+        }
+        if self.local.queued.load(Ordering::Acquire) {
+            let mut turn = self.local.take_turn();
+            return Ok(Some(LocalPuts::queue(async move {
+                turn.wait_before().await;
+                turn.local.chan.put(value, callback).await
+            })));
+        }
+        let local = Arc::clone(&self.local);
+        let mut put = Box::pin(async move { local.chan.put(value, callback).await });
+        if let Poll::Ready(issued) = put.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return issued;
+        }
+        let mut turn = self.local.take_turn();
+        Ok(Some(LocalPuts::queue(async move {
+            let issued = put.await;
+            turn.wait_before().await;
+            issued
+        })))
     }
 }
 
@@ -1025,7 +1142,7 @@ mod tests {
     #[test]
     fn a_put_parked_between_polls_is_no_run() {
         let running = Arc::new(Running::default());
-        let mut put = std::pin::pin!(running.run(RECORD, std::future::pending::<()>()));
+        let mut put = std::pin::pin!(running.run(RECORD, std::future::pending::<()>));
         let polled = put.as_mut().poll(&mut Context::from_waker(Waker::noop()));
         assert!(polled.is_pending());
         waiting(&running)

@@ -77,7 +77,6 @@ async fn first_value(count: u32) -> EpicsValue {
     assert_eq!(ch.element_count(), Some(4));
     let done = ch
         .put(EpicsValue::LongArray(vec![7, 8].into()), true)
-        .await
         .expect("issued")
         .expect("a put callback has a completion");
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, done)

@@ -897,11 +897,15 @@ impl Served {
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
-                if let Err(e) = self.channel.put(value, false).await {
+                let put = match self.channel.put(value, false) {
+                    Ok(Some(queued)) => queued.await,
+                    put => put.map(drop),
+                };
+                if let Err(e) = put {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                 }
             }
-            Request::PutCallback(value) => match self.channel.put(value, true).await {
+            Request::PutCallback(value) => match self.channel.put(value, true) {
                 Ok(Some(done)) => {
                     let deliver = deliver.clone();
                     drop(ctx.spawn(async move { deliver(LinkEvent::PutDone(done.await)) }));

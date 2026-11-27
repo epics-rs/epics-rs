@@ -68,7 +68,8 @@ thread_local! {
 /// waits forever.
 ///
 /// [`crate::runtime::task::block_on_sync`] is the single gate that consults
-/// this, and refuses rather than deadlocking.
+/// this, and refuses rather than deadlocking;
+/// [`crate::runtime::task::on_plain_thread`] asks the same question first.
 pub(crate) fn on_facility_thread() -> bool {
     ON_FACILITY_THREAD.with(Cell::get)
 }

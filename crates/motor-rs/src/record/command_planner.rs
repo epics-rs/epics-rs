@@ -1812,12 +1812,11 @@ impl MotorRecord {
     /// end (the stop_or_pause return at 2237 precedes it), so the latch
     /// survives a pause and applies on Go. Returns true when it applied.
     pub(super) fn apply_latent_sync(&mut self) -> bool {
-        if self.internal.sync == 0
-            || self.stat.phase != MotionPhase::Idle
-            || !self.stat.mip.is_empty()
-            || self.stat.dmov == 0
-            || !self.can_accept_command()
-        {
+        if self.internal.sync == 0 {
+            return false;
+        }
+        std::hint::cold_path();
+        if !self.stat.mip.is_empty() || self.stat.dmov == 0 || !self.can_accept_command() {
             return false;
         }
         self.internal.sync = 0;

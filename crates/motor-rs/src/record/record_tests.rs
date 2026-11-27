@@ -4686,19 +4686,20 @@ fn test_do_process_enforces_min_retry_deadband() {
 }
 
 #[test]
-fn test_no_retry_when_diff_equals_rdbd() {
-    // C: 70063c0a — retry only when diff strictly exceeds RDBD.
+fn test_retry_when_diff_equals_rdbd() {
+    // C maybeRetry 1049: `fabs(diff) >= rdbd`.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.phase = MotionPhase::MainMove;
+    rec.stat.mip = MipFlags::MOVE;
     rec.retry.rdbd = 0.5;
     rec.retry.rtry = 3;
     rec.pos.dval = 10.0;
-    rec.pos.drbv = 9.5; // diff == 0.5 == rdbd → within deadband
+    rec.pos.drbv = 9.5;
 
     rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
-    assert_eq!(rec.retry.rcnt, 0); // no retry
+    assert!(rec.stat.mip.contains(MipFlags::RETRY), "{:?}", rec.stat.mip);
+    assert_eq!(rec.retry.rcnt, 1);
 }
 
 #[test]
@@ -6053,6 +6054,107 @@ fn test_external_move_detected_when_driver_moves_while_idle() {
 
     assert!(rec.stat.mip.contains(MipFlags::EXTERNAL));
     assert!(rec.stat.dmov == 0);
+}
+
+fn encoder_status(
+    motor: f64,
+    encoder: f64,
+    moving: bool,
+) -> asyn_rs::interfaces::motor::MotorStatus {
+    asyn_rs::interfaces::motor::MotorStatus {
+        done: !moving,
+        moving,
+        has_encoder: true,
+        ..asyn_rs::interfaces::motor::MotorStatus::default()
+            .with_position(motor)
+            .with_encoder_position(encoder)
+    }
+}
+
+/// A move whose retry is over RDBD but under it in whole steps, so the move
+/// block ends the motion instead (C 2329-2343): the axis is then idle.
+fn retried_under_rdbd_in_steps() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.01;
+    rec.conv.eres = 0.003;
+    rec.conv.ueip = true;
+    rec.limits.dhlm = 100.0;
+    rec.limits.dllm = -100.0;
+    rec.retry.rtry = 3;
+    rec.retry.rdbd = 0.025;
+    rec.stat.msta = MstaFlags::DONE;
+    rec.pos.dval = 50.004;
+    rec.pos.val = 50.004;
+    let moves = |e: &ProcessEffects| {
+        e.commands.iter().any(|c| {
+            matches!(
+                c,
+                MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
+            )
+        })
+    };
+    assert!(moves(&rec.plan_motion(CommandSource::Val)));
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        2500.0, 8333.0, true,
+    )));
+    rec.do_process();
+    // DRBV 49.977: 0.027 off, over RDBD, but 2 steps against RDBD's 3.
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4998.0, 16659.0, false,
+    )));
+    assert!(!moves(&rec.do_process()));
+    assert_eq!(rec.retry.rcnt, 1);
+    assert_eq!(rec.stat.dmov, 1);
+    assert!(rec.stat.mip.is_empty());
+    rec
+}
+
+#[test]
+fn test_external_move_detected_after_a_retry_too_small_to_dispatch() {
+    // C 1316-1321.
+    let mut rec = retried_under_rdbd_in_steps();
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4990.0, 16630.0, true,
+    )));
+    rec.do_process();
+    assert!(rec.stat.mip.contains(MipFlags::EXTERNAL));
+    assert_eq!(rec.stat.dmov, 0);
+}
+
+#[test]
+fn test_external_move_after_a_retry_too_small_to_dispatch_ends_where_it_stopped() {
+    // C 1382-1402: the external move armed pp, so its stop syncs the drive
+    // fields to the readback before maybeRetry, which then has no error.
+    let mut rec = retried_under_rdbd_in_steps();
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4990.0, 16630.0, true,
+    )));
+    rec.do_process();
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4900.0, 16333.0, false,
+    )));
+    let e = rec.do_process();
+    assert!(
+        !e.commands.iter().any(|c| matches!(
+            c,
+            MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
+        )),
+        "{:?}",
+        e.commands
+    );
+    assert_eq!(rec.stat.dmov, 1);
+    assert!(rec.stat.mip.is_empty());
+    assert_eq!(rec.pos.dval, rec.pos.drbv);
+}
+
+#[test]
+fn test_sync_applies_after_a_retry_too_small_to_dispatch() {
+    // C 2540: SYNC needs only MIP_DONE.
+    let mut rec = retried_under_rdbd_in_steps();
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert_eq!(rec.pos.val, rec.pos.rbv);
 }
 
 #[test]

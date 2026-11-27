@@ -535,7 +535,8 @@ pub struct InternalFields {
     /// never sets it — that is what keeps a paused move's target alive in
     /// VAL/DVAL for the Go resume instead of syncing it back to readback.
     pub pp: i16,
-    /// Backlash final move pending after MainMove completes
+    /// The MIP_MOVE leg in flight ends at the backlash pretarget, so its
+    /// completion dispatches the MIP_MOVE_BL final leg.
     pub backlash_pending: bool,
     /// A jog/home command that arrived while the axis was already moving.
     /// The record stops the current motion first and re-issues this once the

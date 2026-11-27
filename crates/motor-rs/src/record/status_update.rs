@@ -183,18 +183,16 @@ impl MotorRecord {
         // pending motion, this is an externally initiated move (someone called
         // the controller directly, or another record drove the same axis).
         // C runs this in process() only, never at init_record.
-        if !initcall
-            && self.stat.movn != 0
-            && self.stat.dmov != 0
-            && self.stat.phase == MotionPhase::Idle
-            && !self.stat.mip.contains(MipFlags::EXTERNAL)
-        {
-            self.stat.dmov = 0;
-            self.stat.mip |= MipFlags::EXTERNAL;
-            // C process 1315-1320: pp makes the stopped callback
-            // post-process the move like any other.
-            self.internal.pp = 1;
-            self.mark(m::DMOV | m::MIP);
+        if !initcall && self.stat.movn != 0 && self.stat.dmov != 0 {
+            std::hint::cold_path();
+            if !self.stat.mip.contains(MipFlags::EXTERNAL) {
+                self.stat.dmov = 0;
+                self.stat.mip |= MipFlags::EXTERNAL;
+                // C process 1315-1320: pp makes the stopped callback
+                // post-process the move like any other.
+                self.internal.pp = 1;
+                self.mark(m::DMOV | m::MIP);
+            }
         }
 
         // Raw limit switch readbacks (C 3727-3728), then the user-mapped

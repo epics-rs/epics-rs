@@ -1644,7 +1644,7 @@ impl Drop for PendingRead {
 /// One WRITE_NOTIFY in flight, as [`PendingRead`] is one READ_NOTIFY: the
 /// drop takes the waiter out of the registry.
 struct PendingWrite {
-    writes: Arc<dashmap::DashMap<u32, (u32, WriteReplyTx)>>,
+    io: Arc<CircuitIo>,
     ioid: u32,
     reply_rx: oneshot::Receiver<types::Answer<()>>,
 }
@@ -1662,7 +1662,11 @@ impl PendingWrite {
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
-        self.writes.remove(&self.ioid);
+        // The table holds the only sender, so a receiver that has finished
+        // was answered or dropped by the table, which let go of the entry.
+        if !self.reply_rx.is_terminated() {
+            self.io.remove_write(self.ioid);
+        }
     }
 }
 
@@ -2161,61 +2165,16 @@ impl CaChannel {
         crate::protocol::build_put_frame(cmd, sid, data_type, count, ioid, payload, peer_minor)
     }
 
-    /// Send a `CA_PROTO_WRITE_NOTIFY`. `data_type` is the over-the-wire
-    /// DBR type — usually the channel native type, but the typed
-    /// string-put path passes `DBR_STRING` (0) regardless of native
-    /// type so the server resolves the value (e.g. ENUM menu strings).
-    fn send_write_notify_fast(
-        &self,
-        snap: &ChannelSnapshotPublic,
-        data_type: u16,
-        admit: WriteAdmit,
-        ioid: u32,
-    ) -> CaResult<()> {
-        // C `comQueSend::insertRequestWithPayLoad` refuses a DBR type past
-        // `INVALID_DB_REQ` (`comQueSend.cpp:323`, → ECA_BADTYPE) and an array
-        // past the peer's message-body limit (`:352-364`, → ECA_BADCOUNT),
-        // both before a byte is queued. Gate here, ahead of the
-        // direct-writer / coordinator split, so neither path can put an
-        // unframeable request on the wire — and so a caller-chosen type from
-        // `put_as_dbr_*` is answered locally instead of costing the circuit
-        // the server would drop it on.
-        crate::protocol::check_write_request(admit.count(), data_type, snap.server_minor)?;
-        if let Some(writer) = self.direct_writer(snap.server_addr) {
-            let (count, payload) = admit.into_parts();
-            return writer.send_frame(Self::build_write_frame(
-                CA_PROTO_WRITE_NOTIFY,
-                snap.sid,
-                data_type,
-                count,
-                Some(ioid),
-                payload,
-                snap.server_minor,
-            )?);
-        }
-
-        self.transport_tx
-            .send(TransportCommand::WriteNotify {
-                sid: snap.sid,
-                data_type,
-                ioid,
-                admit,
-                server_addr: snap.server_addr,
-                priority: self.priority,
-            })
-            .map_err(|_| CaError::Shutdown)
-    }
-
     /// Send the admitted value as a fire-and-forget `CA_PROTO_WRITE`. See
-    /// [`Self::send_write_notify_fast`] for the `data_type` contract.
+    /// [`Self::send_write_notify`] for the `data_type` contract.
     fn send_write_nowait_fast(
         &self,
         snap: &ChannelSnapshotPublic,
         data_type: u16,
         admit: WriteAdmit,
     ) -> CaResult<()> {
-        // Same pre-queue type and element bounds as `send_write_notify_fast`
-        // — a fire-and-forget put goes through the identical
+        // Same pre-queue type and element bounds as `send_write_notify` — a
+        // fire-and-forget put goes through the identical
         // `comQueSend::insertRequestWithPayLoad`, so `ca_array_put` returns
         // ECA_BADTYPE / ECA_BADCOUNT synchronously rather than sending.
         crate::protocol::check_write_request(admit.count(), data_type, snap.server_minor)?;
@@ -2811,7 +2770,10 @@ impl CaChannel {
     }
 
     /// Register a write waiter and send `value` as a `dbr_type`
-    /// `CA_PROTO_WRITE_NOTIFY`.
+    /// `CA_PROTO_WRITE_NOTIFY`. `dbr_type` is the over-the-wire DBR type —
+    /// usually the channel native type, but the typed string-put path
+    /// passes `DBR_STRING` (0) regardless of native type so the server
+    /// resolves the value (e.g. ENUM menu strings).
     fn send_write_notify(
         &self,
         snap: &ChannelSnapshotPublic,
@@ -2819,16 +2781,37 @@ impl CaChannel {
         value: &EpicsValue,
     ) -> CaResult<PendingWrite> {
         let admit = admit_write(snap, value)?;
-        let ioid = self.in_flight.alloc_ioid();
+        // C `comQueSend::insertRequestWithPayLoad` refuses a DBR type past
+        // `INVALID_DB_REQ` (`comQueSend.cpp:323`, → ECA_BADTYPE) and an array
+        // past the peer's message-body limit (`:352-364`, → ECA_BADCOUNT),
+        // both before a byte is queued — so a caller-chosen type from
+        // `put_as_dbr_*` is answered locally instead of costing the circuit
+        // the server would drop it on.
+        crate::protocol::check_write_request(admit.count(), dbr_type, snap.server_minor)?;
+        // As a get does (`issue_read_notify`), the put registers in the table
+        // of the circuit that carries it.
+        let writer = self
+            .direct_writer(snap.server_addr)
+            .ok_or(CaError::Disconnected)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        // Direct registry insert (Option C Phase A).
-        self.in_flight.writes.insert(ioid, (self.cid, reply_tx));
+        let ioid = writer
+            .io
+            .register_write(&self.in_flight, self.cid, reply_tx)?;
         let write = PendingWrite {
-            writes: self.in_flight.writes.clone(),
+            io: writer.io.clone(),
             ioid,
             reply_rx,
         };
-        self.send_write_notify_fast(snap, dbr_type, admit, ioid)?;
+        let (count, payload) = admit.into_parts();
+        writer.send_frame(Self::build_write_frame(
+            CA_PROTO_WRITE_NOTIFY,
+            snap.sid,
+            dbr_type,
+            count,
+            Some(ioid),
+            payload,
+            snap.server_minor,
+        )?)?;
         Ok(write)
     }
 
@@ -3765,7 +3748,7 @@ async fn run_coordinator(
                         let mut affected = HashSet::with_capacity(1);
                         affected.insert(cid);
                         if let Some(circuit) = removed.as_ref().and_then(|ch| ch.link.circuit()) {
-                            circuit.fail_reads_of(&affected);
+                            circuit.fail_io_of(&affected);
                         }
                         drain_waiters_for_cids(&affected, &in_flight);
                     }
@@ -4551,7 +4534,7 @@ fn disconnect_channels(
     // pending.
     subscriptions.mark_disconnected(&affected);
     let affected_set: HashSet<u32> = affected.iter().copied().collect();
-    // A channel's gets sit in the table of the circuit it is installed on.
+    // A channel's IO sits in the table of the circuit it is installed on.
     let mut circuits: Vec<&Arc<CircuitIo>> = Vec::new();
     for circuit in affected
         .iter()
@@ -4562,7 +4545,7 @@ fn disconnect_channels(
         }
     }
     for circuit in circuits {
-        circuit.fail_reads_of(&affected_set);
+        circuit.fail_io_of(&affected_set);
     }
     drain_waiters_for_cids(&affected_set, in_flight);
 
@@ -4690,7 +4673,7 @@ fn handle_disconnect(
         );
     }
 
-    // The circuit's own gets fail next, ahead of its channels' connection
+    // The circuit's own IO fails next, ahead of its channels' connection
     // callbacks, and none registers on it after (C `tcpiiu::disconnectAllIO`
     // under `cac::destroyIIU`).
     io.close();
@@ -4754,24 +4737,10 @@ fn handle_disconnect(
 }
 
 /// Drop every entry in the shared in-flight registry whose cid is in
-/// `cids` and signal each Sender with `Err(CaError::Disconnected)`. Used
-/// by both bulk-disconnect (TcpClosed → handle_disconnect) and the
-/// per-cid SERVER_DISCONN path so blocked `caput` futures
-/// surface as disconnect errors instead of stalling on the caller's
-/// outer timeout. Gets are not here: they live in their circuit's
-/// [`CircuitIo`].
+/// `cids`. Used by both bulk-disconnect (TcpClosed → handle_disconnect)
+/// and the per-cid SERVER_DISCONN path. Gets and put-callbacks are not
+/// here: they live in their circuit's [`CircuitIo`].
 pub(crate) fn drain_waiters_for_cids(cids: &HashSet<u32>, in_flight: &types::InFlightOps) {
-    let stale_writes: Vec<u32> = in_flight
-        .writes
-        .iter()
-        .filter(|entry| cids.contains(&entry.value().0))
-        .map(|entry| *entry.key())
-        .collect();
-    for ioid in stale_writes {
-        if let Some((_, (_, sender))) = in_flight.writes.remove(&ioid) {
-            let _ = sender.send(types::Answer::local(Err(CaError::Disconnected)));
-        }
-    }
     // The recovery re-reads of a channel that just left the connected set
     // will never be answered; their ECA_DISCONN reaches the subscriber via
     // `mark_disconnected`, so drop the records rather than leak them.
@@ -6032,17 +6001,17 @@ mod waiter_drain_tests {
                 reply_tx: rtx_99,
             },
         );
-        in_flight.writes.insert(1002, (42, wtx_42));
-        in_flight.writes.insert(2002, (99, wtx_99));
+        io.insert_write(1002, 42, wtx_42);
+        io.insert_write(2002, 99, wtx_99);
 
         let mut affected = HashSet::new();
         affected.insert(42u32);
-        io.fail_reads_of(&affected);
+        io.fail_io_of(&affected);
         drain_waiters_for_cids(&affected, &in_flight);
 
         // cid=42 waiters: ioids removed from maps + Senders fired with Disconnected.
         assert!(!io.pending_reads().contains(&1001));
-        assert!(!in_flight.writes.contains_key(&1002));
+        assert!(!io.pending_writes().contains(&1002));
         assert!(matches!(
             rrx_42.await.expect("answered").settle().await,
             Err(CaError::Disconnected)
@@ -6054,7 +6023,7 @@ mod waiter_drain_tests {
 
         // cid=99 waiters: untouched.
         assert!(io.pending_reads().contains(&2001));
-        assert!(in_flight.writes.contains_key(&2002));
+        assert!(io.pending_writes().contains(&2002));
         // Drop the registries to release Senders so the rx awaits don't hang.
         drop(in_flight);
         drop(io);
@@ -6076,14 +6045,14 @@ mod waiter_drain_tests {
                 reply_tx: rtx,
             },
         );
-        in_flight.writes.insert(20, (2, wtx));
+        io.insert_write(20, 2, wtx);
 
         let affected: HashSet<u32> = HashSet::new();
-        io.fail_reads_of(&affected);
+        io.fail_io_of(&affected);
         drain_waiters_for_cids(&affected, &in_flight);
 
         assert!(io.pending_reads().contains(&10));
-        assert!(in_flight.writes.contains_key(&20));
+        assert!(io.pending_writes().contains(&20));
         // Drop the registries so the rx awaits don't hang in CI.
         drop(in_flight);
         drop(io);
@@ -6122,7 +6091,7 @@ mod waiter_drain_tests {
         // and leave the receiver's Ok intact.
         let mut affected = HashSet::new();
         affected.insert(7u32);
-        io.fail_reads_of(&affected);
+        io.fail_io_of(&affected);
         io.close();
 
         let result = rrx.await.expect("oneshot still alive").settle().await;
@@ -6803,7 +6772,7 @@ mod disconnect_transition_tests {
                     reply_tx: rtx,
                 },
             );
-            in_flight.writes.insert(2, (42, wtx));
+            circuit.insert_write(2, 42, wtx);
 
             disconnect_channels(
                 &mut channels,
@@ -6981,6 +6950,22 @@ mod deadline_tests {
         assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
     }
 
+    /// The put-callback counterpart: no completion can come on a dead
+    /// circuit, and `put_callback` has no deadline to end the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_racing_a_disconnect_fails_instead_of_timing_out() {
+        let (ch, _frames) = connected();
+        circuit(&ch).close();
+        let one = EpicsValue::Double(1.0);
+        let put = task::timeout(BOUND, ch.put_with_timeout(&one, AN_HOUR)).await;
+        assert!(matches!(put, Ok(Err(CaError::Disconnected))), "{put:?}");
+        let put = match ch.put_callback(&one) {
+            Ok(completion) => task::timeout(BOUND, completion).await,
+            Err(e) => Ok(Err(e)),
+        };
+        assert!(matches!(put, Ok(Err(CaError::Disconnected))), "{put:?}");
+    }
+
     /// Answer the next READ_NOTIFY `frames` carries from `io`'s table, as
     /// that circuit's read loop would.
     async fn answer_read(io: &types::CircuitIo, frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) {
@@ -7056,7 +7041,7 @@ mod deadline_tests {
         let (ch, _rx) = connected();
         let mut get = Box::pin(ch.get_callback(DBR_TIME_DOUBLE, 1).expect("sent"));
         assert!(task::timeout(AN_HOUR, &mut get).await.is_err());
-        circuit(&ch).fail_reads_of(&HashSet::from([ch.cid]));
+        circuit(&ch).fail_io_of(&HashSet::from([ch.cid]));
         assert!(matches!(get.await, Err(CaError::Disconnected)));
     }
 
@@ -7117,7 +7102,10 @@ mod deadline_tests {
         ) {
             let put = task::timeout(AN_HOUR, put).await;
             assert!(matches!(put, Ok(Err(CaError::Timeout))), "{what}: {put:?}");
-            assert!(ch.in_flight.writes.is_empty(), "{what} left its waiter");
+            assert!(
+                circuit(ch).pending_writes().is_empty(),
+                "{what} left its waiter"
+            );
         }
         let (ch, _rx) = connected();
         let one = EpicsValue::Double(1.0);
@@ -7146,14 +7134,11 @@ mod deadline_tests {
         group.put(&ch, EpicsValue::Double(1.0));
         let block = tokio::spawn(async move { group.block(2 * AN_HOUR).await });
         tokio::time::sleep(AN_HOUR).await;
-        let ioid = *ch
-            .in_flight
-            .writes
-            .iter()
-            .next()
-            .expect("the put waits")
-            .key();
-        let (_, (_, reply_tx)) = ch.in_flight.writes.remove(&ioid).expect("the waiter");
+        let ioid = *circuit(&ch)
+            .pending_writes()
+            .first()
+            .expect("the put waits");
+        let reply_tx = circuit(&ch).claim_write(ioid).expect("the waiter");
         assert!(
             reply_tx.send(types::Answer::local(Ok(()))).is_ok(),
             "the put waits"
@@ -7186,14 +7171,17 @@ mod deadline_tests {
             );
         };
         let put = ch.put_callback(&EpicsValue::Double(1.0)).expect("sent");
-        assert_eq!(ch.in_flight.writes.len(), 1);
+        assert_eq!(circuit(&ch).pending_writes().len(), 1);
         drop(put);
-        assert!(ch.in_flight.writes.is_empty(), "put_callback");
+        assert!(circuit(&ch).pending_writes().is_empty(), "put_callback");
         sent("put_callback");
 
         async fn dropped(ch: &CaChannel, what: &str, put: impl std::future::Future) {
             assert!(task::timeout(BOUND, put).await.is_err(), "{what} ended");
-            assert!(ch.in_flight.writes.is_empty(), "{what} left its waiter");
+            assert!(
+                circuit(ch).pending_writes().is_empty(),
+                "{what} left its waiter"
+            );
         }
         let one = EpicsValue::Double(1.0);
         dropped(&ch, "put_with_timeout", ch.put_with_timeout(&one, AN_HOUR)).await;

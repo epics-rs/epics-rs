@@ -69,8 +69,6 @@ let mut channels:        HashMap<u32, ChannelInner> = HashMap::new();
 let mut subscriptions:   SubscriptionRegistry      = ...;
 let mut server_channels: HashMap<SocketAddr, HashSet<u32>> = ...;
 let mut flow_control:    HashMap<SocketAddr, FlowControlState> = ...;
-let mut read_waiters:    HashMap<u32, oneshot::Sender<...>> = ...;
-let mut write_waiters:   HashMap<u32, oneshot::Sender<...>> = ...;
 let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = ...;
 let mut pending_found:   HashMap<u32, SocketAddr> = ...;
 ```
@@ -92,7 +90,6 @@ A single `tokio::select!` multiplexes three input streams:
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
 | `MonitorConsumed` | `MonitorHandle::recv` | Decrement per-server outstanding for flow control |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
-| `WriteNotify` | `put_with_timeout` | Same for `write_waiters` |
 | `Shutdown` | `CaClient::drop`-time helper | Send ClearChannel for all live channels, exit loop |
 | `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel; echo-probe live circuits |
 
@@ -109,9 +106,9 @@ dead server without scanning every entry.
 `handle_disconnect` (`mod.rs:1338`) is the centerpiece of reconnection.
 On `TransportEvent::TcpClosed { server_addr, priority, circuit }`:
 
-0. Close the circuit's read table (`CircuitIo::close`): every get pending
-   on it fails with `CaError::Disconnected`, and a get that reaches it
-   later fails at once (libca `tcpiiu::disconnectAllIO`)
+0. Close the circuit's IO table (`CircuitIo::close`): every get and
+   put-callback pending on it fails with `CaError::Disconnected`, and one
+   that reaches it later fails at once (libca `tcpiiu::disconnectAllIO`)
 1. For every channel with `server_addr == this server`:
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
@@ -121,9 +118,7 @@ On `TransportEvent::TcpClosed { server_addr, priority, circuit }`:
      min(reconnect_count, 8)` so the search engine applies a backoff +
      jitter
 2. Mark all subscriptions for the affected cids as `needs_restore = true`
-3. Fail every in-flight `write_waiter` for those cids
-   with `CaError::Disconnected` so user code doesn't hang
-4. Remove the address from `server_channels`
+3. Remove the address from `server_channels`
 
 On reconnection (`TransportEvent::ChannelCreated`):
 

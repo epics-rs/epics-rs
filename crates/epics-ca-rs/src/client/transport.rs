@@ -40,7 +40,7 @@ use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
-    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, InFlightOps, ReadReply,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, ReadReply,
     ReadReplyMode, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
 
@@ -1394,10 +1394,9 @@ where
 
 /// Per-task transport manager.
 ///
-/// `in_flight` is the Option-C Phase-A shared in-flight read/write
-/// registry: each spawned per-server `read_loop` gets a clone so it
-/// can dispatch `READ_NOTIFY` / `WRITE_NOTIFY` responses straight to
-/// the originating caller's oneshot, without a coordinator hop.
+/// `in_flight` is the client's shared in-flight registry: each spawned
+/// per-server `read_loop` gets a clone for the records a reply on its
+/// circuit is matched against outside the circuit's own [`CircuitIo`].
 ///
 /// `last_rx_at` is the per-server "last frame received" sidecar
 /// (Option C, Phase D): the read loop bumps it on every TCP frame
@@ -1503,7 +1502,7 @@ pub(crate) async fn run_transport_manager(
                 // handles the fan-out). It never starts or waits on a
                 // connect, so it skips the per-circuit queue entirely.
                 let Some(circuit) = cmd_circuit_key(&cmd) else {
-                    process_command(cmd, &mut connections, &server_writers, &in_flight, &event_tx);
+                    process_command(cmd, &mut connections, &server_writers, &event_tx);
                     continue;
                 };
 
@@ -1597,7 +1596,7 @@ pub(crate) async fn run_transport_manager(
                     }
                 }
 
-                process_command(cmd, &mut connections, &server_writers, &in_flight, &event_tx);
+                process_command(cmd, &mut connections, &server_writers, &event_tx);
             }
             Some(joined) = pending_connects.join_next() => {
                 let (circuit, io, result) = match joined {
@@ -1634,7 +1633,6 @@ pub(crate) async fn run_transport_manager(
                                 queued_cmd,
                                 &mut connections,
                                 &server_writers,
-                                &in_flight,
                                 &event_tx,
                             );
                         }
@@ -1707,11 +1705,6 @@ fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
             priority,
             ..
         }
-        | TransportCommand::WriteNotify {
-            server_addr,
-            priority,
-            ..
-        }
         | TransportCommand::Subscribe {
             server_addr,
             priority,
@@ -1744,7 +1737,6 @@ fn process_command(
     cmd: TransportCommand,
     connections: &mut HashMap<CircuitKey, ServerConnection>,
     server_writers: &DirectServerWriters,
-    in_flight: &InFlightOps,
     event_tx: &mpsc::UnboundedSender<TransportEvent>,
 ) {
     match cmd {
@@ -1831,39 +1823,6 @@ fn process_command(
                      payload against a peer speaking CA minor {peer_minor} \
                      — ECA_BADCOUNT"
                 );
-                return;
-            };
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
-        }
-        TransportCommand::WriteNotify {
-            sid,
-            data_type,
-            ioid,
-            admit,
-            server_addr,
-            priority,
-        } => {
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
-            let (count, payload) = admit.into_parts();
-            let Ok(frame) = crate::protocol::build_put_frame(
-                CA_PROTO_WRITE_NOTIFY,
-                sid,
-                data_type,
-                count,
-                Some(ioid),
-                payload,
-                peer_minor,
-            ) else {
-                if let Some((_, (_, reply_tx))) = in_flight.writes.remove(&ioid) {
-                    let _ =
-                        reply_tx.send(Answer::local(Err(epics_base_rs::error::CaError::BadCount)));
-                }
                 return;
             };
             send_frame(
@@ -3121,10 +3080,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     }
                 }
                 CA_PROTO_WRITE_NOTIFY => {
-                    // Direct dispatch to the in-flight write registry
-                    // (Option C Phase A). Mirrors the read path: the
-                    // originating `ch.put()` task is awaiting the oneshot we
-                    // resolve here, and `hdr.cid` carries the ECA status.
+                    // Direct dispatch to this circuit's write table. Mirrors
+                    // the read path: the originating `ch.put()` task is
+                    // awaiting the oneshot we resolve here, and `hdr.cid`
+                    // carries the ECA status.
                     //
                     // libca `cac::writeNotifyRespAction` (`cac.cpp:846-862`
                     // at R7.0.10) completes on `hdr.m_cid == ECA_NORMAL` and
@@ -3157,7 +3116,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // `ca_message` gives a C caller.
                     let ioid = hdr.available;
                     let status = hdr.cid;
-                    if let Some((_, (_, reply_tx))) = in_flight.writes.remove(&ioid) {
+                    if let Some(reply_tx) = io.claim_write(ioid) {
                         // `ECA_NORMAL` is `defmsg(CA_K_SUCCESS, 0) == 1`, so
                         // the `status == 1` this used to test alongside it was
                         // the same test written twice.
@@ -3334,7 +3293,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             );
                         }
                         CA_PROTO_WRITE_NOTIFY => {
-                            if let Some((_, (_, reply_tx))) = in_flight.writes.remove(&ioid) {
+                            if let Some(reply_tx) = io.claim_write(ioid) {
                                 let _ = reply_tx.send(Answer::new(
                                     Err(epics_base_rs::error::CaError::ServerError(eca_status)),
                                     fence.point(),
@@ -7377,9 +7336,9 @@ mod reply_fence_tests {
 
     #[tokio::test]
     async fn a_reply_waits_for_the_update_read_before_it() {
-        let (mut client, mut event_rx, in_flight, _io) = circuit();
+        let (mut client, mut event_rx, _in_flight, io) = circuit();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        in_flight.writes.insert(IOID, (0x2A, reply_tx));
+        io.insert_write(IOID, 0x2A, reply_tx);
 
         send(
             &mut client,

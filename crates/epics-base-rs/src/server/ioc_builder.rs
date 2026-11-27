@@ -12,13 +12,14 @@ use crate::runtime::log::ERL_ERROR;
 use crate::server::record::{ContextSubroutineFn, Record, Subroutine};
 use crate::types::EpicsValue;
 
+use super::RecordFactory;
 use super::cvt_bpt::BrkTable;
 use super::database::PvDatabase;
 use super::device_support;
 use super::ioc_app::{
-    BoundServerInit, BuildSteps, BuildWalk, DeviceSupportContext, DynamicDeviceSupportFactory,
+    BoundServerInit, BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller,
+    Registrations,
 };
-use super::{DeviceSupportFactory, RecordFactory};
 use super::{autosave, db_loader};
 
 /// Builder that performs all IOC-level database population, record
@@ -38,19 +39,8 @@ pub struct IocBuilder {
     /// used to populate the breakpoint-table registry for `ai`/`ao` records
     /// with `LINR >= 3`.
     breaktables: Vec<BrkTable>,
-    device_factories: HashMap<String, DeviceSupportFactory>,
-    /// Fallback factory consulted when the static `device_factories`
-    /// map has no entry for a record's DTYP. Mirrors
-    /// `IocApplication::register_dynamic_device_support` so universal
-    /// drivers (asyn `universal_asyn_factory`, areaDetector plugin
-    /// dispatch) work in both build paths.
-    dynamic_device_factory: Option<DynamicDeviceSupportFactory>,
-    record_factories: HashMap<String, RecordFactory>,
-    subroutine_registry: HashMap<String, Arc<Subroutine>>,
+    registrations: Registrations,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
-    link_set_installers: Vec<crate::server::ioc_app::LinkSetInstaller>,
-    /// The link types those installers serve ([`Self::register_link_type`]).
-    json_link_types: Vec<String>,
     /// The database the build fills, when its caller made it first so a
     /// port can be registered to its `interruptAccept` before the records
     /// load.
@@ -119,31 +109,14 @@ impl IocBuilder {
     /// is pre-registered so `.db` files can use the canonical DTYP
     /// names with zero extra setup.
     pub fn new() -> Self {
-        // No context-free built-in device support: every base builtin
-        // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the record's
-        // INST_IO `INP`/`OUT`, which only the dynamic factory's
-        // `DeviceSupportContext` carries — so all base builtins are dispatched
-        // below, and this static map starts empty (users register their own
-        // context-free device support into it via `register_device_support`).
-        let device_factories: HashMap<String, DeviceSupportFactory> = HashMap::new();
         Self {
             pvs: Vec::new(),
             records: Vec::new(),
             loads: Vec::new(),
             boot_past_failed_loads: false,
             breaktables: Vec::new(),
-            device_factories,
-            // The base built-in device support — all needing the runtime
-            // context (INP/OUT). Pre-registered as the base of the
-            // dynamic-factory chain so a user's
-            // `register_dynamic_device_support` factory takes priority and
-            // falls through to here.
-            dynamic_device_factory: Some(Box::new(super::builtin_devices::builtin_dynamic_factory)),
-            record_factories: HashMap::new(),
-            subroutine_registry: HashMap::new(),
+            registrations: Registrations::default(),
             autosave_config: None,
-            link_set_installers: Vec::new(),
-            json_link_types: Vec::new(),
             database: None,
             server_inits: Vec::new(),
             build_mode: crate::server::ioc_app::BuildMode::Servers,
@@ -277,9 +250,8 @@ impl IocBuilder {
     where
         F: Fn() -> Box<dyn device_support::DeviceSupport> + Send + Sync + 'static,
     {
-        crate::server::record::register_device_object_row(record_type, devsup);
-        self.device_factories
-            .insert(devsup.choice.to_string(), Box::new(factory));
+        self.registrations
+            .device_support(record_type, devsup, factory);
         self
     }
 
@@ -288,9 +260,7 @@ impl IocBuilder {
     where
         F: Fn() -> Box<dyn Record> + Send + Sync + 'static,
     {
-        let factory: super::RecordFactory = Box::new(factory);
-        super::db_loader::snapshot_declared_fields(type_name, &factory);
-        self.record_factories.insert(type_name.to_string(), factory);
+        self.registrations.record_type(type_name, factory);
         self
     }
 
@@ -318,16 +288,7 @@ impl IocBuilder {
             + Sync
             + 'static,
     {
-        for (record_type, rows) in devices {
-            crate::server::record::register_device_menu(record_type, rows);
-        }
-        if let Some(existing) = self.dynamic_device_factory.take() {
-            self.dynamic_device_factory = Some(Box::new(move |ctx: &DeviceSupportContext| {
-                factory(ctx).or_else(|| existing(ctx))
-            }));
-        } else {
-            self.dynamic_device_factory = Some(Box::new(factory));
-        }
+        self.registrations.dynamic_device_support(devices, factory);
         self
     }
 
@@ -338,18 +299,16 @@ impl IocBuilder {
     where
         F: Fn(&mut dyn Record) -> CaResult<i64> + Send + Sync + 'static,
     {
-        self.subroutine_registry.insert(
-            name.to_string(),
-            Arc::new(Subroutine::Plain(Box::new(func))),
-        );
+        self.registrations
+            .subroutine(name, Subroutine::Plain(Box::new(func)));
         self
     }
 
     /// [`Self::register_subroutine`] for a routine that also needs its
     /// record's name, `dpvt` or database ([`Subroutine::Context`]).
     pub fn register_context_subroutine(mut self, name: &str, func: ContextSubroutineFn) -> Self {
-        self.subroutine_registry
-            .insert(name.to_string(), Arc::new(Subroutine::Context(func)));
+        self.registrations
+            .subroutine(name, Subroutine::Context(func));
         self
     }
 
@@ -388,13 +347,7 @@ impl IocBuilder {
             + Send
             + 'static,
     {
-        assert!(
-            !self.json_link_types.iter().any(|k| k == key),
-            "link type '{key}' already has its link set installer"
-        );
-        self.json_link_types.push(key.to_string());
-        self.link_set_installers
-            .push(Box::new(move |db| Box::pin(installer(db))));
+        self.registrations.link_type(key, installer);
         self
     }
 
@@ -474,15 +427,13 @@ impl IocBuilder {
     }
 
     /// The load half of a build: the records created and every `.db` installed,
-    /// in the LOAD phase `begin_load` opens.
-    async fn load_records(&mut self) -> CaResult<Arc<PvDatabase>> {
+    /// in the LOAD phase `begin_load` opens. Returns the link set installers
+    /// the build runs at `dbCaLinkInit`.
+    async fn load_records(&mut self) -> CaResult<(Arc<PvDatabase>, Vec<LinkSetInstaller>)> {
         let db = self
             .database
             .clone()
             .unwrap_or_else(|| Arc::new(PvDatabase::new()));
-        for key in &self.json_link_types {
-            db.declare_link_type(key);
-        }
 
         // A build is a load plus C's `iocInit`: records are created here, and
         // the link-status classifications they issue are queued until
@@ -509,12 +460,10 @@ impl IocBuilder {
         // this build used to do both AFTER the record's passes had already
         // run, so `init_record` could not see its own dset and ran the tail C
         // returns before.
-        db.install_device_support_resolver(crate::server::ioc_app::device_support_resolver(
-            std::mem::take(&mut self.device_factories),
-            self.dynamic_device_factory.take(),
-        ));
-        db.install_subroutine_registry(std::mem::take(&mut self.subroutine_registry))
-            .await;
+        let Installed {
+            record_factories,
+            link_set_installers,
+        } = std::mem::take(&mut self.registrations).install(&db).await;
 
         // 1. Simple PVs
         for (name, value) in std::mem::take(&mut self.pvs) {
@@ -541,7 +490,7 @@ impl IocBuilder {
         // one prints its tail as `dbLoadRecords` does (`dbAccess.c`).
         let host = BuilderInstall {
             db: &db,
-            record_factories: &self.record_factories,
+            record_factories: &record_factories,
         };
         let mut loads = std::mem::take(&mut self.loads).into_iter();
         while let Some(load) = loads.next() {
@@ -573,14 +522,14 @@ impl IocBuilder {
                 }
             }
         }
-        Ok(db)
+        Ok((db, link_set_installers))
     }
 
     /// C's `dbLoadRecords` with no `iocInit` after it: the database as the
     /// load left it, every record published with its `.db` fields and its
     /// `init_record` passes still owed.
     pub async fn load(mut self) -> CaResult<Arc<PvDatabase>> {
-        self.load_records().await
+        Ok(self.load_records().await?.0)
     }
 
     /// `build`'s body. `iocinit_begins` runs once the load has succeeded and
@@ -594,7 +543,7 @@ impl IocBuilder {
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         T,
     )> {
-        let db = self.load_records().await?;
+        let (db, link_set_installers) = self.load_records().await?;
         let Some(mut begun) = iocinit_begins() else {
             return Err(CaError::InvalidValue(
                 "IOC can only be initialized from uninitialized or stopped state".into(),
@@ -619,7 +568,7 @@ impl IocBuilder {
         crate::server::ioc_app::ioc_build(
             &mut begun,
             &db,
-            self.link_set_installers,
+            link_set_installers,
             matches!(link_init, LinkInit::Build),
             &|line: &str| crate::stderr_println!("{line}"),
             hooks,

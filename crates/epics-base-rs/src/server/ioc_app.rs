@@ -659,6 +659,139 @@ pub type LinkSetInstaller = Box<
         + 'static,
 >;
 
+/// What the `register_*` calls of an [`IocApplication`] and of an
+/// [`IocBuilder`](crate::server::ioc_builder::IocBuilder) collect: the
+/// output of C's registrars, which have all run by the first
+/// `dbLoadRecords`.
+pub(crate) struct Registrations {
+    device_factories: HashMap<String, DeviceSupportFactory>,
+    dynamic_device_factory: DynamicDeviceSupportFactory,
+    record_factories: HashMap<String, super::RecordFactory>,
+    subroutines: HashMap<String, Arc<Subroutine>>,
+    link_set_installers: Vec<LinkSetInstaller>,
+    /// The link types those installers serve, in registration order.
+    link_types: Vec<String>,
+}
+
+/// What a build still holds of its [`Registrations`] once
+/// [`Registrations::install`] has put the rest on the database.
+pub(crate) struct Installed {
+    pub(crate) record_factories: HashMap<String, super::RecordFactory>,
+    pub(crate) link_set_installers: Vec<LinkSetInstaller>,
+}
+
+impl Default for Registrations {
+    fn default() -> Self {
+        Self {
+            // No context-free built-in device support: every base builtin
+            // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the
+            // record's INST_IO `INP`/`OUT`, which only the dynamic factory's
+            // `DeviceSupportContext` carries.
+            device_factories: HashMap::new(),
+            // The base of the dynamic-factory chain, so a registered factory
+            // is tried first and falls through to the builtins.
+            dynamic_device_factory: Box::new(
+                crate::server::builtin_devices::builtin_dynamic_factory,
+            ),
+            record_factories: HashMap::new(),
+            subroutines: HashMap::new(),
+            link_set_installers: Vec::new(),
+            link_types: Vec::new(),
+        }
+    }
+}
+
+impl Registrations {
+    /// `factory` under `devsup.choice`, and `devsup` as a row of
+    /// `record_type`'s device menu.
+    pub(crate) fn device_support<F>(
+        &mut self,
+        record_type: &str,
+        devsup: &'static crate::server::record::DevSup,
+        factory: F,
+    ) where
+        F: Fn() -> Box<dyn DeviceSupport> + Send + Sync + 'static,
+    {
+        crate::server::record::register_device_object_row(record_type, devsup);
+        self.device_factories
+            .insert(devsup.choice.to_string(), Box::new(factory));
+    }
+
+    /// `factory` ahead of the dynamic factories registered before it, and
+    /// `devices` on the device menus now: a `.db` may name only a menu choice.
+    pub(crate) fn dynamic_device_support<F>(
+        &mut self,
+        devices: &[(&str, &'static [crate::server::record::DevSup])],
+        factory: F,
+    ) where
+        F: Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static,
+    {
+        for (record_type, rows) in devices {
+            crate::server::record::register_device_menu(record_type, rows);
+        }
+        let existing = std::mem::replace(&mut self.dynamic_device_factory, Box::new(|_| None));
+        self.dynamic_device_factory =
+            Box::new(move |ctx: &DeviceSupportContext| factory(ctx).or_else(|| existing(ctx)));
+    }
+
+    pub(crate) fn record_type<F>(&mut self, type_name: &str, factory: F)
+    where
+        F: Fn() -> Box<dyn Record> + Send + Sync + 'static,
+    {
+        let factory: super::RecordFactory = Box::new(factory);
+        super::db_loader::snapshot_declared_fields(type_name, &factory);
+        self.record_factories.insert(type_name.to_string(), factory);
+    }
+
+    pub(crate) fn subroutine(&mut self, name: &str, subroutine: Subroutine) {
+        self.subroutines
+            .insert(name.to_string(), Arc::new(subroutine));
+    }
+
+    /// [`Self::subroutine`] unless `name` is registered already.
+    pub(crate) fn default_subroutine(&mut self, name: &str, subroutine: Subroutine) {
+        self.subroutines
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(subroutine));
+    }
+
+    /// # Panics
+    ///
+    /// When `key` already has an installer.
+    pub(crate) fn link_type<F, Fut>(&mut self, key: &str, installer: F)
+    where
+        F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Vec<CommandDef>> + Send + 'static,
+    {
+        assert!(
+            !self.link_types.iter().any(|k| k == key),
+            "link type '{key}' already has its link set installer"
+        );
+        self.link_types.push(key.to_string());
+        self.link_set_installers
+            .push(Box::new(move |db| Box::pin(installer(db))));
+    }
+
+    /// Puts these on `db` as C's registrars have before its first record is
+    /// created (`softMain.cpp:181-232`): each link type declared and bound,
+    /// the device support table that binds a dset ahead of `init_record(0)`,
+    /// and the function registry pass 1 resolves INAM/SNAM against.
+    pub(crate) async fn install(self, db: &PvDatabase) -> Installed {
+        for key in &self.link_types {
+            db.declare_link_type(key);
+        }
+        db.install_device_support_resolver(device_support_resolver(
+            self.device_factories,
+            Some(self.dynamic_device_factory),
+        ));
+        db.install_subroutine_registry(self.subroutines).await;
+        Installed {
+            record_factories: self.record_factories,
+            link_set_installers: self.link_set_installers,
+        }
+    }
+}
+
 /// The ports a server init binds ([`IocApplication::register_server_init`]),
 /// as the protocol runner would be given them in [`IocRunConfig`].
 #[derive(Debug, Clone, Copy)]
@@ -2406,10 +2539,7 @@ pub struct IocApplication {
     /// discovery port". Set via [`Self::tcp_port`] or the
     /// `EPICS_CAS_SERVER_PORT` env var (resolved at run time).
     tcp_port: Option<u16>,
-    device_factories: HashMap<String, DeviceSupportFactory>,
-    dynamic_device_factory: Option<DynamicDeviceSupportFactory>,
-    record_factories: HashMap<String, super::RecordFactory>,
-    subroutine_registry: HashMap<String, Arc<Subroutine>>,
+    registrations: Registrations,
     acf: Option<access_security::AccessSecurityConfig>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     autosave_startup: Option<Arc<Mutex<AutosaveStartupConfig>>>,
@@ -2432,14 +2562,6 @@ pub struct IocApplication {
     inline_records: Vec<(String, Box<dyn Record>)>,
     /// Callbacks invoked after iocInit completes (e.g., start pollers).
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// Async external link-set installers (CA links via `epics-ca-rs`'s
-    /// `calink`, PVA links via the bridge's `pvalink`). Fired at C
-    /// `dbCaLinkInit` in [`Self::run`] — before `setup_cp_links`
-    /// — so a Passive holder of an external CP link warms at iocInit.
-    link_set_installers: Vec<LinkSetInstaller>,
-    /// The link types those installers serve ([`Self::register_link_type`]),
-    /// declared on the database the moment it exists.
-    json_link_types: Vec<String>,
     /// Async `initHookAfterInitDatabase` consumers
     /// ([`Self::register_after_init_database`]).
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
@@ -2453,29 +2575,12 @@ pub struct IocApplication {
 
 impl IocApplication {
     pub fn new() -> Self {
-        // No context-free built-in device support: every base builtin
-        // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the record's
-        // INST_IO `INP`/`OUT`, which only the dynamic factory's
-        // `DeviceSupportContext` carries — so all base builtins are dispatched
-        // below, and this static map starts empty (users register their own
-        // context-free device support into it via `register_device_support`).
-        let device_factories: HashMap<String, DeviceSupportFactory> = HashMap::new();
         Self {
             // SERVER-side port: caservertask.c:492-499 honours
             // EPICS_CAS_SERVER_PORT > EPICS_CA_SERVER_PORT > 5064.
             port: cas_server_port(),
             tcp_port: None,
-            device_factories,
-            // The base built-in device support — all needing the runtime
-            // context (INP/OUT). Pre-registered as the base of the
-            // dynamic-factory chain so a user's
-            // `register_dynamic_device_support` factory takes priority and
-            // falls through to here.
-            dynamic_device_factory: Some(Box::new(
-                crate::server::builtin_devices::builtin_dynamic_factory,
-            )),
-            record_factories: HashMap::new(),
-            subroutine_registry: HashMap::new(),
+            registrations: Registrations::default(),
             acf: None,
             autosave_config: None,
             autosave_startup: None,
@@ -2485,8 +2590,6 @@ impl IocApplication {
             inline_pvs: Vec::new(),
             inline_records: Vec::new(),
             after_init_hooks: Vec::new(),
-            link_set_installers: Vec::new(),
-            json_link_types: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
             server_inits: Vec::new(),
@@ -2521,9 +2624,8 @@ impl IocApplication {
     where
         F: Fn() -> Box<dyn DeviceSupport> + Send + Sync + 'static,
     {
-        crate::server::record::register_device_object_row(record_type, devsup);
-        self.device_factories
-            .insert(devsup.choice.to_string(), Box::new(factory));
+        self.registrations
+            .device_support(record_type, devsup, factory);
         self
     }
 
@@ -2545,16 +2647,7 @@ impl IocApplication {
     where
         F: Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static,
     {
-        for (record_type, rows) in devices {
-            crate::server::record::register_device_menu(record_type, rows);
-        }
-        if let Some(existing) = self.dynamic_device_factory.take() {
-            self.dynamic_device_factory = Some(Box::new(move |ctx: &DeviceSupportContext| {
-                factory(ctx).or_else(|| existing(ctx))
-            }));
-        } else {
-            self.dynamic_device_factory = Some(Box::new(factory));
-        }
+        self.registrations.dynamic_device_support(devices, factory);
         self
     }
 
@@ -2636,13 +2729,7 @@ impl IocApplication {
         F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Vec<CommandDef>> + Send + 'static,
     {
-        assert!(
-            !self.json_link_types.iter().any(|k| k == key),
-            "link type '{key}' already has its link set installer"
-        );
-        self.json_link_types.push(key.to_string());
-        self.link_set_installers
-            .push(Box::new(move |db| Box::pin(installer(db))));
+        self.registrations.link_type(key, installer);
         self
     }
 
@@ -2738,9 +2825,7 @@ impl IocApplication {
     where
         F: Fn() -> Box<dyn Record> + Send + Sync + 'static,
     {
-        let factory: super::RecordFactory = Box::new(factory);
-        super::db_loader::snapshot_declared_fields(type_name, &factory);
-        self.record_factories.insert(type_name.to_string(), factory);
+        self.registrations.record_type(type_name, factory);
         self
     }
 
@@ -2751,18 +2836,16 @@ impl IocApplication {
     where
         F: Fn(&mut dyn Record) -> CaResult<i64> + Send + Sync + 'static,
     {
-        self.subroutine_registry.insert(
-            name.to_string(),
-            Arc::new(Subroutine::Plain(Box::new(func))),
-        );
+        self.registrations
+            .subroutine(name, Subroutine::Plain(Box::new(func)));
         self
     }
 
     /// [`Self::register_subroutine`] for a routine that also needs its
     /// record's name, `dpvt` or database ([`Subroutine::Context`]).
     pub fn register_context_subroutine(mut self, name: &str, func: ContextSubroutineFn) -> Self {
-        self.subroutine_registry
-            .insert(name.to_string(), Arc::new(Subroutine::Context(func)));
+        self.registrations
+            .subroutine(name, Subroutine::Context(func));
         self
     }
 
@@ -2935,10 +3018,7 @@ impl IocApplication {
         let Self {
             port,
             tcp_port,
-            device_factories,
-            dynamic_device_factory,
-            record_factories,
-            mut subroutine_registry,
+            mut registrations,
             acf,
             autosave_config,
             autosave_startup,
@@ -2948,15 +3028,10 @@ impl IocApplication {
             inline_pvs,
             inline_records,
             after_init_hooks,
-            link_set_installers,
-            json_link_types,
             after_init_database_hooks,
             ioc_init_gate,
             server_inits,
         } = self;
-        for key in &json_link_types {
-            db.declare_link_type(key);
-        }
 
         // The IOC's single live policy cell, created BEFORE the startup
         // script runs so the script's `asInit` and the servers built
@@ -2972,33 +3047,14 @@ impl IocApplication {
         // client can hold a stale grant.
         let acf = access_security::new_acf_cell(acf);
 
-        // Register record type factories with global registry so dbLoadRecords
-        // (called from st.cmd) can find them. This bridges the injected factories
-        // to the global registry that the iocsh dbLoadRecords command uses.
-        for (name, factory) in record_factories {
-            super::db_loader::register_record_type(&name, factory);
-        }
-
         // Register autosave startup commands if configured
         if let Some(ref config) = autosave_startup {
             let cmds = AutosaveStartupConfig::register_startup_commands(config.clone());
             commands.extend(cmds);
             // C asSupport.dbd's `configMenuRegistrar`.
             for (name, func) in crate::server::autosave::config_menu::subroutines(config.clone()) {
-                subroutine_registry
-                    .entry(name.to_string())
-                    .or_insert_with(|| Arc::new(Subroutine::Context(func)));
+                registrations.default_subroutine(name, Subroutine::Context(func));
             }
-        }
-
-        // C has every command registered before it reads a script: the
-        // registrars run from `registerRecordDeviceDriver` and `dbLoadDatabase`,
-        // which softMain calls before `iocsh(st.cmd)` (`softMain.cpp:181-232`).
-        // One registration onto the one table, so each of the shells below —
-        // the script's, the `afterIocRunning` queue's, the interactive tail's,
-        // the protocol runner's — has the name without being handed it.
-        for cmd in commands {
-            iocsh::register_command(cmd);
         }
 
         // C's device support table and its function registry are
@@ -3011,11 +3067,27 @@ impl IocApplication {
         // afterwards, in a second whole-database pass, is exactly what let
         // every record type's `init_record` run the tail C's early returns
         // skip.
-        db.install_device_support_resolver(device_support_resolver(
-            device_factories,
-            dynamic_device_factory,
-        ));
-        db.install_subroutine_registry(subroutine_registry).await;
+        let Installed {
+            record_factories,
+            link_set_installers,
+        } = registrations.install(&db).await;
+
+        // Register record type factories with global registry so dbLoadRecords
+        // (called from st.cmd) can find them. This bridges the injected factories
+        // to the global registry that the iocsh dbLoadRecords command uses.
+        for (name, factory) in record_factories {
+            super::db_loader::register_record_type(&name, factory);
+        }
+
+        // C has every command registered before it reads a script: the
+        // registrars run from `registerRecordDeviceDriver` and `dbLoadDatabase`,
+        // which softMain calls before `iocsh(st.cmd)` (`softMain.cpp:181-232`).
+        // One registration onto the one table, so each of the shells below —
+        // the script's, the `afterIocRunning` queue's, the interactive tail's,
+        // the protocol runner's — has the name without being handed it.
+        for cmd in commands {
+            iocsh::register_command(cmd);
+        }
 
         // Add inline PVs then inline records — `IocBuilder::build`'s order
         // for the same two sources, and before the script for C's reason:

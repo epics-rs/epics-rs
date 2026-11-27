@@ -3251,7 +3251,7 @@ pub(crate) enum Dispatched {
 /// The READ / READ_NOTIFY arm of [`dispatch_message`], which every driver
 /// calls without a runtime: only the fetch of a PV that cannot answer now
 /// waits, and parking it is the driver's.
-fn on_read(
+pub(crate) fn on_read(
     hdr: &CaHeader,
     state: &ClientState,
     db: &Arc<PvDatabase>,
@@ -8509,7 +8509,7 @@ pub(crate) struct ParkedFetch {
 /// Only gateway PVs (read hook, pending) park, and the gateway is tokio-only
 /// as C's is PROD_HOST (ca-gateway/src/Makefile:93), so a driver with nowhere
 /// to park a read it cannot answer now refuses it.
-fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
+pub(crate) fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
     epics_base_rs::error::CaError::Protocol(
         "READ went async on a hand-off driver, which has no completion owner".into(),
     )

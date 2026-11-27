@@ -161,9 +161,9 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
     AdmittedPut, Blocked, CancelInfo, ChannelTarget, CircuitActivity, ClientState, ClientTable,
-    Dispatched, EventTaskControl, LockedClient, MonitorDelivery, RegisteredSubscription,
+    Dispatched, EventTaskControl, LockedClient, MonitorDelivery, ReadStep, RegisteredSubscription,
     SubscriptionDelivery, SubscriptionOutcome, WriteHeadOutcome, cancel_subscription_reply,
-    dispatch_message, is_peer_disconnect, log_circuit, print_forcing_disconnect,
+    dispatch_message, is_peer_disconnect, log_circuit, on_read, print_forcing_disconnect,
     refuse_bad_tcp_command, register_subscription, report_gate_error, resume_dispatch,
     resume_write, run_event_task, serve_write_head,
 };
@@ -1281,9 +1281,9 @@ fn handle_udp_search_blocking(
 /// Read/lifecycle commands whose shared dispatch handler drives to completion
 /// without spawning a task or awaiting genuine network I/O — i.e. the ones
 /// `park_on` can run on a runtime-less thread. This is an ALLOWLIST: it fails
-/// closed. EVENT_ADD / EVENT_CANCEL (S1c part a) and WRITE / WRITE_NOTIFY (S1c
-/// part b) are absent because they have dedicated branches ahead of it, NOT
-/// because they are refused.
+/// closed. EVENT_ADD / EVENT_CANCEL (S1c part a), WRITE / WRITE_NOTIFY (S1c
+/// part b) and READ / READ_NOTIFY are absent because they have dedicated
+/// branches ahead of it, NOT because they are refused.
 ///
 /// It answers ONE question — does this command need a spawn — and no longer
 /// doubles as "is this a legal CA opcode". That second meaning is
@@ -1299,8 +1299,6 @@ fn command_drives_without_spawn(cmmd: u16) -> bool {
             | CA_PROTO_HOST_NAME
             | CA_PROTO_CLIENT_NAME
             | CA_PROTO_CREATE_CHAN
-            | CA_PROTO_READ
-            | CA_PROTO_READ_NOTIFY
             | CA_PROTO_EVENTS_ON
             | CA_PROTO_EVENTS_OFF
             | CA_PROTO_READ_SYNC
@@ -2057,13 +2055,28 @@ fn handle_client_blocking(
                         }
                         break;
                     }
+                } else if hdr.cmmd == CA_PROTO_READ || hdr.cmmd == CA_PROTO_READ_NOTIFY {
+                    // No READ is postponed, and one that would park has no
+                    // completion owner here (see the module doc).
+                    let read = match on_read(&hdr, &c.state, &db, &outbox) {
+                        Ok(ReadStep::Done) => Ok(()),
+                        #[cfg(tokio_backend)]
+                        Ok(ReadStep::Park(_)) => {
+                            Err(crate::server::tcp::read_has_no_completion_owner())
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = read {
+                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                        print_forcing_disconnect(peer);
+                        return Err(e);
+                    }
                 } else if command_drives_without_spawn(hdr.cmmd) {
                     // Drive the shared handler to completion on this thread. No
                     // async runtime is entered, so `block_on_sync` uses `park_on`:
                     // the handler may only suspend on runtime-agnostic tokio::sync
                     // locks (DB / PV / ACF), which for a local record are Ready on
-                    // the first poll. Spawning commands are gated out above; the
-                    // gateway read-hook GET is unreachable for a local record.
+                    // the first poll. Spawning commands are gated out above.
                     // A postponed request blocks this thread as a WRITE does.
                     let mut postponed: Option<Blocked> = None;
                     loop {
@@ -3042,9 +3055,9 @@ mod tests {
     }
 
     /// Build the READ_NOTIFY reply the SHARED dispatch handler produces for
-    /// this request sequence, entirely in-process. Since both the async
-    /// server and this blocking driver run the same `dispatch_message`, this
-    /// is the async server's exact reply bytes — the byte-parity reference.
+    /// this request sequence, entirely in-process. The async server reaches
+    /// `on_read` through `dispatch_message`, so this is its exact reply bytes
+    /// — the byte-parity reference for this driver's direct `on_read` call.
     fn reference_read_notify_reply(
         db: &Arc<PvDatabase>,
         pv: &str,
@@ -4041,10 +4054,10 @@ mod tests {
     }
 
     /// The dedicated-branch commands (EVENT_ADD / EVENT_CANCEL from S1c part a,
-    /// WRITE / WRITE_NOTIFY from S1c part b) are deliberately ABSENT from the
-    /// spawn-free allowlist — they are handled by their own branches ahead of it,
-    /// not refused. The allowlist still fails closed for a genuinely unknown
-    /// command.
+    /// WRITE / WRITE_NOTIFY from S1c part b, READ / READ_NOTIFY) are
+    /// deliberately ABSENT from the spawn-free allowlist — they are handled by
+    /// their own branches ahead of it, not refused. The allowlist still fails
+    /// closed for a genuinely unknown command.
     #[test]
     fn dedicated_and_allowlisted_commands_are_classified() {
         // Handled by dedicated branches, so not spawn-free-allowlisted.
@@ -4052,8 +4065,9 @@ mod tests {
         assert!(!command_drives_without_spawn(CA_PROTO_WRITE_NOTIFY));
         assert!(!command_drives_without_spawn(CA_PROTO_EVENT_ADD));
         assert!(!command_drives_without_spawn(CA_PROTO_EVENT_CANCEL));
+        assert!(!command_drives_without_spawn(CA_PROTO_READ));
+        assert!(!command_drives_without_spawn(CA_PROTO_READ_NOTIFY));
         // Driven inline through the shared dispatch handler.
-        assert!(command_drives_without_spawn(CA_PROTO_READ_NOTIFY));
         assert!(command_drives_without_spawn(CA_PROTO_CREATE_CHAN));
         // An unknown command falls through to the fail-closed refusal.
         assert!(!command_drives_without_spawn(0xEEEE));
@@ -4072,11 +4086,13 @@ mod tests {
     #[test]
     fn every_legal_tcp_command_is_routed_by_this_driver() {
         // The commands with a dedicated branch ahead of the allowlist.
-        const DEDICATED: [u16; 4] = [
+        const DEDICATED: [u16; 6] = [
             CA_PROTO_EVENT_ADD,
             CA_PROTO_EVENT_CANCEL,
             CA_PROTO_WRITE,
             CA_PROTO_WRITE_NOTIFY,
+            CA_PROTO_READ,
+            CA_PROTO_READ_NOTIFY,
         ];
         for cmmd in 0u16..=u16::MAX {
             if !crate::protocol::is_legal_tcp_command(cmmd) {

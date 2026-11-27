@@ -2359,8 +2359,8 @@ impl MonitorTermination {
 ///   so a consumer that treats either as "the upstream is gone" can neither
 ///   miss an outage nor see a phantom one.
 ///
-/// Both handle loops (typed and raw-frames) drive it identically — one
-/// uniform rule, no per-path special case.
+/// Both handle kinds (typed and raw-frames) drive it through the same
+/// [`MonitorCycle`] hooks — one uniform rule, no per-path special case.
 struct ConnEventOwner<C> {
     callback: C,
     connected: bool,
@@ -2400,6 +2400,13 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
         }
         self.connected = false;
         (self.callback)(MonitorConnEvent::Finished);
+    }
+}
+
+impl ConnEventOwner<fn(MonitorConnEvent)> {
+    /// For a callback monitor, which has no connection observer.
+    fn unobserved() -> Self {
+        Self::new(|_| {})
     }
 }
 
@@ -2897,6 +2904,293 @@ where
     }
 }
 
+/// One kind of monitor subscription as [`run_monitor_session`] drives it: the
+/// MONITOR cycle it runs on each connection, and what it announces as the
+/// session moves between connections.
+trait MonitorCycle {
+    /// Names the subscription kind in the session's debug lines.
+    const LABEL: &'static str;
+
+    /// One INIT / START / frames cycle on `server`.
+    fn run<'a>(
+        &'a mut self,
+        server: Arc<ServerConn>,
+        sid: u32,
+        on: &'a DeliveryTask,
+        state: Option<Arc<SubscriptionState>>,
+    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a;
+
+    /// The cycle about to run is active on `peer`.
+    fn connected(&mut self, peer: std::net::SocketAddr);
+
+    /// The server ended the stream cleanly; the session ends `Ok`.
+    fn finished(&mut self);
+
+    /// The subscription left Active: cancelled, or the circuit was lost.
+    fn disconnected(&mut self);
+
+    /// The subscription ended with the error the session returns. A handle
+    /// consumer is forbidden to read the termination as a connection state
+    /// (`MonitorTermination`), so a handle kind announces the departure from
+    /// Active here or it is announced nowhere; an `op_monitor_events` caller
+    /// receives the error in-band, as the future itself resolves `Err`.
+    fn failed(&mut self);
+}
+
+/// Drives one monitor subscription across connections: resubscribe after a
+/// lost circuit, end on a closed channel, a clean FINISH, `stop()` (when
+/// `state` is a handle's) or a fatal/remote error.
+async fn run_monitor_session<M>(
+    channel: Arc<Channel>,
+    state: Option<Arc<SubscriptionState>>,
+    on: DeliveryTask,
+    mut cycle: M,
+) -> PvaResult<()>
+where
+    M: MonitorCycle + Send,
+{
+    let closed = || {
+        matches!(
+            channel.current_state(),
+            super::channel::ChannelState::Closed
+        )
+    };
+    loop {
+        if state
+            .as_ref()
+            .is_some_and(|s| s.stop.load(Ordering::Relaxed))
+        {
+            return Ok(());
+        }
+        let (server, sid) = match channel.ensure_active().await {
+            Ok(p) => p,
+            Err(e) => {
+                if closed() {
+                    return Ok(());
+                }
+                debug!(pv = %channel.pv_name, err = %e,
+                    "{} reconnect failed; retrying in 500ms", M::LABEL);
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        cycle.connected(server.addr);
+        match cycle.run(server, sid, &on, state.clone()).await {
+            Ok(()) => {
+                cycle.finished();
+                return Ok(());
+            }
+            Err(MonitorEnd::ChannelClosed) => {
+                cycle.disconnected();
+                return Ok(());
+            }
+            Err(MonitorEnd::ConnectionLost) => {
+                debug!(pv = %channel.pv_name, "{} lost connection; will retry", M::LABEL);
+                cycle.disconnected();
+                if closed() {
+                    return Ok(());
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+            }
+            // Both end the subscription for good — no resubscribe. They differ
+            // only in what already happened to the circuit: `Fatal` closed it
+            // (pvxs `bev.reset()`), `Remote` left it serving its other
+            // channels (pvxs `RemoteError`).
+            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => {
+                cycle.failed();
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// A raw-frames subscription: each update's body is relayed undecoded.
+struct RawCycle<F, C> {
+    fields: Vec<String>,
+    pv_request: Option<PvField>,
+    flow: MonitorFlow,
+    callback: F,
+    conn: ConnEventOwner<C>,
+}
+
+impl<F, C> MonitorCycle for RawCycle<F, C>
+where
+    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
+    C: FnMut(MonitorConnEvent) + Send,
+{
+    const LABEL: &'static str = "raw monitor";
+
+    fn run<'a>(
+        &'a mut self,
+        server: Arc<ServerConn>,
+        sid: u32,
+        on: &'a DeliveryTask,
+        state: Option<Arc<SubscriptionState>>,
+    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+        run_raw_monitor_loop(
+            server,
+            sid,
+            &self.fields,
+            self.pv_request.as_ref(),
+            self.flow,
+            Deliver {
+                callback: &mut self.callback,
+                on,
+            },
+            state,
+        )
+    }
+
+    fn connected(&mut self, peer: std::net::SocketAddr) {
+        self.conn.enter_connected(peer);
+    }
+
+    fn finished(&mut self) {
+        self.conn.leave_finished();
+    }
+
+    fn disconnected(&mut self) {
+        self.conn.leave_disconnected();
+    }
+
+    fn failed(&mut self) {
+        self.conn.leave_disconnected();
+    }
+}
+
+/// A decoded subscription delivering the merged value.
+struct TypedCycle<F, C> {
+    fields: Vec<String>,
+    raw_pv_req: Option<Vec<u8>>,
+    flow: MonitorFlow,
+    callback: F,
+    conn: ConnEventOwner<C>,
+}
+
+impl<F, C> MonitorCycle for TypedCycle<F, C>
+where
+    F: FnMut(&FieldDesc, &PvField) + Send,
+    C: FnMut(MonitorConnEvent) + Send,
+{
+    const LABEL: &'static str = "monitor";
+
+    fn run<'a>(
+        &'a mut self,
+        server: Arc<ServerConn>,
+        sid: u32,
+        on: &'a DeliveryTask,
+        state: Option<Arc<SubscriptionState>>,
+    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+        let callback = &mut self.callback;
+        // Adapt the public `FnMut(&FieldDesc, &PvField)` callback to the inner
+        // loop's marked-set-carrying signature; these whole-PV / raw / handle
+        // monitor APIs deliver the merged value and do not surface the
+        // changed set.
+        let adapter =
+            move |intro: &FieldDesc,
+                  value: &PvField,
+                  _marked: Option<&std::collections::HashSet<String>>| {
+                callback(intro, value)
+            };
+        run_monitor_loop(
+            server,
+            sid,
+            &self.fields,
+            self.raw_pv_req.as_deref(),
+            self.flow,
+            Deliver {
+                callback: adapter,
+                on,
+            },
+            state,
+        )
+    }
+
+    fn connected(&mut self, peer: std::net::SocketAddr) {
+        self.conn.enter_connected(peer);
+    }
+
+    fn finished(&mut self) {
+        self.conn.leave_finished();
+    }
+
+    fn disconnected(&mut self) {
+        self.conn.leave_disconnected();
+    }
+
+    fn failed(&mut self) {
+        self.conn.leave_disconnected();
+    }
+}
+
+/// A [`MonitorEvent`] subscription: data and the transitions pvxs pushes,
+/// through one callback, with the pvxs `maskConnected` / `maskDisconnected`
+/// gates.
+struct EventsCycle<F> {
+    raw_pv_req: Option<Vec<u8>>,
+    flow: MonitorFlow,
+    mask: MonitorEventMask,
+    callback: F,
+}
+
+impl<F> MonitorCycle for EventsCycle<F>
+where
+    F: FnMut(MonitorEvent) + Send,
+{
+    const LABEL: &'static str = "monitor";
+
+    fn run<'a>(
+        &'a mut self,
+        server: Arc<ServerConn>,
+        sid: u32,
+        on: &'a DeliveryTask,
+        state: Option<Arc<SubscriptionState>>,
+    ) -> impl std::future::Future<Output = Result<(), MonitorEnd>> + Send + 'a {
+        let callback = &mut self.callback;
+        let data = move |intro: &FieldDesc,
+                         value: &PvField,
+                         marked: Option<&std::collections::HashSet<String>>| {
+            callback(MonitorEvent::Data {
+                intro: intro.clone(),
+                value: value.clone(),
+                marked: marked.cloned(),
+            });
+        };
+        run_monitor_loop(
+            server,
+            sid,
+            &[],
+            self.raw_pv_req.as_deref(),
+            self.flow,
+            Deliver { callback: data, on },
+            state,
+        )
+    }
+
+    fn connected(&mut self, peer: std::net::SocketAddr) {
+        if !self.mask.mask_connected {
+            (self.callback)(MonitorEvent::Connected { peer });
+        }
+    }
+
+    fn finished(&mut self) {
+        // pvxs pushes `Finished()` unconditionally on a clean
+        // end-of-stream (clientmon.cpp:701-707); only the
+        // `Disconnect()` push is gated by `maskDiscon`
+        // (clientmon.cpp:397). A caller that set mask_disconnected
+        // must still receive the legitimate end-of-stream.
+        (self.callback)(MonitorEvent::Finished);
+    }
+
+    fn disconnected(&mut self) {
+        if !self.mask.mask_disconnected {
+            (self.callback)(MonitorEvent::Disconnected);
+        }
+    }
+
+    fn failed(&mut self) {}
+}
+
 /// Raw-frame monitor entry: like [`op_monitor`] but the
 /// callback receives the **raw MONITOR DATA body bytes** (the
 /// `changed | value | overrun` triplet from the wire) instead of a
@@ -2918,70 +3212,20 @@ where
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
-        raw_frames_drain(ch, fields_owned, pipeline_size, callback, on)
+        run_monitor_session(
+            ch,
+            None,
+            on,
+            RawCycle {
+                fields: fields_owned,
+                pv_request: None,
+                flow: MonitorFlow::window(pipeline_size),
+                callback,
+                conn: ConnEventOwner::unobserved(),
+            },
+        )
     })
     .await
-}
-
-async fn raw_frames_drain<F>(
-    channel: Arc<Channel>,
-    fields_owned: Vec<String>,
-    pipeline_size: u32,
-    mut callback: F,
-    on: DeliveryTask,
-) -> PvaResult<()>
-where
-    F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
-{
-    loop {
-        let (server, sid) = match channel.ensure_active().await {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                debug!(pv = %channel.pv_name, err = %e,
-                    "raw monitor reconnect failed; retrying in 500ms");
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
-            }
-        };
-        match run_raw_monitor_loop(
-            server.clone(),
-            sid,
-            &fields_owned,
-            None,
-            MonitorFlow::window(pipeline_size),
-            Deliver {
-                callback: &mut callback,
-                on: &on,
-            },
-            None,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(MonitorEnd::ChannelClosed) => return Ok(()),
-            Err(MonitorEnd::ConnectionLost) => {
-                debug!(pv = %channel.pv_name, "raw monitor lost connection; will retry");
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            // Both end the subscription for good — no resubscribe. They differ
-            // only in what already happened to the circuit: `Fatal` closed it
-            // (pvxs `bev.reset()`), `Remote` left it serving its other
-            // channels (pvxs `RemoteError`).
-            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => return Err(e),
-        }
-    }
 }
 
 /// Like [`op_monitor_raw_frames`] but returns a
@@ -3053,7 +3297,7 @@ fn spawn_raw_frames_handle<F, C>(
     fields_owned: Vec<String>,
     pv_request: Option<PvField>,
     pipeline_size: u32,
-    mut callback: F,
+    callback: F,
     on_conn: C,
 ) -> SubscriptionHandle
 where
@@ -3088,83 +3332,20 @@ where
     });
     let state_for_task = state.clone();
 
-    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| async move {
-        // Single owner of this subscription's connection-state transitions.
-        let mut conn = ConnEventOwner::new(on_conn);
-        loop {
-            if state_for_task
-                .stop
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Ok(());
-            }
-            let (server, sid) = match channel.ensure_active().await {
-                Ok(p) => p,
-                Err(e) => {
-                    if matches!(
-                        channel.current_state(),
-                        super::channel::ChannelState::Closed
-                    ) {
-                        return Ok(());
-                    }
-                    debug!(pv = %channel.pv_name, err = %e,
-                        "raw monitor reconnect failed; retrying in 500ms");
-                    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(500))
-                        .await;
-                    continue;
-                }
-            };
-            conn.enter_connected(server.addr);
-            match run_raw_monitor_loop(
-                server.clone(),
-                sid,
-                &fields_owned,
-                pv_request.as_ref(),
+    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| {
+        run_monitor_session(
+            channel,
+            Some(state_for_task),
+            on,
+            RawCycle {
+                fields: fields_owned,
+                pv_request,
                 flow,
-                Deliver {
-                    callback: &mut callback,
-                    on: &on,
-                },
-                Some(state_for_task.clone()),
-            )
-            .await
-            {
-                Ok(()) => {
-                    conn.leave_finished();
-                    return Ok(());
-                }
-                Err(MonitorEnd::ChannelClosed) => {
-                    conn.leave_disconnected();
-                    return Ok(());
-                }
-                Err(MonitorEnd::ConnectionLost) => {
-                    state_for_task.active.lock().take();
-                    conn.leave_disconnected();
-                    if matches!(
-                        channel.current_state(),
-                        super::channel::ChannelState::Closed
-                    ) {
-                        return Ok(());
-                    }
-                    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(200))
-                        .await;
-                }
-                // Both end the subscription for good — no resubscribe. They differ
-                // only in what already happened to the circuit: `Fatal` closed it
-                // (pvxs `bev.reset()`), `Remote` left it serving its other
-                // channels (pvxs `RemoteError`).
-                Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => {
-                    // The subscription left Active. Unlike `op_monitor_events`
-                    // — whose caller receives the error in-band because the
-                    // future itself resolves `Err` — a handle consumer is
-                    // forbidden to read the termination as a connection state
-                    // (`MonitorTermination`), so the departure must be
-                    // announced here or it is announced nowhere.
-                    conn.leave_disconnected();
-                    return Err(e);
-                }
-            }
-        }
+                callback,
+                // Single owner of this subscription's connection-state transitions.
+                conn: ConnEventOwner::new(on_conn),
+            },
+        )
     });
 
     SubscriptionHandle {
@@ -3176,7 +3357,7 @@ where
 /// A drain loop's callback, with the proof that it runs on a client-owned
 /// task, where a frame may hold its delivery turn through the callback.
 struct Deliver<'a, F> {
-    callback: &'a mut F,
+    callback: F,
     on: &'a DeliveryTask,
 }
 
@@ -3267,11 +3448,11 @@ trait FrameSink {
 }
 
 /// Relays each update's `changed | value | overrun` body undecoded.
-struct RawFrameSink<'a, F> {
-    callback: &'a mut F,
+struct RawFrameSink<F> {
+    callback: F,
 }
 
-impl<F> FrameSink for RawFrameSink<'_, F>
+impl<F> FrameSink for RawFrameSink<F>
 where
     F: FnMut(&FieldDesc, bytes::Bytes, ByteOrder) + Send,
 {
@@ -3331,8 +3512,8 @@ where
 }
 
 /// Decodes each update and merges it over the previous one.
-struct TypedFrameSink<'a, F> {
-    callback: &'a mut F,
+struct TypedFrameSink<F> {
+    callback: F,
     // pvxs cc5d382: track the most-recently-delivered "complete"
     // value so partial updates (bitset with only some fields marked)
     // can be merged with prior state before the user callback runs.
@@ -3342,7 +3523,7 @@ struct TypedFrameSink<'a, F> {
     prior: Option<PvField>,
 }
 
-impl<F> FrameSink for TypedFrameSink<'_, F>
+impl<F> FrameSink for TypedFrameSink<F>
 where
     F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
 {
@@ -3632,13 +3813,17 @@ where
     let fields_owned: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
-        op_monitor_inner(
+        run_monitor_session(
             ch,
-            fields_owned,
             None,
-            MonitorFlow::window(pipeline_size),
-            callback,
             on,
+            TypedCycle {
+                fields: fields_owned,
+                raw_pv_req: None,
+                flow: MonitorFlow::window(pipeline_size),
+                callback,
+                conn: ConnEventOwner::unobserved(),
+            },
         )
     })
     .await
@@ -3661,77 +3846,20 @@ where
 {
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
-        op_monitor_inner(ch, Vec::new(), Some(pv_req), flow, callback, on)
+        run_monitor_session(
+            ch,
+            None,
+            on,
+            TypedCycle {
+                fields: Vec::new(),
+                raw_pv_req: Some(pv_req),
+                flow,
+                callback,
+                conn: ConnEventOwner::unobserved(),
+            },
+        )
     })
     .await
-}
-
-async fn op_monitor_inner<F>(
-    channel: Arc<Channel>,
-    fields_owned: Vec<String>,
-    raw_pv_req: Option<Vec<u8>>,
-    flow: MonitorFlow,
-    mut callback: F,
-    on: DeliveryTask,
-) -> PvaResult<()>
-where
-    F: FnMut(&FieldDesc, &PvField) + Send,
-{
-    // Adapt the public `FnMut(&FieldDesc, &PvField)` callback to the inner
-    // loop's marked-set-carrying signature; these whole-PV / raw monitor
-    // APIs deliver the merged value and do not surface the changed set.
-    let mut adapter =
-        |intro: &FieldDesc,
-         value: &PvField,
-         _marked: Option<&std::collections::HashSet<String>>| { callback(intro, value) };
-    loop {
-        let (server, sid) = match channel.ensure_active().await {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                debug!(pv = %channel.pv_name, err = %e, "monitor reconnect failed; retrying in 500ms");
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
-            }
-        };
-        match run_monitor_loop(
-            server.clone(),
-            sid,
-            &fields_owned,
-            raw_pv_req.as_deref(),
-            flow,
-            Deliver {
-                callback: &mut adapter,
-                on: &on,
-            },
-            None,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(MonitorEnd::ChannelClosed) => return Ok(()),
-            Err(MonitorEnd::ConnectionLost) => {
-                debug!(pv = %channel.pv_name, "monitor lost connection; will retry");
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            // Both end the subscription for good — no resubscribe. They differ
-            // only in what already happened to the circuit: `Fatal` closed it
-            // (pvxs `bev.reset()`), `Remote` left it serving its other
-            // channels (pvxs `RemoteError`).
-            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => return Err(e),
-        }
-    }
 }
 
 /// Like [`op_monitor`] but returns a [`SubscriptionHandle`] for
@@ -3748,7 +3876,7 @@ pub fn op_monitor_handle<F, C>(
     channel: Arc<Channel>,
     fields: &[&str],
     pipeline_size: u32,
-    mut callback: F,
+    callback: F,
     on_conn: C,
 ) -> SubscriptionHandle
 where
@@ -3769,88 +3897,20 @@ where
     });
     let state_for_task = state.clone();
 
-    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| async move {
-        // Single owner of this subscription's connection-state transitions.
-        let mut conn = ConnEventOwner::new(on_conn);
-        loop {
-            if state_for_task
-                .stop
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Ok(());
-            }
-            let (server, sid) = match channel.ensure_active().await {
-                Ok(p) => p,
-                Err(e) => {
-                    if matches!(
-                        channel.current_state(),
-                        super::channel::ChannelState::Closed
-                    ) {
-                        return Ok(());
-                    }
-                    debug!(pv = %channel.pv_name, err = %e, "monitor reconnect failed; retrying in 500ms");
-                    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(500))
-                        .await;
-                    continue;
-                }
-            };
-            conn.enter_connected(server.addr);
-            // Adapt the public `FnMut(&FieldDesc, &PvField)` callback to the
-            // inner loop's marked-set-carrying signature; the handle API
-            // delivers the merged value and does not surface the changed set.
-            let mut adapter =
-                |intro: &FieldDesc,
-                 value: &PvField,
-                 _marked: Option<&std::collections::HashSet<String>>| {
-                    callback(intro, value)
-                };
-            match run_monitor_loop(
-                server.clone(),
-                sid,
-                &fields_owned,
-                None,
+    let task = DeliveryTask::spawn(channel.reactor().clone(), move |on| {
+        run_monitor_session(
+            channel,
+            Some(state_for_task),
+            on,
+            TypedCycle {
+                fields: fields_owned,
+                raw_pv_req: None,
                 flow,
-                Deliver {
-                    callback: &mut adapter,
-                    on: &on,
-                },
-                Some(state_for_task.clone()),
-            )
-            .await
-            {
-                Ok(()) => {
-                    conn.leave_finished();
-                    return Ok(());
-                }
-                Err(MonitorEnd::ChannelClosed) => {
-                    conn.leave_disconnected();
-                    return Ok(());
-                }
-                Err(MonitorEnd::ConnectionLost) => {
-                    state_for_task.active.lock().take();
-                    conn.leave_disconnected();
-                    if matches!(
-                        channel.current_state(),
-                        super::channel::ChannelState::Closed
-                    ) {
-                        return Ok(());
-                    }
-                    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(200))
-                        .await;
-                }
-                // Both end the subscription for good — no resubscribe. They differ
-                // only in what already happened to the circuit: `Fatal` closed it
-                // (pvxs `bev.reset()`), `Remote` left it serving its other
-                // channels (pvxs `RemoteError`).
-                Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => {
-                    // See the raw-frames twin: a handle consumer may not read
-                    // the termination as a connection state, so the departure
-                    // from Active is announced here.
-                    conn.leave_disconnected();
-                    return Err(e);
-                }
-            }
-        }
+                callback,
+                // Single owner of this subscription's connection-state transitions.
+                conn: ConnEventOwner::new(on_conn),
+            },
+        )
     });
 
     SubscriptionHandle {
@@ -3883,99 +3943,19 @@ where
 {
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
-        monitor_events_drain(ch, raw_pv_req, flow, mask, callback, on)
+        run_monitor_session(
+            ch,
+            None,
+            on,
+            EventsCycle {
+                raw_pv_req,
+                flow,
+                mask,
+                callback,
+            },
+        )
     })
     .await
-}
-
-async fn monitor_events_drain<F>(
-    channel: Arc<Channel>,
-    raw_pv_req: Option<Vec<u8>>,
-    flow: MonitorFlow,
-    mask: MonitorEventMask,
-    mut callback: F,
-    on: DeliveryTask,
-) -> PvaResult<()>
-where
-    F: FnMut(MonitorEvent) + Send,
-{
-    let no_fields: &[String] = &[];
-    loop {
-        let (server, sid) = match channel.ensure_active().await {
-            Ok(p) => p,
-            Err(e) => {
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                debug!(pv = %channel.pv_name, err = %e, "monitor reconnect failed; retrying in 500ms");
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(500)).await;
-                continue;
-            }
-        };
-        if !mask.mask_connected {
-            callback(MonitorEvent::Connected { peer: server.addr });
-        }
-        let mut data_callback =
-            |intro: &FieldDesc,
-             value: &PvField,
-             marked: Option<&std::collections::HashSet<String>>| {
-                callback(MonitorEvent::Data {
-                    intro: intro.clone(),
-                    value: value.clone(),
-                    marked: marked.cloned(),
-                });
-            };
-        let result = run_monitor_loop(
-            server.clone(),
-            sid,
-            no_fields,
-            raw_pv_req.as_deref(),
-            flow,
-            Deliver {
-                callback: &mut data_callback,
-                on: &on,
-            },
-            None,
-        )
-        .await;
-        match result {
-            Ok(()) => {
-                // pvxs pushes `Finished()` unconditionally on a clean
-                // end-of-stream (clientmon.cpp:701-707); only the
-                // `Disconnect()` push below is gated by `maskDiscon`
-                // (clientmon.cpp:397). A caller that set mask_disconnected
-                // must still receive the legitimate end-of-stream.
-                callback(MonitorEvent::Finished);
-                return Ok(());
-            }
-            Err(MonitorEnd::ChannelClosed) => {
-                if !mask.mask_disconnected {
-                    callback(MonitorEvent::Disconnected);
-                }
-                return Ok(());
-            }
-            Err(MonitorEnd::ConnectionLost) => {
-                if !mask.mask_disconnected {
-                    callback(MonitorEvent::Disconnected);
-                }
-                if matches!(
-                    channel.current_state(),
-                    super::channel::ChannelState::Closed
-                ) {
-                    return Ok(());
-                }
-                epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            // Both end the subscription for good — no resubscribe. They differ
-            // only in what already happened to the circuit: `Fatal` closed it
-            // (pvxs `bev.reset()`), `Remote` left it serving its other
-            // channels (pvxs `RemoteError`).
-            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => return Err(e),
-        }
-    }
 }
 
 /// How a MONITOR loop ended.

@@ -301,38 +301,3 @@ async fn the_aftercalc_post_carries_the_previous_stamp_and_alarm() {
         epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
-
-/// The same `afterCalc` post through `RecordInstance::process_local`, the
-/// foreign-call path (QSRV group process): AA carries the stamp and alarm the
-/// record held before the cycle, as on the engine path above.
-#[test]
-fn the_aftercalc_post_through_process_local_carries_the_previous_stamp() {
-    use epics_base_rs::server::record::RecordInstance;
-    use epics_base_rs::types::WallTime;
-    let mut rec = AcalcoutRecord::new();
-    rec.put_field("NELM", EpicsValue::ULong(4)).unwrap();
-    rec.put_field("CALC", EpicsValue::String("AA:=IX;VAL+1".into()))
-        .unwrap();
-    rec.special("CALC", true, &Default::default()).unwrap();
-    let mut inst = RecordInstance::new("AC", rec);
-    let mut aa = inst
-        .add_subscriber(
-            "AA",
-            1,
-            DbFieldType::Double,
-            (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits(),
-        )
-        .unwrap();
-    while aa.try_recv().is_ok() {}
-    for cycle in 0..2 {
-        let stamp: WallTime = inst.common.time;
-        let alarm = (inst.common.stat, inst.common.sevr as u16);
-        inst.process_local().unwrap();
-        let e = aa.try_recv().expect("afterCalc posts AA");
-        assert_eq!(e.time(), stamp, "cycle {cycle}: AA stamp");
-        assert_eq!((e.stat(), e.sevr()), alarm, "cycle {cycle}: AA alarm");
-        let after: WallTime = inst.common.time;
-        assert_ne!(after, stamp, "cycle {cycle}: the cycle stamped the record");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}

@@ -230,7 +230,7 @@ pub struct EpidRecord {
     outl_write: bool,
     /// This cycle's way through `process()` and `do_pid`, decided by the
     /// input stage and taken by `process()`. `None` on a cycle with no input
-    /// stage (`process_local`), where `process()` asks [`EpidRecord::judge_gate`].
+    /// stage, where `process()` asks [`EpidRecord::judge_gate`].
     pub(crate) course: Option<Course>,
     /// `do_pid` met a C `recGblSetSevr(pepid,LINK_ALARM,INVALID_ALARM)` site;
     /// `check_alarms` raises it.

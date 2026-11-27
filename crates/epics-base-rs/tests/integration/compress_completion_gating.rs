@@ -98,3 +98,36 @@ async fn compress_fires_flnk_only_on_emit_not_every_cycle() {
         "emitted average should be mean(1,2,3,4)=2.5, got {avg}"
     );
 }
+
+/// The same gate on the monitor: the accumulating cycles post no VAL, and the
+/// emit cycle posts the average (`compressRecord.c:365`, `monitor()` inside
+/// `if (status != 1)`).
+#[epics_macros_rs::epics_test]
+async fn compress_posts_val_only_on_emit() {
+    let mut cmp = CompressRecord::new(1, 3);
+    cmp.n = 4;
+    let mut e = crate::engine_cycle_posts::Engine::new("cmp", cmp, &["VAL"]).await;
+    e.db.add_record("src", Box::new(AiRecord::new(0.0)))
+        .await
+        .unwrap();
+    e.db.put_pv_no_process("cmp.INP", EpicsValue::String("src".into()))
+        .await
+        .unwrap();
+    e.db.ioc_init().await;
+
+    for i in 1..=4 {
+        e.db.put_pv("src", EpicsValue::Double(i as f64))
+            .await
+            .unwrap();
+        let posts = e.process().await;
+        if i < 4 {
+            assert!(!posts.posted("VAL"), "cycle {i}: {:?}", posts.fields());
+        } else {
+            assert_eq!(
+                posts.value("VAL"),
+                Some(&EpicsValue::DoubleArray(vec![2.5].into())),
+                "the emit cycle posts mean(1,2,3,4)"
+            );
+        }
+    }
+}

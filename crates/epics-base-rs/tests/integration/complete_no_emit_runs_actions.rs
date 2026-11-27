@@ -186,7 +186,7 @@ fn stamp_and_alarm(db: &PvDatabase) -> (u16, u16, epics_base_rs::types::WallTime
 }
 
 /// `scalerRecord.c:470`: a non-idle cycle runs no stamp and no alarm reset,
-/// so the init UDF/INVALID survives it on either dispatch path; the
+/// so the init UDF/INVALID survives it; the
 /// completing cycle is what commits and stamps.
 #[epics_macros_rs::epics_test]
 async fn a_no_emit_cycle_leaves_the_stamp_and_the_alarm() {
@@ -195,12 +195,6 @@ async fn a_no_emit_cycle_leaves_the_stamp_and_the_alarm() {
     assert_eq!((init.0, init.1), (17, 3), "init UDF/INVALID");
     cycle(&mut ioc).await;
     assert_eq!(stamp_and_alarm(&ioc.db), init, "engine path");
-    {
-        let rec = ioc.db.get_record("N").unwrap();
-        rec.write().process_local().unwrap();
-    }
-    assert_eq!(stamp_and_alarm(&ioc.db), init, "process_local");
-    assert_eq!(count(&mut ioc.x), 1, "process_local posts the mark too");
 
     ioc.db
         .put_record_field_from_ca("N", "EMIT", EpicsValue::Short(1))

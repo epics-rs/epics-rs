@@ -1860,8 +1860,7 @@ mod tests {
     /// notification: a record whose FLNK targets a second record must
     /// process that target before the operation replies success. pvxs
     /// routes it through `dbProcess` (iocsource.cpp:397-421), which runs
-    /// FLNK / OUT links; the bare
-    /// `process_record` (process_local + notify) would skip them.
+    /// FLNK / OUT links.
     ///
     /// Discriminator: B is processed only when A's FLNK chain fires,
     /// which advances B's `common.time`. With the pre-fix local-only

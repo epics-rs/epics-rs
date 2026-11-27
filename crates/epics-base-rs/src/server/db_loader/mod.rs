@@ -4949,34 +4949,6 @@ record(ai, "T") { field(LINR, "typeJdegC") }
     }
 
     #[test]
-    fn test_sub_record_register_and_call() {
-        use crate::server::record::{Record, RecordInstance, Subroutine, SubroutineFn};
-        use crate::server::records::sub_record::SubRecord;
-        use std::sync::Arc;
-
-        let mut rec = SubRecord::default();
-        rec.put_field("SNAM", EpicsValue::String("double_val".into()))
-            .unwrap();
-        rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
-
-        let mut instance = RecordInstance::new("TEST_SUB", rec);
-        let sub_fn: SubroutineFn = Box::new(|record: &mut dyn Record| {
-            if let Some(EpicsValue::Double(v)) = record.get_field("VAL") {
-                record.put_field("VAL", EpicsValue::Double(v * 2.0))?;
-            }
-            Ok(0)
-        });
-        instance.subroutine = Some(Arc::new(Subroutine::Plain(sub_fn)));
-
-        instance.process_local().unwrap();
-
-        match instance.record.get_field("VAL") {
-            Some(EpicsValue::Double(v)) => assert!((v - 10.0).abs() < 1e-10),
-            other => panic!("expected Double(10.0), got {:?}", other),
-        }
-    }
-
-    #[test]
     fn test_new_record_types_in_db() {
         let input = r#"
     record(calcout, "TEST_CO") {

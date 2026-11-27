@@ -1699,9 +1699,9 @@ pub fn input_link_slots_of<S: AsRef<[u8]>>(texts: &[S]) -> Option<(u64, u64)> {
 
 /// The event mask a change-detected AUXILIARY field posts with — the single
 /// owner of that decision, built once per cycle from the record's declarations
-/// and shared by every monitor loop (both `process_record_*` paths, the
-/// deferred-completion path, and `RecordInstance::process_local`), so they
-/// cannot drift apart on what mask a field carries.
+/// and shared by every monitor loop (both `process_record_*` paths and the
+/// deferred-completion path), so they cannot drift apart on what mask a field
+/// carries.
 ///
 /// C's usual shape for the "post every input/aux field that changed" loop is
 /// `monitor_mask | DBE_VALUE | DBE_LOG` (calcRecord.c:420, subRecord.c:400,
@@ -4101,24 +4101,6 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// [`Self::process`], for a type that declares [`CycleHooks::OWN_FRAME`].
     fn process_own(&mut self, _own: OwnFrame<'_>) -> CaResult<ProcessOutcome> {
         self.process()
-    }
-
-    /// Optional: report whether this record's last `process()` call
-    /// mutated a metadata-class field (EGU/PREC/HOPR/LOPR/HLM/LLM/
-    /// alarm limits / DRVH/DRVL / state strings).
-    ///
-    /// The framework checks this after `process()` and, if true, posts
-    /// `DBE_PROPERTY` so subscribers re-read the metadata.
-    ///
-    /// Default: `false` — most records never touch metadata fields
-    /// during processing. Override only when your record dynamically
-    /// adjusts limits or unit strings (e.g., a motor that recomputes
-    /// HLM/LLM after a hardware homing operation).
-    ///
-    /// Implementations should reset their internal flag after returning
-    /// `true` so the next cycle starts clean.
-    fn took_metadata_change(&mut self) -> bool {
-        false
     }
 
     /// Get a field value by name.

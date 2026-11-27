@@ -982,7 +982,7 @@ async fn test_process_cycle_posts_no_udf_event() {
     }
     .expect("UDF subscription must be accepted");
 
-    // Foreign-process path — `process_record` → `process_local`.
+    // Foreign-process path — `process_record`.
     db.process_record("UDF_REC").await.unwrap();
     {
         let rec = db.get_record("UDF_REC").unwrap();
@@ -994,7 +994,7 @@ async fn test_process_cycle_posts_no_udf_event() {
     }
     assert!(
         udf_rx.try_recv().is_err(),
-        "process_local must post no .UDF event — C posts UDF from no monitor()"
+        "process_record must post no .UDF event — C posts UDF from no monitor()"
     );
 
     // The link/scan path (`process_record_with_links`) — the same rule.
@@ -3305,8 +3305,8 @@ async fn test_complete_async_record() {
 
 /// Defect 1 regression: the async-completion path
 /// (`complete_async_record_inner`) must post SEVR/STAT/AMSG with
-/// their per-field C masks — exactly like the synchronous path and
-/// `process_local` — not collapse them onto one record-wide mask.
+/// their per-field C masks — exactly like the synchronous path — not
+/// collapse them onto one record-wide mask.
 ///
 /// C `recGblResetAlarms` posts SEVR with `DBE_VALUE` only. The pre-fix
 /// async path pushed SEVR into `changed_fields`, which `notify_from_
@@ -5352,7 +5352,7 @@ async fn test_calc_multi_input_pp_processes_passive_source() {
 }
 
 /// `process_record` (the public direct-process API) fetches input links like
-/// the engine path. It used to call the reduced `process_local`, which fetched
+/// the engine path. It used to call a reduced path that fetched
 /// no INPx, so a direct process of a calc/sub read stale A..U inputs; it now
 /// delegates to the canonical link-fetching engine path.
 #[epics_macros_rs::epics_test]
@@ -9567,9 +9567,8 @@ async fn test_lsi_mpst_always_posts_value_on_unchanged_cycle() {
 }
 
 /// A `sub` record's registered subroutine must run on the MAIN engine
-/// processing path (SCAN / event / CA-put / FLNK), not only on the by-name
-/// `process_local` path. C `subRecord.c::do_sub` runs the subroutine on
-/// every `process()`. Before the fix the main engine called
+/// processing path (SCAN / event / CA-put / FLNK). C `subRecord.c::do_sub`
+/// runs the subroutine on every `process()`. Before the fix the main engine called
 /// `record.process()` (a no-op for `sub`) without invoking the framework's
 /// `SubroutineFn`, so VAL never updated when the record was scanned.
 #[epics_macros_rs::epics_test]
@@ -9602,7 +9601,7 @@ async fn sub_record_subroutine_runs_on_main_engine_path() {
         inst.subroutine = Some(Arc::new(Subroutine::Plain(sub_fn)));
     }
 
-    // Drive the MAIN engine path (not process_local).
+    // Drive the MAIN engine path.
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("SUBM", &mut visited)
         .await
@@ -9925,7 +9924,7 @@ async fn asub_record_val_is_return_status_and_negative_soft_alarms() {
 /// aSub `EFLG` gates `VALx` output-array monitor posting (C
 /// `aSubRecord.c::monitor`): NEVER suppresses it, ON CHANGE (default) posts on
 /// change, ALWAYS posts every process even when unchanged. Exercised through
-/// the real foreign-process monitor path (`process_record` -> `process_local`).
+/// the real foreign-process monitor path (`process_record`).
 #[epics_macros_rs::epics_test]
 async fn asub_eflg_gates_valx_output_monitor_posting() {
     use epics_base_rs::server::recgbl::EventMask;

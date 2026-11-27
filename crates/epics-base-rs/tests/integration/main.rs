@@ -14,6 +14,7 @@ mod calink_ioc;
 mod declared_rows;
 #[path = "dset_init_pass/probe.rs"]
 mod dset_init_pass_probe;
+mod engine_cycle_posts;
 mod hop_rule;
 mod init_hook_oracle;
 mod module_records;

@@ -89,15 +89,6 @@ impl SubscriptionFilter for Record {
     }
 }
 
-/// How a case reaches the stream softIoc served: every step of `steps.txt`,
-/// or its first `steps` steps and then `record` refused in place through
-/// `RecordInstance::process_local` while PACT is held, as the FLNK steps
-/// refuse it in softIoc.
-enum Drive {
-    Steps,
-    LocalRefusal { steps: usize, record: &'static str },
-}
-
 /// Until `rec` leaves PACT.
 async fn idle(db: &PvDatabase, rec: &str) {
     let cell = db.get_record(rec).unwrap();
@@ -110,7 +101,7 @@ async fn idle(db: &PvDatabase, rec: &str) {
     .unwrap_or_else(|_| panic!("{rec} never left PACT"));
 }
 
-async fn softioc_pin(case: &str, drive: Drive) {
+async fn softioc_pin(case: &str) {
     let dir = format!(
         "{}/tests/testdata/alarm_post_order/{case}",
         env!("CARGO_MANIFEST_DIR")
@@ -160,11 +151,7 @@ async fn softioc_pin(case: &str, drive: Drive) {
             }),
         ));
     }
-    let steps = match drive {
-        Drive::Steps => usize::MAX,
-        Drive::LocalRefusal { steps, .. } => steps,
-    };
-    for step in lines.take(steps) {
+    for step in lines {
         let mut words = step.split_whitespace();
         // softIoc's `sleep` outlasted the ODLY in flight: its stream carries
         // that cycle's finish.
@@ -185,20 +172,6 @@ async fn softioc_pin(case: &str, drive: Drive) {
             .await
             .unwrap();
     }
-    if let Drive::LocalRefusal { record, .. } = drive {
-        idle(&db, record).await;
-        let cell = db.get_record(record).unwrap();
-        let mut inst = cell.write();
-        inst.enter_pact();
-        // C `dbProcess` refuses MAX_LOCK = 10 entries silently and raises on
-        // the eleventh.
-        for _ in 0..10 {
-            assert!(inst.process_local().unwrap().0.is_empty());
-        }
-        let (posts, alarm_posts) = inst.process_local().unwrap();
-        assert!(alarm_posts.is_empty());
-        inst.notify_from_snapshot(&posts);
-    }
     let mut got = stream.lock().unwrap().join("\n");
     got.push('\n');
     assert_eq!(got, read("softioc.out"), "{case}");
@@ -208,7 +181,7 @@ async fn softioc_pin(case: &str, drive: Drive) {
 /// falls to HIGH (ACKT holds ACKS at MAJOR, so no ACKS post) and clears.
 #[epics_macros_rs::epics_test]
 async fn alarm_fields_post_ahead_of_val_in_monitor_order() {
-    softioc_pin("raise", Drive::Steps).await;
+    softioc_pin("raise").await;
 }
 
 /// T is held active by a 60 s ODLY while SRC's FLNK reaches it eleven times;
@@ -216,7 +189,7 @@ async fn alarm_fields_post_ahead_of_val_in_monitor_order() {
 /// then VAL.
 #[epics_macros_rs::epics_test]
 async fn a_max_lock_refusal_posts_its_alarm_fields_ahead_of_val() {
-    softioc_pin("refusal", Drive::Steps).await;
+    softioc_pin("refusal").await;
 }
 
 /// A watched LCNT: the refusals count it to 11, and the cycle that finishes
@@ -225,19 +198,5 @@ async fn a_max_lock_refusal_posts_its_alarm_fields_ahead_of_val() {
 /// and a second round of eleven refusals raises it again, INVALID as before.
 #[epics_macros_rs::epics_test]
 async fn a_refused_record_never_posts_its_lock_count() {
-    softioc_pin("relock", Drive::Steps).await;
-}
-
-/// The same refusal reached through `process_local`: it posts what softIoc
-/// served, in the same order, ACKS included.
-#[epics_macros_rs::epics_test]
-async fn a_process_local_refusal_posts_as_the_scan_refusal_does() {
-    softioc_pin(
-        "refusal",
-        Drive::LocalRefusal {
-            steps: 1,
-            record: "T",
-        },
-    )
-    .await;
+    softioc_pin("relock").await;
 }

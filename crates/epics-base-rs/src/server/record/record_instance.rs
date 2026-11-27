@@ -20,7 +20,7 @@ use super::menu_choices::MenuBound;
 use super::record_trait::{
     AuxPostMask, CommonFieldPutResult, DeclaredFields, EnumSlots, FieldDeclaration, FieldDesc,
     InputLinkRequest, LinkReadAs, PostName, PostStage, PostedValue, ProcessSnapshot, Record,
-    RecordProcessResult, Subroutine,
+    Subroutine,
 };
 use super::scan::{ScanType, SimModeScan};
 
@@ -12167,13 +12167,9 @@ impl RecordInstance {
     /// framework (`RecordInstance::subroutine`), not on the record, so the
     /// record's own `process()` is a no-op for these two types and the
     /// framework must drive the call. This is the SINGLE owner of that call
-    /// for every dispatch path: the main engine
-    /// (`process_record_with_links_inner`, the SCAN / event / CA-put-to-PP /
-    /// FLNK path) and the by-name `process_local` (`db.process_record`,
-    /// QSRV group / foreign-call path) both route through here, so a
-    /// `sub`/`aSub` runs identically regardless of how it is processed.
-    /// Previously only `process_local` invoked the subroutine, so on the
-    /// main engine path `VAL`/`VALA..VALU`/`OUTA..OUTU` never updated.
+    /// for every dispatch path through the engine
+    /// (`process_record_with_links_inner`: SCAN, event, CA put to a PP field,
+    /// FLNK, and `db.process_record`).
     /// The cycle's status is delivered to the record on EVERY exit path — see
     /// [`Record::set_subroutine_status`], which aSub's OUT-link gate reads. The
     /// delivery is factored out of the body below so a future early return
@@ -12330,7 +12326,7 @@ impl RecordInstance {
     /// "post every subscribed field this cycle touched" loop.
     ///
     /// Every processing path (`process_record_with_links_inner`, the deferred
-    /// async-completion path, the simulation path, and [`Self::process_local`])
+    /// async-completion path and the simulation path)
     /// calls this; none of them may reimplement the rules, because a rule that
     /// holds on one path and not another is a monitor that fires on a scan cycle
     /// but not on an async completion. The per-field mask resolvers
@@ -12798,10 +12794,7 @@ impl RecordInstance {
         }
     }
 
-    /// The posts an `AsyncPendingNotify` pass publishes — the single owner both
-    /// dispatch paths call (`processing.rs`'s engine and [`Self::process_local`]),
-    /// so a mid-async post cannot obey one rule on one path and another rule on
-    /// the other.
+    /// The posts an `AsyncPendingNotify` pass publishes.
     ///
     /// Each post carries `DBE_VALUE|DBE_LOG`: C motor's mid-move
     /// `db_post_events` calls use `DBE_VAL_LOG` (motorRecord.cc:2606 DMOV, and
@@ -12922,221 +12915,6 @@ impl RecordInstance {
             ));
         }
         Some(posts)
-    }
-
-    /// Basic process: process record, evaluate alarms, timestamp, build snapshot.
-    /// This does NOT handle links — see process_with_context in database.rs.
-    ///
-    /// Returns the value/log snapshot plus a list of alarm-field posts
-    /// (`SEVR`/`STAT`/`AMSG`/`ACKS`) with their individual C event masks.
-    /// `SEVR` is posted `DBE_VALUE` only; `STAT`/`AMSG` carry `DBE_ALARM`
-    /// (sevr/amsg change) and/or `DBE_VALUE` (stat change). The caller
-    /// must fire these via `notify_field` so a `DBE_VALUE`-only `.SEVR`
-    /// subscriber is not missed on an alarm-only change and a
-    /// `DBE_ALARM`-only subscriber is not wrongly notified — C parity
-    /// with `recGblResetAlarms` (recGbl.c:202-222), matching the
-    /// `processing.rs` link path.
-    pub fn process_local(
-        &mut self,
-    ) -> CaResult<(
-        ProcessSnapshot,
-        Vec<(&'static str, crate::server::recgbl::EventMask)>,
-    )> {
-        if self.pact.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let posts = self.max_lock_refusal().unwrap_or_default();
-            return Ok((posts, Vec::new()));
-        }
-        self.common.lcnt = 0;
-        // RAII guard that resets `self.pact` to false on drop — both for the
-        // normal exit path and for any `?` early return. The guard holds a raw
-        // pointer rather than a reference because we still need `self` mutably
-        // while the guard is alive (the record body below mutates other `self`
-        // fields).
-        //
-        // This is the one PACT release that does not go through `leave_pact`,
-        // and it provably owes no restart: `process_local` holds `&mut self` for
-        // the whole PACT window, and a put-notify is queued only through
-        // `queue_notify_put`, which needs that same `&mut`. So nothing can join
-        // the restart list inside the window, and the `swap(true)` above proved
-        // the record was idle on entry.
-        debug_assert!(
-            self.notify_restart_list.is_empty(),
-            "a queued put-notify implies the record was owned, which the swap \
-             above proved it was not"
-        );
-        struct ProcessGuard(*const AtomicBool);
-        // SAFETY: AtomicBool is Sync; raw pointers don't auto-derive
-        // Send. We hand-roll Send because the ptr targets a field of
-        // `self`, which the caller already proves can be borrowed
-        // through this code path. The pointer is only ever read for an
-        // atomic store, never written, dereferenced for raw access, or
-        // escaped from this scope.
-        unsafe impl Send for ProcessGuard {}
-        impl Drop for ProcessGuard {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was constructed from
-                // `&self.pact as *const AtomicBool` below, where
-                // `self` is the live RecordInstance whose lifetime
-                // strictly outlives `_guard`. RecordInstance is
-                // !Unpin-equivalent in practice (we never move it
-                // while held in the database's `Arc<RwLock<_>>`), so
-                // the pointer remains valid until Drop runs.
-                unsafe { &*self.0 }.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _guard = ProcessGuard(&self.pact as *const AtomicBool);
-
-        // Call subroutine if registered (for sub/aSub records). Single owner
-        // shared with the main engine path — see `run_registered_subroutine`.
-        // `process_local`'s callers never read a status.
-        let _ = self.run_registered_subroutine()?;
-        // Soft-Channel input records must skip the RVAL->VAL convert
-        // (C `devAiSoft.c` `read_ai` returns 2 = "don't convert" for
-        // every Soft-Channel input record, incl. one with a constant /
-        // unset INP). Without this, `process_local` on a soft input
-        // with a preset VAL — e.g. NaN — would run `convert()` and
-        // clobber it, after which the UDF check below would see a
-        // defined value and wrongly clear UDF. The
-        // `processing.rs` link path already does this; `process_local`
-        // is the separate foreign-call path (`db.process_record`) and
-        // needs the same skip. `SoftDtyp::Raw` is excluded below and still
-        // runs convert.
-        //
-        // Gated on `soft_channel_skips_convert()` — identical to the
-        // `processing.rs` link path — so this only suppresses the
-        // `RVAL → VAL` convert step. `set_device_did_compute` is an
-        // overloaded hook: `ai/bi/mbbi/mbbi_direct` read it as
-        // "skip convert" (override true), but `epid` reads it as
-        // "skip the whole built-in PID compute" (keeps default false).
-        // Without this gate, a Soft-Channel `epid` driven through
-        // `process_local` (`db.process_record`, e.g. QSRV group proc
-        // members) would skip `do_pid()` entirely — the regression
-        // d1032fe5 fixed on the `processing.rs` path only.
-        if self.soft_input_skips_convert() {
-            self.record.set_device_did_compute(true);
-        }
-        // `process_and_drain` pushes framework-owned common state (UDF/PHAS/TSE/TSEL) so the
-        // record's process() can see it — same as the processing.rs link
-        // path. `process_local` is the foreign-call path
-        // (`db.process_record`); without this a record driven through it
-        // (e.g. QSRV group-process members) would not see UDF/TSE.
-        let outcome = self.process_and_drain()?;
-        let process_result = outcome.result;
-        // Note: process_local() does not execute ProcessActions — those are
-        // handled by the full process_record_with_links() path in processing.rs
-        // — save the `PutAfterEpilogue`s, applied after `monitor()` below.
-        //
-        // It must still apply the `PutInLinkStage` stores and `Trace`s. There
-        // are no link writes here for them to be ordered against, so they
-        // apply now; what
-        // is NOT optional is applying them at all — a record that hands its
-        // completion-flag clear to the framework (sseq's `busy`) would
-        // otherwise stay busy forever on this path.
-        let after_epilogue = outcome.actions;
-        for action in &after_epilogue {
-            match *action {
-                crate::server::record::ProcessAction::PutInLinkStage { field, value, post } => {
-                    self.put_in_link_stage(field, value, post);
-                }
-                crate::server::record::ProcessAction::Trace { prefix, suffix } => {
-                    let name = String::from_utf8_lossy(self.name.as_bytes());
-                    println!("{prefix}{name}{suffix}");
-                }
-                _ => {}
-            }
-        }
-
-        // If the record reports it modified a metadata-class field during
-        // process(), post DBE_PROPERTY. Default impl returns false, so
-        // most records pay zero cost here.
-        if self.record.took_metadata_change() {
-            // mirror C db_post_events(precord, NULL, DBE_PROPERTY) after record processing.
-            self.post_record_wide(
-                &mut PostBurst::new(),
-                crate::server::recgbl::EventMask::PROPERTY,
-            );
-        }
-
-        if process_result == RecordProcessResult::AsyncPending {
-            // Async: PACT stays set, no further processing this cycle
-            // Don't clear processing flag (guard won't run — we leak it intentionally)
-            std::mem::forget(_guard);
-            return Ok((ProcessSnapshot::new(), Vec::new()));
-        }
-        if let RecordProcessResult::AsyncPendingNotify(fields) = process_result {
-            // Intermediate notification (e.g. DMOV=0 at move start).
-            // Unlike AsyncPending, we DO release the processing flag so
-            // subsequent I/O Intr cycles can continue processing normally.
-            self.common.time = crate::runtime::general_time::get_current();
-            // The pass's posts, through the owner this path shares with the
-            // engine (`Self::collect_notify_posts`).
-            let changed_fields = self.collect_notify_posts(fields);
-            // _guard drops here, clearing the processing flag
-            return Ok((changed_fields, Vec::new()));
-        }
-        if let RecordProcessResult::CompleteNoEmit { raise } = process_result {
-            // The record accumulated this cycle without emitting (compress
-            // `status == 1`). C `compressRecord.c:365` runs the completion
-            // epilogue (udf clear, timestamp, monitor, FLNK) only on an emit
-            // cycle (`if (status != 1)`), so a non-emitting cycle must publish
-            // nothing — skip the epilogue and return an empty snapshot, exactly
-            // as the production engine path does in `processing.rs`. This keeps
-            // the emit-gate uniform across both process-dispatch paths so the
-            // invariant holds by construction, not by "process_local never
-            // produces it". CompleteNoEmit is synchronous (PACT already
-            // cleared); the `_guard` drops here, clearing the processing flag.
-            if let Some((stat, sevr)) = raise {
-                crate::server::recgbl::rec_gbl_set_sevr(&mut self.common, stat, sevr);
-            }
-            return Ok((ProcessSnapshot::new(), Vec::new()));
-        }
-
-        // `CompleteDeferOutput` (swait ODLY delay-start) is NOT special-cased
-        // here: it deliberately shares the Complete value-side snapshot builder
-        // below. C `swaitRecord.c::process` posts the value side (`monitor()`,
-        // line 475) on the delaying cycle, so building the snapshot now is the
-        // correct, parity-matching behavior — unlike `CompleteNoEmit` above,
-        // whose fall-through would wrongly emit. The variant's *other* halves —
-        // holding PACT across the delay and deferring OUT/OEVT/FLNK to the
-        // `ReprocessAfter` continuation — are the engine path's responsibility
-        // (`processing.rs::process_record_with_links_inner`); `process_local` is
-        // a body-only test helper that dispatches no FLNK/output and no
-        // `ProcessAction`, and no test drives a swait ODLY record through it. So
-        // the invariant still holds by construction across both dispatch paths:
-        // both publish the value side here, both leave the output side to the
-        // engine.
-
-        // UDF update before alarm evaluation — C parity (see
-        // `processing.rs`). A NaN / undefined value keeps UDF true so
-        // `recGblCheckUDF` raises UDF_ALARM this cycle instead of the
-        // record reporting a stale/garbage value with no alarm.
-        if self.record.clears_udf() {
-            self.common.udf = self.record.value_is_undefined() as u8;
-        }
-        // Stamped before the alarm hooks, as `process_cycle` does (C
-        // aiRecord.c:156/164).
-        let _begun = self.common.begin_stamp();
-        self.common.time = crate::runtime::general_time::get_current();
-
-        // Per-record alarm hook (C `checkAlarms()`).
-        self.record.check_alarms(&mut self.common);
-
-        // Evaluate alarms (accumulates into nsta/nsev)
-        self.evaluate_alarms();
-        // UDF already updated above — do not clear unconditionally.
-
-        let mut snapshot = ProcessSnapshot::new();
-        let alarm_posts = self.monitor_cycle(&mut snapshot);
-        // The engine's tail runs these after `recGblFwdLink`; this path has no
-        // forward link, so `monitor()` is the last site they follow.
-        for action in after_epilogue {
-            if let crate::server::record::ProcessAction::PutAfterEpilogue { field, value } = action
-            {
-                self.put_after_epilogue(field, value, alarm_posts.reset_mask());
-            }
-        }
-
-        Ok((snapshot, alarm_posts.to_vec()))
     }
 
     /// Check MDEL/ADEL deadbands for VAL monitor/archive filtering.
@@ -14869,6 +14647,7 @@ mod property_support_owner_tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    use crate::server::record::cycle_posts::Engine;
     use crate::server::records::ai::AiRecord;
 
     /// Helper: build an AiRecord wrapped in a RecordInstance with EGU/PREC/HOPR/LOPR set.
@@ -15434,35 +15213,18 @@ mod metadata_tests {
     /// C motor monitor() parity: MDEL/ADEL throttle the deadband
     /// field's (RBV) delivery; VAL posts only when the setpoint
     /// actually changed — not on every readback poll.
-    #[test]
-    fn deadband_field_routes_readback_and_val_posts_only_on_change() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
+    #[epics_macros_rs::epics_test]
+    async fn deadband_field_routes_readback_and_val_posts_only_on_change() {
+        let mut e = Engine::new(
             "RDB",
             ReadbackDeadbandRecord {
                 val: 5.0,
                 rbv: 0.0,
                 deadband: 10.0,
             },
-        );
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let _rbv_rx = inst
-            .add_subscriber(
-                "RBV",
-                2,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("RBV subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
+            &["VAL", "RBV"],
+        )
+        .await;
 
         // Cycle 1 (first publish): RBV fires via the deadband trigger
         // (MLST starts at the NaN never-posted sentinel). VAL must NOT
@@ -15470,43 +15232,38 @@ mod metadata_tests {
         // value (the initial value already went out with EVENT_ADD), and
         // C monitor() posts VAL only when MARKED(M_VAL) — nothing marked
         // it.
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "RBV"), "{n:?}");
+        let p = e.process().await;
+        assert!(p.posted("RBV"), "{:?}", p.fields());
         assert!(
-            !n.iter().any(|f| f == "VAL"),
-            "VAL unchanged since subscribe must not post: {n:?}"
+            !p.posted("VAL"),
+            "VAL unchanged since subscribe must not post: {:?}",
+            p.fields()
         );
 
         // Cycle 2: RBV moved past MDEL, VAL unchanged → RBV posted,
         // VAL not re-posted.
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "RBV"), "RBV crossed MDEL: {n:?}");
+        let p = e.process().await;
+        assert!(p.posted("RBV"), "RBV crossed MDEL: {:?}", p.fields());
         assert!(
-            !n.iter().any(|f| f == "VAL"),
-            "unchanged VAL must not post: {n:?}"
+            !p.posted("VAL"),
+            "unchanged VAL must not post: {:?}",
+            p.fields()
         );
 
         // Cycle 3: widen the deadband — RBV moves within it → throttled.
-        let _ = inst.record.put_field("MDEL", EpicsValue::Double(1000.0));
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(
-            !n.iter().any(|f| f == "RBV"),
-            "MDEL must throttle RBV: {n:?}"
-        );
+        let _ = e
+            .inst()
+            .record
+            .put_field("MDEL", EpicsValue::Double(1000.0));
+        let p = e.process().await;
+        assert!(!p.posted("RBV"), "MDEL must throttle RBV: {:?}", p.fields());
 
         // Cycle 4: setpoint moves while RBV stays inside the deadband →
         // VAL posts via change detection, RBV stays throttled.
-        let _ = inst.record.put_field("VAL", EpicsValue::Double(42.0));
-        let (snap, _) = inst.process_local().unwrap();
-        let n = names(&snap);
-        assert!(n.iter().any(|f| f == "VAL"), "changed VAL must post: {n:?}");
-        assert!(
-            !n.iter().any(|f| f == "RBV"),
-            "MDEL must throttle RBV: {n:?}"
-        );
+        let _ = e.inst().record.put_field("VAL", EpicsValue::Double(42.0));
+        let p = e.process().await;
+        assert!(p.posted("VAL"), "changed VAL must post: {:?}", p.fields());
+        assert!(!p.posted("RBV"), "MDEL must throttle RBV: {:?}", p.fields());
     }
 
     /// A subroutine-less aSub (empty SNAM — the record the PVA monitor
@@ -15522,57 +15279,53 @@ mod metadata_tests {
     /// last client put and the deadband gate re-posted it on every scan (the
     /// oracle's 7 updates where C posts 4). This pins both halves: `process`
     /// resets VAL to 0, and a scan of the reset value posts nothing.
-    #[test]
-    fn subroutineless_asub_process_resets_val_and_stops_scan_overposting() {
-        use crate::server::recgbl::EventMask;
+    #[epics_macros_rs::epics_test]
+    async fn subroutineless_asub_process_resets_val_and_stops_scan_overposting() {
         use crate::server::records::asub_record::ASubRecord;
 
-        let mut inst = RecordInstance::new("ASUB", ASubRecord::default());
+        let mut e = Engine::new("ASUB", ASubRecord::default(), &["VAL"]).await;
         // The default record: no subroutine bound, SNAM empty.
-        assert!(inst.subroutine.is_none());
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Long,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let posts_val = |snap: &ProcessSnapshot| snap.iter().any(|(n, _, _)| n == "VAL");
+        assert!(e.inst().subroutine.is_none());
 
         // A settling scan of the unchanged record: C `do_sub` returns 0 and
         // `process` leaves VAL at 0 (already 0), settling the monitor gate.
-        let _ = inst.process_local().unwrap();
-        assert_eq!(inst.record.get_field("VAL"), Some(EpicsValue::Long(0)));
+        e.process().await;
+        assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
         // VAL is the status; with no OUTx wired there is no pair to drive.
-        assert!(inst.record.multi_output_links().is_empty());
+        assert!(e.inst().record.multi_output_links().is_empty());
 
         // A client caput lands on VAL (DBF_LONG, not process-passive: it posts
         // but does not itself process, leaving VAL non-zero — exactly how the
         // oracle drives the scanned reproducer between scans).
-        inst.record.put_field("VAL", EpicsValue::Long(7)).unwrap();
+        e.inst()
+            .record
+            .put_field("VAL", EpicsValue::Long(7))
+            .unwrap();
 
         // The periodic scan processes. C forces VAL back to 0 and posts
         // nothing (val == oval == 0). Before the fix VAL stayed 7 and the scan
         // re-posted it.
-        let (snap, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert_eq!(
-            inst.record.get_field("VAL"),
+            e.inst().record.get_field("VAL"),
             Some(EpicsValue::Long(0)),
             "a scan must reset VAL to the do_sub status (0)"
         );
         assert!(
-            !posts_val(&snap),
+            !p.posted("VAL"),
             "a scan that resets VAL to 0 must not re-post it"
         );
 
         // A second driven put + scan: the monitor marker stays at 0, so no
         // scan ever re-posts the reset value.
-        inst.record.put_field("VAL", EpicsValue::Long(7)).unwrap();
-        let (snap, _) = inst.process_local().unwrap();
-        assert_eq!(inst.record.get_field("VAL"), Some(EpicsValue::Long(0)));
+        e.inst()
+            .record
+            .put_field("VAL", EpicsValue::Long(7))
+            .unwrap();
+        let p = e.process().await;
+        assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
         assert!(
-            !posts_val(&snap),
+            !p.posted("VAL"),
             "repeated scans must not re-post the reset VAL"
         );
     }
@@ -15623,67 +15376,45 @@ mod metadata_tests {
     /// CALLBACK_DATA pass and `monitor()` posts them with `DBE_VAL_LOG`
     /// regardless of change, so a force-posted field re-posts on an
     /// otherwise-idle cycle while an unchanged non-force field does not.
-    #[test]
-    fn force_posted_field_reposts_unchanged_value_each_cycle() {
+    #[epics_macros_rs::epics_test]
+    async fn force_posted_field_reposts_unchanged_value_each_cycle() {
         use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
+        let mut e = Engine::new(
             "FP",
             ForcePostRecord {
                 diff: 2.5,
                 val: 1.0,
             },
-        );
-        let _diff_rx = inst
-            .add_subscriber(
-                "DIFF",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("DIFF subscriber");
-        let _val_rx = inst
-            .add_subscriber(
-                "VAL",
-                2,
-                crate::types::DbFieldType::Double,
-                EventMask::VALUE.bits(),
-            )
-            .expect("VAL subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
+            &["DIFF", "VAL"],
+        )
+        .await;
 
-        // Cycle 1 (first publish): both DIFF and VAL post — last_posted is
-        // empty so change-detection treats every subscribed field as new.
-        let (snap1, _) = inst.process_local().unwrap();
+        // Cycle 1: DIFF posts — it is force-listed.
+        let p = e.process().await;
         assert!(
-            names(&snap1).iter().any(|f| f == "DIFF"),
-            "DIFF posts on first publish: {:?}",
-            names(&snap1)
+            p.posted("DIFF"),
+            "DIFF posts on the first cycle: {:?}",
+            p.fields()
         );
 
         // Cycle 2: nothing changed. VAL (not force-listed) must NOT re-post;
         // DIFF (force-listed) MUST re-post — the C unconditional MARK +
         // DBE_VAL_LOG. This is the divergence MOT-1 closes.
-        let (snap2, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert!(
-            names(&snap2).iter().any(|f| f == "DIFF"),
+            p.posted("DIFF"),
             "force-posted DIFF must re-post when unchanged: {:?}",
-            names(&snap2)
+            p.fields()
         );
         assert!(
-            !names(&snap2).iter().any(|f| f == "VAL"),
+            !p.posted("VAL"),
             "an unchanged non-force field must not re-post: {:?}",
-            names(&snap2)
+            p.fields()
         );
         // The forced re-post carries DBE_VALUE|DBE_LOG (no alarm bits this
         // cycle), matching C `monitor_mask | DBE_VAL_LOG` with monitor_mask=0.
-        let diff_mask = snap2
-            .iter()
-            .find(|(n, _, _)| n == "DIFF")
-            .map(|(_, _, m)| *m)
-            .expect("DIFF post present");
         assert_eq!(
-            diff_mask.bits(),
+            p.mask("DIFF").expect("DIFF post present").bits(),
             (EventMask::VALUE | EventMask::LOG).bits(),
             "forced re-post mask is DBE_VAL_LOG"
         );
@@ -15752,89 +15483,57 @@ mod metadata_tests {
     /// `last_posted` with the current value (the initial value goes out via
     /// EVENT_ADD), so a freshly subscribed unchanged field already takes the
     /// sweep path on cycle 1.
-    #[test]
-    fn log_swept_field_reposts_unchanged_with_log_mask_only() {
+    #[epics_macros_rs::epics_test]
+    async fn log_swept_field_reposts_unchanged_with_log_mask_only() {
         use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new("SW", LogSweepRecord { s1: 7, s2: 9 });
-        let _s1_rx = inst
-            .add_subscriber(
-                "S1",
-                1,
-                crate::types::DbFieldType::Long,
-                EventMask::LOG.bits(),
-            )
-            .expect("S1 subscriber");
-        let _s2_rx = inst
-            .add_subscriber(
-                "S2",
-                2,
-                crate::types::DbFieldType::Long,
-                EventMask::VALUE.bits(),
-            )
-            .expect("S2 subscriber");
-        let names =
-            |snap: &ProcessSnapshot| snap.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>();
-        let count_of =
-            |snap: &ProcessSnapshot, f: &str| snap.iter().filter(|(n, _, _)| n == f).count();
-        let mask_of = |snap: &ProcessSnapshot, f: &str| {
-            snap.iter().find(|(n, _, _)| n == f).map(|(_, _, m)| *m)
-        };
+        let mut e = Engine::new("SW", LogSweepRecord { s1: 7, s2: 9 }, &["S1", "S2"]).await;
 
         // Cycle 1: nothing changed since subscribe. S1 (swept) re-posts
         // with DBE_LOG ONLY; S2 (not swept) must NOT re-post.
-        let (snap1, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert!(
-            names(&snap1).iter().any(|f| f == "S1"),
+            p.posted("S1"),
             "log-swept S1 must re-post when unchanged: {:?}",
-            names(&snap1)
+            p.fields()
         );
         assert!(
-            !names(&snap1).iter().any(|f| f == "S2"),
+            !p.posted("S2"),
             "unchanged non-swept S2 must not re-post: {:?}",
-            names(&snap1)
+            p.fields()
         );
-        // DBE_LOG, plus the DBE_ALARM of this cycle's transition: a record
-        // starts UDF/INVALID and its first process clears that, so cycle 1 IS an
-        // alarm transition (CBUG-B19 — C's sweep drops the alarm bit; this
-        // assertion used to require a bare DBE_LOG). No DBE_VALUE either way:
-        // the counts have not moved.
+        // DBE_LOG alone: the counts have not moved, and the stub (no VAL)
+        // stays at the UDF/INVALID iocInit bore it with (iocInit.c:524-525),
+        // so no alarm moved either.
         assert_eq!(
-            mask_of(&snap1, "S1").unwrap().bits(),
-            (EventMask::LOG | EventMask::ALARM).bits(),
-            "idle sweep posts DBE_LOG + the alarm transition, never DBE_VALUE"
+            p.mask("S1").unwrap().bits(),
+            EventMask::LOG.bits(),
+            "idle sweep posts DBE_LOG, never DBE_VALUE"
         );
 
         // Cycle 2: S1's count changed. Change-detection delivers it, and the
         // sweep delivers it AGAIN with DBE_LOG — the two C `db_post_events`
         // calls of the count-completion cycle.
-        inst.record.put_field("S1", EpicsValue::Long(8)).unwrap();
-        let (snap2, _) = inst.process_local().unwrap();
-        assert_eq!(
-            count_of(&snap2, "S1"),
-            2,
-            "a changed swept field posts twice — change post + independent \
-             DBE_LOG sweep: {:?}",
-            snap2.iter().collect::<Vec<_>>()
-        );
-        let s1_masks: Vec<u16> = snap2
-            .iter()
-            .filter(|(n, _, _)| n == "S1")
-            .map(|(_, _, m)| m.bits())
-            .collect();
+        e.inst()
+            .record
+            .put_field("S1", EpicsValue::Long(8))
+            .unwrap();
+        let p = e.process().await;
+        let s1_masks: Vec<u16> = p.masks("S1").iter().map(|m| m.bits()).collect();
         assert_eq!(
             s1_masks,
             vec![
                 (EventMask::VALUE | EventMask::LOG).bits(),
                 EventMask::LOG.bits()
             ],
-            "change post first (VALUE|LOG here — this stub is not a \
-             value_only_change_fields record), then the sweep's literal DBE_LOG"
+            "a changed swept field posts twice: the change post first (VALUE|LOG \
+             here — this stub is not a value_only_change_fields record), then the \
+             sweep's literal DBE_LOG"
         );
 
         // Cycle 3: unchanged again — back to the DBE_LOG-only sweep.
-        let (snap3, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert_eq!(
-            mask_of(&snap3, "S1").unwrap().bits(),
+            p.mask("S1").unwrap().bits(),
             EventMask::LOG.bits(),
             "unchanged-again S1 returns to the DBE_LOG-only sweep"
         );
@@ -15923,35 +15622,26 @@ mod metadata_tests {
     /// sweep is unconditional, so a VALUE bit here would fire a value event on
     /// every idle scan whether or not the counts moved. The first assertion pins
     /// that.
-    #[test]
-    fn b19_log_swept_field_carries_the_alarm_transition_bits() {
+    #[epics_macros_rs::epics_test]
+    async fn b19_log_swept_field_carries_the_alarm_transition_bits() {
         use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
+        let mut e = Engine::new(
             "SW",
             AlarmingLogSweepRecord {
                 s1: 7,
                 alarm: false,
             },
-        );
-        let _s1_rx = inst
-            .add_subscriber(
-                "S1",
-                1,
-                crate::types::DbFieldType::Long,
-                (EventMask::LOG | EventMask::ALARM).bits(),
-            )
-            .expect("S1 subscriber");
-        let mask_of = |snap: &ProcessSnapshot, f: &str| {
-            snap.iter().find(|(n, _, _)| n == f).map(|(_, _, m)| *m)
-        };
+            &["S1"],
+        )
+        .await;
 
         // Cycle 1 clears the record's initial UDF/INVALID alarm, which is itself
         // a transition; cycle 2 is the quiet baseline. The sweep is then DBE_LOG
         // alone — in particular NOT DBE_VALUE, since the counts have not moved.
-        let _ = inst.process_local().unwrap();
-        let (snap1, _) = inst.process_local().unwrap();
+        e.process().await;
+        let p = e.process().await;
         assert_eq!(
-            mask_of(&snap1, "S1").unwrap().bits(),
+            p.mask("S1").unwrap().bits(),
             EventMask::LOG.bits(),
             "no alarm transition → the sweep is DBE_LOG only"
         );
@@ -15959,37 +15649,35 @@ mod metadata_tests {
         // The alarm fires: severity moves NO_ALARM → INVALID, so this cycle's
         // posts carry DBE_ALARM. C posts DBE_LOG here and the alarm subscriber
         // learns nothing.
-        if let Some(r) = inst
+        if let Some(r) = e
+            .inst()
             .record
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<AlarmingLogSweepRecord>())
         {
             r.alarm = true;
         }
-        let (snap2, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert_eq!(
-            mask_of(&snap2, "S1").unwrap().bits(),
+            p.mask("S1").unwrap().bits(),
             (EventMask::LOG | EventMask::ALARM).bits(),
             "the severity transition must reach the swept field (C drops it)"
         );
 
         // Severity stays INVALID: no transition, so no alarm bit — the sweep is
         // DBE_LOG again.
-        let (snap3, _) = inst.process_local().unwrap();
+        let p = e.process().await;
         assert_eq!(
-            mask_of(&snap3, "S1").unwrap().bits(),
+            p.mask("S1").unwrap().bits(),
             EventMask::LOG.bits(),
             "a steady severity is not a transition"
         );
     }
 
-    /// Stub record that simulates a record whose process() mutates an
-    /// internal metadata field and reports it through
-    /// `Record::took_metadata_change()`.
+    /// Stub record whose process() mutates a metadata field.
     struct MutatingMetaRecord {
         val: f64,
         egu: String,
-        took_change: bool,
     }
 
     impl Record for MutatingMetaRecord {
@@ -15999,7 +15687,6 @@ mod metadata_tests {
         fn process(&mut self) -> CaResult<crate::server::record::ProcessOutcome> {
             // Simulate dynamic metadata change inside processing
             self.egu = "kV".into();
-            self.took_change = true;
             Ok(crate::server::record::ProcessOutcome::complete())
         }
         fn get_field(&self, name: &str) -> Option<EpicsValue> {
@@ -16028,31 +15715,27 @@ mod metadata_tests {
         fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
             &[]
         }
-        fn took_metadata_change(&mut self) -> bool {
-            let was = self.took_change;
-            self.took_change = false; // reset after reporting
-            was
-        }
     }
 
-    #[test]
-    fn process_local_serves_metadata_its_process_wrote() {
-        let mut inst = RecordInstance::new(
+    #[epics_macros_rs::epics_test]
+    async fn a_process_serves_metadata_it_wrote() {
+        let mut e = Engine::new(
             "MUT",
             MutatingMetaRecord {
                 val: 1.0,
                 egu: "V".to_string(),
-                took_change: false,
             },
-        );
+            &[],
+        )
+        .await;
 
-        let snap1 = inst.snapshot_for_field("VAL").unwrap();
+        let snap1 = e.inst().snapshot_for_field("VAL").unwrap();
         assert_eq!(snap1.display.unwrap().units, "V");
 
         // The stub record writes EGU inside process().
-        let _ = inst.process_local();
+        e.process().await;
 
-        let snap2 = inst.snapshot_for_field("VAL").unwrap();
+        let snap2 = e.inst().snapshot_for_field("VAL").unwrap();
         assert_eq!(snap2.display.unwrap().units, "kV");
     }
 
@@ -16189,37 +15872,6 @@ mod metadata_tests {
         assert!(
             rx.try_recv().is_err(),
             "VALUE-only subscriber must NOT receive event from a metadata write"
-        );
-    }
-
-    /// Boundary 4 (took_metadata_change path): PROPERTY subscriber receives
-    /// event after process_local() when the record reports a metadata change.
-    #[test]
-    fn r47_process_local_property_event_on_took_metadata_change() {
-        use crate::server::recgbl::EventMask;
-        let mut inst = RecordInstance::new(
-            "MUT2",
-            MutatingMetaRecord {
-                val: 1.0,
-                egu: "V".to_string(),
-                took_change: false,
-            },
-        );
-        let mut rx = inst
-            .add_subscriber(
-                "VAL",
-                1,
-                crate::types::DbFieldType::Double,
-                EventMask::PROPERTY.bits(),
-            )
-            .expect("subscriber added");
-
-        // process() sets took_change = true and updates egu to "kV"
-        let _ = inst.process_local();
-
-        assert!(
-            rx.try_recv().is_ok(),
-            "PROPERTY subscriber must receive event after process_local reports took_metadata_change"
         );
     }
 
@@ -17156,7 +16808,6 @@ mod unanswerable_notify_tests {
 #[cfg(test)]
 mod claimed_field_tests {
     use super::*;
-    use crate::server::recgbl::EventMask;
     use crate::server::record::{CycleMarks, CyclePostMask};
     use crate::types::DbFieldType;
 
@@ -17213,19 +16864,24 @@ mod claimed_field_tests {
     /// A claimed field keeps no published copy (I2): attach, the marked
     /// cycles and a direct publish all leave `last_posted` empty, and the
     /// subscriber still gets one post per mark, as from C's `monitor()`.
-    #[test]
-    fn a_claimed_field_is_never_published() {
-        let mut inst = RecordInstance::new("R", MarksSent::default());
-        inst.process_local().unwrap();
-        assert!(inst.last_posted.is_empty(), "an unwatched marked cycle");
-        let all = (EventMask::VALUE | EventMask::LOG).bits();
-        let _sent = inst.add_subscriber("SENT", 2, DbFieldType::Double, all);
+    #[epics_macros_rs::epics_test]
+    async fn a_claimed_field_is_never_published() {
+        use crate::server::record::cycle_posts::Engine;
+        let mut e = Engine::new("R", MarksSent::default(), &[]).await;
+        e.process().await;
+        assert!(e.inst().last_posted.is_empty(), "an unwatched marked cycle");
+        e.watch("SENT");
         for _ in 0..2 {
-            let (snap, _) = inst.process_local().unwrap();
-            assert_eq!(snap.iter().filter(|(f, _, _)| f == "SENT").count(), 1);
+            let p = e.process().await;
+            assert_eq!(p.masks("SENT").len(), 1, "{:?}", p.0);
         }
-        inst.record_value_post("SENT", PostedValue::Val(EpicsValue::Double(2.0)));
-        assert!(inst.last_posted.is_empty(), "{:?}", inst.last_posted);
+        e.inst()
+            .record_value_post("SENT", PostedValue::Val(EpicsValue::Double(2.0)));
+        assert!(
+            e.inst().last_posted.is_empty(),
+            "{:?}",
+            e.inst().last_posted
+        );
     }
 }
 

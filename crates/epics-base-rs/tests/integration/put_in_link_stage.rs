@@ -137,17 +137,3 @@ async fn the_put_after_the_clear_sees_it() {
         "the clear posted, got {values:?}"
     );
 }
-
-/// The foreign-call path runs no link writes, but still owes the store.
-#[epics_macros_rs::epics_test]
-async fn process_local_still_clears() {
-    let (db, mut go) = ioc().await;
-    let rec = db.get_record("R").unwrap();
-    {
-        let mut inst = rec.write();
-        inst.record.put_field("GO", EpicsValue::Short(1)).unwrap();
-        inst.process_local().unwrap();
-    }
-    assert_eq!(num(&db, "R.GO"), 0.0);
-    assert!(go.try_recv().is_ok(), "the clear posted");
-}

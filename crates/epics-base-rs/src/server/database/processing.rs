@@ -1908,15 +1908,14 @@ pub(super) fn ext_time_pair((secs, ns, utag): (i64, i32, u64)) -> (crate::types:
 ///   raised it.
 ///
 /// NOT the single owner of these masks, despite an earlier comment here that
-/// claimed so. Two of the five `recGblResetAlarms` post sites call this helper
+/// claimed so. Two of the four `recGblResetAlarms` post sites call this helper
 /// — the synchronous process epilogue (`process_record_with_links_inner`) and
 /// the `CompleteAlarmOnly` cycle that skips that epilogue (transform
-/// IVLA="Do Nothing"). The other three still open-code the identical mask
+/// IVLA="Do Nothing"). The other two still open-code the identical mask
 /// arithmetic and can therefore drift from it:
 ///
 /// * `complete_async_record_inner` — the async-completion epilogue;
-/// * `sim_process_tail` — the SIMM-mode input tail;
-/// * `RecordInstance::process_local` — the foreign-process / QSRV-group path.
+/// * `sim_process_tail` — the SIMM-mode input tail.
 ///
 /// (The SDIS-disable post in `process_record_with_links_inner` is NOT a
 /// client: it carries C's `dbAccess.c:586-593` mask, not
@@ -2038,13 +2037,6 @@ impl AlarmPosts {
         } else {
             crate::server::recgbl::EventMask::ALARM
         }
-    }
-
-    /// The posts as a list, for the callers that hold them.
-    pub fn to_vec(self) -> Vec<(&'static str, crate::server::recgbl::EventMask)> {
-        let mut out = Vec::new();
-        self.for_each(|desc, mask| out.push((desc.name, mask)));
-        out
     }
 }
 
@@ -3892,16 +3884,13 @@ impl LinkInputs {
 }
 
 impl PvDatabase {
-    /// Process a record by name (process_local + notify).
+    /// Process a record by name, as a C `dbProcess` does.
     /// Alias-aware (epics-base PR #336).
     pub async fn process_record(&self, name: impl AsRef<[u8]>) -> CaResult<()> {
         let name = name.as_ref();
         // Delegate to the canonical engine path so a direct process fetches
         // input links (DOL/INPx), runs the record body, evaluates alarms,
         // writes outputs and dispatches FLNK exactly as a C `dbProcess` does.
-        // The reduced `process_local` path this used to call fetched no links,
-        // so a direct process of a calc/sub/aSub used stale A..U inputs; that
-        // path now exists only as an internal record-body unit-test helper.
         // Acquires the entry record's advisory write gate (foreign caller).
         let mut visited = ProcStack::new();
         self.process_record_with_links(name, &mut visited).await
@@ -8098,8 +8087,8 @@ impl PvDatabase {
                 // Tell the record whether this is its own scheduled re-entry
                 // (the `ReprocessAfter` timer, a put-notify completion) or a
                 // fresh cycle. Only this path can be a continuation; the
-                // `process_local` and simulated-read paths always run a fresh
-                // `process()`, which is the hook's default.
+                // simulated-read path always runs a fresh `process()`, which is
+                // the hook's default.
                 instance.set_process_continuation(is_continuation);
 
                 // Apply the aSub LFLG=READ resolution computed above (outside the
@@ -8119,7 +8108,7 @@ impl PvDatabase {
                 // alarms (BAD_SUB / SOFT at BRSV) or its `udf = isnan(val)` update
                 // happen. Same one-shot flag the aSub bad-SNAM skip arms, consumed
                 // Invoke the registered subroutine (sub/aSub SNAM) before the
-                // record body, on the same dispatch path as process_local. The
+                // record body. The
                 // framework owns the SubroutineFn registry (the record's own
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
@@ -8180,9 +8169,9 @@ impl PvDatabase {
                     crate::server::record::RecordProcessResult::CompleteNoEmit { .. }
                 )
             {
-                // This path calls `record.process()` directly, not through
-                // `process_local`'s PACT swap, so an async wait sets PACT here
-                // for the entry guard to refuse the next `dbProcess`.
+                // This path calls `record.process()` directly, so an async wait
+                // sets PACT here for the entry guard to refuse the next
+                // `dbProcess`.
                 if async_pending {
                     guard.hold().enter_pact();
                 } else if let crate::server::record::RecordProcessResult::CompleteNoEmit {
@@ -8253,8 +8242,6 @@ impl PvDatabase {
                     if rec.process_plan().hooks.has(CycleHooks::HAND_POSTED) {
                         super::field_io::emit_cycle_posts(&mut instance);
                     }
-                    // The pass's posts, through the owner this path shares with
-                    // `RecordInstance::process_local`.
                     let changed_fields = instance.collect_notify_posts(fields);
                     // C parity (calcoutRecord.c:277-282, sCalcoutRecord.c:400-404):
                     // a record that defers its output by ODLY via a timer
@@ -13064,7 +13051,7 @@ fn apply_refused_read_alarm(instance: &mut RecordInstance) {
 /// silently reordered it after the SIOL read.
 ///
 /// The posting masks are per-field, identical to the async-completion
-/// path (`complete_async_record`) and `process_local`:
+/// path (`complete_async_record`):
 ///
 /// * the deadband-tracked field (default `VAL`) posts the classes that
 ///   actually fired — MDEL → `DBE_VALUE`, ADEL → `DBE_LOG`, alarm

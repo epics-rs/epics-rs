@@ -211,7 +211,7 @@ fn cmd_rt() -> CommandDef {
 /// wrong would silently drop the shell command's first argument.
 fn rt_argv(args: &[ArgValue]) -> Result<Vec<String>, String> {
     let mut argv = Vec::new();
-    if let Some(ArgValue::String(cmd)) = args.first() {
+    if let Some(cmd) = sval(args, 0) {
         argv.push(cmd.to_str()?.to_owned());
     }
     if let Some(ArgValue::Argv(rest)) = args.get(1) {

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::server::database::PvDatabase;
 use crate::server::iocsh::registry::{
-    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
+    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, sval,
 };
 
 use super::backup::BackupConfig;
@@ -55,10 +55,7 @@ const MAX_PATH_LEN: usize = 255;
 /// `set_requestfile_path` / `set_savefile_path`'s `path` and `pathsub`,
 /// iocsh's NULL as empty: C's `concatenate_paths` skips either.
 fn path_args(args: &[ArgValue]) -> Result<(String, String), String> {
-    let arg = |i: usize| match args.get(i) {
-        Some(ArgValue::String(s)) => s.to_str().map(str::to_owned),
-        _ => Ok(String::new()),
-    };
+    let arg = |i: usize| sval(args, i).map_or(Ok(String::new()), |s| s.to_str().map(str::to_owned));
     Ok((arg(0)?, arg(1)?))
 }
 

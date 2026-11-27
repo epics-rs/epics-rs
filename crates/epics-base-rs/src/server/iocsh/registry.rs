@@ -199,6 +199,33 @@ pub enum ArgValue {
     Missing,
 }
 
+/// C `args[i].ival`: an [`ArgType::Int`] argument left out or empty is 0
+/// (`cvtArg`, `iocsh.cpp:840`), which is what makes a trailing one optional.
+pub fn ival(args: &[ArgValue], i: usize) -> i64 {
+    match args.get(i) {
+        Some(ArgValue::Int(v)) => *v,
+        _ => 0,
+    }
+}
+
+/// C `args[i].dval`: an [`ArgType::Double`] argument left out or empty is 0.0
+/// (`iocsh.cpp:854`).
+pub fn dval(args: &[ArgValue], i: usize) -> f64 {
+    match args.get(i) {
+        Some(ArgValue::Double(v)) => *v,
+        _ => 0.0,
+    }
+}
+
+/// C `args[i].sval`: the token itself, so an empty one is `Some("")`, and
+/// `None` (C's NULL) only when the argument was left out (`iocsh.cpp:861`).
+pub fn sval(args: &[ArgValue], i: usize) -> Option<&IocshString> {
+    match args.get(i) {
+        Some(ArgValue::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
 /// Result of executing a command.
 pub enum CommandOutcome {
     Continue,

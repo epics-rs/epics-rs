@@ -166,27 +166,17 @@ pub struct PluginArgs {
 ///
 /// C format: `(portName, queueSize, blockingCallbacks, NDArrayPort, NDArrayAddr, ...)`
 pub fn extract_plugin_args(args: &[ArgValue]) -> Result<PluginArgs, String> {
-    let port_name = match &args[0] {
-        ArgValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err("portName required".into()),
+    let port_name = sval(args, 0)
+        .ok_or("portName required")?
+        .to_str()?
+        .to_owned();
+    let queue_size = ival(args, 1) as i32;
+    let blocking_callbacks = ival(args, 2) as i32;
+    let port = match sval(args, 3) {
+        Some(s) => s.to_str()?.to_owned(),
+        None => String::new(),
     };
-    // An absent iocsh int argument is 0.
-    let queue_size = match args.get(1) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
-    };
-    let blocking_callbacks = match args.get(2) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
-    };
-    let port = match args.get(3) {
-        Some(ArgValue::String(s)) => s.to_str()?.to_owned(),
-        _ => String::new(),
-    };
-    let addr = match args.get(4) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
-    };
+    let addr = ival(args, 4) as i32;
     Ok(PluginArgs {
         port_name,
         queue_size,
@@ -212,10 +202,7 @@ pub fn extract_plugin_args(args: &[ArgValue]) -> Result<PluginArgs, String> {
 /// NDPluginPva.cpp:182-184, NDPluginTimeSeries.cpp:537-541), and reading it
 /// would turn a stack size into a thread count.
 pub fn max_threads_arg(args: &[ArgValue], index: usize) -> i32 {
-    match args.get(index) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
-    }
+    ival(args, index) as i32
 }
 
 /// The `priority` and `stackSize` a plugin `*Configure` command carries,
@@ -223,11 +210,7 @@ pub fn max_threads_arg(args: &[ArgValue], index: usize) -> i32 {
 /// ADCore `*Configure` signature puts `priority` just before it. An absent
 /// iocsh int argument is 0.
 pub fn threads_arg(args: &[ArgValue], stack_index: usize) -> PluginThreads {
-    let int = |index| match args.get(index) {
-        Some(ArgValue::Int(n)) => *n,
-        _ => 0,
-    };
-    plugin_threads(int(stack_index - 1), int(stack_index))
+    plugin_threads(ival(args, stack_index - 1), ival(args, stack_index))
 }
 
 /// The count a plugin `*Configure` command carries — `maxOverlays` at 5
@@ -241,10 +224,7 @@ pub fn threads_arg(args: &[ArgValue], stack_index: usize) -> PluginThreads {
 /// int argument is 0, and address 0 always exists, so the floor is 1 on both
 /// sides.
 pub fn count_arg(args: &[ArgValue], index: usize) -> usize {
-    match args.get(index) {
-        Some(ArgValue::Int(n)) if *n >= 1 => *n as usize,
-        _ => 1,
-    }
+    ival(args, index).max(1) as usize
 }
 
 /// The `maxMemory` argument of a plugin `*Configure` command at `index`, the
@@ -253,10 +233,7 @@ pub fn count_arg(args: &[ArgValue], index: usize) -> usize {
 /// iocsh reads it as an `int` that C converts to `size_t`, so -1 is as
 /// unlimited as an absent argument's 0.
 pub fn max_memory_arg(args: &[ArgValue], index: usize) -> usize {
-    match args.get(index) {
-        Some(ArgValue::Int(n)) => *n as i32 as isize as usize,
-        _ => 0,
-    }
+    ival(args, index) as i32 as isize as usize
 }
 
 /// Auto-derive DTYP name from port name: `"ROI1"` → `"asynROI1"`.

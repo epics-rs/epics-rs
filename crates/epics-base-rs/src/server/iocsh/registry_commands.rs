@@ -331,7 +331,7 @@ fn cmd_register_all_record_device_drivers() -> CommandDef {
         "registerAllRecordDeviceDrivers pdbbase — Register all records, \
          devices, from all DBD available.",
         |args: &[ArgValue], _ctx: &CommandContext| {
-            super::commands::check_pdbbase(&args[0])?;
+            super::commands::check_pdbbase(sval(args, 0))?;
             Ok(CommandOutcome::Continue)
         },
     )

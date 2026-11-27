@@ -300,7 +300,7 @@ fn cmd_errlog_init() -> CommandDef {
             "  bufSize - size of circular buffer (default = 2560 bytes)",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            let bufsize = int_arg(args.first()).max(0) as usize;
+            let bufsize = ival(args, 0).max(0) as usize;
             crate::runtime::log::errlog_init(bufsize);
             Ok(CommandOutcome::Continue)
         },
@@ -327,8 +327,8 @@ fn cmd_errlog_init2() -> CommandDef {
             "  maxMsgSize - maximum size of error message (default =  512 bytes)",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            let bufsize = int_arg(args.first()).max(0) as usize;
-            let max_msg = int_arg(args.get(1)).max(0) as usize;
+            let bufsize = ival(args, 0).max(0) as usize;
+            let max_msg = ival(args, 1).max(0) as usize;
             crate::runtime::log::errlog_init2(bufsize, max_msg);
             Ok(CommandOutcome::Continue)
         },
@@ -355,7 +355,7 @@ fn cmd_errlog_show() -> CommandDef {
             "      2 - Show the contents of the buffer",
         ),
         |args: &[ArgValue], ctx: &CommandContext| {
-            let level = int_arg(args.first()).max(0) as u32;
+            let level = ival(args, 0).max(0) as u32;
             for line in crate::runtime::log::errlog_show(level) {
                 ctx.println(&line);
             }
@@ -438,7 +438,7 @@ fn cmd_ioc_log_show() -> CommandDef {
         }],
         "Determine if a IOC Log Prefix has been set",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let level = int_arg(args.first()).max(0) as u32;
+            let level = ival(args, 0).max(0) as u32;
             let text = crate::runtime::log_client::ioc_log_show(level);
             if let Some(text) = text.strip_suffix(b"\n") {
                 ctx.console_println_bytes(text);
@@ -463,19 +463,10 @@ fn cmd_set_ioc_log_disable() -> CommandDef {
             "  1 - disable logging",
         ),
         |args: &[ArgValue], _ctx: &CommandContext| {
-            crate::runtime::log_client::set_ioc_log_disable(int_arg(args.first()) != 0);
+            crate::runtime::log_client::set_ioc_log_disable(ival(args, 0) != 0);
             Ok(CommandOutcome::Continue)
         },
     )
-}
-
-/// The integer an `ArgType::Int` slot carries, or 0 — C's `args[n].ival` is
-/// zero for a missing or unparsable argument.
-fn int_arg(arg: Option<&ArgValue>) -> i64 {
-    match arg {
-        Some(ArgValue::Int(v)) => *v,
-        _ => 0,
-    }
 }
 
 fn cmd_comment() -> CommandDef {

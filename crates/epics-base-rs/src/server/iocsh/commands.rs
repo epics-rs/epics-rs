@@ -5028,7 +5028,7 @@ fn cmd_db_create_record() -> CommandDef {
         ],
         "dbCreateRecord pdbbase <type> <name> — Create a new record of <type> (before iocInit)",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // Creating a record IS entering the load phase — the record's links
             // are classified by `iocInit`, with the rest of the database. Once
             // `iocInit` has run there is no phase to enter and C refuses.
@@ -5987,8 +5987,8 @@ pub(super) fn parse_macro_string(s: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
 /// missing, starting with `0`, or spelled `pdbbase`, and refuses anything else.
 /// Every `dbStaticIocRegister.c` command that carries the argument gets the
 /// same treatment, so the check is shared rather than re-inlined per command.
-pub(super) fn check_pdbbase(arg: &ArgValue) -> Result<(), String> {
-    if let ArgValue::String(pdbbase) = arg
+pub(super) fn check_pdbbase(pdbbase: Option<&IocshString>) -> Result<(), String> {
+    if let Some(pdbbase) = pdbbase
         && !(pdbbase.is_empty() || pdbbase.starts_with(b"0") || pdbbase == "pdbbase")
     {
         return Err(format!("Expecting 'pdbbase' got '{pdbbase}'."));
@@ -6788,7 +6788,7 @@ fn cmd_db_create_alias() -> CommandDef {
         ],
         "dbCreateAlias pdbbase <record> <alias> — Add a new record alias.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C treats either argument missing as `S_dbLib_recNotFound`
             // (`dbStaticIocRegister.c:247-248`) and reports every failure as
             // `ERROR: <status> <errSymMsg>` (`:257-260`). C does NOT gate this
@@ -6873,7 +6873,7 @@ fn cmd_db_state_set() -> CommandDef {
         vec![db_state_name_arg()],
         "dbStateSet <name> — Change state to set for \"state\" filter.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             state.set(true);
@@ -6890,7 +6890,7 @@ fn cmd_db_state_clear() -> CommandDef {
         vec![db_state_name_arg()],
         "dbStateClear <name> — Change state to clear for \"state\" filter.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             state.set(false);
@@ -6913,7 +6913,7 @@ fn cmd_db_state_show() -> CommandDef {
         ],
         "dbStateShow <name> [level] — Show set/clear status of named state.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(state) = find_db_state(&args[0]) else {
+            let Some(state) = find_db_state(sval(args, 0)) else {
                 return Ok(CommandOutcome::Failed);
             };
             let name = match &args[0] {
@@ -6961,11 +6961,8 @@ fn cmd_db_state_show_all() -> CommandDef {
 /// answer with a bare [`CommandOutcome::Failed`]: measured on `softIoc`
 /// R7.0.10-146, `dbStateSet NOPE` prints nothing at all and only sets the
 /// line's status.
-fn find_db_state(arg: &ArgValue) -> Option<std::sync::Arc<DbState>> {
-    let ArgValue::String(name) = arg else {
-        return None;
-    };
-    crate::server::database::filters::sync::db_state_registry().find(name.to_str().ok()?)
+fn find_db_state(name: Option<&IocshString>) -> Option<std::sync::Arc<DbState>> {
+    crate::server::database::filters::sync::db_state_registry().find(name?.to_str().ok()?)
 }
 
 /// `dbDumpBreaktable pdbbase [tableName]` — C `dbDumpBreaktable`
@@ -6988,7 +6985,7 @@ fn cmd_db_dump_path() -> CommandDef {
         }],
         "dbDumpPath pdbbase — Dump .db/.dbd file search path.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C takes the empty-list branch on both a NULL `pathPvt` and a
             // list whose first node is absent (`dbStaticLib.c:3272-3275`),
             // so a load that installed a blank list prints the same line as
@@ -7021,7 +7018,7 @@ fn cmd_db_dump_breaktable() -> CommandDef {
         "dbDumpBreaktable pdbbase [tableName] — Dump the given break table.\n\
          If the last argument is missing, dump all breakpoint tables.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            check_pdbbase(&args[0])?;
+            check_pdbbase(sval(args, 0))?;
             // C compares the name with `strcmp` and skips non-matches
             // (`dbStaticLib.c:3545`); a missing argument is NULL, which
             // matches every table. There is no glob here.

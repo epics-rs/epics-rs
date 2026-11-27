@@ -25,7 +25,6 @@
 //! `callbackRequestDelayed` — a record at High, a scan thread — would be
 //! blocking on a non-PI lock held by this one ScanHigh thread.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -80,10 +79,82 @@ struct TimerEntry {
     cb: Callback,
 }
 
+mod queue {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use super::{TimerEntry, WakeKey};
+
+    /// The queue, deadline-ordered and *addressable*:
+    /// [`Inner::cancel`](super::Inner::cancel) removes one entry by key, which
+    /// a heap cannot do.
+    ///
+    /// The head is held out of the map, so filing an entry is the one
+    /// comparison that also says whether it became the head — the only
+    /// deadline the timer thread sleeps on. `rest` holds only later entries,
+    /// and is empty while `head` is; the fields are private to keep it so.
+    pub(super) struct TimerQueue {
+        head: Option<(WakeKey, TimerEntry)>,
+        rest: BTreeMap<WakeKey, TimerEntry>,
+    }
+
+    impl TimerQueue {
+        pub(super) const fn new() -> Self {
+            Self {
+                head: None,
+                rest: BTreeMap::new(),
+            }
+        }
+
+        /// File `entry` under `key`; whether it is the new head.
+        pub(super) fn insert(&mut self, key: WakeKey, entry: TimerEntry) -> bool {
+            match &mut self.head {
+                None => self.head = Some((key, entry)),
+                Some((head, _)) if *head < key => {
+                    self.rest.insert(key, entry);
+                    return false;
+                }
+                Some(slot) => {
+                    let (old, entry) = std::mem::replace(slot, (key, entry));
+                    self.rest.insert(old, entry);
+                }
+            }
+            true
+        }
+
+        pub(super) fn first_deadline(&self) -> Option<Instant> {
+            self.head.as_ref().map(|(key, _)| key.deadline)
+        }
+
+        pub(super) fn pop_first(&mut self) -> Option<TimerEntry> {
+            // `rest` is empty while `head` is: popping it first costs nothing then.
+            let next = self.rest.pop_first();
+            std::mem::replace(&mut self.head, next).map(|(_, entry)| entry)
+        }
+
+        pub(super) fn remove(&mut self, key: &WakeKey) -> Option<TimerEntry> {
+            if self.head.as_ref().is_some_and(|(head, _)| head == key) {
+                self.pop_first()
+            } else {
+                self.rest.remove(key)
+            }
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.rest.len() + usize::from(self.head.is_some())
+        }
+
+        #[cfg(test)]
+        pub(super) fn into_entries(self) -> impl Iterator<Item = (WakeKey, TimerEntry)> {
+            self.head.into_iter().chain(self.rest)
+        }
+    }
+}
+
+use queue::TimerQueue;
+
 struct TimerState {
-    /// Deadline-ordered and *addressable*: [`Inner::cancel`] removes one entry
-    /// by key, which a heap cannot do.
-    queue: BTreeMap<WakeKey, TimerEntry>,
+    queue: TimerQueue,
     next_seq: u64,
     shutdown: bool,
 }
@@ -97,8 +168,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// Insert a scheduled callback and wake the timer thread so it can
-    /// recompute its sleep deadline. Port of `epicsTimerStartDelay`
+    /// Insert a scheduled callback, and wake the timer thread when it is the
+    /// new head — the only deadline the thread sleeps on. Port of
+    /// `epicsTimerStartDelay`
     /// (`callback.c:418`). Returns the key the entry is filed under, or `None`
     /// when the timer has already shut down and the callback was dropped.
     fn schedule(&self, delay: Duration, action: TimerAction, cb: Callback) -> Option<WakeKey> {
@@ -120,9 +192,13 @@ impl Inner {
             seq: st.next_seq,
         };
         st.next_seq += 1;
-        st.queue.insert(key, TimerEntry { action, cb });
+        // C `timer::privateStart` reschedules only for a push at the list
+        // head (`timer.cpp:99-126`); behind it, a wake is two context switches.
+        let head = st.queue.insert(key, TimerEntry { action, cb });
         drop(st);
-        self.wake.signal();
+        if head {
+            self.wake.signal();
+        }
         Some(key)
     }
 
@@ -153,9 +229,9 @@ fn timer_loop(inner: &Inner) {
             if st.shutdown {
                 return;
             }
-            match st.queue.first_key_value().map(|(k, _)| k.deadline) {
+            match st.queue.first_deadline() {
                 Some(deadline) if deadline <= Instant::now() => {
-                    Some(st.queue.pop_first().expect("the entry just sampled").1)
+                    Some(st.queue.pop_first().expect("the entry just sampled"))
                 }
                 earliest => {
                     drop(st);
@@ -164,8 +240,7 @@ fn timer_loop(inner: &Inner) {
                     // or this one cancelled), or shutdown.
                     let changed = || {
                         let st = inner.state.lock();
-                        st.shutdown
-                            || st.queue.first_key_value().map(|(k, _)| k.deadline) != earliest
+                        st.shutdown || st.queue.first_deadline() != earliest
                     };
                     match earliest {
                         // Not yet due: sleep until it is, or until a nearer
@@ -270,13 +345,11 @@ impl TimerHandle {
     pub(crate) fn expire_all(&self) {
         let now = Instant::now();
         let mut st = self.inner.state.lock();
-        st.queue = std::mem::take(&mut st.queue)
-            .into_iter()
-            .map(|(key, entry)| {
-                let deadline = key.deadline.min(now);
-                (WakeKey { deadline, ..key }, entry)
-            })
-            .collect();
+        let old = std::mem::replace(&mut st.queue, TimerQueue::new());
+        for (key, entry) in old.into_entries() {
+            let deadline = key.deadline.min(now);
+            st.queue.insert(WakeKey { deadline, ..key }, entry);
+        }
         drop(st);
         self.inner.wake.signal();
     }
@@ -300,7 +373,7 @@ impl DelayedTimer {
         let inner = Arc::new(Inner {
             state: PriorityInheritanceMutex::new(
                 TimerState {
-                    queue: BTreeMap::new(),
+                    queue: TimerQueue::new(),
                     next_seq: 0,
                     shutdown: false,
                 },
@@ -440,6 +513,91 @@ mod tests {
         assert_eq!(rx.recv_timeout(T).unwrap(), "long");
     }
 
+    /// Boundary: a request that becomes the head while the thread sleeps on a
+    /// later one. Unwoken, it would fire at the later deadline.
+    #[test]
+    fn a_new_head_wakes_a_timer_asleep_on_a_later_one() {
+        let pool = CallbackPool::new();
+        let timer = DelayedTimer::new(pool.handle());
+        timer.schedule(
+            Duration::from_secs(60),
+            CallbackPriority::Medium,
+            Box::new(|| {}),
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel();
+        timer.schedule(
+            Duration::from_millis(10),
+            CallbackPriority::Medium,
+            Box::new(move || tx.send(()).unwrap()),
+        );
+        rx.recv_timeout(T)
+            .expect("the new head fires at its own deadline, not the 60 s one");
+    }
+
+    /// Boundary: a request behind the head. The thread sleeps on the head
+    /// deadline, so waking it for this one is a context switch for nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_behind_the_head_leaves_the_timer_asleep() {
+        let pool = CallbackPool::new();
+        let timer = DelayedTimer::new(pool.handle());
+        let handle = timer.handle();
+
+        // The timer thread's tid, read on that thread by an inline wake.
+        let (tx, rx) = mpsc::channel();
+        let key = handle.schedule_wake(
+            Duration::ZERO,
+            Box::new(move || {
+                let link = std::fs::read_link("/proc/thread-self").unwrap();
+                tx.send(link.file_name().unwrap().to_owned()).unwrap();
+            }),
+        );
+        let tid = rx.recv_timeout(T).unwrap();
+        handle.cancel_wake(key.unwrap());
+        let status = format!("/proc/self/task/{}/status", tid.to_str().unwrap());
+        let switches = || -> u64 {
+            let s = std::fs::read_to_string(&status).unwrap();
+            let line = s
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                .unwrap();
+            line.trim().parse().unwrap()
+        };
+
+        timer.schedule(
+            Duration::from_secs(60),
+            CallbackPriority::Medium,
+            Box::new(|| {}),
+        );
+        // Parked on the head: the count stops moving.
+        let mut before = switches();
+        let settle = Instant::now() + T;
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = switches();
+            if now == before {
+                break;
+            }
+            assert!(Instant::now() < settle, "the timer thread never parked");
+            before = now;
+        }
+
+        for _ in 0..100 {
+            timer.schedule(
+                Duration::from_secs(120),
+                CallbackPriority::Medium,
+                Box::new(|| {}),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            switches(),
+            before,
+            "a request behind the head woke the timer thread"
+        );
+    }
+
     /// Boundary: a wake that panics. It runs inline on the timer thread, so
     /// before this it took every later deadline in the IOC with it — sleep,
     /// interval, scan periods, `callbackRequestDelayed` — and said nothing.
@@ -552,6 +710,34 @@ mod tests {
         assert_eq!(rx.recv_timeout(T), Ok(()));
         h.cancel_wake(fired);
         assert_eq!(h.scheduled_count(), 0);
+    }
+
+    /// Boundary: cancelling behind the head, then the head itself, which the
+    /// queue holds apart from the rest. The entry behind it must take its place.
+    #[test]
+    fn cancelling_the_head_leaves_the_next_entry_to_fire() {
+        let pool = CallbackPool::new();
+        let timer = DelayedTimer::new(pool.handle());
+        let h = timer.handle();
+        let (tx, rx) = mpsc::channel();
+
+        let keys: Vec<WakeKey> = [100, 150, 200]
+            .into_iter()
+            .map(|ms| {
+                let tx = tx.clone();
+                h.schedule_wake(
+                    Duration::from_millis(ms),
+                    Box::new(move || tx.send(ms).unwrap()),
+                )
+                .expect("a live timer must queue the wake")
+            })
+            .collect();
+        h.cancel_wake(keys[1]);
+        h.cancel_wake(keys[0]);
+        assert_eq!(h.scheduled_count(), 1);
+        assert_eq!(rx.recv_timeout(T), Ok(200));
+        assert_eq!(h.scheduled_count(), 0);
+        assert!(rx.try_recv().is_err(), "a cancelled wake fired");
     }
 
     /// The ordering the key encodes is the ordering the queue had: earliest

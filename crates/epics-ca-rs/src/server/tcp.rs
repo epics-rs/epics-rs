@@ -1098,7 +1098,6 @@ pub(crate) struct ClientState {
     write_notify_queue: Option<WriteNotifyQueue>,
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
-    #[cfg(tokio_backend)]
     parked_reads: ParkedReads,
     /// This circuit's event task — C `event_task`, the one consumer of
     /// `event_user`. `None` until the first EVENT_ADD. See
@@ -1492,7 +1491,6 @@ impl ClientState {
             #[cfg(feature = "cap-tokens")]
             tls_channel_binding: None,
             write_notify_queue: None,
-            #[cfg(tokio_backend)]
             parked_reads: ParkedReads::default(),
             circuit_monitors: None,
             stats,
@@ -3250,6 +3248,251 @@ pub(crate) enum Dispatched {
     Postponed(Blocked),
 }
 
+/// The READ / READ_NOTIFY arm of [`dispatch_message`], which every driver
+/// calls without a runtime: only the fetch of a PV that cannot answer now
+/// waits, and parking it is the driver's.
+fn on_read(
+    hdr: &CaHeader,
+    state: &ClientState,
+    db: &Arc<PvDatabase>,
+    writer: &Outbox,
+) -> CaResult<ReadStep> {
+    let is_notify = hdr.cmmd == CA_PROTO_READ_NOTIFY;
+    let sid = hdr.cid;
+    let ioid = hdr.available;
+    let requested_type = hdr.data_type;
+    let mut requested_count = hdr.actual_count();
+
+    // A simple PV's channel is PCAS's, which verifies the request
+    // before anything else (`readAction`, `readNotifyAction`).
+    if let Err(refusal) = pcas_verify_request(state, hdr, state.client_minor_version() >= 13) {
+        return answer_pcas_refusal(writer, hdr, state, refusal).map(|()| ReadStep::Done);
+    }
+
+    // the two read commands differ in WHERE the
+    // `INVALID_DB_REQ(m_dataType)` type check sits relative to
+    // the channel lookup.
+    //
+    // C `read_notify_action` (`rsrv/camessage.c:695-697`) checks
+    // the type BEFORE the lookup and returns RSRV_ERROR with no
+    // wire frame, so READ_NOTIFY is handled here, silently.
+    //
+    // C `read_action` (`rsrv/camessage.c:601-616`) resolves the
+    // channel FIRST (`if(!pciu){logBadId;return}` — `logBadId`
+    // sends an ECA_INTERNAL "Bad Resource ID" frame with a
+    // cid=0xFFFFFFFF sentinel) and only THEN, if the type is
+    // invalid, sends ECA_BADTYPE carrying the channel's real cid
+    // + record name. So the deprecated-READ bad-type frame must
+    // be gated on the channel existing: it is emitted below,
+    // after the lookup, never with a `u32::MAX` sentinel here.
+    // Otherwise an unknown SID + bad type drew a spurious
+    // ECA_BADTYPE where C sends the bad-SID ECA_INTERNAL frame.
+    //
+    // `LAST_BUFFER_TYPE = 38` (caProto.h); request types above
+    // that are not encodable.
+    const LAST_BUFFER_TYPE: u16 = 38;
+    if is_notify && requested_type > LAST_BUFFER_TYPE {
+        return Err(epics_base_rs::error::CaError::Protocol(format!(
+            "READ_NOTIFY with unsupported DBR type {} > LAST_BUFFER_TYPE \
+             (matches C read_notify_action INVALID_DB_REQ RSRV_ERROR)",
+            requested_type
+        )));
+    }
+
+    let entry = match state.channels.get(&sid) {
+        Some(e) => e,
+        None => {
+            // C `read_action` (camessage.c:608-611) and
+            // `read_notify_action` (707-711) bad-SID:
+            // `if (!pciu) { logBadId; return RSRV_ERROR; }`.
+            // `logBadId` (camessage.c:307-320) is NOT log-only —
+            // it calls `send_err(ECA_INTERNAL, "Bad Resource ID
+            // at %s.%d")`, buffering a CA_PROTO_ERROR frame that
+            // camsgtask.c:142-143 flushes ("flush any queued messages
+            // before shutdown") before the disconnect. Since
+            // `MPTOPCIU` returned NULL, `vsend_err` stamps
+            // cid=0xFFFFFFFF (camessage.c:162-168). So C emits one
+            // ECA_INTERNAL frame, then drops the connection.
+            send_bad_resource_id(
+                writer,
+                hdr,
+                if hdr.cmmd == CA_PROTO_READ_NOTIFY {
+                    LogBadId::ReadNotify
+                } else {
+                    LogBadId::Read
+                },
+                state,
+            )?;
+            return Err(epics_base_rs::error::CaError::Protocol(format!(
+                "READ on unknown SID {} (matches C read_action logBadId + RSRV_ERROR)",
+                sid
+            )));
+        }
+    };
+
+    // PR #934 (epics-base) parity: clamp the wire element count to
+    // the channel's final element count so an oversized `m_count`
+    // cannot drive the reply zero-fill (`size_dbr_reply`)
+    // past the channel's real capacity. C `read_action`
+    // (`camessage.c`) / `read_notify_action`:
+    // `if (mp->m_count > dbChannelFinalElements(pciu->dbch))
+    //     mp->m_count = dbChannelFinalElements(pciu->dbch);`.
+    // `requested_count == 0` is autosize and is preserved untouched.
+    if requested_count != 0 && requested_count > entry.final_element_count {
+        requested_count = entry.final_element_count;
+    }
+
+    // Deprecated READ: C `read_action` (`rsrv/camessage.c:616-619`)
+    // checks `INVALID_DB_REQ` AFTER resolving the channel and
+    // BEFORE the access check, sending ECA_BADTYPE with the
+    // channel's real cid + record name (`vsend_err` uses
+    // `pciu->cid`). READ_NOTIFY already returned above (its type
+    // check is pre-lookup and silent), so reaching here with a
+    // bad type means the deprecated READ command.
+    // `LAST_BUFFER_TYPE = 38`.
+    if requested_type > LAST_BUFFER_TYPE {
+        let record_name = entry.target.rsrv_record_name();
+        send_ca_error(
+            writer,
+            hdr,
+            ECA_BADTYPE,
+            entry.cid,
+            record_name,
+            state.client_minor_version(),
+        )?;
+        return Err(epics_base_rs::error::CaError::Protocol(format!(
+            "READ with unsupported DBR type {} > LAST_BUFFER_TYPE \
+             (matches C read_action INVALID_DB_REQ ECA_BADTYPE)",
+            requested_type
+        )));
+    }
+
+    // C `read_action` and `read_reply` frame the header from the
+    // request before the access check and the get
+    // (`camessage.c:629-638`, `:510-528`); a READ_NOTIFY autosize
+    // stands for every element of the field.
+    let item_count = match requested_count {
+        0 if is_notify => entry.field_element_count,
+        n => n,
+    };
+    if crate::server::frame::header_refused(
+        requested_type,
+        item_count,
+        state.client_minor_version(),
+    ) {
+        return send_16k_array_client_err(
+            writer,
+            hdr,
+            entry.refusal_channel(),
+            if is_notify {
+                UnloadedReply::ReadReply
+            } else {
+                UnloadedReply::Read
+            },
+            item_count,
+            state.client_minor_version(),
+        )
+        .map(|()| ReadStep::Done);
+    }
+
+    // Type-state:
+    // `state.current_access(sid)` is the only path to the
+    // current rights. `require_read()` returns a witness on
+    // success and an `AccessDenied` carrying the matching
+    // ECA code on failure — no `if access ==` ad-hoc
+    // comparison, no missing-entry default to argue about.
+    let _read_grant = match state.current_access(sid).require_read() {
+        Ok(g) => g,
+        Err(denied) => {
+            if is_notify {
+                // C `read_notify_action` →
+                // `read_reply` → `no_read_access_event`
+                // (`rsrv/camessage.c:450-480`) builds a
+                // CA_PROTO_READ_NOTIFY frame with the
+                // ORIGINAL requested count and a
+                // `dbr_size_n`-sized zero payload, abusing
+                // `m_cid` to carry the ECA status. Pre-fix
+                // Rust used `send_cmd_error` which always
+                // emits `count = 0` + zero-byte payload — a
+                // libca-style client validating callback
+                // metadata saw the wrong shape for the same
+                // no-read-access `caget` path. The helper
+                // mirrors the C wire format.
+                send_no_read_access_event(
+                    writer,
+                    entry.refusal_channel(),
+                    StatusEvent {
+                        cmd: CA_PROTO_READ_NOTIFY,
+                        data_type: requested_type,
+                        count: requested_count,
+                        available: ioid,
+                        eca_status: denied.eca_code(),
+                    },
+                    ReplyContext {
+                        req_hdr: *hdr,
+                        client_minor: state.client_minor_version(),
+                    },
+                )?;
+            } else {
+                // C `read_action` (`rsrv/camessage.c:636-642`)
+                // sends `send_err(mp, ECA_NORDACCESS, client,
+                // RECORD_NAME(pciu->dbch))` — i.e.
+                // CA_PROTO_ERROR — for the deprecated
+                // CA_PROTO_READ on read denial. Pre-fix Rust
+                // silently returned, so a libca client saw a
+                // timeout instead of the C error callback.
+                // outer cid is `pciu->cid` per
+                // `vsend_err` (camessage.c:162-165).
+                let record_name = entry.target.rsrv_record_name();
+                send_ca_error(
+                    writer,
+                    hdr,
+                    denied.eca_code(),
+                    entry.cid,
+                    record_name,
+                    state.client_minor_version(),
+                )?;
+            }
+            return Ok(ReadStep::Done);
+        }
+    };
+
+    let read = ReadRequest {
+        hdr: *hdr,
+        count: requested_count,
+    };
+    // PCAS `readAction` (`casStrmClient.cc:450-480`): a read the PV
+    // answers now is replied to now; one it cannot — a no-cache
+    // gateway GET, or a gateway PV still waiting for its first event
+    // (`S_casApp_asyncCompletion`) — completes later through
+    // `casAsyncReadIOI`, and the circuit serves its next request
+    // meanwhile. A channel with a read still parked parks this one
+    // too, so one channel's replies leave in request order.
+    if !state.parked_reads.holds(sid) {
+        if let Some(snapshot) = try_get_read_snapshot_local(db, &entry.target) {
+            answer_read(
+                writer,
+                &read,
+                entry,
+                Ok(snapshot),
+                state.client_minor_version(),
+            )?;
+            return Ok(ReadStep::Done);
+        }
+    }
+    #[cfg(tokio_backend)]
+    {
+        Ok(ReadStep::Park(ParkedFetch {
+            read,
+            target: entry.target.clone(),
+        }))
+    }
+    #[cfg(not(tokio_backend))]
+    {
+        Err(read_has_no_completion_owner())
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // the `delivery` model is the 8th
 pub(crate) async fn dispatch_message(
     hdr: &CaHeader,
@@ -3731,257 +3974,21 @@ pub(crate) async fn dispatch_message(
             }
         }
 
-        CA_PROTO_READ | CA_PROTO_READ_NOTIFY => {
-            let is_notify = hdr.cmmd == CA_PROTO_READ_NOTIFY;
-            let sid = hdr.cid;
-            let ioid = hdr.available;
-            let requested_type = hdr.data_type;
-            let mut requested_count = hdr.actual_count();
-
-            // A simple PV's channel is PCAS's, which verifies the request
-            // before anything else (`readAction`, `readNotifyAction`).
-            if let Err(refusal) =
-                pcas_verify_request(state, hdr, state.client_minor_version() >= 13)
-            {
-                return answer_pcas_refusal(writer, hdr, state, refusal).map(|()| Dispatched::Done);
-            }
-
-            // the two read commands differ in WHERE the
-            // `INVALID_DB_REQ(m_dataType)` type check sits relative to
-            // the channel lookup.
-            //
-            // C `read_notify_action` (`rsrv/camessage.c:695-697`) checks
-            // the type BEFORE the lookup and returns RSRV_ERROR with no
-            // wire frame, so READ_NOTIFY is handled here, silently.
-            //
-            // C `read_action` (`rsrv/camessage.c:601-616`) resolves the
-            // channel FIRST (`if(!pciu){logBadId;return}` — `logBadId`
-            // sends an ECA_INTERNAL "Bad Resource ID" frame with a
-            // cid=0xFFFFFFFF sentinel) and only THEN, if the type is
-            // invalid, sends ECA_BADTYPE carrying the channel's real cid
-            // + record name. So the deprecated-READ bad-type frame must
-            // be gated on the channel existing: it is emitted below,
-            // after the lookup, never with a `u32::MAX` sentinel here.
-            // Otherwise an unknown SID + bad type drew a spurious
-            // ECA_BADTYPE where C sends the bad-SID ECA_INTERNAL frame.
-            //
-            // `LAST_BUFFER_TYPE = 38` (caProto.h); request types above
-            // that are not encodable.
-            const LAST_BUFFER_TYPE: u16 = 38;
-            if is_notify && requested_type > LAST_BUFFER_TYPE {
-                return Err(epics_base_rs::error::CaError::Protocol(format!(
-                    "READ_NOTIFY with unsupported DBR type {} > LAST_BUFFER_TYPE \
-                     (matches C read_notify_action INVALID_DB_REQ RSRV_ERROR)",
-                    requested_type
-                )));
-            }
-
-            let entry = match state.channels.get(&sid) {
-                Some(e) => e,
-                None => {
-                    // C `read_action` (camessage.c:608-611) and
-                    // `read_notify_action` (707-711) bad-SID:
-                    // `if (!pciu) { logBadId; return RSRV_ERROR; }`.
-                    // `logBadId` (camessage.c:307-320) is NOT log-only —
-                    // it calls `send_err(ECA_INTERNAL, "Bad Resource ID
-                    // at %s.%d")`, buffering a CA_PROTO_ERROR frame that
-                    // camsgtask.c:142-143 flushes ("flush any queued messages
-                    // before shutdown") before the disconnect. Since
-                    // `MPTOPCIU` returned NULL, `vsend_err` stamps
-                    // cid=0xFFFFFFFF (camessage.c:162-168). So C emits one
-                    // ECA_INTERNAL frame, then drops the connection.
-                    send_bad_resource_id(
-                        writer,
-                        hdr,
-                        if hdr.cmmd == CA_PROTO_READ_NOTIFY {
-                            LogBadId::ReadNotify
-                        } else {
-                            LogBadId::Read
-                        },
-                        state,
-                    )?;
-                    return Err(epics_base_rs::error::CaError::Protocol(format!(
-                        "READ on unknown SID {} (matches C read_action logBadId + RSRV_ERROR)",
-                        sid
-                    )));
-                }
-            };
-
-            // PR #934 (epics-base) parity: clamp the wire element count to
-            // the channel's final element count so an oversized `m_count`
-            // cannot drive the reply zero-fill (`size_dbr_reply`)
-            // past the channel's real capacity. C `read_action`
-            // (`camessage.c`) / `read_notify_action`:
-            // `if (mp->m_count > dbChannelFinalElements(pciu->dbch))
-            //     mp->m_count = dbChannelFinalElements(pciu->dbch);`.
-            // `requested_count == 0` is autosize and is preserved untouched.
-            if requested_count != 0 && requested_count > entry.final_element_count {
-                requested_count = entry.final_element_count;
-            }
-
-            // Deprecated READ: C `read_action` (`rsrv/camessage.c:616-619`)
-            // checks `INVALID_DB_REQ` AFTER resolving the channel and
-            // BEFORE the access check, sending ECA_BADTYPE with the
-            // channel's real cid + record name (`vsend_err` uses
-            // `pciu->cid`). READ_NOTIFY already returned above (its type
-            // check is pre-lookup and silent), so reaching here with a
-            // bad type means the deprecated READ command.
-            // `LAST_BUFFER_TYPE = 38`.
-            if requested_type > LAST_BUFFER_TYPE {
-                let record_name = entry.target.rsrv_record_name();
-                send_ca_error(
-                    writer,
-                    hdr,
-                    ECA_BADTYPE,
-                    entry.cid,
-                    record_name,
-                    state.client_minor_version(),
-                )?;
-                return Err(epics_base_rs::error::CaError::Protocol(format!(
-                    "READ with unsupported DBR type {} > LAST_BUFFER_TYPE \
-                     (matches C read_action INVALID_DB_REQ ECA_BADTYPE)",
-                    requested_type
-                )));
-            }
-
-            // C `read_action` and `read_reply` frame the header from the
-            // request before the access check and the get
-            // (`camessage.c:629-638`, `:510-528`); a READ_NOTIFY autosize
-            // stands for every element of the field.
-            let item_count = match requested_count {
-                0 if is_notify => entry.field_element_count,
-                n => n,
-            };
-            if crate::server::frame::header_refused(
-                requested_type,
-                item_count,
-                state.client_minor_version(),
-            ) {
-                return send_16k_array_client_err(
-                    writer,
-                    hdr,
-                    entry.refusal_channel(),
-                    if is_notify {
-                        UnloadedReply::ReadReply
-                    } else {
-                        UnloadedReply::Read
-                    },
-                    item_count,
-                    state.client_minor_version(),
-                )
-                .map(|()| Dispatched::Done);
-            }
-
-            // Type-state:
-            // `state.current_access(sid)` is the only path to the
-            // current rights. `require_read()` returns a witness on
-            // success and an `AccessDenied` carrying the matching
-            // ECA code on failure — no `if access ==` ad-hoc
-            // comparison, no missing-entry default to argue about.
-            let _read_grant = match state.current_access(sid).require_read() {
-                Ok(g) => g,
-                Err(denied) => {
-                    if is_notify {
-                        // C `read_notify_action` →
-                        // `read_reply` → `no_read_access_event`
-                        // (`rsrv/camessage.c:450-480`) builds a
-                        // CA_PROTO_READ_NOTIFY frame with the
-                        // ORIGINAL requested count and a
-                        // `dbr_size_n`-sized zero payload, abusing
-                        // `m_cid` to carry the ECA status. Pre-fix
-                        // Rust used `send_cmd_error` which always
-                        // emits `count = 0` + zero-byte payload — a
-                        // libca-style client validating callback
-                        // metadata saw the wrong shape for the same
-                        // no-read-access `caget` path. The helper
-                        // mirrors the C wire format.
-                        send_no_read_access_event(
-                            writer,
-                            entry.refusal_channel(),
-                            StatusEvent {
-                                cmd: CA_PROTO_READ_NOTIFY,
-                                data_type: requested_type,
-                                count: requested_count,
-                                available: ioid,
-                                eca_status: denied.eca_code(),
-                            },
-                            ReplyContext {
-                                req_hdr: *hdr,
-                                client_minor: state.client_minor_version(),
-                            },
-                        )?;
-                    } else {
-                        // C `read_action` (`rsrv/camessage.c:636-642`)
-                        // sends `send_err(mp, ECA_NORDACCESS, client,
-                        // RECORD_NAME(pciu->dbch))` — i.e.
-                        // CA_PROTO_ERROR — for the deprecated
-                        // CA_PROTO_READ on read denial. Pre-fix Rust
-                        // silently returned, so a libca client saw a
-                        // timeout instead of the C error callback.
-                        // outer cid is `pciu->cid` per
-                        // `vsend_err` (camessage.c:162-165).
-                        let record_name = entry.target.rsrv_record_name();
-                        send_ca_error(
-                            writer,
-                            hdr,
-                            denied.eca_code(),
-                            entry.cid,
-                            record_name,
-                            state.client_minor_version(),
-                        )?;
-                    }
-                    return Ok(Dispatched::Done);
-                }
-            };
-
-            let read = ReadRequest {
-                hdr: *hdr,
-                count: requested_count,
-            };
-            // PCAS `readAction` (`casStrmClient.cc:450-480`): a read the PV
-            // answers now is replied to now; one it cannot — a no-cache
-            // gateway GET, or a gateway PV still waiting for its first event
-            // (`S_casApp_asyncCompletion`) — completes later through
-            // `casAsyncReadIOI`, and the circuit serves its next request
-            // meanwhile. A channel with a read still parked parks this one
-            // too, so one channel's replies leave in request order.
+        CA_PROTO_READ | CA_PROTO_READ_NOTIFY => match on_read(hdr, state, db, writer)? {
+            ReadStep::Done => {}
             #[cfg(tokio_backend)]
-            if let Some(reactor) = delivery.spawn_on() {
-                if !state.parked_reads.holds(sid) {
-                    if let Some(snapshot) = try_get_read_snapshot_local(db, &entry.target) {
-                        return answer_read(
-                            writer,
-                            &read,
-                            entry,
-                            Ok(snapshot),
-                            state.client_minor_version(),
-                        )
-                        .map(|()| Dispatched::Done);
-                    }
-                }
+            ReadStep::Park(ParkedFetch { read, target }) => {
+                let Some(reactor) = delivery.spawn_on() else {
+                    return Err(read_has_no_completion_owner());
+                };
                 let db = Arc::clone(db);
-                let target = entry.target.clone();
-                state.parked_reads.park(reactor, sid, read, async move {
-                    get_read_snapshot(&db, &target).await
-                });
-                return Ok(Dispatched::Done);
+                state
+                    .parked_reads
+                    .park(reactor, read.hdr.cid, read, async move {
+                        get_read_snapshot(&db, &target).await
+                    });
             }
-            // Only gateway PVs (read hook, pending) park, and the gateway is
-            // tokio-only as C's is PROD_HOST (ca-gateway/src/Makefile:93), so
-            // a HandOff driver refuses a read it cannot answer now.
-            let Some(snapshot) = try_get_read_snapshot_local(db, &entry.target) else {
-                return Err(epics_base_rs::error::CaError::Protocol(
-                    "READ went async on a hand-off driver, which has no completion owner".into(),
-                ));
-            };
-            answer_read(
-                writer,
-                &read,
-                entry,
-                Ok(snapshot),
-                state.client_minor_version(),
-            )?;
-        }
+        },
 
         CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
             // Thin caller: the shared wire logic (SID/type/access gates, payload
@@ -8481,6 +8488,33 @@ pub(crate) struct ReadRequest {
     count: u32,
 }
 
+/// What [`on_read`] did with a READ / READ_NOTIFY.
+pub(crate) enum ReadStep {
+    /// Answered, or refused, now; any reply is queued to the outbox.
+    Done,
+    /// The PV cannot answer now, or an earlier read of its channel is still
+    /// parked: the driver parks it on [`ParkedReads`] or refuses it. Only
+    /// where an async front-end exists, as with `SubscriptionDelivery::AsyncSpawn`.
+    #[cfg(tokio_backend)]
+    Park(ParkedFetch),
+}
+
+/// A read [`on_read`] left for its driver, and the channel it fetches from.
+#[cfg(tokio_backend)]
+pub(crate) struct ParkedFetch {
+    read: ReadRequest,
+    target: ChannelTarget,
+}
+
+/// Only gateway PVs (read hook, pending) park, and the gateway is tokio-only
+/// as C's is PROD_HOST (ca-gateway/src/Makefile:93), so a driver with nowhere
+/// to park a read it cannot answer now refuses it.
+fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
+    epics_base_rs::error::CaError::Protocol(
+        "READ went async on a hand-off driver, which has no completion owner".into(),
+    )
+}
+
 /// A GET's snapshot, as `get_read_snapshot` gives it.
 type ReadResult =
     Result<Option<epics_base_rs::server::snapshot::Snapshot>, epics_base_rs::error::CaError>;
@@ -8499,6 +8533,18 @@ pub(crate) struct ParkedReads {
     settled_tx: tokio::sync::mpsc::UnboundedSender<SettledRead>,
     settled_rx: tokio::sync::mpsc::UnboundedReceiver<SettledRead>,
     next_token: u64,
+}
+
+/// The embedded targets have no async front-end, so no read parks there.
+#[cfg(not(tokio_backend))]
+#[derive(Default)]
+pub(crate) struct ParkedReads {}
+
+#[cfg(not(tokio_backend))]
+impl ParkedReads {
+    fn holds(&self, _sid: u32) -> bool {
+        false
+    }
 }
 
 #[cfg(tokio_backend)]

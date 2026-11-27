@@ -1228,15 +1228,29 @@ fn report_refusal(mut e: CaError, tail: &mut PutTail) -> CaError {
 
 /// The gate an `_already_locked` put entry takes from its caller, minted by
 /// [`PvDatabase::lock_for_put`] for the record and field it puts. The entry
-/// reads its target from here, so a put cannot run or settle under a gate
-/// taken for another record; it drops the gate once the body has run and
-/// settles the put after that.
+/// writes the cell the gate was taken on, so a put cannot run or settle
+/// under a gate taken for another record; it drops the gate once the body
+/// has run and settles the put after that.
 #[must_use = "the record's gate is released as soon as this is dropped"]
 pub struct HeldRecord<'n> {
+    /// The name the put was made to, which a refusal reports.
     record: &'n [u8],
     field: &'n str,
-    gate: Option<PutGate>,
+    /// `None` when `record` names no record.
+    target: Option<GatedRecord>,
     parses: LinkPutParses,
+}
+
+impl HeldRecord<'_> {
+    fn not_found(&self) -> CaError {
+        channel_not_found(self.record, self.field)
+    }
+}
+
+/// The refusal of a put to `record`.`field` whose record is not there, named
+/// as a by-name put's refusal names it.
+fn channel_not_found(record: &[u8], field: &str) -> CaError {
+    CaError::ChannelNotFound(format!("{}.{field}", String::from_utf8_lossy(record)))
 }
 
 /// The puts of one transaction made under a [`super::ManyRecordWriteGuard`]
@@ -1331,11 +1345,7 @@ impl<'a, 'h> HeldPuts<'a, 'h> {
         let mut put = self
             .db
             .put_record_pv_body(record, field, value, &mut chain)
-            .unwrap_or_else(|| {
-                Err(CaError::ChannelNotFound(
-                    String::from_utf8_lossy(record).into_owned(),
-                ))
-            });
+            .unwrap_or_else(|| Err(channel_not_found(record, field)));
         let owed = HeldPut::new(false, &mut put, chain.tail, LinkPutParses::default());
         self.owed.push(OwedPut {
             record,
@@ -2531,11 +2541,7 @@ impl PvDatabase {
         let mut chain = PutChain::root(&mut visited);
         let put = self
             .put_record_pv_body(held.record, held.field, value, &mut chain)
-            .unwrap_or_else(|| {
-                Err(CaError::ChannelNotFound(
-                    String::from_utf8_lossy(held.record).into_owned(),
-                ))
-            });
+            .unwrap_or_else(|| Err(held.not_found()));
         self.settle_held(held, false, put, chain.tail)
     }
 
@@ -2549,11 +2555,14 @@ impl PvDatabase {
         value: &EpicsValue,
     ) -> HeldRecord<'n> {
         let record = record.as_ref();
-        let parses = self.parse_link_put(record, field, value);
+        let Ok(gated) = self.gate_put(record, field, Some(value), |name, rec| {
+            Ok::<_, std::convert::Infallible>(self.parse_link_put(name, rec, field, value))
+        });
+        let (parses, target) = gated.map_or_else(Default::default, |(p, t)| (p, Some(t)));
         HeldRecord {
             record,
             field,
-            gate: self.acquire_put_gate(record, field, Some(value)),
+            target,
             parses,
         }
     }
@@ -2572,22 +2581,24 @@ impl PvDatabase {
         split: PutSplit,
     ) -> (CaResult<()>, HeldPut) {
         let link_text = is_link_text(&value);
-        let HeldRecord {
-            gate, mut parses, ..
-        } = self.lock_for_put(record, field, &value);
+        let mut held = self.lock_for_put(record, field, &value);
         let mut tail = PutTail::default();
-        let mut put = self
-            .put_record_field_from_ca_body(
-                record,
-                field,
-                value,
-                NotifyRequest::None(split),
-                &mut parses,
-                &mut tail,
-            )
-            .map(|_| ())
-            .map_err(PutRefused::into_error);
-        drop(gate);
+        let mut put = match &held.target {
+            Some(target) => self
+                .put_record_field_from_ca_body(
+                    target,
+                    field,
+                    value,
+                    NotifyRequest::None(split),
+                    &mut held.parses,
+                    &mut tail,
+                )
+                .map(|_| ())
+                .map_err(PutRefused::into_error),
+            None => Err(held.not_found()),
+        };
+        let HeldRecord { target, parses, .. } = held;
+        drop(target);
         let owed = HeldPut::new(link_text, &mut put, tail, parses);
         (put, owed)
     }
@@ -2646,27 +2657,27 @@ impl PvDatabase {
             .map_err(|e| crate::error::DbStatus::of_error(&e))
     }
 
-    /// What a put of `value` to `record`.`field` makes before its gate when
-    /// `field` is a DBF link field: the text, both parses and the new dset
-    /// ([`LinkPutParses`]). Empty for any other field, and for a value the
-    /// request-type switch refuses, which the body refuses under the gate.
-    fn parse_link_put(&self, record: &[u8], field: &str, value: &EpicsValue) -> LinkPutParses {
-        let Some(rec) = self.get_record(record) else {
-            return LinkPutParses::default();
-        };
+    /// What a put of `value` to `canonical`.`field` makes before its gate
+    /// when `field` is a DBF link field: the text, both parses and the new
+    /// dset ([`LinkPutParses`]). Empty for any other field, and for a value
+    /// the request-type switch refuses, which the body refuses under the gate.
+    fn parse_link_put(
+        &self,
+        canonical: &[u8],
+        rec: &std::sync::Arc<RecordCell>,
+        field: &str,
+        value: &EpicsValue,
+    ) -> LinkPutParses {
         let (field, _) = rec.put_name(field);
         let Ok(Some(text)) = link_put_text(rec.rdes().record_type, &field, value) else {
             return LinkPutParses::default();
         };
-        let canonical = self
-            .resolve_alias(record)
-            .unwrap_or_else(|| RecordName::from(record));
         if let Some(desc) =
             crate::server::record::record_instance::field_desc_in(rec.rdes().fields, &field)
             && let Some(class) = crate::types::link_class_of(desc)
         {
             crate::server::record::warn_discarded_cp(
-                &canonical,
+                canonical,
                 desc.name,
                 crate::server::record::LinkFieldType::for_class(class),
                 text.as_bytes(),
@@ -2682,7 +2693,7 @@ impl PvDatabase {
         let mut common = PreparedCommonLink::for_put(&field, &value);
         if let Some(l) = common.as_mut() {
             l.relink(|parsed, ftype| self.add_link(parsed, ftype));
-            l.ask_add_record(self, &rec);
+            l.ask_add_record(self, rec);
         }
         LinkPutParses {
             text: Some(text),
@@ -2702,10 +2713,10 @@ impl PvDatabase {
         let HeldRecord {
             record,
             field,
-            gate,
+            target,
             parses,
         } = held;
-        drop(gate);
+        drop(target);
         drop(parses);
         self.after_put_gate(record, field, link_text, put, tail)
     }
@@ -2767,19 +2778,16 @@ impl PvDatabase {
         body(&mut held.puts)
     }
 
-    /// Take the L1 advisory write gate a put to `name` needs, if any.
+    /// Take the L1 advisory write gate a put to `rec` needs.
     ///
     /// The gate boundary of the whole put family: EVERY `_already_locked`
     /// entry is the body below this line and contains no `.await`, so an
     /// caller that already owns the gate calls the body directly and a caller
-    /// that does not calls this first. C's shape exactly — `dbPutField` does
-    /// `dbScanLock(precord)` … `dbScanUnlock(precord)` around a `dbPut` that
-    /// itself never blocks (`dbAccess.c:1246-1300`).
+    /// that does not calls [`Self::gate_put`] first. C's shape exactly —
+    /// `dbPutField` does `dbScanLock(precord)` … `dbScanUnlock(precord)`
+    /// around a `dbPut` that itself never blocks (`dbAccess.c:1246-1300`).
     ///
-    /// `None` when `name` names no record: a simple PV has no `dbCommon` and
-    /// therefore no `dbScanLock` in C either. The record lookup is repeated by
-    /// the body — a map read, and records are never removed once loaded.
-    /// The gate a put of `value` to `record.field` needs — C's
+    /// The gate a put of `value` to `rec.field` needs — C's
     /// `dbScanLock(precord)`, or for a DBF link field `dbPutFieldLink`'s
     /// `dbScanLockMany` over the record AND the local record the new link
     /// names (`dbAccess.c:1115-1123`). The relink that follows a link write
@@ -2787,8 +2795,7 @@ impl PvDatabase {
     /// sets it moves out of (`record_lock.rs`, `Registry::place`); taking
     /// both here, in id order, is what lets the relink run inside the
     /// window as a re-entry rather than nest a second set under the first.
-    /// `None` when `record` is not a record; `value` is `None` for a gate
-    /// that guards no write.
+    /// `value` is `None` for a gate that guards no write.
     ///
     /// A caller that reaches a link-field write already holding the record's
     /// set (`*_already_locked`, a deferred put-notify restart) does nest the
@@ -2796,26 +2803,110 @@ impl PvDatabase {
     /// called under a `dbScanLock`.
     fn acquire_put_gate(
         &self,
+        name: &RecordName,
+        rec: &std::sync::Arc<RecordCell>,
+        field: &str,
+        value: Option<&EpicsValue>,
+    ) -> PutGate {
+        if let Some(target) = value.and_then(|value| self.db_link_put_target(rec, field, value)) {
+            return PutGate::Many {
+                _held: self.lock_records([name.clone(), target]),
+                #[cfg(test)]
+                _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
+            };
+        }
+        PutGate::One {
+            _held: self.lock_instance(rec),
+            #[cfg(test)]
+            _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
+        }
+    }
+
+    /// `record` resolved once, `prepare` run on the cell it names, and the
+    /// gate a put of `value` to its `field` takes ([`Self::acquire_put_gate`])
+    /// taken on that same cell, so the cell a put writes is the one its gate
+    /// holds. `prepare` is what C makes before `dbScanLock`; its refusal
+    /// returns before any gate. `Ok(None)` when `record` names no record: a
+    /// simple PV has no `dbCommon` and therefore no `dbScanLock` in C either.
+    /// The prepared value comes first, so a caller's bindings drop the gate
+    /// before it.
+    fn gate_put<P, E>(
+        &self,
         record: &[u8],
         field: &str,
         value: Option<&EpicsValue>,
-    ) -> Option<PutGate> {
-        let rec = self.get_record(record)?;
-        if let Some(target) = value.and_then(|value| self.db_link_put_target(&rec, field, value)) {
-            let canonical = self
-                .resolve_alias(record)
-                .unwrap_or_else(|| RecordName::from(record));
-            return Some(PutGate::Many {
-                _held: self.lock_records([canonical, target]),
-                #[cfg(test)]
-                _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
-            });
+        prepare: impl FnOnce(&RecordName, &std::sync::Arc<RecordCell>) -> Result<P, E>,
+    ) -> Result<Option<(P, GatedRecord)>, E> {
+        let Some((name, rec)) = self.lookup_record(record) else {
+            return Ok(None);
+        };
+        // Once, as C's `dbPutFieldLink` parses once: a retry repeats only
+        // the gate ([`Self::regate_put`]).
+        let prepared = prepare(&name, &rec)?;
+        let gate = self.acquire_put_gate(&name, &rec, field, value);
+        if gate_holds(&rec) {
+            return Ok(Some((
+                prepared,
+                GatedRecord {
+                    _gate: gate,
+                    name,
+                    rec,
+                },
+            )));
         }
-        Some(PutGate::One {
-            _held: self.lock_instance(&rec),
-            #[cfg(test)]
-            _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
-        })
+        drop(gate);
+        Ok(self
+            .regate_put(name, rec, field, value)
+            .map(|gated| (prepared, gated)))
+    }
+
+    /// [`Self::gate_put`] past a gate that missed `rec`: the gate again, on
+    /// `rec` alone. What `prepare` made is a fact of that record (a
+    /// waveform's FTVL decides what its `VAL$` is), so once it is removed
+    /// the put is refused, whatever record took its name.
+    #[cold]
+    fn regate_put(
+        &self,
+        name: RecordName,
+        rec: std::sync::Arc<RecordCell>,
+        field: &str,
+        value: Option<&EpicsValue>,
+    ) -> Option<GatedRecord> {
+        loop {
+            if rec.read().is_destroyed() {
+                return None;
+            }
+            let gate = self.acquire_put_gate(&name, &rec, field, value);
+            if gate_holds(&rec) {
+                return Some(GatedRecord {
+                    _gate: gate,
+                    name,
+                    rec,
+                });
+            }
+        }
+    }
+
+    /// The gate on the record `record` names, for a caller that holds
+    /// nothing made from it: past a gate taken on a record removed after its
+    /// lookup, the lookup and the gate again.
+    fn gate_record(
+        &self,
+        record: &[u8],
+        field: &str,
+        value: Option<&EpicsValue>,
+    ) -> Option<GatedRecord> {
+        loop {
+            let (name, rec) = self.lookup_record(record)?;
+            let gate = self.acquire_put_gate(&name, &rec, field, value);
+            if gate_holds(&rec) {
+                return Some(GatedRecord {
+                    _gate: gate,
+                    name,
+                    rec,
+                });
+            }
+        }
     }
 
     /// The local record a DB link field `field` of `rec` would reach with
@@ -3431,17 +3522,22 @@ impl PvDatabase {
             return Ok(());
         }
 
-        if let Some((canonical, rec)) = self.lookup_record(base) {
-            let (field, at) =
-                crate::server::record::record_instance::PutAddr::resolve_named(&rec, field)?;
-            // A public record-write API takes the same advisory write gate
-            // (`dbScanLock` analogue) as every other put, held across the
-            // whole `dbPut`, so a gateway or sequencer write cannot land
-            // between the member writes of an atomic group.
-            let _record_gate = self.acquire_put_gate(base, &field, Some(&value));
+        // A public record-write API takes the same advisory write gate
+        // (`dbScanLock` analogue) as every other put, held across the
+        // whole `dbPut`, so a gateway or sequencer write cannot land
+        // between the member writes of an atomic group.
+        let gated = self.gate_put(base, field, Some(&value), |_, rec| {
+            crate::server::record::record_instance::PutAddr::resolve_named(rec, field)
+        })?;
+        if let Some(((field, at), held)) = gated {
+            let GatedRecord {
+                name: canonical,
+                rec,
+                ..
+            } = &held;
             let target = PutTarget {
-                name: &canonical,
-                rec: &rec,
+                name: canonical,
+                rec,
                 field: &field,
                 at: &at,
             };
@@ -3453,7 +3549,7 @@ impl PvDatabase {
                 PutVia::DbPut,
                 tail,
             )?;
-            self.finish_put_stage(&canonical, &rec, stage, None, &mut super::ProcStack::new())?;
+            self.finish_put_stage(canonical, rec, stage, None, &mut super::ProcStack::new())?;
             // The driver idiom `dbPut` + `db_post_events(DBE_VALUE|DBE_LOG)`:
             // `dbPut` posts every field but a `pp(TRUE)` value field
             // (`dbAccess.c:1411-1414`), so this post is that field's, once
@@ -3579,14 +3675,17 @@ impl PvDatabase {
     ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
         let link_text = is_link_text(&value);
         let mut tail = PutTail::default();
-        let put = self.put_record_field_from_ca_body(
-            held.record,
-            held.field,
-            value,
-            NotifyRequest::New,
-            &mut held.parses,
-            &mut tail,
-        );
+        let put = match &held.target {
+            Some(target) => self.put_record_field_from_ca_body(
+                target,
+                held.field,
+                value,
+                NotifyRequest::New,
+                &mut held.parses,
+                &mut tail,
+            ),
+            None => Err(held.not_found().into()),
+        };
         self.settle_held(held, link_text, put, tail)
     }
 
@@ -3801,12 +3900,11 @@ impl PvDatabase {
         self.check_external_put_preconditions(record_name, field)
             .await?;
         let rx = {
-            let _record_gate = self.acquire_put_gate(record_name, "", None);
-            let rec = self.get_record(record_name).ok_or_else(|| {
-                CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
-            })?;
-            self.cancel_unanswerable_notify(record_name);
-            let mut guard = rec.write();
+            let held = self
+                .gate_record(record_name, "", None)
+                .ok_or_else(|| channel_not_found(record_name, field))?;
+            self.cancel_unanswerable_notify_of(&held.rec);
+            let mut guard = held.rec.write();
             if !guard.notify_put_is_owned() {
                 return Ok(());
             }
@@ -3912,13 +4010,12 @@ impl PvDatabase {
         value: u16,
     ) -> CaResult<()> {
         let record_name = record_name.as_ref();
-        let rec = self.get_record(record_name).ok_or_else(|| {
-            CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
-        })?;
-        let field_upper = rec.canonical_field(field);
-        let _record_gate = self.lock_instance(&rec);
+        let held = self
+            .gate_record(record_name, "", None)
+            .ok_or_else(|| channel_not_found(record_name, field))?;
+        let field_upper = held.rec.canonical_field(field);
 
-        let mut instance = rec.write();
+        let mut instance = held.rec.write();
         check_put_disabled(&instance, &field_upper)?;
         match ack {
             crate::server::record::AlarmAck::Transient => instance.put_ackt(value),
@@ -3949,17 +4046,20 @@ impl PvDatabase {
     ) -> CaResult<()> {
         let link_text = is_link_text(&value);
         let mut tail = PutTail::default();
-        let put = self
-            .put_record_field_from_ca_body(
-                held.record,
-                held.field,
-                value,
-                NotifyRequest::None(split),
-                &mut held.parses,
-                &mut tail,
-            )
-            .map(|_| ())
-            .map_err(PutRefused::into_error);
+        let put = match &held.target {
+            Some(target) => self
+                .put_record_field_from_ca_body(
+                    target,
+                    held.field,
+                    value,
+                    NotifyRequest::None(split),
+                    &mut held.parses,
+                    &mut tail,
+                )
+                .map(|_| ())
+                .map_err(PutRefused::into_error),
+            None => Err(held.not_found()),
+        };
         drop(scope);
         self.settle_held(held, link_text, put, tail)
     }
@@ -3991,9 +4091,11 @@ impl PvDatabase {
         // it -- firing a `block=true` completion for a cycle the client never
         // requested, and leaving this one to run unarmed.
         let installed = {
-            let _record_gate = self.acquire_put_gate(record_name, "", None);
+            let held = self.gate_record(record_name, "", None).ok_or_else(|| {
+                CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
+            })?;
             self.install_notify_and_process_already_locked(
-                record_name,
+                &held,
                 completion_tx,
                 NotifyArrival::Fresh,
             )
@@ -4059,9 +4161,10 @@ impl PvDatabase {
         record_name: impl AsRef<[u8]>,
         split: PutSplit,
     ) -> CaResult<()> {
-        let record_name = record_name.as_ref();
-        let _record_gate = self.acquire_put_gate(record_name, "", None);
-        self.put_driven_process_already_locked(record_name, split)
+        let Some(held) = self.gate_record(record_name.as_ref(), "", None) else {
+            return Ok(());
+        };
+        self.put_driven_process_split(&held.name, &held.rec, Some(split))
     }
 
     /// [`Self::put_driven_process`] for a caller that already owns the
@@ -4071,20 +4174,21 @@ impl PvDatabase {
         record_name: impl AsRef<[u8]>,
         split: PutSplit,
     ) -> CaResult<()> {
-        self.put_driven_process_split(record_name.as_ref(), Some(split))
+        let Some((name, rec)) = self.lookup_record(record_name) else {
+            return Ok(());
+        };
+        self.put_driven_process_split(&name, &rec, Some(split))
     }
 
     /// The body of both, with a put-notify's `None` split.
     fn put_driven_process_split(
         &self,
         record_name: &[u8],
+        rec: &RecordCell,
         split: Option<PutSplit>,
     ) -> CaResult<()> {
-        let Some(rec) = self.get_record(record_name) else {
-            return Ok(());
-        };
         let gate = super::FrameGate::of_held(rec.lock_record());
-        if !db_process_claim(&rec, gate.set(), split) {
+        if !db_process_claim(rec, gate.set(), split) {
             return Ok(());
         }
         let mut visited = crate::server::database::ProcStack::new();
@@ -4117,10 +4221,10 @@ impl PvDatabase {
         // field refused) must still release them, which dropping the senders
         // does — the same completion a `dbNotifyCancel` gives the C client.
         let (rec, hands_on, put) = {
-            let _record_gate = self.acquire_put_gate(record_name, "", None);
-            let Some(rec) = self.get_record(record_name) else {
+            let Some(held) = self.gate_record(record_name, "", None) else {
                 return;
             };
+            let rec = std::sync::Arc::clone(&held.rec);
             let queued = loop {
                 match rec.write().take_next_notify_restart() {
                     None => return,
@@ -4142,7 +4246,7 @@ impl PvDatabase {
                     // No parses: a put to a DBF link field is never deferred
                     // (`is_dbf_link_field` in the body), so none replays.
                     let put = self.put_record_field_from_ca_body(
-                        record_name,
+                        &held,
                         &field,
                         value,
                         NotifyRequest::Deferred(completion),
@@ -4177,7 +4281,7 @@ impl PvDatabase {
                         (rec, true, None)
                     } else {
                         let _ = self.install_notify_and_process_already_locked(
-                            record_name,
+                            &held,
                             completion,
                             NotifyArrival::Replay,
                         );
@@ -4195,11 +4299,11 @@ impl PvDatabase {
         }
     }
 
-    /// Arm `record_name`'s wait-set around `completion` and drive one process
+    /// Arm `held`'s wait-set around `completion` and drive one process
     /// cycle -- the gate-held body behind every put-notify entry in this file,
     /// and the only one that reaches the record's `notify` slot.
     ///
-    /// **The caller MUST hold `record_name`'s advisory write gate.** That is
+    /// **`held` is the record's advisory write gate.** That is
     /// the whole of C's gated region: both entries take the record lock before
     /// `processNotifyCommon` runs -- `dbProcessNotify` at dbNotify.c:355 for a
     /// fresh arrival, `notifyCallback` at `:282` for a replay -- and hold it
@@ -4211,25 +4315,16 @@ impl PvDatabase {
     /// synchronously.
     fn install_notify_and_process_already_locked(
         &self,
-        record_name: &[u8],
+        held: &GatedRecord,
         completion: crate::runtime::sync::oneshot::Sender<()>,
         arrival: NotifyArrival,
     ) -> CaResult<NotifyInstall> {
-        // Collect-then-act: clone the handle under a brief map read, drop the
-        // map lock before taking the per-record write lock.
-        //
-        // Resolved, not raw: C addresses a notify by `dbCommon *`, so an alias
-        // is the same record (`dbNotify.c:492-499` and the park test at
-        // `:225-232` compare record pointers). The map is keyed by the
-        // canonical name, and the caller's `acquire_put_gate` already locked
-        // THAT name -- a raw lookup here missed the record whose gate it was
-        // standing behind.
-        let rec_arc = self.get_record(record_name).ok_or_else(|| {
-            CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
-        })?;
-        self.cancel_unanswerable_notify(record_name);
+        // The gated cell, not the caller's name: C addresses a notify by
+        // `dbCommon *`, so an alias is the same record (`dbNotify.c:492-499`
+        // and the park test at `:225-232` compare record pointers).
+        self.cancel_unanswerable_notify_of(&held.rec);
         let notify = {
-            let mut guard = rec_arc.write();
+            let mut guard = held.rec.write();
             if arrival.defers(&guard) {
                 guard.queue_notify_put(crate::server::record::DeferredNotify::Process {
                     completion,
@@ -4255,7 +4350,7 @@ impl PvDatabase {
             notify
         };
         let mut visited = crate::server::database::ProcStack::new();
-        self.process_record_with_links_already_locked(record_name, &mut visited)
+        self.process_record_with_links_already_locked(&held.name, &mut visited)
             .or_else(CaError::unless_process_status)?;
         Ok(NotifyInstall::Armed(notify))
     }
@@ -4289,10 +4384,13 @@ impl PvDatabase {
     ///
     /// [`NotifyWaitSet::joined_records`]: crate::server::record::NotifyWaitSet
     pub fn cancel_unanswerable_notify(&self, record_name: impl AsRef<[u8]>) {
-        let record_name = record_name.as_ref();
-        let Some(rec) = self.get_record(record_name) else {
-            return;
-        };
+        if let Some(rec) = self.get_record(record_name.as_ref()) {
+            self.cancel_unanswerable_notify_of(&rec);
+        }
+    }
+
+    /// [`Self::cancel_unanswerable_notify`] entered at the cell `rec`.
+    fn cancel_unanswerable_notify_of(&self, rec: &RecordCell) {
         let Some(dead) = rec.read().unanswerable_notify() else {
             return;
         };
@@ -4349,13 +4447,14 @@ impl PvDatabase {
     fn process_refused_notify(
         &self,
         record_name: &[u8],
+        rec: &RecordCell,
         claim: Option<(
             NotifyClaim<'_>,
             Option<crate::runtime::sync::oneshot::Receiver<()>>,
         )>,
     ) -> crate::server::record::ProcessCompletion {
         let parked = claim.map(|(c, rx)| (c.commit_refused(), rx));
-        let _ = self.put_driven_process_split(record_name, None);
+        let _ = self.put_driven_process_split(record_name, rec, None);
         parked.map_or(
             crate::server::record::ProcessCompletion::Sync,
             parked_completion,
@@ -4363,11 +4462,11 @@ impl PvDatabase {
     }
 
     /// The gate-held body of the whole CA field-put family — a `fn`, so
-    /// nothing in it can suspend while the L1 gate is held. The gate is the
-    /// caller's; see `acquire_put_gate`.
+    /// nothing in it can suspend while the L1 gate is held. The gate is
+    /// `held`'s, taken on the cell the body writes; see `gate_put`.
     fn put_record_field_from_ca_body(
         &self,
-        record_name: &[u8],
+        held: &GatedRecord,
         field: &str,
         mut value: EpicsValue,
         notify_request: NotifyRequest,
@@ -4377,33 +4476,21 @@ impl PvDatabase {
         let want_notify = notify_request.wants_notify();
         let split = notify_request.split();
 
-        // Get record Arc — alias-aware (epics-base PR #336) so a CA
-        // client that connects via an alias name can put fields on
-        // the canonical record.
-        let rec = self.get_record(record_name).ok_or_else(|| {
-            CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
-        })?;
+        // The canonical name and its cell, resolved once by the caller's
+        // gate — alias-aware (epics-base PR #336) so a CA client that
+        // connects via an alias name puts fields on the canonical record.
+        let GatedRecord { name, rec, .. } = held;
+        let record_name: &[u8] = name;
         let (field, at) =
-            crate::server::record::record_instance::PutAddr::resolve_named(&rec, field)?;
-        // Normalise to the canonical name for the rest of this
-        // function — every subsequent call (PACT/LCNT lookup,
-        // `process_record_with_links`, `update_scan_index`) uses the
-        // raw records map and would miss when `record_name` is an
-        // alias. Resolve once up front.
-        let canonical_owned;
-        let record_name: &[u8] = if let Some(target) = self.resolve_alias(record_name) {
-            canonical_owned = target;
-            &canonical_owned
-        } else {
-            record_name
-        };
+            crate::server::record::record_instance::PutAddr::resolve_named(rec, field)?;
 
         // The caller holds the record's advisory write gate — the
-        // `dbScanLock(precord)` analogue, taken by `acquire_put_gate`
-        // or (QSRV atomic group PUT) by `lock_records` over the whole member
-        // set. While it is held a plain write to the same record blocks, so a
-        // direct backing-record write cannot land between member writes of an
-        // atomic group transaction. It is held until the function returns.
+        // `dbScanLock(precord)` analogue, taken by `gate_put`, under which
+        // the QSRV atomic group PUT's `lock_records` over the whole member
+        // set may already be. While it is held a plain write to the same
+        // record blocks, so a direct backing-record write cannot land between
+        // member writes of an atomic group transaction. It is held until the
+        // function returns.
 
         // Special field intercepts (read lock, then drop)
         {
@@ -4448,13 +4535,17 @@ impl PvDatabase {
             ..
         } = parses;
         create_put_link_channel(self, link.as_ref(), common_link.as_ref());
+        let is_dbf_link_field =
+            crate::types::dbf_link_class(rec.rdes().record_type, &field).is_some();
         // C `dbPutFieldLink` (`dbAccess.c:1261`): a write to a DBF link field
         // relinks the record's lock set, and its parse/`dbCanSetLink` refusals
         // return before it does. Taken out below them, so a refused put never
         // relinks (a relink reads the caller's frame record too), and above
         // every write guard so that each later exit discharges it; see
         // `record_lock.rs`'s `LockSetEdit`.
-        let _relink = self.link_field_write(record_name, &field);
+        let _relink = is_dbf_link_field
+            .then(|| self.link_field_write(record_name, &field))
+            .flatten();
 
         // C `processNotifyCommon` (dbNotify.c:225-232) tests PACT ABOVE the
         // put — `if (precord->pact) { ... pnotify->state =
@@ -4494,8 +4585,8 @@ impl PvDatabase {
         // semantics for these fields (writes the value;
         // `put_drives_processing_of` is false — no link field is `pp` or PROC —
         // so it processes nothing and returns immediate completion), so a link
-        // field only skips the notify slot: no claim, no queue.
-        let is_dbf_link_field = self.is_dbf_link_field(record_name, &field);
+        // field only skips the notify slot: no claim, no queue
+        // (`is_dbf_link_field` above).
         // The claim on this record's put-notify slot, held for the rest of the
         // body. `None` for a fire-and-forget put, which parks nothing — C
         // builds a `putNotify` only in `dbPutNotify`. See [`NotifyClaim`] for
@@ -4507,7 +4598,7 @@ impl PvDatabase {
         )> = None;
         if want_notify && !is_dbf_link_field {
             let is_restart = notify_request.is_restart();
-            self.cancel_unanswerable_notify(record_name);
+            self.cancel_unanswerable_notify_of(rec);
             let mut guard = rec.write();
             // A restart is already the record's owner, so only PACT can stop it
             // (C skips dbNotify.c:213 for it and falls straight to :225).
@@ -4556,7 +4647,7 @@ impl PvDatabase {
             // that is not a process cycle drops the claim.
             if let Some((completion, completion_rx)) = notify_request.into_completion() {
                 claim = Some((
-                    Self::claim_put_notify(&rec, &mut guard, completion),
+                    Self::claim_put_notify(rec, &mut guard, completion),
                     completion_rx,
                 ));
             }
@@ -4597,7 +4688,7 @@ impl PvDatabase {
             let proc_store = {
                 let target = PutTarget {
                     name: record_name,
-                    rec: &rec,
+                    rec,
                     field: &field,
                     at: &at,
                 };
@@ -4610,7 +4701,7 @@ impl PvDatabase {
                     .and_then(|stage| {
                         self.finish_put_stage(
                             record_name,
-                            &rec,
+                            rec,
                             stage,
                             None,
                             &mut super::ProcStack::new(),
@@ -4624,7 +4715,7 @@ impl PvDatabase {
                 // non-zero `dbPut` status (`dbAccess.c:1263-1264`), so it must NOT
                 // process. Either way the client is answered `ECA_PUTFAIL`.
                 let completion = if want_notify {
-                    self.process_refused_notify(record_name, claim.take())
+                    self.process_refused_notify(record_name, rec, claim.take())
                 } else {
                     crate::server::record::ProcessCompletion::Unprocessed
                 };
@@ -4650,7 +4741,7 @@ impl PvDatabase {
             // when `acquire_gate`, and the caller (an atomic group PUT) holds it
             // when not. The gate is not reentrant, so acquiring it again
             // here deadlocks every PROC put.
-            let processed = self.put_driven_process_split(record_name, split);
+            let processed = self.put_driven_process_split(record_name, rec, split);
             return put_answer(parked, processed);
         }
 
@@ -4668,7 +4759,7 @@ impl PvDatabase {
         let mut refused_processes = false;
         let target = PutTarget {
             name: record_name,
-            rec: &rec,
+            rec,
             field: &field,
             at: &at,
         };
@@ -4680,12 +4771,12 @@ impl PvDatabase {
         let put = self
             .db_put_at(None, target, PutSrc::Owned(value).into(), 0, via, tail)
             .and_then(|stage| {
-                self.finish_put_stage(record_name, &rec, stage, None, &mut super::ProcStack::new())
+                self.finish_put_stage(record_name, rec, stage, None, &mut super::ProcStack::new())
             });
         report_add_record_refusal(common_link, record_name);
         if let Err(e) = put {
             let completion = if want_notify && refused_processes {
-                self.process_refused_notify(record_name, claim.take())
+                self.process_refused_notify(record_name, rec, claim.take())
             } else {
                 crate::server::record::ProcessCompletion::Unprocessed
             };
@@ -4710,7 +4801,7 @@ impl PvDatabase {
         // pp set), never the default.
         let should_process = {
             let instance = rec.read();
-            put_drives_processing_of(&rec, &instance, &field)
+            put_drives_processing_of(rec, &instance, &field)
         };
 
         if !should_process {
@@ -4766,24 +4857,16 @@ impl PvDatabase {
         // left RVAL/ORAW/ORBV stale. Output records return the default
         // `false` from `soft_channel_skips_convert()`.
         if field == "VAL" {
-            // Collect-then-act: clone the handle under a brief map read, drop
-            // the map lock before the per-record write.
-            let rec_arc = {
-                let recs = self.inner.records.read();
-                recs.get(record_name).cloned()
-            };
-            if let Some(rec_arc) = rec_arc {
-                let mut guard = rec_arc.write();
-                if guard.soft_input_skips_convert() {
-                    guard.record.set_device_did_compute(true);
-                }
+            let mut guard = rec.write();
+            if guard.soft_input_skips_convert() {
+                guard.record.set_device_did_compute(true);
             }
         }
 
         // Process the record after field put — through the single owner of C's
         // `dbPutField:1268-1277` decision, so an async-active record takes the
         // RPRO deferral instead of a doomed re-entrant `dbProcess`.
-        let processed = self.put_driven_process_split(record_name, split);
+        let processed = self.put_driven_process_split(record_name, rec, split);
 
         put_answer(parked, processed)
     }
@@ -4827,20 +4910,27 @@ impl PvDatabase {
         }
 
         // Records — alias-aware (epics-base PR #336).
-        if let Some(rec) = self.get_record(base) {
+        // `put_pv_no_process` is a public record-write API. It must take
+        // the advisory write gate (`dbScanLock` analogue) so its put
+        // cannot land between the member writes of a QSRV atomic group or
+        // a pvalink atomic scan epoch holding `lock_records`. Taken
+        // on the record, so an alias and its target share one gate
+        // for the reason C's do — one `dbCommon`, one `lset`. Held
+        // until return.
+        // Parsed before the gate, and bound ahead of it so the parses
+        // the put replaces drop after it.
+        let gated = self.gate_put(base, field, Some(&value), |name, rec| {
             let (field, at) =
-                crate::server::record::record_instance::PutAddr::resolve_named(&rec, field)?;
-            // `put_pv_no_process` is a public record-write API. It must take
-            // the advisory write gate (`dbScanLock` analogue) so its put
-            // cannot land between the member writes of a QSRV atomic group or
-            // a pvalink atomic scan epoch holding `lock_records`. Taken
-            // on the record, so an alias and its target share one gate
-            // for the reason C's do — one `dbCommon`, one `lset`. Held
-            // until return.
-            // Parsed before the gate, and declared ahead of it so the parses
-            // the put replaces drop after it.
-            let mut parses = self.parse_link_put(base, &field, &value);
-            let _record_gate = self.acquire_put_gate(base, &field, Some(&value));
+                crate::server::record::record_instance::PutAddr::resolve_named(rec, field)?;
+            let parses = self.parse_link_put(name, rec, &field, &value);
+            Ok::<_, CaError>((field, at, parses))
+        })?;
+        if let Some(((field, at, mut parses), held)) = gated {
+            let GatedRecord {
+                name: canonical_base,
+                rec,
+                ..
+            } = &held;
             // A `dbPutField`, so a link text is held to `dbCanSetLink`
             // exactly as a `caput` is. Above the no-mod gate for the reason
             // given at the other body: C's link route is above `dbPut`.
@@ -4881,20 +4971,15 @@ impl PvDatabase {
             // the refusals C returns before relinking, above the write guard
             // so that every later exit discharges it; see `record_lock.rs`'s
             // `LockSetEdit`.
-            let _relink = self.link_field_write(base, &field);
-            // The canonical name itself is wanted further down, by
-            // `update_scan_index` and `run_special_actions`.
-            let canonical_base: RecordName = self
-                .resolve_alias(base)
-                .unwrap_or_else(|| RecordName::from(base));
+            let _relink = self.link_field_write(canonical_base, &field);
 
             // `dbPutField` -> `dbPut`: the request is converted through the
             // `dbPutConvertRoutine` type row against the served field
             // (`dbAccess.c:1350-1391`), as every route converts it, and the
             // put posts as C's `dbPut` does.
             let target = PutTarget {
-                name: &canonical_base,
-                rec: &rec,
+                name: canonical_base,
+                rec,
                 field: &field,
                 at: &at,
             };
@@ -4907,14 +4992,14 @@ impl PvDatabase {
                 .db_put_at(None, target, PutSrc::Owned(value).into(), 0, via, tail)
                 .and_then(|stage| {
                     self.finish_put_stage(
-                        &canonical_base,
-                        &rec,
+                        canonical_base,
+                        rec,
                         stage,
                         None,
                         &mut super::ProcStack::new(),
                     )
                 });
-            report_add_record_refusal(common_link, &canonical_base);
+            report_add_record_refusal(common_link, canonical_base);
             return put;
         }
 
@@ -5043,13 +5128,17 @@ impl PvDatabase {
     pub async fn put_pv_static(&self, name: impl AsRef<[u8]>, text: &str) -> CaResult<()> {
         let name = name.as_ref();
         let (base, field) = super::parse_pv_name(name);
-        let rec = self
-            .get_record(base)
+        let Ok(gated) = self.gate_put(
+            base,
+            field,
+            Some(&EpicsValue::String(text.into())),
+            |_, rec| Ok::<_, std::convert::Infallible>(rec.put_name(field).0),
+        );
+        let (field, held) = gated
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
-        let (field, _) = rec.put_name(field);
+        let rec = &held.rec;
         let record_name = String::from_utf8_lossy(base).into_owned();
-        let _gate = self.acquire_put_gate(base, &field, Some(&EpicsValue::String(text.into())));
-        let _relink = self.link_field_write(base, &field);
+        let _relink = self.link_field_write(&held.name, &field);
         let mut common = Vec::new();
         {
             let mut inst = rec.write();
@@ -5076,7 +5165,7 @@ impl PvDatabase {
             }
         }
         for (field, value) in common {
-            self.put_common_static(base, &rec, &field, value)?;
+            self.put_common_static(base, rec, &field, value)?;
         }
         Ok(())
     }
@@ -5119,11 +5208,12 @@ impl PvDatabase {
     pub fn put_pv_array_static(&self, name: impl AsRef<[u8]>, value: EpicsValue) -> CaResult<()> {
         let name = name.as_ref();
         let (base, field) = super::parse_pv_name(name);
-        let rec = self
-            .get_record(base)
+        let Ok(gated) = self.gate_put(base, field, Some(&value), |_, rec| {
+            Ok::<_, std::convert::Infallible>(rec.put_name(field).0)
+        });
+        let (field, held) = gated
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
-        let (field, _) = rec.put_name(field);
-        let _gate = self.acquire_put_gate(base, &field, Some(&value));
+        let rec = &held.rec;
         let owned = crate::server::db_loader::record_owns_field(&*rec.read().record, &field);
         match owned {
             true => {
@@ -5132,7 +5222,7 @@ impl PvDatabase {
                 inst.recount_after_store(&field);
                 put
             }
-            false => self.put_common_static(base, &rec, &field, value),
+            false => self.put_common_static(base, rec, &field, value),
         }
     }
 }
@@ -5181,6 +5271,24 @@ enum PutGate {
         #[cfg(test)]
         _probe: crate::server::record::record_instance::put_gate_probe::Under,
     },
+}
+
+/// Whether a put gate just taken on `rec` holds the record its lookup found.
+/// `remove_record_entry` unregisters and destroys a record under its own
+/// set: a live cell whose set this thread holds is still the one its name
+/// resolves to. Any other was removed after the lookup.
+#[inline(always)]
+fn gate_holds(rec: &RecordCell) -> bool {
+    rec.lock_record().held_by_this_thread() && !rec.read().is_destroyed()
+}
+
+/// A record a put resolved once ([`PvDatabase::gate_put`]), and the put's
+/// gate, which holds that cell.
+struct GatedRecord {
+    _gate: PutGate,
+    /// The name the record is registered under.
+    name: RecordName,
+    rec: std::sync::Arc<RecordCell>,
 }
 
 /// A `dbPut` body's frame: the [`PutTail`] its entry settles, and the chain
@@ -5880,7 +5988,8 @@ mod tests {
         let (client_tx, _client_rx) = crate::runtime::sync::oneshot::channel();
         assert!(
             db.install_notify_and_process_already_locked(
-                b"REPLAY:TAKEN",
+                &db.gate_record(b"REPLAY:TAKEN", "", None)
+                    .expect("the record is loaded"),
                 client_tx,
                 NotifyArrival::Replay
             )
@@ -6118,7 +6227,8 @@ mod tests {
         let (client_tx, _client_rx) = crate::runtime::sync::oneshot::channel();
         assert!(
             db.install_notify_and_process_already_locked(
-                b"REPLAY:FREE",
+                &db.gate_record(b"REPLAY:FREE", "", None)
+                    .expect("the record is loaded"),
                 client_tx,
                 NotifyArrival::Replay
             )
@@ -6665,13 +6775,13 @@ record(ai, "OTHER") {
         let held = gate.frame(&src).write();
         for (name, value) in refusals.clone() {
             let (record, field) = name.split_once('.').unwrap();
-            let mut parses = db.parse_link_put(record.as_bytes(), field, &value);
+            let mut put = db.lock_for_put(record, field, &value);
             let refused = db.put_record_field_from_ca_body(
-                record.as_bytes(),
+                put.target.as_ref().expect("the record is loaded"),
                 field,
                 value,
                 super::NotifyRequest::New,
-                &mut parses,
+                &mut put.parses,
                 &mut super::PutTail::default(),
             );
             assert!(refused.is_err(), "{name}: {refused:?}");
@@ -6757,6 +6867,142 @@ record(ai, "SRC") {}
             EpicsValue::Double(9.0),
             "re-seeded"
         );
+    }
+
+    /// A by-name link put whose record is removed and re-added between its
+    /// parse and its gate parses once, as C's `dbPutFieldLink` does, so
+    /// `warn_discarded_cp` prints once. The parse is the removed record's,
+    /// so a replacement of any type refuses the put as one to a record that
+    /// is gone.
+    #[epics_macros_rs::epics_test]
+    async fn a_link_put_that_loses_its_record_parses_once() {
+        use crate::runtime::log::{errlog_add_listener, errlog_flush, errlog_remove_listener};
+        use crate::server::record::Record;
+        let ao = || -> Box<dyn Record> { Box::new(crate::server::records::ao::AoRecord::new(0.0)) };
+        let bo = || -> Box<dyn Record> { Box::new(crate::server::records::bo::BoRecord::new(0)) };
+        let text = || EpicsValue::String("LOSE:ELSEWHERE CP".into());
+        let db = PvDatabase::new();
+        for (name, replacement) in [("LOSE:AO", ao()), ("LOSE:BO", bo())] {
+            db.add_record(name, ao()).await.unwrap();
+            let heard = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let id = errlog_add_listener({
+                let (heard, needle) = (heard.clone(), format!("{name}.OUT"));
+                move |m| {
+                    if m.contains(&needle) {
+                        heard.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+            let parses = || {
+                errlog_flush();
+                heard.load(std::sync::atomic::Ordering::Relaxed)
+            };
+
+            let old = db.get_record(name).unwrap();
+            let held = db.lock_instance(&old);
+            let putter = std::thread::spawn({
+                let db = db.clone();
+                move || {
+                    crate::runtime::task::block_on_sync(db.put_record_field_from_ca(
+                        name,
+                        "OUT",
+                        text(),
+                    ))
+                }
+            });
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while parses() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name}: the put parses"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(db.remove_record(name).await);
+            db.add_record(name, replacement).await.unwrap();
+            drop(held);
+            let put = putter.join().unwrap().unwrap();
+
+            assert_eq!(parses(), 1, "{name}: parses of the one put");
+            errlog_remove_listener(id);
+            let channel = format!("{name}.OUT");
+            assert!(
+                matches!(&put, Err(crate::error::CaError::ChannelNotFound(n)) if *n == channel),
+                "{name}: {put:?}"
+            );
+            let out = db.get_pv(&channel).unwrap();
+            assert_eq!(out, EpicsValue::String("".into()), "{name}");
+        }
+    }
+
+    /// `put` on a thread of its own, its outcome once the record its lookup
+    /// found, held here, is removed and `replacement` registered under `name`.
+    async fn put_across_a_replacement<T: Send + 'static>(
+        db: &PvDatabase,
+        name: &'static str,
+        replacement: Box<dyn crate::server::record::Record>,
+        put: impl FnOnce(PvDatabase) -> T + Send + 'static,
+    ) -> T {
+        let old = db.get_record(name).unwrap();
+        let held = db.lock_instance(&old);
+        let unfound = std::sync::Arc::strong_count(&old);
+        let putter = std::thread::spawn({
+            let db = db.clone();
+            move || put(db)
+        });
+        // The putter's lookup holds the cell it found.
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while std::sync::Arc::strong_count(&old) == unfound {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name}: the put looks the record up"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(db.remove_record(name).await);
+        db.add_record(name, replacement).await.unwrap();
+        drop(held);
+        putter.join().unwrap()
+    }
+
+    /// What a put resolves before its gate is a fact of the record it read,
+    /// not of its type: a STRING waveform's `VAL$` is not a DOUBLE one's.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_prepared_on_a_removed_record_refuses_its_replacement() {
+        use crate::server::records::waveform::WaveformRecord;
+        use crate::types::DbFieldType;
+        let db = PvDatabase::new();
+        let string = Box::new(WaveformRecord::new(4, DbFieldType::String));
+        db.add_record("W", string).await.unwrap();
+        let double = Box::new(WaveformRecord::new(4, DbFieldType::Double));
+        let put = put_across_a_replacement(&db, "W", double, |db| {
+            let value = EpicsValue::String("abc".into());
+            crate::runtime::task::block_on_sync(db.put_pv_no_process("W.VAL$", value)).unwrap()
+        })
+        .await;
+        assert!(
+            matches!(&put, Err(crate::error::CaError::ChannelNotFound(n)) if n == "W.VAL$"),
+            "{put:?}"
+        );
+    }
+
+    /// A put that resolves nothing before its gate holds nothing of the
+    /// record its lookup found, so it takes the one its name names once the
+    /// gate holds, of any type.
+    #[epics_macros_rs::epics_test]
+    async fn an_alarm_ack_takes_the_record_that_replaced_its_lookup() {
+        use crate::server::record::AlarmAck;
+        let db = PvDatabase::new();
+        let ao = Box::new(crate::server::records::ao::AoRecord::new(0.0));
+        db.add_record("ACK", ao).await.unwrap();
+        let bo = Box::new(crate::server::records::bo::BoRecord::new(0));
+        let put = put_across_a_replacement(&db, "ACK", bo, |db| {
+            let ack = db.put_alarm_ack_from_ca("ACK", "VAL", AlarmAck::Transient, 0);
+            crate::runtime::task::block_on_sync(ack).unwrap()
+        })
+        .await;
+        put.unwrap();
+        assert_eq!(db.get_pv("ACK.ACKT").unwrap(), EpicsValue::Short(0));
     }
 }
 

@@ -3750,7 +3750,6 @@ async fn run_coordinator(
                         if let Some(circuit) = removed.as_ref().and_then(|ch| ch.link.circuit()) {
                             circuit.fail_io_of(&affected);
                         }
-                        drain_waiters_for_cids(&affected, &in_flight);
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
                         let delay = channels.get(&cid).and_then(|ch| {
@@ -4262,7 +4261,7 @@ async fn run_coordinator(
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
                         last_rx_at.remove(&circuit);
                         server_minor_version.remove(&circuit);
-                        handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &in_flight, &snapshots, &exception_slot);
+                        handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr } => {
                         handle_server_disconnect(
@@ -4271,7 +4270,6 @@ async fn run_coordinator(
                             &search_tx,
                             cid,
                             server_addr,
-                            &in_flight,
                             &snapshots,
                             &exception_slot,
                         );
@@ -4306,7 +4304,6 @@ async fn run_coordinator(
                         disconnect_channels(
                             &mut channels,
                             &mut subscriptions,
-                            &in_flight,
                             &snapshots,
                             DisconnectKind::Unresponsive,
                             |ch| {
@@ -4376,13 +4373,15 @@ async fn run_coordinator(
                                                         // the monitor
                                                         // callback. The port's
                                                         // ioid space is
-                                                        // separate, so record
-                                                        // the reply's owner.
-                                                        let Some(circuit) = ch.link.circuit() else {
+                                                        // separate, so the
+                                                        // circuit's table
+                                                        // records the reply's
+                                                        // owner.
+                                                        let Some(Ok(ioid)) = ch.link.circuit().map(|circuit| {
+                                                            circuit.register_sub_update(&in_flight, cid, sub_id)
+                                                        }) else {
                                                             continue;
                                                         };
-                                                        let ioid = in_flight
-                                                            .register_sub_update(circuit, cid, sub_id);
                                                         let _ = transport_tx.send(
                                                             TransportCommand::SubscriptionUpdate {
                                                                 sid: ch.sid,
@@ -4504,7 +4503,6 @@ impl DisconnectKind {
 fn disconnect_channels(
     channels: &mut HashMap<u32, ChannelInner>,
     subscriptions: &mut SubscriptionRegistry,
-    in_flight: &types::InFlightOps,
     snapshots: &ChannelSnapshots,
     kind: DisconnectKind,
     select: impl Fn(&ChannelInner) -> bool,
@@ -4547,7 +4545,6 @@ fn disconnect_channels(
     for circuit in circuits {
         circuit.fail_io_of(&affected_set);
     }
-    drain_waiters_for_cids(&affected_set, in_flight);
 
     for cid in &affected {
         let Some(ch) = channels.get_mut(cid) else {
@@ -4596,7 +4593,6 @@ fn handle_server_disconnect(
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     cid: u32,
     server_addr: SocketAddr,
-    in_flight: &types::InFlightOps,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
 ) {
@@ -4604,7 +4600,6 @@ fn handle_server_disconnect(
     let affected = disconnect_channels(
         channels,
         subscriptions,
-        in_flight,
         snapshots,
         DisconnectKind::CircuitGone,
         |ch| ch.cid == cid && ch.server_addr == Some(server_addr),
@@ -4650,7 +4645,6 @@ fn handle_disconnect(
     circuit: types::CircuitKey,
     io: &CircuitIo,
     diag: &CaDiagnostics,
-    in_flight: &types::InFlightOps,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
 ) {
@@ -4684,7 +4678,6 @@ fn handle_disconnect(
     let affected_cids = disconnect_channels(
         channels,
         subscriptions,
-        in_flight,
         snapshots,
         DisconnectKind::CircuitGone,
         |ch| {
@@ -4734,19 +4727,6 @@ fn handle_disconnect(
     // Clean up stale server_channels entries so beacon anomaly
     // lookups don't reference disconnected channels.
     server_channels.remove(&circuit);
-}
-
-/// Drop every entry in the shared in-flight registry whose cid is in
-/// `cids`. Used by both bulk-disconnect (TcpClosed → handle_disconnect)
-/// and the per-cid SERVER_DISCONN path. Gets and put-callbacks are not
-/// here: they live in their circuit's [`CircuitIo`].
-pub(crate) fn drain_waiters_for_cids(cids: &HashSet<u32>, in_flight: &types::InFlightOps) {
-    // The recovery re-reads of a channel that just left the connected set
-    // will never be answered; their ECA_DISCONN reaches the subscriber via
-    // `mark_disconnected`, so drop the records rather than leak them.
-    in_flight
-        .sub_updates
-        .retain(|_, (cid, _)| !cids.contains(cid));
 }
 
 /// Decide which operational circuits should receive a
@@ -5968,12 +5948,11 @@ mod waiter_drain_tests {
     use tokio::sync::oneshot;
 
     /// A disconnect must wake every blocked read/write future whose cid
-    /// is in the provided set with `Err(CaError::Disconnected)`: gets
-    /// through their circuit's table, writes through
-    /// `drain_waiters_for_cids`. This is the wake path that
-    /// SERVER_DISCONN (cmd 27) and bulk TcpClosed both rely on so a
-    /// blocked `caget`/`caput` future surfaces the disconnect
-    /// instead of stalling on its outer timeout.
+    /// is in the provided set with `Err(CaError::Disconnected)`, through
+    /// their circuit's table. This is the wake path that SERVER_DISCONN
+    /// (cmd 27) and bulk TcpClosed both rely on so a blocked
+    /// `caget`/`caput` future surfaces the disconnect instead of stalling
+    /// on its outer timeout.
     #[tokio::test(flavor = "current_thread")]
     async fn drain_wakes_matching_cid_only() {
         let in_flight = types::InFlightOps::new();
@@ -6003,11 +5982,16 @@ mod waiter_drain_tests {
         );
         io.insert_write(1002, 42, wtx_42);
         io.insert_write(2002, 99, wtx_99);
+        // A recovery re-read of each channel's subscription: cid=42's is
+        // never answered and leaves with the channel.
+        let sub_42 = io.register_sub_update(&in_flight, 42, 1).unwrap();
+        let sub_99 = io.register_sub_update(&in_flight, 99, 2).unwrap();
 
         let mut affected = HashSet::new();
         affected.insert(42u32);
         io.fail_io_of(&affected);
-        drain_waiters_for_cids(&affected, &in_flight);
+        assert_eq!(io.pending_sub_updates(), vec![sub_99]);
+        assert_ne!(sub_42, sub_99);
 
         // cid=42 waiters: ioids removed from maps + Senders fired with Disconnected.
         assert!(!io.pending_reads().contains(&1001));
@@ -6033,7 +6017,6 @@ mod waiter_drain_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn drain_with_empty_cid_set_is_noop() {
-        let in_flight = types::InFlightOps::new();
         let io = types::CircuitIo::new();
         let (rtx, rrx) = oneshot::channel();
         let (wtx, wrx) = oneshot::channel();
@@ -6049,12 +6032,10 @@ mod waiter_drain_tests {
 
         let affected: HashSet<u32> = HashSet::new();
         io.fail_io_of(&affected);
-        drain_waiters_for_cids(&affected, &in_flight);
 
         assert!(io.pending_reads().contains(&10));
         assert!(io.pending_writes().contains(&20));
-        // Drop the registries so the rx awaits don't hang in CI.
-        drop(in_flight);
+        // Drop the table so the rx awaits don't hang in CI.
         drop(io);
         assert!(rrx.await.is_err());
         assert!(wrx.await.is_err());
@@ -6079,7 +6060,7 @@ mod waiter_drain_tests {
         );
 
         // Transport delivers the response first.
-        if let Some((_, tx)) = io.claim_read(100) {
+        if let Some(types::ReadClaim::Get(_, tx)) = io.claim_read(100) {
             let _ = tx.send(types::Answer::local(Ok(types::ReadReply::Raw {
                 data_type: 6,
                 count: 1,
@@ -6474,7 +6455,6 @@ mod disconnect_transition_tests {
             let mut subscriptions = SubscriptionRegistry::new();
             let (search_tx, _search_rx) = mpsc::unbounded_channel();
             let diag = CaDiagnostics::default();
-            let in_flight = types::InFlightOps::new();
             let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
             let raised: Arc<parking_lot::Mutex<Vec<(u32, Vec<u8>, types::ExceptionSite)>>> =
@@ -6495,7 +6475,6 @@ mod disconnect_transition_tests {
                 (addr(), 0),
                 &types::CircuitIo::new(),
                 &diag,
-                &in_flight,
                 &snapshots,
                 &slot,
             );
@@ -6535,7 +6514,6 @@ mod disconnect_transition_tests {
         let mut server_channels: HashMap<types::CircuitKey, HashSet<u32>> = HashMap::new();
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let diag = CaDiagnostics::default();
-        let in_flight = types::InFlightOps::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
         handle_disconnect(
@@ -6546,7 +6524,6 @@ mod disconnect_transition_tests {
             (addr(), 0),
             &types::CircuitIo::new(),
             &diag,
-            &in_flight,
             &snapshots,
             &types::CaExceptionSlot::default(),
         );
@@ -6581,7 +6558,6 @@ mod disconnect_transition_tests {
         channels.insert(42u32, ch);
         channels.insert(43u32, other);
         let mut subscriptions = SubscriptionRegistry::new();
-        let in_flight = types::InFlightOps::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let exception_slot: types::CaExceptionSlot = Default::default();
@@ -6592,7 +6568,6 @@ mod disconnect_transition_tests {
             &search_tx,
             42,
             addr(),
-            &in_flight,
             &snapshots,
             &exception_slot,
         );
@@ -6641,13 +6616,11 @@ mod disconnect_transition_tests {
         let (ch, mut conn_rx) = connected_channel(42, 0);
         channels.insert(42u32, ch);
         let mut subscriptions = SubscriptionRegistry::new();
-        let in_flight = types::InFlightOps::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
         disconnect_channels(
             &mut channels,
             &mut subscriptions,
-            &in_flight,
             &snapshots,
             DisconnectKind::Unresponsive,
             |ch| ch.state() == ChannelState::Connected,
@@ -6689,7 +6662,6 @@ mod disconnect_transition_tests {
         let (ch, mut conn_rx) = connected_channel(42, 0);
         channels.insert(42u32, ch);
         let mut subscriptions = SubscriptionRegistry::new();
-        let in_flight = types::InFlightOps::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
         let (rtx, rrx) = oneshot::channel();
@@ -6732,7 +6704,6 @@ mod disconnect_transition_tests {
         disconnect_channels(
             &mut channels,
             &mut subscriptions,
-            &in_flight,
             &snapshots,
             DisconnectKind::CircuitGone,
             |ch| ch.cid == 42,
@@ -6758,7 +6729,6 @@ mod disconnect_transition_tests {
             let (ch, _rx) = connected_channel(42, 0);
             channels.insert(42u32, ch);
             let mut subscriptions = SubscriptionRegistry::new();
-            let in_flight = types::InFlightOps::new();
             let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
             let (rtx, rrx) = oneshot::channel();
@@ -6777,7 +6747,6 @@ mod disconnect_transition_tests {
             disconnect_channels(
                 &mut channels,
                 &mut subscriptions,
-                &in_flight,
                 &snapshots,
                 kind,
                 |ch| ch.cid == 42,
@@ -6971,7 +6940,7 @@ mod deadline_tests {
     async fn answer_read(io: &types::CircuitIo, frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) {
         let frame = frames.recv().await.expect("a READ_NOTIFY");
         let ioid = u32::from_be_bytes(frame[12..16].try_into().unwrap());
-        let Some((_, reply_tx)) = io.claim_read(ioid) else {
+        let Some(types::ReadClaim::Get(_, reply_tx)) = io.claim_read(ioid) else {
             panic!("the frame's ioid in its circuit's table");
         };
         let reply = types::ReadReply::Plain {

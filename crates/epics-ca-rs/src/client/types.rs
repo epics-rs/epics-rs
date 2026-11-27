@@ -847,19 +847,12 @@ impl ReadWaiter {
     }
 }
 
-/// Shared in-flight op registry, and the client's `ioid` source. Gets
-/// and put-callbacks register in their circuit's [`CircuitIo`] instead;
-/// neither touches the coordinator's loop.
+/// The client's `ioid` source, and the record plain writes leave. Every
+/// IO a reply completes — get, put-callback, subscription re-read —
+/// registers in its circuit's [`CircuitIo`] instead; none touches the
+/// coordinator's loop.
 #[derive(Clone)]
 pub(crate) struct InFlightOps {
-    /// `ioid -> (cid, subid)` for the `READ_NOTIFY`s issued by the
-    /// circuit-recovery re-subscribe (C `tcpiiu::subscriptionUpdateRequest`,
-    /// `tcpiiu.cpp:1610-1643`). C sends that request under the
-    /// subscription's *own* id, so its reply lands on the subscription's
-    /// callback rather than on a get waiter. The port keeps the `ioid` and
-    /// `subid` spaces separate, so the reply's owner is recorded here and
-    /// the response dispatcher consults this map first.
-    pub(crate) sub_updates: Arc<DashMap<u32, (u32, u32)>>,
     /// `cid -> pv_name`, written by the issuer of a fire-and-forget
     /// `CA_PROTO_WRITE` and read by the circuit's ERROR decoder.
     ///
@@ -895,7 +888,6 @@ pub(crate) struct InFlightOps {
 impl InFlightOps {
     pub(crate) fn new() -> Self {
         Self {
-            sub_updates: Arc::new(DashMap::new()),
             write_identities: Arc::new(DashMap::new()),
             next_ioid: Arc::new(AtomicU32::new(1)),
         }
@@ -910,34 +902,10 @@ impl InFlightOps {
     /// monotonic, so the probe only guards against prior-wrap
     /// survivors.
     ///
-    /// A get's or put-callback's id lives in its circuit's [`CircuitIo`],
-    /// and only a reply on that circuit can reach it, so only the table its
-    /// reply is looked up in is probed for one: see
-    /// [`CircuitIo::register_read`] and [`CircuitIo::register_write`].
-    pub(crate) fn alloc_ioid(&self) -> u32 {
-        self.alloc_ioid_where(|_| false)
-    }
-
-    fn alloc_ioid_where(&self, taken: impl Fn(u32) -> bool) -> u32 {
-        crate::channel::alloc_nonzero_probe(&self.next_ioid, |v| {
-            taken(v) || self.sub_updates.contains_key(&v)
-        })
-    }
-
-    /// Register the reply owner of a circuit-recovery subscription update
-    /// on `circuit`. Returns the `ioid` to put on the wire.
-    pub(crate) fn register_sub_update(&self, circuit: &CircuitIo, cid: u32, subid: u32) -> u32 {
-        // The reply is a READ_NOTIFY on `circuit`, claimed here ahead of the
-        // circuit's gets, so the id must be free among those gets as well.
-        let ioid = circuit.alloc_read_ioid(self);
-        self.sub_updates.insert(ioid, (cid, subid));
-        ioid
-    }
-
-    /// Claim the subscription a recovery `READ_NOTIFY` reply belongs to.
-    /// `None` for every ordinary get, which keeps the get path unchanged.
-    pub(crate) fn take_sub_update(&self, ioid: u32) -> Option<u32> {
-        self.sub_updates.remove(&ioid).map(|(_, (_, subid))| subid)
+    /// An id's IO lives in its circuit's [`CircuitIo`], and only a reply on
+    /// that circuit can reach it, so `taken` probes that one table.
+    fn alloc_ioid(&self, taken: impl Fn(u32) -> bool) -> u32 {
+        crate::channel::alloc_nonzero_probe(&self.next_ioid, taken)
     }
 
     /// Test-only: seed the next-ioid counter to drive the wrap path
@@ -967,22 +935,59 @@ enum IoTable {
     Closed,
 }
 
-/// One `ioid` counter for both kinds, as libca's `cac::ioTable` is one id
+/// One `ioid` counter for every kind, as libca's `cac::ioTable` is one id
 /// space. A reply is looked up in the table of its command only, so an id
 /// a wrapped counter reissues has to be free in the table it goes in.
 #[derive(Default)]
 struct OpenIo {
-    reads: std::collections::HashMap<u32, ReadWaiter>,
+    reads: std::collections::HashMap<u32, ReadIo>,
     writes: std::collections::HashMap<u32, (u32, WriteReplyTx)>,
+}
+
+/// What a `READ_NOTIFY` reply completes. C issues the circuit-recovery
+/// re-read under the subscription's own id (`tcpiiu.cpp:1636-1641`), so
+/// one `ioTable` lookup finds either; the port's `subid`s are a separate
+/// space, so the subscription the re-read answers is recorded here.
+enum ReadIo {
+    Get(ReadWaiter),
+    /// Dropped unanswered on a disconnect: the subscription's ECA_DISCONN
+    /// comes from `SubscriptionRegistry::mark_disconnected`.
+    SubscriptionUpdate {
+        cid: u32,
+        subid: u32,
+    },
+}
+
+impl ReadIo {
+    fn cid(&self) -> u32 {
+        match self {
+            Self::Get(waiter) => waiter.cid(),
+            Self::SubscriptionUpdate { cid, .. } => *cid,
+        }
+    }
+
+    fn into_get(self) -> Option<ReadWaiter> {
+        match self {
+            Self::Get(waiter) => Some(waiter),
+            Self::SubscriptionUpdate { .. } => None,
+        }
+    }
+}
+
+/// The owner [`CircuitIo::claim_read`] found for a `READ_NOTIFY` reply.
+pub(crate) enum ReadClaim {
+    Get(ReadReplyMode, ReadReplyTx),
+    /// The reply is subscription `subid`'s post-recovery value.
+    Subscription(u32),
 }
 
 impl OpenIo {
     fn alloc_read_ioid(&self, in_flight: &InFlightOps) -> u32 {
-        in_flight.alloc_ioid_where(|v| self.reads.contains_key(&v))
+        in_flight.alloc_ioid(|v| self.reads.contains_key(&v))
     }
 
     fn alloc_write_ioid(&self, in_flight: &InFlightOps) -> u32 {
-        in_flight.alloc_ioid_where(|v| self.writes.contains_key(&v))
+        in_flight.alloc_ioid(|v| self.writes.contains_key(&v))
     }
 
     /// Take out every IO of `cids`.
@@ -992,8 +997,8 @@ impl OpenIo {
     ) -> (Vec<ReadWaiter>, Vec<WriteReplyTx>) {
         let reads = self
             .reads
-            .extract_if(|_, w| cids.contains(&w.cid()))
-            .map(|(_, w)| w)
+            .extract_if(|_, io| cids.contains(&io.cid()))
+            .filter_map(|(_, io)| io.into_get())
             .collect();
         let writes = self
             .writes
@@ -1023,15 +1028,6 @@ impl CircuitIo {
         })
     }
 
-    /// An `ioid` free among this circuit's gets and the client's
-    /// subscription updates, the tables a READ_NOTIFY reply is looked up in.
-    pub(crate) fn alloc_read_ioid(&self, in_flight: &InFlightOps) -> u32 {
-        match &*self.table.lock() {
-            IoTable::Open(open) => open.alloc_read_ioid(in_flight),
-            IoTable::Closed => in_flight.alloc_ioid(),
-        }
-    }
-
     /// Register `waiter` under a fresh `ioid`, or `Disconnected` when the
     /// circuit is gone — the check and the insert share the lock its close
     /// takes, so no get lands after the close has failed the rest.
@@ -1040,12 +1036,27 @@ impl CircuitIo {
         in_flight: &InFlightOps,
         waiter: ReadWaiter,
     ) -> CaResult<u32> {
+        self.register_read_io(in_flight, ReadIo::Get(waiter))
+    }
+
+    /// [`Self::register_read`] for the re-read a circuit recovery issues
+    /// for channel `cid`'s subscription `subid`.
+    pub(crate) fn register_sub_update(
+        &self,
+        in_flight: &InFlightOps,
+        cid: u32,
+        subid: u32,
+    ) -> CaResult<u32> {
+        self.register_read_io(in_flight, ReadIo::SubscriptionUpdate { cid, subid })
+    }
+
+    fn register_read_io(&self, in_flight: &InFlightOps, io: ReadIo) -> CaResult<u32> {
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
             return Err(CaError::Disconnected);
         };
         let ioid = open.alloc_read_ioid(in_flight);
-        open.reads.insert(ioid, waiter);
+        open.reads.insert(ioid, io);
         Ok(ioid)
     }
 
@@ -1075,9 +1086,9 @@ impl CircuitIo {
             return Err(CaError::Disconnected);
         };
         match open.reads.get_mut(&ioid) {
-            Some(ReadWaiter::Warm {
+            Some(ReadIo::Get(ReadWaiter::Warm {
                 reply_tx: armed, ..
-            }) => {
+            })) => {
                 *armed = Some(reply_tx);
                 Ok(())
             }
@@ -1097,9 +1108,9 @@ impl CircuitIo {
         }
     }
 
-    /// The reply channel of the get `ioid` answers: a one-shot waiter
-    /// leaves the table, a warm one stays for its next call.
-    pub(crate) fn claim_read(&self, ioid: u32) -> Option<(ReadReplyMode, ReadReplyTx)> {
+    /// What the `READ_NOTIFY` reply `ioid` answers: a warm get stays for
+    /// its next call, every other IO leaves the table.
+    pub(crate) fn claim_read(&self, ioid: u32) -> Option<ReadClaim> {
         use std::collections::hash_map::Entry;
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
@@ -1108,15 +1119,16 @@ impl CircuitIo {
         let Entry::Occupied(mut entry) = open.reads.entry(ioid) else {
             return None;
         };
-        match entry.get_mut() {
-            ReadWaiter::Warm { mode, reply_tx, .. } => {
-                let mode = *mode;
-                reply_tx.take().map(|tx| (mode, tx))
+        if let ReadIo::Get(ReadWaiter::Warm { mode, reply_tx, .. }) = entry.get_mut() {
+            let mode = *mode;
+            return reply_tx.take().map(|tx| ReadClaim::Get(mode, tx));
+        }
+        match entry.remove() {
+            ReadIo::Get(ReadWaiter::OneShot { mode, reply_tx, .. }) => {
+                Some(ReadClaim::Get(mode, reply_tx))
             }
-            ReadWaiter::OneShot { .. } => match entry.remove() {
-                ReadWaiter::OneShot { mode, reply_tx, .. } => Some((mode, reply_tx)),
-                ReadWaiter::Warm { .. } => None,
-            },
+            ReadIo::SubscriptionUpdate { subid, .. } => Some(ReadClaim::Subscription(subid)),
+            ReadIo::Get(ReadWaiter::Warm { .. }) => None,
         }
     }
 
@@ -1145,15 +1157,30 @@ impl CircuitIo {
             return;
         };
         OpenIo::fail(
-            open.reads.into_values(),
+            open.reads.into_values().filter_map(ReadIo::into_get),
             open.writes.into_values().map(|(_, tx)| tx),
         );
     }
 
     #[cfg(test)]
     pub(crate) fn pending_reads(&self) -> Vec<u32> {
+        self.pending_read_io(|io| matches!(io, ReadIo::Get(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_sub_updates(&self) -> Vec<u32> {
+        self.pending_read_io(|io| matches!(io, ReadIo::SubscriptionUpdate { .. }))
+    }
+
+    #[cfg(test)]
+    fn pending_read_io(&self, kind: impl Fn(&ReadIo) -> bool) -> Vec<u32> {
         match &*self.table.lock() {
-            IoTable::Open(open) => open.reads.keys().copied().collect(),
+            IoTable::Open(open) => open
+                .reads
+                .iter()
+                .filter(|(_, io)| kind(io))
+                .map(|(ioid, _)| *ioid)
+                .collect(),
             IoTable::Closed => Vec::new(),
         }
     }
@@ -1170,7 +1197,7 @@ impl CircuitIo {
     #[cfg(test)]
     pub(crate) fn insert_read(&self, ioid: u32, waiter: ReadWaiter) {
         if let IoTable::Open(open) = &mut *self.table.lock() {
-            open.reads.insert(ioid, waiter);
+            open.reads.insert(ioid, ReadIo::Get(waiter));
         }
     }
 
@@ -1186,7 +1213,7 @@ impl CircuitIo {
     #[cfg(all(test, tokio_backend))]
     pub(crate) fn take_read(&self, ioid: u32) -> Option<ReadWaiter> {
         match &mut *self.table.lock() {
-            IoTable::Open(open) => open.reads.remove(&ioid),
+            IoTable::Open(open) => open.reads.remove(&ioid).and_then(ReadIo::into_get),
             IoTable::Closed => None,
         }
     }
@@ -1526,8 +1553,9 @@ mod id_alloc_tests {
     #[test]
     fn ioid_alloc_is_monotonic_and_distinct() {
         let f = InFlightOps::new();
-        let a = f.alloc_ioid();
-        let b = f.alloc_ioid();
+        let circuit = CircuitIo::new();
+        let a = circuit.register_sub_update(&f, 1, 1).unwrap();
+        let b = circuit.register_sub_update(&f, 1, 2).unwrap();
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
@@ -1548,12 +1576,12 @@ mod id_alloc_tests {
         );
         // Force the counter to wrap back onto the live id.
         f.seed_next_ioid(1);
-        let id = circuit.alloc_read_ioid(&f);
+        let id = circuit.register_sub_update(&f, 1, 1).unwrap();
         assert_ne!(
             id, 1,
             "must not reissue an ioid whose read is still in flight"
         );
-        assert!(!circuit.pending_reads().contains(&id));
+        assert_eq!(circuit.pending_reads(), vec![1]);
     }
 
     #[test]

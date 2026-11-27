@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(14): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(15): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -19,6 +19,9 @@
 // `an_error_body_that_holds_the_echo_keeps_the_circuit`). The whole
 // crate was run under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
 // count moved, per the ratchet rule above, and every one of the 14 passes.
+//
+// 14 -> 15 for `error_echoing_a_recovery_re_read_uninstalls_it`, run and
+// passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -40,20 +43,9 @@ use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
-    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, ReadReply,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, ReadClaim, ReadReply,
     ReadReplyMode, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
-
-fn dispatch_read_reply_with<F>(circuit: &CircuitIo, ioid: u32, make_answer: F)
-where
-    F: FnOnce(ReadReplyMode) -> Answer<ReadReply>,
-{
-    // The answer is built after the table lock is released: decoding a
-    // large array must not hold up the circuit's other gets.
-    if let Some((mode, tx)) = circuit.claim_read(ioid) {
-        let _ = tx.send(make_answer(mode));
-    }
-}
 
 fn make_read_reply(
     mode: ReadReplyMode,
@@ -79,8 +71,12 @@ fn make_read_reply(
     }
 }
 
+/// Fail the get `ioid` names; a subscription re-read under it leaves the
+/// table with no event.
 fn dispatch_read_error(circuit: &CircuitIo, ioid: u32, error: Answer<ReadReply>) {
-    dispatch_read_reply_with(circuit, ioid, |_| error);
+    if let Some(ReadClaim::Get(_, tx)) = circuit.claim_read(ioid) {
+        let _ = tx.send(error);
+    }
 }
 
 /// Optional client-side TLS handshaker. `None` means plaintext.
@@ -3025,58 +3021,61 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // decoded here so the hot path does not allocate
                     // one payload Vec per response.
                     let ioid = hdr.available;
-                    if let Some(subid) = in_flight.take_sub_update(ioid) {
+                    // The answer is built after the table lock is released:
+                    // decoding a large array must not hold up the circuit's
+                    // other gets.
+                    match io.claim_read(ioid) {
                         // Circuit-recovery re-subscribe (C
                         // `tcpiiu::subscriptionUpdateRequest`): the reply is
                         // the subscription's post-recovery value, not a get
                         // result — route it to the monitor callback exactly
                         // as C does by issuing the request under the
                         // subscription's own id.
-                        let _ = event_tx.send(if hdr.cid == ECA_NORMAL {
-                            TransportEvent::MonitorData {
-                                subid,
-                                data_type: hdr.data_type,
-                                count: hdr.actual_count(),
-                                data: accumulated[data_start..data_start + actual_post].to_vec(),
-                                delivery: fence.forward(),
-                            }
-                        } else {
-                            TransportEvent::MonitorStatusError {
-                                subid,
-                                eca_status: hdr.cid,
-                                delivery: fence.forward(),
-                            }
-                        });
-                    } else if hdr.cid == ECA_NORMAL {
-                        let data = &accumulated[data_start..data_start + actual_post];
-                        dispatch_read_reply_with(&io, ioid, |mode| {
-                            Answer::new(
+                        Some(ReadClaim::Subscription(subid)) => {
+                            let _ = event_tx.send(if hdr.cid == ECA_NORMAL {
+                                TransportEvent::MonitorData {
+                                    subid,
+                                    data_type: hdr.data_type,
+                                    count: hdr.actual_count(),
+                                    data: accumulated[data_start..data_start + actual_post]
+                                        .to_vec(),
+                                    delivery: fence.forward(),
+                                }
+                            } else {
+                                TransportEvent::MonitorStatusError {
+                                    subid,
+                                    eca_status: hdr.cid,
+                                    delivery: fence.forward(),
+                                }
+                            });
+                        }
+                        Some(ReadClaim::Get(mode, tx)) if hdr.cid == ECA_NORMAL => {
+                            let data = &accumulated[data_start..data_start + actual_post];
+                            let _ = tx.send(Answer::new(
                                 make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
                                 fence.point(),
-                            )
-                        });
-                    } else {
-                        // libca `cac::readNotifyRespAction`
-                        // (`cac.cpp`) calls
-                        // `pmiu->exception(hdr.m_cid, "read failed", …)`,
-                        // propagating the server's exact ECA code (the C
-                        // server stamps `m_cid = ECA_GETFAIL` on a GET
-                        // failure via `cas_set_header_cid`). Carry that
-                        // raw code through `ServerError` — matching the
-                        // sibling CA_PROTO_ERROR read path (below) and the
-                        // EVENT_ADD `MonitorStatusError` path. Wrapping it
-                        // in `Protocol` would lose the code: every variant
-                        // that does not carry one is re-derived from the
-                        // direction alone, so `ECA_NORDACCESS` would come
-                        // back out as the generic `ECA_GETFAIL`.
-                        dispatch_read_error(
-                            &io,
-                            ioid,
-                            Answer::new(
+                            ));
+                        }
+                        Some(ReadClaim::Get(_, tx)) => {
+                            // libca `cac::readNotifyRespAction`
+                            // (`cac.cpp`) calls
+                            // `pmiu->exception(hdr.m_cid, "read failed", …)`,
+                            // propagating the server's exact ECA code (the C
+                            // server stamps `m_cid = ECA_GETFAIL` on a GET
+                            // failure via `cas_set_header_cid`). Carry that
+                            // raw code through `ServerError` — matching the
+                            // sibling CA_PROTO_ERROR read path (below) and the
+                            // EVENT_ADD `MonitorStatusError` path. Wrapping it
+                            // in `Protocol` would lose the code: every variant
+                            // that does not carry one is re-derived from the
+                            // direction alone, so `ECA_NORDACCESS` would come
+                            // back out as the generic `ECA_GETFAIL`.
+                            let _ = tx.send(Answer::new(
                                 Err(epics_base_rs::error::CaError::ServerError(hdr.cid)),
                                 fence.point(),
-                            ),
-                        );
+                            ));
+                        }
+                        None => {}
                     }
                 }
                 CA_PROTO_WRITE_NOTIFY => {
@@ -4568,6 +4567,58 @@ mod error_echo_dispatch_tests {
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
     }
+
+    /// An ERROR echo of a recovery re-read is that IO's reply too: it
+    /// leaves its circuit's table, as the get's does above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn error_echoing_a_recovery_re_read_uninstalls_it() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let in_flight = super::super::types::InFlightOps::new();
+        let (mut client, server_io) = tokio::io::duplex(256);
+        let io = crate::client::types::CircuitIo::new();
+        let ioid = io.register_sub_update(&in_flight, 0x2A, 7).unwrap();
+
+        let loop_handle = tokio::spawn(read_loop(
+            server_io,
+            "127.0.0.1:5064".parse().unwrap(),
+            0,
+            event_tx,
+            write_tx,
+            ba_rx,
+            in_flight,
+            io.clone(),
+            crate::client::types::CaExceptionSlot::default(),
+            Arc::new(DashMap::new()),
+            std::sync::Arc::new(UnresponsiveGate::new()),
+            drained_socket_probe(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            CircuitWatchdog::new(),
+        ));
+
+        client
+            .write_all(&error_frame(CA_PROTO_READ_NOTIFY, ioid, 0xC4, 0x2A))
+            .await
+            .expect("write ERROR frame");
+        let mut ver = CaHeader::new(CA_PROTO_VERSION);
+        ver.count = crate::protocol::CA_MINOR_VERSION;
+        client.write_all(&ver.to_bytes()).await.expect("write");
+        client.flush().await.expect("flush");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("the barrier VERSION frame must be answered")
+                .expect("channel open");
+            if matches!(ev, TransportEvent::ServerVersion { .. }) {
+                break;
+            }
+        }
+        assert!(io.pending_sub_updates().is_empty());
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+    }
 }
 
 #[cfg(test)]
@@ -5085,45 +5136,44 @@ mod recv_watchdog_tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
     }
-    /// R18-18: the `READ_NOTIFY` the coordinator issues when a circuit becomes
-    /// responsive again is C's `tcpiiu::subscriptionUpdateRequest`
-    /// (`tcpiiu.cpp:1636-1641`), which puts the *subscription's* id in the
-    /// request so the reply reaches the monitor callback. The port's `ioid`
-    /// space is separate, so `InFlightOps::register_sub_update` records the
-    /// owner; the reply must come out as `MonitorData`, not be dropped for
-    /// want of a get waiter (pre-fix: nothing was ever emitted, so a
-    /// `camonitor` never re-posted the value after the IOC un-hung).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn recovery_read_notify_reply_posts_to_the_subscription() {
-        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+    /// A read loop on `io`, with the recovery re-read `(cid 42, subid 7)`
+    /// registered on `owner` under the returned ioid.
+    fn recovery_read_loop(
+        owner: &CircuitIo,
+        io: Arc<CircuitIo>,
+    ) -> (
+        u32,
+        tokio::io::DuplexStream,
+        mpsc::UnboundedReceiver<TransportEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
         let in_flight = super::super::types::InFlightOps::new();
-        let last_rx_at: super::super::types::ServerLastRxAt = Arc::new(DashMap::new());
         let (client_io, server_io) = tokio::io::duplex(1024);
-
-        let io = crate::client::types::CircuitIo::new();
-        let ioid = in_flight.register_sub_update(&io, 42, 7);
-
+        let ioid = owner.register_sub_update(&in_flight, 42, 7).unwrap();
         let loop_handle = tokio::spawn(read_loop(
             server_io,
-            server_addr,
+            "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
             write_tx,
             ba_rx,
-            in_flight.clone(),
+            in_flight,
             io,
             crate::client::types::CaExceptionSlot::default(),
-            last_rx_at,
+            Arc::new(DashMap::new()),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
             std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
+        (ioid, client_io, event_rx, loop_handle)
+    }
 
-        // DBR_DOUBLE, one element: the post-recovery value.
+    /// DBR_DOUBLE `3.5` as the `READ_NOTIFY` reply to `ioid`.
+    fn recovery_reply(ioid: u32) -> Vec<u8> {
         let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
         hdr.data_type = 6;
         hdr.count = 1;
@@ -5132,9 +5182,26 @@ mod recv_watchdog_tests {
         hdr.available = ioid;
         let mut frame = hdr.to_bytes().to_vec();
         frame.extend_from_slice(&3.5f64.to_be_bytes());
+        frame
+    }
 
-        let mut client = client_io;
-        client.write_all(&frame).await.expect("write");
+    /// R18-18: the `READ_NOTIFY` the coordinator issues when a circuit becomes
+    /// responsive again is C's `tcpiiu::subscriptionUpdateRequest`
+    /// (`tcpiiu.cpp:1636-1641`), which puts the *subscription's* id in the
+    /// request so the reply reaches the monitor callback. The port's `ioid`
+    /// space is separate, so `CircuitIo::register_sub_update` records the
+    /// owner; the reply must come out as `MonitorData`, not be dropped for
+    /// want of a get waiter (pre-fix: nothing was ever emitted, so a
+    /// `camonitor` never re-posted the value after the IOC un-hung).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_read_notify_reply_posts_to_the_subscription() {
+        let io = CircuitIo::new();
+        let (ioid, mut client, mut event_rx, loop_handle) = recovery_read_loop(&io, io.clone());
+
+        client
+            .write_all(&recovery_reply(ioid))
+            .await
+            .expect("write");
         client.flush().await.expect("flush");
 
         let evt = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
@@ -5156,9 +5223,46 @@ mod recv_watchdog_tests {
             _ => panic!("the recovery re-read reply must be posted as MonitorData"),
         }
         assert!(
-            in_flight.sub_updates.is_empty(),
+            io.pending_sub_updates().is_empty(),
             "the record is consumed by the reply"
         );
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+    }
+
+    /// The re-read's id names an IO of the circuit it went out on: the
+    /// same id arriving on another circuit is no reply to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovery_reply_on_another_circuit_is_not_posted() {
+        let owner = CircuitIo::new();
+        let (ioid, mut client, mut event_rx, loop_handle) =
+            recovery_read_loop(&owner, CircuitIo::new());
+
+        client
+            .write_all(&recovery_reply(ioid))
+            .await
+            .expect("write");
+        // Barrier: the loop answers frames in stream order.
+        let mut ver = CaHeader::new(CA_PROTO_VERSION);
+        ver.count = crate::protocol::CA_MINOR_VERSION;
+        client.write_all(&ver.to_bytes()).await.expect("write");
+        client.flush().await.expect("flush");
+
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .expect("the barrier VERSION frame must be answered")
+                .expect("channel open")
+            {
+                TransportEvent::ServerVersion { .. } => break,
+                TransportEvent::MonitorData { .. } => {
+                    panic!("another circuit's reply was posted to the subscription")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(owner.pending_sub_updates(), vec![ioid]);
 
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;

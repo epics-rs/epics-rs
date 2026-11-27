@@ -9,8 +9,8 @@ use epics_base_rs::runtime::sync::{mpsc, oneshot};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::channel::AccessRights;
+use crate::client::WriteAdmit;
 use crate::client::state::ChannelState;
-use crate::client::{ReadAdmit, WriteAdmit};
 use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 
 // --- Virtual-circuit identity ---
@@ -68,6 +68,10 @@ pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
 pub(crate) struct DirectServerWriter {
     pub(crate) write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pub(crate) pending_frames: Arc<AtomicUsize>,
+    /// The circuit's own IO table: a request sent through this writer
+    /// registers here, so its answer and its disconnect come from the
+    /// circuit that carries it.
+    pub(crate) io: Arc<CircuitIo>,
 }
 
 impl DirectServerWriter {
@@ -799,12 +803,6 @@ impl FencePoint {
     }
 }
 
-/// Reusable Sender slot used by `ReadWaiter::Warm` — the channel-side
-/// caller refills it before each call, the dispatcher takes it on
-/// response. Wrapped in a `parking_lot::Mutex` because both sides hold
-/// the lock for nanoseconds (just `take`/`replace`).
-pub(crate) type WarmReplySlot = Arc<parking_lot::Mutex<Option<ReadReplyTx>>>;
-
 pub(crate) enum ReadWaiter {
     OneShot {
         cid: u32,
@@ -813,15 +811,14 @@ pub(crate) enum ReadWaiter {
     },
     /// Persistent waiter installed by `CachedRead`. Same ioid stays in
     /// the registry across calls so subsequent reads skip
-    /// `alloc_ioid` + DashMap insert/remove. The dispatcher takes the
-    /// `Sender` from `slot` on response without removing the entry; the
-    /// channel-side caller refills `slot` before each frame send. See
-    /// `transport::dispatch_read_reply_with` and
+    /// `alloc_ioid` + insert/remove. Each call arms it through
+    /// [`CircuitIo::arm_warm_read`]; the dispatcher takes `reply_tx` on
+    /// response without removing the entry. See
     /// `client::CaChannel::cached_read` for the full lifecycle.
     Warm {
         cid: u32,
         mode: ReadReplyMode,
-        slot: WarmReplySlot,
+        reply_tx: Option<ReadReplyTx>,
     },
 }
 
@@ -833,23 +830,16 @@ impl ReadWaiter {
         }
     }
 
-    pub(crate) fn mode(&self) -> ReadReplyMode {
-        match self {
-            Self::OneShot { mode, .. } => *mode,
-            Self::Warm { mode, .. } => *mode,
-        }
-    }
-
     /// Consume the waiter and signal `answer`. Used by the disconnect
-    /// drain path (`drain_waiters_for_cids`) where we want both
-    /// `OneShot` and `Warm` waiters notified-and-evicted.
+    /// paths ([`CircuitIo::close`], [`CircuitIo::fail_reads_of`]) where we
+    /// want both `OneShot` and `Warm` waiters notified-and-evicted.
     pub(crate) fn send(self, answer: Answer<ReadReply>) {
         match self {
             Self::OneShot { reply_tx, .. } => {
                 let _ = reply_tx.send(answer);
             }
-            Self::Warm { slot, .. } => {
-                if let Some(tx) = slot.lock().take() {
+            Self::Warm { reply_tx, .. } => {
+                if let Some(tx) = reply_tx {
                     let _ = tx.send(answer);
                 }
             }
@@ -859,7 +849,8 @@ impl ReadWaiter {
 
 /// Shared in-flight op registry. Channel handles insert reply oneshots
 /// here keyed by `ioid`; the per-server transport read loop removes
-/// and fulfils them on `ReadResponse` / `WriteResponse` arrival.
+/// and fulfils them on `WriteResponse` arrival. Gets register in their
+/// circuit's [`CircuitIo`] instead.
 ///
 /// This replaces the previous design where every read/write went
 /// through the coordinator's `tokio::select!` loop twice (once on
@@ -876,7 +867,6 @@ impl ReadWaiter {
 /// virtual circuit dies (Phase D).
 #[derive(Clone)]
 pub(crate) struct InFlightOps {
-    pub(crate) reads: Arc<DashMap<u32, ReadWaiter>>,
     pub(crate) writes: Arc<DashMap<u32, (u32, WriteReplyTx)>>,
     /// `ioid -> (cid, subid)` for the `READ_NOTIFY`s issued by the
     /// circuit-recovery re-subscribe (C `tcpiiu::subscriptionUpdateRequest`,
@@ -911,8 +901,8 @@ pub(crate) struct InFlightOps {
     /// monotonic `ioid` source owned by the same registry
     /// that holds the live ids. Keeping the counter here (rather than
     /// a process-global static) lets [`Self::alloc_ioid`] probe
-    /// `reads`/`writes` so a counter that wraps through 2^32 cannot
-    /// reissue an id whose read/write is still pending. Shared across
+    /// the live tables so a counter that wraps through 2^32 cannot
+    /// reissue an id whose request is still pending. Shared across
     /// `InFlightOps` clones (it is `Arc`), so the coordinator and all
     /// channels of one client draw from a single id space.
     next_ioid: Arc<AtomicU32>,
@@ -921,7 +911,6 @@ pub(crate) struct InFlightOps {
 impl InFlightOps {
     pub(crate) fn new() -> Self {
         Self {
-            reads: Arc::new(DashMap::new()),
             writes: Arc::new(DashMap::new()),
             sub_updates: Arc::new(DashMap::new()),
             write_identities: Arc::new(DashMap::new()),
@@ -929,26 +918,34 @@ impl InFlightOps {
         }
     }
 
-    /// Allocate an `ioid` that is not currently live in either
-    /// in-flight table. the monotonic counter alone can wrap
+    /// Allocate an `ioid` that is not currently live in the in-flight
+    /// tables. the monotonic counter alone can wrap
     /// onto an id whose operation is still pending (≈11.9 h at 100k
     /// ops/s); a late response for the stale op would then wake the
-    /// wrong waiter. Probing `reads`/`writes` skips any live id. Two
+    /// wrong waiter. Probing skips any live id. Two
     /// concurrent allocations never collide because the counter is
     /// monotonic, so the probe only guards against prior-wrap
     /// survivors.
+    ///
+    /// A get's id lives in its circuit's [`CircuitIo`], and only a reply
+    /// on that circuit can reach it, so only that table is probed for one:
+    /// see [`CircuitIo::alloc_ioid`].
     pub(crate) fn alloc_ioid(&self) -> u32 {
+        self.alloc_ioid_where(|_| false)
+    }
+
+    fn alloc_ioid_where(&self, taken: impl Fn(u32) -> bool) -> u32 {
         crate::channel::alloc_nonzero_probe(&self.next_ioid, |v| {
-            self.reads.contains_key(&v)
-                || self.writes.contains_key(&v)
-                || self.sub_updates.contains_key(&v)
+            taken(v) || self.writes.contains_key(&v) || self.sub_updates.contains_key(&v)
         })
     }
 
-    /// Register the reply owner of a circuit-recovery subscription update.
-    /// Returns the `ioid` to put on the wire.
-    pub(crate) fn register_sub_update(&self, cid: u32, subid: u32) -> u32 {
-        let ioid = self.alloc_ioid();
+    /// Register the reply owner of a circuit-recovery subscription update
+    /// on `circuit`. Returns the `ioid` to put on the wire.
+    pub(crate) fn register_sub_update(&self, circuit: &CircuitIo, cid: u32, subid: u32) -> u32 {
+        // The reply is a READ_NOTIFY on `circuit`, claimed here ahead of the
+        // circuit's gets, so the id must be free among those gets as well.
+        let ioid = circuit.alloc_ioid(self);
         self.sub_updates.insert(ioid, (cid, subid));
         ioid
     }
@@ -964,6 +961,157 @@ impl InFlightOps {
     #[cfg(test)]
     pub(crate) fn seed_next_ioid(&self, v: u32) {
         self.next_ioid.store(v, Ordering::Relaxed);
+    }
+}
+
+/// The gets one virtual circuit carries, as libca's `tcpiiu` carries its
+/// own IO: a circuit that dies fails exactly its gets, and a get issued to
+/// a circuit already dead fails at once instead of waiting on it.
+///
+/// Both pumps of a circuit and every channel issuing on it touch the
+/// table, on threads of their own under the blocking transport, so it sits
+/// behind one lock rather than inside an actor.
+pub(crate) struct CircuitIo {
+    reads: parking_lot::Mutex<ReadTable>,
+}
+
+enum ReadTable {
+    Open(std::collections::HashMap<u32, ReadWaiter>),
+    /// The circuit is gone: every get it held has been failed, and no get
+    /// registers on it again.
+    Closed,
+}
+
+impl CircuitIo {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reads: parking_lot::Mutex::new(ReadTable::Open(Default::default())),
+        })
+    }
+
+    /// An `ioid` free in this circuit's gets and in the client's other
+    /// in-flight tables.
+    pub(crate) fn alloc_ioid(&self, in_flight: &InFlightOps) -> u32 {
+        match &*self.reads.lock() {
+            ReadTable::Open(map) => in_flight.alloc_ioid_where(|v| map.contains_key(&v)),
+            ReadTable::Closed => in_flight.alloc_ioid(),
+        }
+    }
+
+    /// Register `waiter` under a fresh `ioid`, or `Disconnected` when the
+    /// circuit is gone — the check and the insert share the lock its close
+    /// takes, so no get lands after the close has failed the rest.
+    pub(crate) fn register_read(
+        &self,
+        in_flight: &InFlightOps,
+        waiter: ReadWaiter,
+    ) -> CaResult<u32> {
+        let mut table = self.reads.lock();
+        let ReadTable::Open(map) = &mut *table else {
+            return Err(CaError::Disconnected);
+        };
+        let ioid = in_flight.alloc_ioid_where(|v| map.contains_key(&v));
+        map.insert(ioid, waiter);
+        Ok(ioid)
+    }
+
+    /// Hand the warm waiter `ioid` this call's `reply_tx`, or
+    /// `Disconnected` when the circuit is gone or has failed the waiter:
+    /// arming is a registration, under the lock its close takes.
+    pub(crate) fn arm_warm_read(&self, ioid: u32, reply_tx: ReadReplyTx) -> CaResult<()> {
+        let mut table = self.reads.lock();
+        let ReadTable::Open(map) = &mut *table else {
+            return Err(CaError::Disconnected);
+        };
+        match map.get_mut(&ioid) {
+            Some(ReadWaiter::Warm {
+                reply_tx: armed, ..
+            }) => {
+                *armed = Some(reply_tx);
+                Ok(())
+            }
+            _ => Err(CaError::Disconnected),
+        }
+    }
+
+    pub(crate) fn remove_read(&self, ioid: u32) {
+        if let ReadTable::Open(map) = &mut *self.reads.lock() {
+            map.remove(&ioid);
+        }
+    }
+
+    /// The reply channel of the get `ioid` answers: a one-shot waiter
+    /// leaves the table, a warm one stays for its next call.
+    pub(crate) fn claim_read(&self, ioid: u32) -> Option<(ReadReplyMode, ReadReplyTx)> {
+        use std::collections::hash_map::Entry;
+        let mut table = self.reads.lock();
+        let ReadTable::Open(map) = &mut *table else {
+            return None;
+        };
+        let Entry::Occupied(mut entry) = map.entry(ioid) else {
+            return None;
+        };
+        match entry.get_mut() {
+            ReadWaiter::Warm { mode, reply_tx, .. } => {
+                let mode = *mode;
+                reply_tx.take().map(|tx| (mode, tx))
+            }
+            ReadWaiter::OneShot { .. } => match entry.remove() {
+                ReadWaiter::OneShot { mode, reply_tx, .. } => Some((mode, reply_tx)),
+                ReadWaiter::Warm { .. } => None,
+            },
+        }
+    }
+
+    /// Fail the gets of `cids` with `Disconnected`; the circuit stays up.
+    pub(crate) fn fail_reads_of(&self, cids: &std::collections::HashSet<u32>) {
+        let failed: Vec<ReadWaiter> = match &mut *self.reads.lock() {
+            ReadTable::Open(map) => map
+                .extract_if(|_, w| cids.contains(&w.cid()))
+                .map(|(_, w)| w)
+                .collect(),
+            ReadTable::Closed => return,
+        };
+        for waiter in failed {
+            waiter.send(Answer::local(Err(CaError::Disconnected)));
+        }
+    }
+
+    /// The circuit is gone: fail every get it holds and refuse new ones.
+    /// Idempotent.
+    pub(crate) fn close(&self) {
+        let ReadTable::Open(map) = std::mem::replace(&mut *self.reads.lock(), ReadTable::Closed)
+        else {
+            return;
+        };
+        for waiter in map.into_values() {
+            waiter.send(Answer::local(Err(CaError::Disconnected)));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_reads(&self) -> Vec<u32> {
+        match &*self.reads.lock() {
+            ReadTable::Open(map) => map.keys().copied().collect(),
+            ReadTable::Closed => Vec::new(),
+        }
+    }
+
+    /// Test-only: park `waiter` under a chosen `ioid`.
+    #[cfg(test)]
+    pub(crate) fn insert_read(&self, ioid: u32, waiter: ReadWaiter) {
+        if let ReadTable::Open(map) = &mut *self.reads.lock() {
+            map.insert(ioid, waiter);
+        }
+    }
+
+    /// Test-only: take the waiter under `ioid` out of the table.
+    #[cfg(all(test, tokio_backend))]
+    pub(crate) fn take_read(&self, ioid: u32) -> Option<ReadWaiter> {
+        match &mut *self.reads.lock() {
+            ReadTable::Open(map) => map.remove(&ioid),
+            ReadTable::Closed => None,
+        }
     }
 }
 
@@ -1311,23 +1459,24 @@ mod id_alloc_tests {
     #[test]
     fn ioid_alloc_skips_live_id_on_wrap() {
         let f = InFlightOps::new();
+        let circuit = CircuitIo::new();
         // Park a live read waiter at ioid 1.
-        f.reads.insert(
+        circuit.insert_read(
             1,
             ReadWaiter::Warm {
                 cid: 1,
                 mode: ReadReplyMode::Plain,
-                slot: Arc::new(parking_lot::Mutex::new(None)),
+                reply_tx: None,
             },
         );
         // Force the counter to wrap back onto the live id.
         f.seed_next_ioid(1);
-        let id = f.alloc_ioid();
+        let id = circuit.alloc_ioid(&f);
         assert_ne!(
             id, 1,
             "must not reissue an ioid whose read is still in flight"
         );
-        assert!(!f.reads.contains_key(&id) && !f.writes.contains_key(&id));
+        assert!(!circuit.pending_reads().contains(&id) && !f.writes.contains_key(&id));
     }
 
     #[test]
@@ -1487,13 +1636,6 @@ pub(crate) enum TransportCommand {
         server_addr: SocketAddr,
         priority: u8,
     },
-    ReadNotify {
-        sid: u32,
-        admit: ReadAdmit,
-        ioid: u32,
-        server_addr: SocketAddr,
-        priority: u8,
-    },
     /// The READ_NOTIFY a subscription re-issues under its own id when its
     /// circuit recovers. C `tcpiiu::subscriptionUpdateRequest`
     /// (`tcpiiu.cpp:1610-1641`) sends it without `nciu::read`'s gate.
@@ -1590,6 +1732,8 @@ pub(crate) struct ChannelCreated {
     /// on. Lets the coordinator clear a late response for an
     /// already-dropped cid on the right circuit.
     pub(crate) priority: u8,
+    /// The circuit the channel is now installed on.
+    pub(crate) circuit: Arc<CircuitIo>,
 }
 
 pub(crate) enum TransportEvent {
@@ -1637,6 +1781,9 @@ pub(crate) enum TransportEvent {
         /// `(server_addr, priority)` are torn down; sibling circuits to
         /// the same server at other priorities are untouched.
         priority: u8,
+        /// The circuit that closed. The coordinator closes its IO table
+        /// before any channel on it hears `Disconnected`.
+        circuit: Arc<CircuitIo>,
     },
     ServerDisconnect {
         cid: u32,

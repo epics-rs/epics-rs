@@ -1586,10 +1586,10 @@ impl Drop for ChannelLifecycle {
     }
 }
 
-/// Warm READ_NOTIFY cache: persistent ioid + reusable Sender slot used
+/// Warm READ_NOTIFY cache: persistent ioid and waiter used
 /// by `get_many_with_timeout` to skip per-call `alloc_ioid` + DashMap
 /// insert/remove. The first successful default GET on a channel
-/// populates this; subsequent calls reuse `(ioid, sid, slot)` and only
+/// populates this; subsequent calls reuse `(ioid, sid)` and only
 /// pay the actual `READ_NOTIFY` frame send + response decode.
 ///
 /// Mirrors `epics-pva-rs` `CachedGet` — see `pvget_many` in
@@ -1602,24 +1602,26 @@ impl Drop for ChannelLifecycle {
 /// dispatcher's DashMap entry is removed; the next call falls back to
 /// the cold path.
 ///
-/// On disconnect, `drain_waiters_for_cids` removes the DashMap entry
-/// and signals `Disconnected` through `slot`; the channel-side
-/// `Option<CachedRead>` is left in place but the (server_addr, sid)
-/// mismatch on reconnect re-pulls it into a fresh cold call.
+/// On disconnect, the circuit's table drops the entry and fails the call
+/// it is armed for. The channel-side `Option<CachedRead>` stays until the
+/// next call takes it: the closed circuit refuses to arm it, and the
+/// (server_addr, sid) mismatch on reconnect re-pulls it into a fresh cold
+/// call.
 pub(crate) struct CachedRead {
     pub(crate) ioid: u32,
+    /// The circuit whose table holds the warm waiter.
+    pub(crate) io: Arc<CircuitIo>,
     pub(crate) sid: u32,
     pub(crate) server_addr: SocketAddr,
     pub(crate) data_type: u16,
     pub(crate) element_count: u32,
-    pub(crate) slot: types::WarmReplySlot,
 }
 
 /// One READ_NOTIFY in flight. A get has no deadline of its own, so its
 /// caller's (`ca_pend_io`'s) is the future being dropped: the drop takes the
 /// waiter out of the registry, as an answered or disconnected read is.
 struct PendingRead {
-    reads: Arc<dashmap::DashMap<u32, ReadWaiter>>,
+    io: Arc<CircuitIo>,
     ioid: u32,
     reply_rx: oneshot::Receiver<types::Answer<ReadReply>>,
 }
@@ -1637,7 +1639,7 @@ impl PendingRead {
 
 impl Drop for PendingRead {
     fn drop(&mut self) {
-        self.reads.remove(&self.ioid);
+        self.io.remove_read(self.ioid);
     }
 }
 
@@ -2068,14 +2070,16 @@ impl CaChannel {
         }
     }
 
-    fn direct_writer(&self, server_addr: SocketAddr) -> Option<DirectServerWriter> {
+    /// Borrowed, not cloned: a request sends through it and is done.
+    fn direct_writer(
+        &self,
+        server_addr: SocketAddr,
+    ) -> Option<dashmap::mapref::one::Ref<'_, CircuitKey, DirectServerWriter>> {
         // the writer sidecar is keyed by circuit, so look up
         // this channel's `(server_addr, priority)` — a sibling channel
         // to the same server at another priority owns a different
         // circuit and writer.
-        self.server_writers
-            .get(&(server_addr, self.priority))
-            .map(|w| w.clone())
+        self.server_writers.get(&(server_addr, self.priority))
     }
 
     fn build_read_notify_frame(
@@ -2157,27 +2161,6 @@ impl CaChannel {
         peer_minor: u16,
     ) -> CaResult<Vec<u8>> {
         crate::protocol::build_put_frame(cmd, sid, data_type, count, ioid, payload, peer_minor)
-    }
-
-    fn send_read_notify_fast(
-        &self,
-        snap: &ChannelSnapshotPublic,
-        admit: ReadAdmit,
-        ioid: u32,
-    ) -> CaResult<()> {
-        if let Some(writer) = self.direct_writer(snap.server_addr) {
-            return writer.send_frame(Self::build_read_notify_frame(snap, &admit, ioid)?);
-        }
-
-        self.transport_tx
-            .send(TransportCommand::ReadNotify {
-                sid: snap.sid,
-                admit,
-                ioid,
-                server_addr: snap.server_addr,
-                priority: self.priority,
-            })
-            .map_err(|_| CaError::Shutdown)
     }
 
     /// Send a `CA_PROTO_WRITE_NOTIFY`. `data_type` is the over-the-wire
@@ -2281,13 +2264,15 @@ impl CaChannel {
         // Per-PV state. Cold path = first call on a channel; allocates
         // a fresh ioid + ReadWaiter::OneShot. Warm path = subsequent
         // calls reuse the channel's CachedRead (persistent ioid +
-        // ReadWaiter::Warm + reusable Sender slot) — no `alloc_ioid`,
+        // ReadWaiter::Warm, armed per call) — no `alloc_ioid`,
         // no DashMap insert, dispatcher uses a read-locked `get`
         // instead of a write-locked `remove`. Mirrors PVA `pvget_many`
         // (epics-pva-rs `client_native/context.rs`).
         enum PendingKind {
             Cold {
                 ioid: u32,
+                /// The circuit whose table holds the one-shot waiter.
+                io: Arc<CircuitIo>,
                 in_flight: InFlightOps,
                 /// Channel state captured at call-time; used to install
                 /// a fresh CachedRead after the cold response succeeds.
@@ -2299,13 +2284,29 @@ impl CaChannel {
                 element_count: u32,
             },
             Warm {
-                ioid: u32,
-                in_flight: InFlightOps,
                 cached_read_slot: Arc<Mutex<Option<CachedRead>>>,
                 /// Borrowed cache entry — restored on success, evicted
                 /// on timeout/shutdown so the next call starts cold.
                 cached: CachedRead,
             },
+        }
+
+        impl PendingKind {
+            /// Take this read's waiter out of its circuit's table; a warm
+            /// read also leaves the channel's cache, so its next call
+            /// starts cold.
+            fn evict(self) {
+                match self {
+                    Self::Cold { ioid, io, .. } => io.remove_read(ioid),
+                    Self::Warm {
+                        cached_read_slot,
+                        cached,
+                    } => {
+                        cached.io.remove_read(cached.ioid);
+                        *cached_read_slot.lock() = None;
+                    }
+                }
+            }
         }
 
         struct Pending {
@@ -2322,11 +2323,12 @@ impl CaChannel {
 
         let mut results: Vec<Option<CaResult<(DbFieldType, EpicsValue)>>> =
             (0..channels.len()).map(|_| None).collect();
-        // batch by circuit `(server_addr, priority)`, not by
-        // server alone — channels to the same IOC at different
-        // priorities ride independent circuits with independent writers,
-        // so their READ_NOTIFY frames must not be coalesced onto one.
-        let mut groups: HashMap<types::CircuitKey, BulkReadGroup> = HashMap::new();
+        // One group per circuit, told apart by the circuit itself: channels
+        // to one IOC at different priorities ride independent circuits, and
+        // so do channels of two clients, so their READ_NOTIFY frames must not
+        // be coalesced onto one. A group holds its circuit's `Arc`, so the
+        // address keying it cannot be reused while the map lives.
+        let mut groups: HashMap<usize, BulkReadGroup> = HashMap::new();
         let mut pending: Vec<Pending> = Vec::new();
 
         for (index, ch) in channels.iter().enumerate() {
@@ -2345,7 +2347,7 @@ impl CaChannel {
             // the live snapshot. A mismatch (reconnect ⇒ new sid /
             // server, or DB record edit ⇒ new native type / count)
             // evicts both the channel-side cached_read and the
-            // dispatcher-side DashMap entry; the next call falls
+            // circuit-side waiter; the next call falls
             // through to cold and re-populates from scratch.
             let warm_taken: Option<CachedRead> = {
                 let mut guard = ch.cached_read.lock();
@@ -2356,58 +2358,57 @@ impl CaChannel {
                         && c.element_count == snap.element_count);
                 if matches {
                     guard.take()
-                } else if guard.is_some() {
-                    let stale = guard.take().unwrap();
-                    ch.in_flight.reads.remove(&stale.ioid);
+                } else if let Some(stale) = guard.take() {
+                    stale.io.remove_read(stale.ioid);
                     None
                 } else {
                     None
                 }
             };
 
+            // No writer ⇒ the circuit is gone; nothing can carry the read.
+            let Some(writer) = ch.direct_writer(snap.server_addr) else {
+                if let Some(cached) = warm_taken {
+                    cached.io.remove_read(cached.ioid);
+                }
+                results[index] = Some(Err(CaError::Disconnected));
+                continue;
+            };
+
             let (reply_tx, reply_rx) = oneshot::channel();
-            let (frame, kind) = if let Some(cached) = warm_taken {
-                // Refill the reusable Sender slot. The dispatcher takes
-                // this on response without removing the DashMap entry.
-                *cached.slot.lock() = Some(reply_tx);
-                let frame = match Self::build_read_notify_frame(&snap, &admit, cached.ioid) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        // Unframeable for this peer — drop the borrowed
-                        // warm entry so the next call starts cold, and
-                        // fail locally without touching the wire.
-                        ch.in_flight.reads.remove(&cached.ioid);
-                        results[index] = Some(Err(e));
-                        continue;
-                    }
-                };
+            let (ioid, kind) = if let Some(cached) = warm_taken {
+                // The dispatcher takes this on response without removing
+                // the table entry. A circuit gone since the cache was
+                // filled refuses it, and the cache stays empty.
+                if let Err(e) = cached.io.arm_warm_read(cached.ioid, reply_tx) {
+                    results[index] = Some(Err(e));
+                    continue;
+                }
+                let ioid = cached.ioid;
                 let kind = PendingKind::Warm {
-                    ioid: cached.ioid,
-                    in_flight: ch.in_flight.clone(),
                     cached_read_slot: ch.cached_read.clone(),
                     cached,
                 };
-                (frame, kind)
+                (ioid, kind)
             } else {
-                let ioid = ch.in_flight.alloc_ioid();
-                ch.in_flight.reads.insert(
-                    ioid,
+                let registered = writer.io.register_read(
+                    &ch.in_flight,
                     ReadWaiter::OneShot {
                         cid: ch.cid,
                         mode: ReadReplyMode::Plain,
                         reply_tx,
                     },
                 );
-                let frame = match Self::build_read_notify_frame(&snap, &admit, ioid) {
-                    Ok(f) => f,
+                let ioid = match registered {
+                    Ok(ioid) => ioid,
                     Err(e) => {
-                        ch.in_flight.reads.remove(&ioid);
                         results[index] = Some(Err(e));
                         continue;
                     }
                 };
                 let kind = PendingKind::Cold {
                     ioid,
+                    io: writer.io.clone(),
                     in_flight: ch.in_flight.clone(),
                     cid: ch.cid,
                     cached_read_slot: ch.cached_read.clone(),
@@ -2416,65 +2417,33 @@ impl CaChannel {
                     data_type: snap.native_type as u16,
                     element_count: snap.element_count,
                 };
-                (frame, kind)
+                (ioid, kind)
+            };
+            let frame = match Self::build_read_notify_frame(&snap, &admit, ioid) {
+                Ok(f) => f,
+                Err(e) => {
+                    // Unframeable for this peer — fail locally without
+                    // touching the wire; a warm entry leaves the cache so
+                    // the next call starts cold.
+                    kind.evict();
+                    results[index] = Some(Err(e));
+                    continue;
+                }
             };
 
-            let pending_read = Pending {
+            let group = groups
+                .entry(Arc::as_ptr(&writer.io) as usize)
+                .or_insert_with(|| BulkReadGroup {
+                    writer: writer.clone(),
+                    frame: Vec::new(),
+                    pending: Vec::new(),
+                });
+            group.frame.extend_from_slice(&frame);
+            group.pending.push(Pending {
                 index,
                 reply_rx,
                 kind,
-            };
-
-            if let Some(writer) = ch.direct_writer(snap.server_addr) {
-                let group = groups
-                    .entry((snap.server_addr, ch.priority))
-                    .or_insert_with(|| BulkReadGroup {
-                        writer,
-                        frame: Vec::new(),
-                        pending: Vec::new(),
-                    });
-                group.frame.extend_from_slice(&frame);
-                group.pending.push(pending_read);
-            } else {
-                // No direct writer ⇒ fall back to the transport-mediated
-                // send. Cold path can use it; warm path needs a live
-                // direct writer (the cached server is gone), so we
-                // evict the warm entry and surface Disconnected.
-                match pending_read.kind {
-                    PendingKind::Cold {
-                        ioid, in_flight, ..
-                    } => match ch.send_read_notify_fast(&snap, admit, ioid) {
-                        Ok(()) => pending.push(Pending {
-                            index,
-                            reply_rx: pending_read.reply_rx,
-                            kind: PendingKind::Cold {
-                                ioid,
-                                in_flight,
-                                cid: ch.cid,
-                                cached_read_slot: ch.cached_read.clone(),
-                                sid: snap.sid,
-                                server_addr: snap.server_addr,
-                                data_type: snap.native_type as u16,
-                                element_count: snap.element_count,
-                            },
-                        }),
-                        Err(e) => {
-                            in_flight.reads.remove(&ioid);
-                            results[index] = Some(Err(e));
-                        }
-                    },
-                    PendingKind::Warm {
-                        ioid,
-                        in_flight,
-                        cached_read_slot,
-                        ..
-                    } => {
-                        in_flight.reads.remove(&ioid);
-                        *cached_read_slot.lock() = None;
-                        results[index] = Some(Err(CaError::Disconnected));
-                    }
-                }
-            }
+            });
         }
 
         for (_, group) in groups {
@@ -2482,22 +2451,7 @@ impl CaChannel {
                 Ok(()) => pending.extend(group.pending),
                 Err(_) => {
                     for p in group.pending {
-                        match p.kind {
-                            PendingKind::Cold {
-                                ioid, in_flight, ..
-                            } => {
-                                in_flight.reads.remove(&ioid);
-                            }
-                            PendingKind::Warm {
-                                ioid,
-                                in_flight,
-                                cached_read_slot,
-                                ..
-                            } => {
-                                in_flight.reads.remove(&ioid);
-                                *cached_read_slot.lock() = None;
-                            }
-                        }
+                        p.kind.evict();
                         results[p.index] = Some(Err(CaError::Disconnected));
                     }
                 }
@@ -2538,82 +2492,74 @@ impl CaChannel {
             };
             let is_local_error = matches!(decoded, Err(CaError::Timeout) | Err(CaError::Shutdown));
 
-            match kind {
-                PendingKind::Cold {
-                    ioid,
-                    in_flight,
-                    cid,
-                    cached_read_slot,
-                    sid,
-                    server_addr,
-                    data_type,
-                    element_count,
-                } => {
-                    if is_local_error {
-                        // read_loop hasn't dispatched (no Warm shortcut
-                        // for cold), so we sweep the OneShot entry now.
-                        in_flight.reads.remove(&ioid);
-                    }
-                    if decoded.is_ok() {
-                        // First successful default GET ⇒ install warm
-                        // cache. Allocate a fresh ioid (separate from
-                        // the cold one which read_loop already removed)
-                        // and register a persistent Warm waiter. Loser
-                        // of any concurrent install race drops its
-                        // entry to avoid a leaked DashMap row.
-                        let warm_ioid = in_flight.alloc_ioid();
-                        let slot: types::WarmReplySlot = Arc::new(parking_lot::Mutex::new(None));
-                        in_flight.reads.insert(
-                            warm_ioid,
-                            ReadWaiter::Warm {
-                                cid,
-                                mode: ReadReplyMode::Plain,
-                                slot: slot.clone(),
-                            },
-                        );
-                        let cached = CachedRead {
-                            ioid: warm_ioid,
-                            sid,
-                            server_addr,
-                            data_type,
-                            element_count,
-                            slot,
-                        };
-                        let mut guard = cached_read_slot.lock();
-                        if guard.is_none() {
-                            *guard = Some(cached);
-                        } else {
-                            drop(guard);
-                            in_flight.reads.remove(&warm_ioid);
+            if is_local_error {
+                // The reply never came: the waiter is swept now. A warm
+                // entry here might still receive a late server response,
+                // which the dispatcher will discard.
+                kind.evict();
+            } else {
+                match kind {
+                    PendingKind::Cold {
+                        io,
+                        in_flight,
+                        cid,
+                        cached_read_slot,
+                        sid,
+                        server_addr,
+                        data_type,
+                        element_count,
+                        ..
+                    } => {
+                        if decoded.is_ok() {
+                            // First successful default GET ⇒ install warm
+                            // cache. Register a fresh, persistent Warm
+                            // waiter (separate from the cold one which
+                            // read_loop already removed) on the circuit
+                            // that answered. Loser of any concurrent
+                            // install race drops its entry to avoid a
+                            // leaked table row.
+                            let registered = io.register_read(
+                                &in_flight,
+                                ReadWaiter::Warm {
+                                    cid,
+                                    mode: ReadReplyMode::Plain,
+                                    reply_tx: None,
+                                },
+                            );
+                            if let Ok(warm_ioid) = registered {
+                                let cached = CachedRead {
+                                    ioid: warm_ioid,
+                                    io,
+                                    sid,
+                                    server_addr,
+                                    data_type,
+                                    element_count,
+                                };
+                                let mut guard = cached_read_slot.lock();
+                                if guard.is_none() {
+                                    *guard = Some(cached);
+                                } else {
+                                    drop(guard);
+                                    cached.io.remove_read(cached.ioid);
+                                }
+                            }
                         }
                     }
-                }
-                PendingKind::Warm {
-                    ioid,
-                    in_flight,
-                    cached_read_slot,
-                    cached,
-                } => {
-                    if is_local_error {
-                        // Stale cache: drop the entry so the next call
-                        // can re-establish from cold. The DashMap entry
-                        // here might still receive a late server
-                        // response, which the dispatcher will discard.
-                        in_flight.reads.remove(&ioid);
-                        drop(cached);
-                        *cached_read_slot.lock() = None;
-                    } else {
+                    PendingKind::Warm {
+                        cached_read_slot,
+                        cached,
+                    } => {
                         // Success or server-side error: keep the cache.
                         // Restore the borrowed CachedRead. If a racing
                         // install already populated the slot (e.g.,
                         // duplicate channel in input list), drop ours
-                        // and evict its DashMap entry.
+                        // and evict its table entry.
                         let mut guard = cached_read_slot.lock();
                         if guard.is_none() {
                             *guard = Some(cached);
                         } else {
                             drop(guard);
-                            in_flight.reads.remove(&ioid);
+                            cached.io.remove_read(cached.ioid);
                         }
                     }
                 }
@@ -2815,25 +2761,27 @@ impl CaChannel {
         // passes its count through, including the `0` autosize request).
         let admit = admit_read(&snap, request_type, count.resolve(snap.element_count))?;
 
-        let ioid = self.in_flight.alloc_ioid();
+        // The get registers in the table of the circuit that carries it, so
+        // that circuit's death is what fails it — and one already gone
+        // refuses it here rather than leaving it to its caller's timeout.
+        let writer = self
+            .direct_writer(snap.server_addr)
+            .ok_or(CaError::Disconnected)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        // Direct registry insert (Option C Phase A) — bypasses the
-        // coordinator. `transport::read_loop` removes the entry and
-        // fulfils the oneshot when CA_PROTO_READ_NOTIFY arrives.
-        self.in_flight.reads.insert(
-            ioid,
+        let ioid = writer.io.register_read(
+            &self.in_flight,
             ReadWaiter::OneShot {
                 cid: self.cid,
                 mode,
                 reply_tx,
             },
-        );
+        )?;
         let read = PendingRead {
-            reads: self.in_flight.reads.clone(),
+            io: writer.io.clone(),
             ioid,
             reply_rx,
         };
-        self.send_read_notify_fast(&snap, admit, ioid)?;
+        writer.send_frame(Self::build_read_notify_frame(&snap, &admit, ioid)?)?;
         Ok(read)
     }
 
@@ -3794,7 +3742,7 @@ async fn run_coordinator(
                                 remove_server_channel(&mut server_channels, (addr, ch.priority), cid);
                             }
                         }
-                        channels.remove(&cid);
+                        let removed = channels.remove(&cid);
                         // release the cid back to the allocator at
                         // the single channel-removal site, in lockstep with
                         // `channels.remove`, so the live-set never lags the
@@ -3812,14 +3760,17 @@ async fn run_coordinator(
                             in_flight.write_identities.remove(&cid);
                         }
                         // Drop any in-flight read/write entries for this
-                        // cid. Normally `self.in_flight.reads/writes
-                        // .remove(&ioid)` in the op future already cleans
-                        // up; this catches the case where a caller drops
-                        // the future (cancel) and the channel together
+                        // cid. Normally the op future's own drop already
+                        // cleans up; this catches the case where a caller
+                        // drops the future (cancel) and the channel together
                         // before either the response arrives or a
-                        // disconnect drain runs.
+                        // disconnect drain runs, and the warm read a bulk
+                        // get left on the channel's circuit.
                         let mut affected = HashSet::with_capacity(1);
                         affected.insert(cid);
+                        if let Some(circuit) = removed.as_ref().and_then(|ch| ch.link.circuit()) {
+                            circuit.fail_reads_of(&affected);
+                        }
                         drain_waiters_for_cids(&affected, &in_flight);
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
@@ -4019,7 +3970,7 @@ async fn run_coordinator(
                 // arm therefore no longer touches `last_rx_at`.
                 match evt {
                     TransportEvent::ChannelCreated(ev) => {
-                        let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority } = *ev;
+                        let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, circuit: io } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
                             let was_disconnected = matches!(ch.state(), ChannelState::Disconnected);
                             // epics-base `16877577` parity: detect native
@@ -4029,7 +3980,7 @@ async fn run_coordinator(
                             // the next event flows.
                             let previous_native = ch.last_native;
                             let native_changed = previous_native != Some(native_type);
-                            ch.link = Link::Connected(native_type);
+                            ch.link = Link::Connected(native_type, io);
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
                             ch.element_count = element_count;
@@ -4322,7 +4273,7 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    TransportEvent::TcpClosed { server_addr, priority } => {
+                    TransportEvent::TcpClosed { server_addr, priority, circuit: io } => {
                         let circuit = (server_addr, priority);
                         let n_affected = server_channels
                             .get(&circuit)
@@ -4332,7 +4283,7 @@ async fn run_coordinator(
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
                         last_rx_at.remove(&circuit);
                         server_minor_version.remove(&circuit);
-                        handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &diag, &in_flight, &snapshots, &exception_slot);
+                        handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &in_flight, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr } => {
                         handle_server_disconnect(
@@ -4405,9 +4356,9 @@ async fn run_coordinator(
                         for ch in channels.values_mut() {
                             if ch.server_addr == Some(server_addr)
                                 && ch.priority == priority
-                                && let Link::Unresponsive(native) = ch.link
+                                && let Link::Unresponsive(native, circuit) = &ch.link
                             {
-                                ch.link = Link::Connected(native);
+                                ch.link = Link::Connected(*native, circuit.clone());
                                 // The down edge told the receiver no-rights;
                                 // C's connect handlers re-read the held
                                 // permits (`dbCa.c:875-876`,
@@ -4448,8 +4399,11 @@ async fn run_coordinator(
                                                         // ioid space is
                                                         // separate, so record
                                                         // the reply's owner.
+                                                        let Some(circuit) = ch.link.circuit() else {
+                                                            continue;
+                                                        };
                                                         let ioid = in_flight
-                                                            .register_sub_update(cid, sub_id);
+                                                            .register_sub_update(circuit, cid, sub_id);
                                                         let _ = transport_tx.send(
                                                             TransportCommand::SubscriptionUpdate {
                                                                 sid: ch.sid,
@@ -4536,7 +4490,9 @@ enum DisconnectKind {
 impl DisconnectKind {
     fn leave(self, link: Link) -> Link {
         match (self, link) {
-            (Self::Unresponsive, Link::Connected(native)) => Link::Unresponsive(native),
+            (Self::Unresponsive, Link::Connected(native, circuit)) => {
+                Link::Unresponsive(native, circuit)
+            }
             (Self::Unresponsive, other) => other,
             (Self::CircuitGone, _) => Link::Disconnected,
         }
@@ -4599,6 +4555,19 @@ fn disconnect_channels(
     // pending.
     subscriptions.mark_disconnected(&affected);
     let affected_set: HashSet<u32> = affected.iter().copied().collect();
+    // A channel's gets sit in the table of the circuit it is installed on.
+    let mut circuits: Vec<&Arc<CircuitIo>> = Vec::new();
+    for circuit in affected
+        .iter()
+        .filter_map(|cid| channels.get(cid)?.link.circuit())
+    {
+        if !circuits.iter().any(|seen| Arc::ptr_eq(seen, circuit)) {
+            circuits.push(circuit);
+        }
+    }
+    for circuit in circuits {
+        circuit.fail_reads_of(&affected_set);
+    }
     drain_waiters_for_cids(&affected_set, in_flight);
 
     for cid in &affected {
@@ -4611,7 +4580,7 @@ fn disconnect_channels(
         // An unresponsive channel stays on its circuit
         // (`tcpiiu.cpp:929-937` only moves it to `unrespCircuit`), so its
         // permits are held and `ca_write_access` keeps answering them.
-        ch.link = kind.leave(ch.link);
+        ch.link = kind.leave(std::mem::replace(&mut ch.link, Link::Disconnected));
         if kind == DisconnectKind::CircuitGone {
             ch.access_rights = NO_RIGHTS;
         }
@@ -4700,6 +4669,7 @@ fn handle_disconnect(
     server_channels: &mut HashMap<types::CircuitKey, HashSet<u32>>,
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     circuit: types::CircuitKey,
+    io: &CircuitIo,
     diag: &CaDiagnostics,
     in_flight: &types::InFlightOps,
     snapshots: &ChannelSnapshots,
@@ -4723,6 +4693,11 @@ fn handle_disconnect(
             types::circuit_disconnect_exception(server_addr),
         );
     }
+
+    // The circuit's own gets fail next, ahead of its channels' connection
+    // callbacks, and none registers on it after (C `tcpiiu::disconnectAllIO`
+    // under `cac::destroyIIU`).
+    io.close();
 
     // only channels on THIS circuit `(server_addr, priority)`
     // are torn down — a sibling circuit to the same server at another
@@ -4785,22 +4760,11 @@ fn handle_disconnect(
 /// Drop every entry in the shared in-flight registry whose cid is in
 /// `cids` and signal each Sender with `Err(CaError::Disconnected)`. Used
 /// by both bulk-disconnect (TcpClosed → handle_disconnect) and the
-/// per-cid SERVER_DISCONN path so blocked `caget` / `caput` futures
+/// per-cid SERVER_DISCONN path so blocked `caput` futures
 /// surface as disconnect errors instead of stalling on the caller's
-/// outer timeout. Phase A: ops live in `InFlightOps` (DashMap), no
-/// longer in coordinator-local HashMaps.
+/// outer timeout. Gets are not here: they live in their circuit's
+/// [`CircuitIo`].
 pub(crate) fn drain_waiters_for_cids(cids: &HashSet<u32>, in_flight: &types::InFlightOps) {
-    let stale_reads: Vec<u32> = in_flight
-        .reads
-        .iter()
-        .filter(|entry| cids.contains(&entry.value().cid()))
-        .map(|entry| *entry.key())
-        .collect();
-    for ioid in stale_reads {
-        if let Some((_, waiter)) = in_flight.reads.remove(&ioid) {
-            waiter.send(types::Answer::local(Err(CaError::Disconnected)));
-        }
-    }
     let stale_writes: Vec<u32> = in_flight
         .writes
         .iter()
@@ -6038,15 +6002,17 @@ mod waiter_drain_tests {
     use std::collections::HashSet;
     use tokio::sync::oneshot;
 
-    /// `drain_waiters_for_cids` must wake every blocked read/write
-    /// future whose cid is in the provided set with
-    /// `Err(CaError::Disconnected)`. This is the wake path that
+    /// A disconnect must wake every blocked read/write future whose cid
+    /// is in the provided set with `Err(CaError::Disconnected)`: gets
+    /// through their circuit's table, writes through
+    /// `drain_waiters_for_cids`. This is the wake path that
     /// SERVER_DISCONN (cmd 27) and bulk TcpClosed both rely on so a
     /// blocked `caget`/`caput` future surfaces the disconnect
     /// instead of stalling on its outer timeout.
     #[tokio::test(flavor = "current_thread")]
     async fn drain_wakes_matching_cid_only() {
         let in_flight = types::InFlightOps::new();
+        let io = types::CircuitIo::new();
 
         // ioid 1001 / 1002 belong to cid=42 (will be disconnected).
         // ioid 2001 / 2002 belong to cid=99 (must survive).
@@ -6054,7 +6020,7 @@ mod waiter_drain_tests {
         let (rtx_99, rrx_99) = oneshot::channel();
         let (wtx_42, wrx_42) = oneshot::channel();
         let (wtx_99, wrx_99) = oneshot::channel();
-        in_flight.reads.insert(
+        io.insert_read(
             1001,
             types::ReadWaiter::OneShot {
                 cid: 42,
@@ -6062,7 +6028,7 @@ mod waiter_drain_tests {
                 reply_tx: rtx_42,
             },
         );
-        in_flight.reads.insert(
+        io.insert_read(
             2001,
             types::ReadWaiter::OneShot {
                 cid: 99,
@@ -6075,10 +6041,11 @@ mod waiter_drain_tests {
 
         let mut affected = HashSet::new();
         affected.insert(42u32);
+        io.fail_reads_of(&affected);
         drain_waiters_for_cids(&affected, &in_flight);
 
         // cid=42 waiters: ioids removed from maps + Senders fired with Disconnected.
-        assert!(!in_flight.reads.contains_key(&1001));
+        assert!(!io.pending_reads().contains(&1001));
         assert!(!in_flight.writes.contains_key(&1002));
         assert!(matches!(
             rrx_42.await.expect("answered").settle().await,
@@ -6090,10 +6057,11 @@ mod waiter_drain_tests {
         ));
 
         // cid=99 waiters: untouched.
-        assert!(in_flight.reads.contains_key(&2001));
+        assert!(io.pending_reads().contains(&2001));
         assert!(in_flight.writes.contains_key(&2002));
-        // Drop the registry to release Senders so the rx awaits don't hang.
+        // Drop the registries to release Senders so the rx awaits don't hang.
         drop(in_flight);
+        drop(io);
         assert!(rrx_99.await.is_err()); // sender dropped
         assert!(wrx_99.await.is_err());
     }
@@ -6101,9 +6069,10 @@ mod waiter_drain_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn drain_with_empty_cid_set_is_noop() {
         let in_flight = types::InFlightOps::new();
+        let io = types::CircuitIo::new();
         let (rtx, rrx) = oneshot::channel();
         let (wtx, wrx) = oneshot::channel();
-        in_flight.reads.insert(
+        io.insert_read(
             10,
             types::ReadWaiter::OneShot {
                 cid: 1,
@@ -6114,27 +6083,28 @@ mod waiter_drain_tests {
         in_flight.writes.insert(20, (2, wtx));
 
         let affected: HashSet<u32> = HashSet::new();
+        io.fail_reads_of(&affected);
         drain_waiters_for_cids(&affected, &in_flight);
 
-        assert!(in_flight.reads.contains_key(&10));
+        assert!(io.pending_reads().contains(&10));
         assert!(in_flight.writes.contains_key(&20));
-        // Drop the registry so the rx awaits don't hang in CI.
+        // Drop the registries so the rx awaits don't hang in CI.
         drop(in_flight);
+        drop(io);
         assert!(rrx.await.is_err());
         assert!(wrx.await.is_err());
     }
 
-    /// Phase D regression: the response-vs-disconnect race must NOT
-    /// produce a spurious `Disconnected` error after the response was
-    /// already delivered. With Option C, both the transport read loop
-    /// (success delivery) and the drain path (disconnect) call
-    /// `in_flight.reads.remove(ioid)`. Whichever wins the race fulfils
-    /// the oneshot; the other no-ops.
+    /// The response-vs-disconnect race must NOT produce a spurious
+    /// `Disconnected` error after the response was already delivered:
+    /// the read loop's claim and the disconnect's drain both take the
+    /// entry out of the circuit's table, and whichever runs second finds
+    /// nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn response_arrives_before_disconnect_drain() {
-        let in_flight = types::InFlightOps::new();
+        let io = types::CircuitIo::new();
         let (rtx, rrx) = oneshot::channel();
-        in_flight.reads.insert(
+        io.insert_read(
             100,
             types::ReadWaiter::OneShot {
                 cid: 7,
@@ -6144,19 +6114,20 @@ mod waiter_drain_tests {
         );
 
         // Transport delivers the response first.
-        if let Some((_, waiter)) = in_flight.reads.remove(&100) {
-            waiter.send(types::Answer::local(Ok(types::ReadReply::Raw {
+        if let Some((_, tx)) = io.claim_read(100) {
+            let _ = tx.send(types::Answer::local(Ok(types::ReadReply::Raw {
                 data_type: 6,
                 count: 1,
                 data: vec![1, 0, 0, 0],
             })));
         }
 
-        // Disconnect drain runs immediately after — should find nothing
+        // Disconnect runs immediately after — should find nothing
         // and leave the receiver's Ok intact.
         let mut affected = HashSet::new();
         affected.insert(7u32);
-        drain_waiters_for_cids(&affected, &in_flight);
+        io.fail_reads_of(&affected);
+        io.close();
 
         let result = rrx.await.expect("oneshot still alive").settle().await;
         assert!(matches!(
@@ -6167,6 +6138,43 @@ mod waiter_drain_tests {
                 ..
             })
         ));
+    }
+
+    /// Closing a circuit fails its pending gets, and a get that reaches
+    /// the circuit after the close fails at once instead of waiting for a
+    /// reply the dead circuit can never carry.
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuit_fails_pending_and_later_gets() {
+        let in_flight = types::InFlightOps::new();
+        let io = types::CircuitIo::new();
+        let (tx, pending) = oneshot::channel();
+        io.register_read(
+            &in_flight,
+            types::ReadWaiter::OneShot {
+                cid: 1,
+                mode: types::ReadReplyMode::Raw,
+                reply_tx: tx,
+            },
+        )
+        .expect("an open circuit takes the get");
+
+        io.close();
+        assert!(matches!(
+            pending.await.expect("answered").settle().await,
+            Err(CaError::Disconnected)
+        ));
+
+        let (tx, _late) = oneshot::channel();
+        let late = io.register_read(
+            &in_flight,
+            types::ReadWaiter::OneShot {
+                cid: 1,
+                mode: types::ReadReplyMode::Raw,
+                reply_tx: tx,
+            },
+        );
+        assert!(matches!(late, Err(CaError::Disconnected)));
+        assert!(io.pending_reads().is_empty());
     }
 }
 
@@ -6458,7 +6466,7 @@ mod disconnect_transition_tests {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
             priority,
-            link: Link::Connected(DbFieldType::Double),
+            link: Link::Connected(DbFieldType::Double, types::CircuitIo::new()),
             sid: 7,
             last_native: Some(DbFieldType::Double),
             element_count: 1,
@@ -6520,6 +6528,7 @@ mod disconnect_transition_tests {
                 &mut server_channels,
                 &search_tx,
                 (addr(), 0),
+                &types::CircuitIo::new(),
                 &diag,
                 &in_flight,
                 &snapshots,
@@ -6570,6 +6579,7 @@ mod disconnect_transition_tests {
             &mut server_channels,
             &search_tx,
             (addr(), 0),
+            &types::CircuitIo::new(),
             &diag,
             &in_flight,
             &snapshots,
@@ -6718,7 +6728,9 @@ mod disconnect_transition_tests {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
         let (rtx, rrx) = oneshot::channel();
-        in_flight.reads.insert(
+        // The get sits in the table of the circuit the channel is on.
+        let circuit = channels[&42].link.circuit().expect("connected").clone();
+        circuit.insert_read(
             1,
             types::ReadWaiter::OneShot {
                 cid: 42,
@@ -6786,7 +6798,8 @@ mod disconnect_transition_tests {
 
             let (rtx, rrx) = oneshot::channel();
             let (wtx, wrx) = oneshot::channel();
-            in_flight.reads.insert(
+            let circuit = channels[&42].link.circuit().expect("connected").clone();
+            circuit.insert_read(
                 1,
                 types::ReadWaiter::OneShot {
                     cid: 42,
@@ -6839,32 +6852,58 @@ mod deadline_tests {
 
     const DBR_TIME_DOUBLE: u16 = 20;
 
-    /// A connected DOUBLE channel whose requests go to the returned
-    /// receiver and are never answered unless the test answers them.
-    fn connected() -> (CaChannel, mpsc::UnboundedReceiver<TransportCommand>) {
+    /// A connected DOUBLE channel on a live circuit whose frames go to the
+    /// returned receiver and are never answered unless the test answers
+    /// them.
+    fn connected() -> (CaChannel, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
-        let mut ch = CaChannel::for_test(coord_tx);
-        let (transport_tx, transport_rx) = mpsc::unbounded_channel();
-        ch.transport_tx = transport_tx;
+        let ch = CaChannel::for_test(coord_tx);
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         ch.snapshots.insert(
             ch.cid,
             ChannelSnapshotPublic {
                 sid: 1,
                 native_type: DbFieldType::Double,
                 element_count: 1,
-                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                server_addr,
                 access_rights: AccessRights::from_u32(3),
                 state: ChannelState::Connected,
                 server_minor: 13,
             },
         );
-        (ch, transport_rx)
+        let (write_tx, frames) = mpsc::unbounded_channel();
+        ch.server_writers.insert(
+            (server_addr, ch.priority),
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                io: types::CircuitIo::new(),
+            },
+        );
+        (ch, frames)
+    }
+
+    /// The circuit the channel's requests go out on.
+    fn circuit(ch: &CaChannel) -> Arc<types::CircuitIo> {
+        ch.server_writers
+            .iter()
+            .next()
+            .expect("a circuit")
+            .io
+            .clone()
+    }
+
+    /// The command of the next frame sent, if any.
+    fn next_command(frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Option<u16> {
+        let frame = frames.try_recv().ok()?;
+        Some(u16::from_be_bytes([frame[0], frame[1]]))
     }
 
     /// The one waiter's reply sender, taken as the read loop takes it.
     fn take_waiter(ch: &CaChannel) -> ReadReplyTx {
-        let ioid = *ch.in_flight.reads.iter().next().expect("a waiter").key();
-        match ch.in_flight.reads.remove(&ioid).expect("the waiter").1 {
+        let io = circuit(ch);
+        let ioid = io.pending_reads().into_iter().next().expect("a waiter");
+        match io.take_read(ioid).expect("the waiter") {
             ReadWaiter::OneShot { reply_tx, .. } => reply_tx,
             ReadWaiter::Warm { .. } => panic!("a one-shot get"),
         }
@@ -6884,7 +6923,10 @@ mod deadline_tests {
         ) {
             let got = task::timeout(AN_HOUR, get).await;
             assert!(matches!(got, Ok(Err(CaError::Timeout))), "{what}: {got:?}");
-            assert!(ch.in_flight.reads.is_empty(), "{what} left its waiter");
+            assert!(
+                circuit(ch).pending_reads().is_empty(),
+                "{what} left its waiter"
+            );
         }
         let (ch, _rx) = connected();
         ends(&ch, "get_with_timeout", ch.get_with_timeout(BOUND)).await;
@@ -6920,9 +6962,62 @@ mod deadline_tests {
         .expect("get_many_with_timeout ended");
         assert!(matches!(many[..], [Err(CaError::Timeout)]), "{many:?}");
         assert!(
-            ch.in_flight.reads.is_empty(),
+            circuit(&ch).pending_reads().is_empty(),
             "get_many_with_timeout left its waiter"
         );
+    }
+
+    /// A get that reaches its circuit after the circuit's IO failed — the
+    /// race with a disconnect whose drain already ran — fails at once
+    /// instead of waiting for an answer the dead circuit cannot carry.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_racing_a_disconnect_fails_instead_of_timing_out() {
+        let (ch, _frames) = connected();
+        circuit(&ch).close();
+        let got = task::timeout(BOUND, ch.get_with_timeout(AN_HOUR)).await;
+        assert!(matches!(got, Ok(Err(CaError::Disconnected))), "{got:?}");
+        let many = task::timeout(
+            BOUND,
+            CaChannel::get_many_with_timeout(std::slice::from_ref(&ch), AN_HOUR),
+        )
+        .await
+        .expect("get_many_with_timeout ended");
+        assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
+    }
+
+    /// Answer the next READ_NOTIFY `frames` carries from `io`'s table, as
+    /// that circuit's read loop would.
+    async fn answer_read(io: &types::CircuitIo, frames: &mut mpsc::UnboundedReceiver<Vec<u8>>) {
+        let frame = frames.recv().await.expect("a READ_NOTIFY");
+        let ioid = u32::from_be_bytes(frame[12..16].try_into().unwrap());
+        let Some((_, reply_tx)) = io.claim_read(ioid) else {
+            panic!("the frame's ioid in its circuit's table");
+        };
+        let reply = types::ReadReply::Plain {
+            dbr_type: DbFieldType::Double,
+            value: EpicsValue::Double(1.5),
+        };
+        let _ = reply_tx.send(types::Answer::local(Ok(reply)));
+    }
+
+    /// A warm get_many is the same get: its waiter stays in the circuit's
+    /// table between calls, and a call after that circuit's IO failed fails
+    /// at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_get_many_racing_a_disconnect_fails_instead_of_timing_out() {
+        let (ch, mut frames) = connected();
+        let chans = std::slice::from_ref(&ch);
+        let io = circuit(&ch);
+        let (many, ()) = tokio::join!(
+            CaChannel::get_many_with_timeout(chans, BOUND),
+            answer_read(&io, &mut frames)
+        );
+        assert!(matches!(many[..], [Ok(_)]), "{many:?}");
+        io.close();
+        let many = task::timeout(BOUND, CaChannel::get_many_with_timeout(chans, AN_HOUR))
+            .await
+            .expect("get_many_with_timeout ended");
+        assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6930,7 +7025,7 @@ mod deadline_tests {
         let (ch, _rx) = connected();
         let mut get = Box::pin(ch.get_callback(DBR_TIME_DOUBLE, 1).expect("sent"));
         assert!(task::timeout(AN_HOUR, &mut get).await.is_err());
-        drain_waiters_for_cids(&HashSet::from([ch.cid]), &ch.in_flight);
+        circuit(&ch).fail_reads_of(&HashSet::from([ch.cid]));
         assert!(matches!(get.await, Err(CaError::Disconnected)));
     }
 
@@ -6939,7 +7034,7 @@ mod deadline_tests {
     /// only the completions (`CASG.cpp:44-45`, `cac.cpp:746-756`).
     #[tokio::test]
     async fn a_sync_group_sends_each_request_when_it_is_scheduled() {
-        let (ch, mut rx) = connected();
+        let (ch, mut frames) = connected();
         for end in ["drop", "reset"] {
             let mut group = SyncGroup::new();
             group.put(&ch, EpicsValue::Double(1.0));
@@ -6949,12 +7044,14 @@ mod deadline_tests {
             } else {
                 group.reset();
             }
-            assert!(
-                matches!(rx.try_recv(), Ok(TransportCommand::WriteNotify { .. })),
+            assert_eq!(
+                next_command(&mut frames),
+                Some(CA_PROTO_WRITE_NOTIFY),
                 "{end}: the put was never sent"
             );
-            assert!(
-                matches!(rx.try_recv(), Ok(TransportCommand::ReadNotify { .. })),
+            assert_eq!(
+                next_command(&mut frames),
+                Some(CA_PROTO_READ_NOTIFY),
                 "{end}: the get was never sent"
             );
         }
@@ -7039,9 +7136,9 @@ mod deadline_tests {
     async fn a_dropped_get_withdraws_its_waiter() {
         let (ch, _rx) = connected();
         let get = ch.get_callback(DBR_TIME_DOUBLE, 1).expect("sent");
-        assert_eq!(ch.in_flight.reads.len(), 1);
+        assert_eq!(circuit(&ch).pending_reads().len(), 1);
         drop(get);
-        assert!(ch.in_flight.reads.is_empty());
+        assert!(circuit(&ch).pending_reads().is_empty());
     }
 
     /// Whatever drops a put — its caller, or a bound around it — takes its
@@ -7049,10 +7146,11 @@ mod deadline_tests {
     /// the write sent.
     #[tokio::test(start_paused = true)]
     async fn a_dropped_put_withdraws_its_waiter() {
-        let (ch, mut rx) = connected();
+        let (ch, mut frames) = connected();
         let mut sent = |what: &str| {
-            assert!(
-                matches!(rx.try_recv(), Ok(TransportCommand::WriteNotify { .. })),
+            assert_eq!(
+                next_command(&mut frames),
+                Some(CA_PROTO_WRITE_NOTIFY),
                 "{what}: the drop took back the write"
             );
         };
@@ -7152,6 +7250,7 @@ mod refused_before_queueing_tests {
                 DirectServerWriter {
                     write_tx,
                     pending_frames: Arc::new(AtomicUsize::new(0)),
+                    io: types::CircuitIo::new(),
                 },
             );
         }

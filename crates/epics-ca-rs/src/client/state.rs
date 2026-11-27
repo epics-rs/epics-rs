@@ -7,7 +7,7 @@ use std::time::Instant;
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
-use crate::client::types::ChannelSnapshots;
+use crate::client::types::{ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
 /// Channel lifecycle states
@@ -49,31 +49,43 @@ impl fmt::Display for ChannelState {
 
 /// Where a channel is in its lifecycle, as the coordinator holds it. A
 /// channel installed in its server carries the native type the server
-/// announced, so no installed channel is without one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// announced and the circuit it was installed on, so no installed channel
+/// is without either.
+#[derive(Clone)]
 pub(crate) enum Link {
     Searching,
     Connecting,
-    Connected(DbFieldType),
-    Unresponsive(DbFieldType),
+    Connected(DbFieldType, Arc<CircuitIo>),
+    Unresponsive(DbFieldType, Arc<CircuitIo>),
     Disconnected,
 }
 
 impl Link {
-    pub fn state(self) -> ChannelState {
+    pub fn state(&self) -> ChannelState {
         match self {
             Self::Searching => ChannelState::Searching,
             Self::Connecting => ChannelState::Connecting,
-            Self::Connected(_) => ChannelState::Connected,
-            Self::Unresponsive(_) => ChannelState::Unresponsive,
+            Self::Connected(..) => ChannelState::Connected,
+            Self::Unresponsive(..) => ChannelState::Unresponsive,
             Self::Disconnected => ChannelState::Disconnected,
         }
     }
 
     /// The native type of a channel installed in its server.
-    pub fn installed(self) -> Option<DbFieldType> {
+    pub fn installed(&self) -> Option<DbFieldType> {
+        self.circuit_and_type().map(|(native, _)| native)
+    }
+
+    /// The circuit a channel installed in its server rides on.
+    pub fn circuit(&self) -> Option<&Arc<CircuitIo>> {
+        self.circuit_and_type().map(|(_, circuit)| circuit)
+    }
+
+    fn circuit_and_type(&self) -> Option<(DbFieldType, &Arc<CircuitIo>)> {
         match self {
-            Self::Connected(native) | Self::Unresponsive(native) => Some(native),
+            Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
+                Some((*native, circuit))
+            }
             Self::Searching | Self::Connecting | Self::Disconnected => None,
         }
     }
@@ -448,7 +460,10 @@ mod announce_tests {
             write: false,
         };
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Connected(DbFieldType::Double), revoked),
+            channel(
+                Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                revoked,
+            ),
             ChannelState::Connected,
             |ch, snapshots| {
                 ch.announce(
@@ -471,7 +486,10 @@ mod announce_tests {
     #[test]
     fn an_unresponsive_edge_is_published_before_it_is_announced() {
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Unresponsive(DbFieldType::Double), GRANTED),
+            channel(
+                Link::Unresponsive(DbFieldType::Double, CircuitIo::new()),
+                GRANTED,
+            ),
             ChannelState::Connected,
             |ch, snapshots| ch.announce(snapshots, ConnectionEvent::Disconnected),
         );
@@ -507,7 +525,10 @@ mod announce_tests {
     #[test]
     fn recovery_is_published_before_a_waiter_wakes() {
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Connected(DbFieldType::Double), GRANTED),
+            channel(
+                Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                GRANTED,
+            ),
             ChannelState::Unresponsive,
             |ch, snapshots| ch.announce_connected(snapshots),
         );

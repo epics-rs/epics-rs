@@ -40,45 +40,18 @@ use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
-    Answer, CircuitKey, DirectServerWriter, DirectServerWriters, InFlightOps, ReadReply,
-    ReadReplyMode, ReadWaiter, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
-    WarmReplySlot,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, InFlightOps, ReadReply,
+    ReadReplyMode, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
 
-fn dispatch_read_reply_with<F>(in_flight: &InFlightOps, ioid: u32, make_answer: F)
+fn dispatch_read_reply_with<F>(circuit: &CircuitIo, ioid: u32, make_answer: F)
 where
     F: FnOnce(ReadReplyMode) -> Answer<ReadReply>,
 {
-    // Hot path: warm waiter — peek the entry, take the Sender from its
-    // slot, leave the entry in place so the next call on the same
-    // channel can reuse this ioid without going through `alloc_ioid` +
-    // DashMap insert/remove. Cold path: one-shot waiter, removed on
-    // dispatch as before.
-    //
-    // Two DashMap touches on the cold path (1 read-lock `get` + 1
-    // write-lock `remove`) instead of one — accepted because the
-    // single-`get` cold path is network-bound (~70µs warm) and the
-    // bulk-read hot path (this `Warm` branch) is what saves ~2µs/PV.
-    let warm: Option<(ReadReplyMode, WarmReplySlot)> = {
-        if let Some(entry) = in_flight.reads.get(&ioid) {
-            match &*entry {
-                ReadWaiter::Warm { mode, slot, .. } => Some((*mode, slot.clone())),
-                ReadWaiter::OneShot { .. } => None,
-            }
-        } else {
-            None
-        }
-    };
-    if let Some((mode, slot)) = warm {
-        let answer = make_answer(mode);
-        if let Some(tx) = slot.lock().take() {
-            let _ = tx.send(answer);
-        }
-        return;
-    }
-    if let Some((_, waiter)) = in_flight.reads.remove(&ioid) {
-        let answer = make_answer(waiter.mode());
-        waiter.send(answer);
+    // The answer is built after the table lock is released: decoding a
+    // large array must not hold up the circuit's other gets.
+    if let Some((mode, tx)) = circuit.claim_read(ioid) {
+        let _ = tx.send(make_answer(mode));
     }
 }
 
@@ -106,8 +79,8 @@ fn make_read_reply(
     }
 }
 
-fn dispatch_read_error(in_flight: &InFlightOps, ioid: u32, error: Answer<ReadReply>) {
-    dispatch_read_reply_with(in_flight, ioid, |_| error);
+fn dispatch_read_error(circuit: &CircuitIo, ioid: u32, error: Answer<ReadReply>) {
+    dispatch_read_reply_with(circuit, ioid, |_| error);
 }
 
 /// Optional client-side TLS handshaker. `None` means plaintext.
@@ -1324,6 +1297,7 @@ fn tls_handshake_timeout() -> Duration {
 struct ServerConnection {
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    io: std::sync::Arc<CircuitIo>,
     /// Peer's minor protocol version, published by `read_loop` when the
     /// circuit's `CA_PROTO_VERSION` frame arrives. Request framing needs
     /// it: libca hands `CA_V49 ( minorProtocolVersion )` to
@@ -1479,6 +1453,7 @@ pub(crate) async fn run_transport_manager(
     // the concurrency, the completion pairing and the abort-on-drop.
     let mut pending_connects: epics_base_rs::runtime::task::TaskSet<(
         CircuitKey,
+        std::sync::Arc<CircuitIo>,
         Option<ServerConnection>,
     )> = epics_base_rs::runtime::task::TaskSet::new();
     // Commands waiting on a pending connect. Keyed by the command's
@@ -1570,6 +1545,9 @@ pub(crate) async fn run_transport_manager(
                         #[cfg(feature = "experimental-rust-tls")]
                         let sni = pick_sni(server_addr);
                         let in_flight_clone = in_flight.clone();
+                        // Made before the dial so a dial that fails still
+                        // reports the circuit it was for.
+                        let io = CircuitIo::new();
                         let exception_slot_clone = exception_slot.clone();
                         let last_rx_clone = last_rx_at.clone();
                         let identity_clone = client_identity.clone();
@@ -1583,6 +1561,7 @@ pub(crate) async fn run_transport_manager(
                                 priority,
                                 event_tx_clone,
                                 in_flight_clone,
+                                io.clone(),
                                 exception_slot_clone,
                                 last_rx_clone,
                                 identity_clone,
@@ -1598,13 +1577,14 @@ pub(crate) async fn run_transport_manager(
                                 priority,
                                 event_tx_clone,
                                 in_flight_clone,
+                                io.clone(),
                                 exception_slot_clone,
                                 last_rx_clone,
                                 identity_clone,
                                 circuit_dead_clone,
                             )
                             .await;
-                            (circuit, conn)
+                            (circuit, io, conn)
                         });
                         // Queue this CreateChannel so its
                         // CREATE_CHAN frame goes out once the
@@ -1620,7 +1600,7 @@ pub(crate) async fn run_transport_manager(
                 process_command(cmd, &mut connections, &server_writers, &in_flight, &event_tx);
             }
             Some(joined) = pending_connects.join_next() => {
-                let (circuit, result) = match joined {
+                let (circuit, io, result) = match joined {
                     Ok(v) => v,
                     // Task panicked or was aborted before
                     // returning. Treat as "no result" — drop the
@@ -1637,6 +1617,7 @@ pub(crate) async fn run_transport_manager(
                             DirectServerWriter {
                                 write_tx: conn.write_tx.clone(),
                                 pending_frames: conn.pending_frames.clone(),
+                                io: conn.io.clone(),
                             },
                         );
                         connections.insert(circuit, conn);
@@ -1672,7 +1653,7 @@ pub(crate) async fn run_transport_manager(
                                 let _ = event_tx.send(TransportEvent::ChannelCreateFailed { cid });
                             }
                         }
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority });
+                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io });
                     }
                 }
             }
@@ -1712,11 +1693,6 @@ pub(crate) async fn run_transport_manager(
 fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
     match cmd {
         TransportCommand::CreateChannel {
-            server_addr,
-            priority,
-            ..
-        }
-        | TransportCommand::ReadNotify {
             server_addr,
             priority,
             ..
@@ -1793,32 +1769,6 @@ fn process_command(
                 event_tx,
             );
         }
-        TransportCommand::ReadNotify {
-            sid,
-            admit,
-            ioid,
-            server_addr,
-            priority,
-        } => {
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
-            let Some(frame) =
-                read_notify_frame(sid, admit.data_type(), admit.count(), ioid, peer_minor)
-            else {
-                dispatch_read_error(
-                    in_flight,
-                    ioid,
-                    Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
-                );
-                return;
-            };
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
-        }
         TransportCommand::SubscriptionUpdate {
             sid,
             data_type,
@@ -1829,11 +1779,13 @@ fn process_command(
         } => {
             let peer_minor = peer_minor_of(connections, (server_addr, priority));
             let Some(frame) = read_notify_frame(sid, data_type, count, ioid, peer_minor) else {
-                dispatch_read_error(
-                    in_flight,
-                    ioid,
-                    Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
-                );
+                if let Some(conn) = connections.get(&(server_addr, priority)) {
+                    dispatch_read_error(
+                        &conn.io,
+                        ioid,
+                        Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
+                    );
+                }
                 return;
             };
             send_frame(
@@ -2072,12 +2024,12 @@ fn send_frame(
     } else {
         false
     };
-    if failed {
-        connections.remove(&circuit);
+    if failed && let Some(conn) = connections.remove(&circuit) {
         server_writers.remove(&circuit);
         let _ = event_tx.send(TransportEvent::TcpClosed {
             server_addr,
             priority,
+            circuit: conn.io.clone(),
         });
     }
 }
@@ -2197,6 +2149,7 @@ async fn connect_server(
     priority: u8,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     in_flight: super::types::InFlightOps,
+    io: std::sync::Arc<CircuitIo>,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
     // `executeResponse` on the circuit's receive thread, so an exception is
@@ -2327,11 +2280,11 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                server_addr,
-                priority,
+                circuit,
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2346,6 +2299,7 @@ async fn connect_server(
                 write_tx.clone(),
                 beacon_arrival_rx,
                 in_flight.clone(),
+                io.clone(),
                 exception_slot.clone(),
                 last_rx_at.clone(),
                 unresponsive.clone(),
@@ -2364,11 +2318,11 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                server_addr,
-                priority,
+                circuit,
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2383,6 +2337,7 @@ async fn connect_server(
                 write_tx.clone(),
                 beacon_arrival_rx,
                 in_flight.clone(),
+                io.clone(),
                 exception_slot.clone(),
                 last_rx_at.clone(),
                 unresponsive.clone(),
@@ -2404,11 +2359,11 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                server_addr,
-                priority,
+                circuit,
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2423,6 +2378,7 @@ async fn connect_server(
                 write_tx.clone(),
                 beacon_arrival_rx,
                 in_flight.clone(),
+                io.clone(),
                 exception_slot.clone(),
                 last_rx_at.clone(),
                 unresponsive.clone(),
@@ -2437,6 +2393,7 @@ async fn connect_server(
     Some(ServerConnection {
         write_tx,
         pending_frames,
+        io,
         server_minor,
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx,
@@ -2551,12 +2508,13 @@ impl UnresponsiveGate {
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    server_addr: SocketAddr,
-    priority: u8,
+    circuit: CircuitKey,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
+    io: std::sync::Arc<CircuitIo>,
 ) {
+    let (server_addr, priority) = circuit;
     // The send rule itself lives in `send_on_circuit`; what belongs here is
     // only this circuit's recovery from a stall. C `tcpSendWatchdog`
     // (`libca/tcpSendWatchdog.cpp:43-64`) fires after `connTMO` and calls
@@ -2600,6 +2558,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
                 let _ = event_tx.send(TransportEvent::TcpClosed {
                     server_addr,
                     priority,
+                    circuit: io.clone(),
                 });
                 return;
             }
@@ -2627,6 +2586,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     mut beacon_arrival_rx: mpsc::UnboundedReceiver<bool>,
     in_flight: super::types::InFlightOps,
+    io: std::sync::Arc<CircuitIo>,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
     // `executeResponse` on the circuit's receive thread, so an exception is
@@ -2816,7 +2776,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // channels and its subscriptions, with no re-search.
                     unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
                     if send_echo(&write_tx, server_minor_version).is_err() {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority });
+                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
                     continue;
@@ -2832,7 +2792,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
                     if send_echo(&write_tx, server_minor_version).is_err() {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority });
+                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
                     if suspend_wake {
@@ -2862,7 +2822,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             read_result = reader.read(&mut buf) => {
                 match read_result {
                     Ok(0) | Err(_) => {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority });
+                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
                     Ok(n) => n,
@@ -2915,6 +2875,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             let _ = event_tx.send(TransportEvent::TcpClosed {
                 server_addr,
                 priority,
+                circuit: io.clone(),
             });
         };
 
@@ -3085,6 +3046,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 access,
                                 server_addr,
                                 priority,
+                                circuit: io.clone(),
                             }))
                         }
                         Err(_) => TransportEvent::ChannelRefused {
@@ -3128,7 +3090,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         });
                     } else if hdr.cid == ECA_NORMAL {
                         let data = &accumulated[data_start..data_start + actual_post];
-                        dispatch_read_reply_with(&in_flight, ioid, |mode| {
+                        dispatch_read_reply_with(&io, ioid, |mode| {
                             Answer::new(
                                 make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
                                 fence.point(),
@@ -3149,7 +3111,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // direction alone, so `ECA_NORDACCESS` would come
                         // back out as the generic `ECA_GETFAIL`.
                         dispatch_read_error(
-                            &in_flight,
+                            &io,
                             ioid,
                             Answer::new(
                                 Err(epics_base_rs::error::CaError::ServerError(hdr.cid)),
@@ -3363,7 +3325,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     match echo.cmmd {
                         CA_PROTO_READ_NOTIFY => {
                             dispatch_read_error(
-                                &in_flight,
+                                &io,
                                 ioid,
                                 Answer::new(
                                     Err(epics_base_rs::error::CaError::ServerError(eca_status)),
@@ -3536,6 +3498,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     let _ = event_tx.send(TransportEvent::TcpClosed {
                         server_addr,
                         priority,
+                        circuit: io.clone(),
                     });
                     return;
                 }
@@ -3581,6 +3544,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 let _ = event_tx.send(TransportEvent::TcpClosed {
                     server_addr,
                     priority,
+                    circuit: io.clone(),
                 });
                 return;
             }
@@ -3647,6 +3611,7 @@ mod read_loop_tests {
             write_tx,
             beacon_rx,
             crate::client::types::InFlightOps::new(),
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(dashmap::DashMap::new()),
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -3867,6 +3832,7 @@ mod server_connection_drop_tests {
             server_minor: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             write_tx,
             pending_frames: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            io: crate::client::types::CircuitIo::new(),
             #[cfg(ca_beacon_monitor)]
             beacon_arrival_tx,
             _read_task: read_task,
@@ -3990,6 +3956,7 @@ mod recv_body_limit_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4052,6 +4019,7 @@ mod recv_body_limit_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4168,6 +4136,7 @@ mod malformed_header_close_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4221,6 +4190,7 @@ mod malformed_header_close_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4346,6 +4316,7 @@ mod error_echo_dispatch_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4473,6 +4444,7 @@ mod error_echo_dispatch_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             exception_slot,
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4547,7 +4519,8 @@ mod error_echo_dispatch_tests {
 
         const IOID: u32 = 7;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        in_flight.reads.insert(
+        let io = crate::client::types::CircuitIo::new();
+        io.insert_read(
             IOID,
             super::super::types::ReadWaiter::OneShot {
                 cid: 0x2A,
@@ -4564,6 +4537,7 @@ mod error_echo_dispatch_tests {
             write_tx,
             ba_rx,
             in_flight.clone(),
+            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4592,7 +4566,7 @@ mod error_echo_dispatch_tests {
             "read error must carry the ECA status"
         );
         assert!(
-            !in_flight.reads.contains_key(&IOID),
+            !io.pending_reads().contains(&IOID),
             "read exceptions uninstall the IO (C: ioExceptionNotifyAndUninstall)"
         );
 
@@ -4714,6 +4688,7 @@ mod write_identity_tests {
             write_tx,
             ba_rx,
             in_flight,
+            crate::client::types::CircuitIo::new(),
             exception_slot,
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -4830,6 +4805,7 @@ mod flow_control_tests {
             write_tx,
             ba_rx,
             super::super::types::InFlightOps::new(),
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             Arc::new(UnresponsiveGate::new()),
@@ -5026,6 +5002,7 @@ mod recv_watchdog_tests {
             write_tx,
             ba_rx,
             super::super::types::InFlightOps::new(),
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             Arc::clone(&unresponsive),
@@ -5130,6 +5107,7 @@ mod recv_watchdog_tests {
             write_tx,
             ba_rx,
             super::super::types::InFlightOps::new(),
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             Arc::new(UnresponsiveGate::new()),
@@ -5166,7 +5144,8 @@ mod recv_watchdog_tests {
         let last_rx_at: super::super::types::ServerLastRxAt = Arc::new(DashMap::new());
         let (client_io, server_io) = tokio::io::duplex(1024);
 
-        let ioid = in_flight.register_sub_update(42, 7);
+        let io = crate::client::types::CircuitIo::new();
+        let ioid = in_flight.register_sub_update(&io, 42, 7);
 
         let loop_handle = tokio::spawn(read_loop(
             server_io,
@@ -5176,6 +5155,7 @@ mod recv_watchdog_tests {
             write_tx,
             ba_rx,
             in_flight.clone(),
+            io,
             crate::client::types::CaExceptionSlot::default(),
             last_rx_at,
             std::sync::Arc::new(UnresponsiveGate::new()),
@@ -5354,11 +5334,11 @@ mod circuit_send_tests {
         write_loop(
             writer,
             write_rx,
-            server_addr,
-            0,
+            (server_addr, 0),
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            crate::client::types::CircuitIo::new(),
         )
         .await;
 
@@ -5512,11 +5492,11 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            server_addr,
-            0,
+            (server_addr, 0),
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            crate::client::types::CircuitIo::new(),
         ));
 
         pending_frames.fetch_add(1, Ordering::SeqCst);
@@ -5579,11 +5559,11 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            server_addr,
-            0,
+            (server_addr, 0),
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            crate::client::types::CircuitIo::new(),
         ));
 
         let frame = vec![0xAAu8; 32];
@@ -5648,11 +5628,11 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            server_addr,
-            0,
+            (server_addr, 0),
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            crate::client::types::CircuitIo::new(),
         ));
 
         write_tx
@@ -5829,6 +5809,7 @@ mod connect_deadline_tests {
             0,
             event_tx,
             InFlightOps::new(),
+            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             ServerLastRxAt::default(),
             identity,
@@ -6551,6 +6532,7 @@ mod priority_circuit_tests {
                 Ok(Some(TransportEvent::TcpClosed {
                     server_addr,
                     priority,
+                    ..
                 })) => {
                     assert_eq!(server_addr, addr);
                     assert_ne!(
@@ -7329,11 +7311,13 @@ mod reply_fence_tests {
         DuplexStream,
         mpsc::UnboundedReceiver<TransportEvent>,
         super::super::types::InFlightOps,
+        Arc<super::super::types::CircuitIo>,
     ) {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
         let in_flight = super::super::types::InFlightOps::new();
+        let io = super::super::types::CircuitIo::new();
         let (client_io, server_io) = tokio::io::duplex(1024);
         tokio::spawn(read_loop(
             server_io,
@@ -7343,6 +7327,7 @@ mod reply_fence_tests {
             write_tx,
             ba_rx,
             in_flight.clone(),
+            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(DashMap::new()),
             Arc::new(UnresponsiveGate::new()),
@@ -7350,7 +7335,7 @@ mod reply_fence_tests {
             Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
-        (client_io, event_rx, in_flight)
+        (client_io, event_rx, in_flight, io)
     }
 
     /// A one-element DBR_DOUBLE frame.
@@ -7392,7 +7377,7 @@ mod reply_fence_tests {
 
     #[tokio::test]
     async fn a_reply_waits_for_the_update_read_before_it() {
-        let (mut client, mut event_rx, in_flight) = circuit();
+        let (mut client, mut event_rx, in_flight, _io) = circuit();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         in_flight.writes.insert(IOID, (0x2A, reply_tx));
 
@@ -7425,7 +7410,7 @@ mod reply_fence_tests {
 
     #[tokio::test]
     async fn a_reply_after_delivered_updates_resolves_at_once() {
-        let (mut client, mut event_rx, in_flight) = circuit();
+        let (mut client, mut event_rx, _in_flight, io) = circuit();
         send(&mut client, &[frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5))]).await;
         let update = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
             .await
@@ -7434,7 +7419,7 @@ mod reply_fence_tests {
         drop(expect_update(update));
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        in_flight.reads.insert(
+        io.insert_read(
             IOID,
             super::super::types::ReadWaiter::OneShot {
                 cid: 0x2A,
@@ -7457,9 +7442,9 @@ mod reply_fence_tests {
 
     #[tokio::test]
     async fn a_reply_is_released_when_its_updates_are_dropped_undelivered() {
-        let (mut client, event_rx, in_flight) = circuit();
+        let (mut client, event_rx, _in_flight, io) = circuit();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        in_flight.reads.insert(
+        io.insert_read(
             IOID,
             super::super::types::ReadWaiter::OneShot {
                 cid: 0x2A,

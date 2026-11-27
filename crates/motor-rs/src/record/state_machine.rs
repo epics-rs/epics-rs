@@ -5,6 +5,9 @@ use super::*;
 enum BlockExit {
     /// `goto process_exit` (1379, 1453): do_work does not run.
     ProcessExit,
+    /// Into do_work, after maybeRetry dispatched a leg or re-armed the
+    /// RMOD_I settle watchdog.
+    Started,
     /// Into do_work, after maybeRetry ran.
     Retried,
     /// Into do_work.
@@ -342,7 +345,7 @@ impl MotorRecord {
         // then runs the move-block set test, which replays a second
         // redefinition written during the load.
         let exit = self.retry_test(effects);
-        if self.stat.phase != MotionPhase::Idle {
+        if matches!(exit, BlockExit::ProcessExit | BlockExit::Started) {
             return exit;
         }
         if pp && exit == BlockExit::DoWork {
@@ -539,7 +542,8 @@ impl MotorRecord {
     /// C process() retry test (motorRecord.cc:1405-1456), the single owner
     /// of a stopped callback's choice between DONE, maybeRetry and the DLY
     /// watchdog. Every stopped callback that dispatches no new leg calls it
-    /// after its pp block, with MIP as postProcess leaves it.
+    /// after its pp block, with MIP as postProcess leaves it. ProcessExit
+    /// or Started says it left the DLY watchdog or a leg in flight.
     fn retry_test(&mut self, effects: &mut ProcessEffects) -> BlockExit {
         // C 1349-1352 set DMOV TRUE and mark it only when it was FALSE;
         // that mark is the watchdog's arming edge (1441).
@@ -671,7 +675,7 @@ impl MotorRecord {
                 effects.schedule_delay = Some(epics_base_rs::runtime::time::duration_from_secs(
                     self.timing.dly,
                 ));
-                return BlockExit::Retried;
+                return BlockExit::Started;
             }
 
             // C maybeRetry 1077-1082 only arms the retry (mip = MIP_RETRY,
@@ -691,13 +695,12 @@ impl MotorRecord {
             // (2204-2235), so its do_work dispatches the retry to the new
             // target.
             if self.can_accept_command() && !self.put_rides() {
-                self.plan_absolute_move(effects);
-            } else {
-                // C 1077-1078: DMOV FALSE, unposted, so Go's move block
-                // enters on !dmov (2241).
-                self.stat.dmov = 0;
-                self.set_phase(MotionPhase::Idle);
+                return self.retry_move_block(effects);
             }
+            // C 1077-1078: DMOV FALSE, unposted, so Go's move block
+            // enters on !dmov (2241).
+            self.stat.dmov = 0;
+            self.set_phase(MotionPhase::Idle);
         } else {
             // Close enough or RTRY disabled. C maybeRetry: the
             // close-enough else-branch clears MISS
@@ -716,12 +719,22 @@ impl MotorRecord {
             if self.pos.dval != self.internal.ldvl && self.can_accept_command() {
                 self.stat.mip = MipFlags::empty();
                 self.set_phase(MotionPhase::Idle);
-                self.plan_absolute_move(effects);
-                return BlockExit::Retried;
+                return self.retry_move_block(effects);
             }
             self.finalize_motion(effects);
         }
         BlockExit::Retried
+    }
+
+    /// The do_work move block C runs after maybeRetry (1487-1492).
+    fn retry_move_block(&mut self, effects: &mut ProcessEffects) -> BlockExit {
+        self.plan_absolute_move(effects);
+        // plan_absolute_move sets MIP_MOVE only when it dispatches.
+        if self.stat.mip.contains(MipFlags::MOVE) {
+            BlockExit::Started
+        } else {
+            BlockExit::Retried
+        }
     }
 
     /// Compute the backlash pre-target position.

@@ -8,6 +8,7 @@ mod common;
 mod dbior_boot;
 #[path = "dbior/harness.rs"]
 mod dbior_harness;
+mod record_seam_gate;
 mod redirect;
 
 mod a_link_put_lands_before_the_record_completes;

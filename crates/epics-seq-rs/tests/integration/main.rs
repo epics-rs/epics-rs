@@ -16,6 +16,7 @@ mod foreign_call;
 mod golden_delay_do;
 #[cfg(feature = "runtime")]
 mod pv;
+mod record_seam_gate;
 #[cfg(feature = "snc")]
 mod reference_analysis;
 #[cfg(feature = "snc")]

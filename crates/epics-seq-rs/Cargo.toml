@@ -36,6 +36,7 @@ parking_lot = { version = "0.12", optional = true }
 chrono = { version = "0.4", optional = true }
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 async-trait = "0.1"
 # Also locates the sequencer checkout whose C snc the reference_* tests
 # compare to.

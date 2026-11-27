@@ -22,6 +22,7 @@ mod nomod_out_put_keeps_the_link;
 mod one_declaration_per_record_type;
 mod out_put_is_refused_without_dsxt;
 mod process_post_set;
+mod record_seam_gate;
 mod rset_supplies_only_precision;
 mod scaler_tests;
 mod scan_order_places_scaler_by_name;

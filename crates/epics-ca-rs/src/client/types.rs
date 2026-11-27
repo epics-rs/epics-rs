@@ -21,7 +21,7 @@ use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 /// `(sockaddr_in, ca_uint8_t pri)` — so two channels to the same IOC at
 /// different priorities open independent TCP circuits. The Rust client
 /// mirrors that: every map that used to be keyed by `SocketAddr`
-/// (`connections`, `DirectServerWriters`, `ServerLastRxAt`, the
+/// (`connections`, `DirectServerWriters`, the
 /// coordinator's `server_channels`, the per-circuit flow-control state)
 /// is keyed by `CircuitKey`, and every `TransportCommand` carries the
 /// `priority` so the transport manager can route to the right circuit.
@@ -30,26 +30,6 @@ use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 /// `0` is `priorityDefault` and reproduces the historical single-circuit
 /// behaviour.
 pub(crate) type CircuitKey = (SocketAddr, u8);
-
-// --- Per-circuit last-RX timestamp sidecar (Option C, Phase D) ---
-
-/// Last instant a frame was received from each server. Bumped by the
-/// per-server transport `read_loop` whenever any TCP frame arrives —
-/// covers `READ_NOTIFY`, `WRITE_NOTIFY`, `EVENT_ADD`, `ACCESS_RIGHTS`,
-/// `CREATE_CH_RESP`, version negotiation, echoes, etc.
-///
-/// Phase A turned read/write responses into a transport-direct path
-/// that never reaches the coordinator, so the coordinator can no
-/// longer maintain this stamp from `TransportEvent`s alone — a
-/// read-heavy client without monitors would look idle even though
-/// frames are arriving every millisecond. The sidecar lets the
-/// transport keep the stamp current and the coordinator (which is
-/// the one answering `ca_receive_watchdog_delay`) read it directly.
-///
-/// keyed by [`CircuitKey`] so each priority circuit to one
-/// server keeps an independent receive timestamp — libca's
-/// `tcpRecvWatchdog` is per-circuit.
-pub(crate) type ServerLastRxAt = Arc<DashMap<CircuitKey, Instant>>;
 
 // --- Direct per-server writer sidecar (Option C, Phase E) ---
 
@@ -926,6 +906,10 @@ impl InFlightOps {
 /// behind one lock rather than inside an actor.
 pub(crate) struct CircuitIo {
     table: parking_lot::Mutex<IoTable>,
+    /// When the circuit last received anything from its server, `None`
+    /// before the first frame: libca's per-circuit `tcpRecvWatchdog`,
+    /// read by `ca_receive_watchdog_delay`.
+    last_rx: parking_lot::Mutex<Option<Instant>>,
 }
 
 enum IoTable {
@@ -1025,7 +1009,19 @@ impl CircuitIo {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
+            last_rx: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Stamp a receipt from the server, whatever it carried.
+    pub(crate) fn note_rx(&self) {
+        *self.last_rx.lock() = Some(Instant::now());
+    }
+
+    /// Time since the circuit last received anything, `None` before the
+    /// first frame.
+    pub(crate) fn since_last_rx(&self) -> Option<std::time::Duration> {
+        self.last_rx.lock().map(|at| at.elapsed())
     }
 
     /// Register `waiter` under a fresh `ioid`, or `Disconnected` when the

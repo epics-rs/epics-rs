@@ -940,7 +940,6 @@ impl CaClient {
         let cid_alloc = CidAllocator::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
         let server_writers: DirectServerWriters = Arc::new(dashmap::DashMap::new());
-        let last_rx_at: ServerLastRxAt = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
             Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // Built before the transport, because the circuit's receive path — not
@@ -959,7 +958,6 @@ impl CaClient {
                     in_flight.clone(),
                     exception_slot.clone(),
                     server_writers.clone(),
-                    last_rx_at.clone(),
                     client_identity.clone(),
                     tls_arc,
                     config.tls_server_name.clone(),
@@ -975,7 +973,6 @@ impl CaClient {
                     in_flight.clone(),
                     exception_slot.clone(),
                     server_writers.clone(),
-                    last_rx_at.clone(),
                     client_identity.clone(),
                 ))
             }
@@ -996,7 +993,6 @@ impl CaClient {
             in_flight.clone(),
             cid_alloc.clone(),
             snapshots.clone(),
-            last_rx_at,
             diagnostics.clone(),
             exception_slot.clone(),
             search_attempts.clone(),
@@ -3510,7 +3506,6 @@ async fn run_coordinator(
     in_flight: types::InFlightOps,
     cid_alloc: types::CidAllocator,
     snapshots: ChannelSnapshots,
-    last_rx_at: ServerLastRxAt,
     diag: Arc<CaDiagnostics>,
     exception_slot: types::CaExceptionSlot,
     search_attempts: types::SearchAttempts,
@@ -3752,13 +3747,10 @@ async fn run_coordinator(
                         }
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
-                        let delay = channels.get(&cid).and_then(|ch| {
-                            if !ch.state().is_operational() {
-                                return None;
-                            }
-                            let addr = ch.server_addr?;
-                            last_rx_at.get(&(addr, ch.priority)).map(|e| e.value().elapsed())
-                        });
+                        let delay = channels
+                            .get(&cid)
+                            .and_then(|ch| ch.link.circuit())
+                            .and_then(|circuit| circuit.since_last_rx());
                         let _ = reply.send(delay);
                     }
                     CoordRequest::GetHostMinorProtocol { cid, reply } => {
@@ -3940,12 +3932,6 @@ async fn run_coordinator(
             }
             evt = transport_rx.recv() => {
                 let Some(evt) = evt else { return };
-                // The per-server "last RX" stamp is now bumped directly
-                // in the transport `read_loop` via the shared
-                // `ServerLastRxAt` sidecar — covers READ_NOTIFY /
-                // WRITE_NOTIFY / EVENT_ADD frames that no longer round-
-                // trip through this match (Option C, Phase A/D). This
-                // arm therefore no longer touches `last_rx_at`.
                 match evt {
                     TransportEvent::ChannelCreated(ev) => {
                         let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, circuit: io } = *ev;
@@ -4259,7 +4245,6 @@ async fn run_coordinator(
                             .unwrap_or(0);
                         tracing::warn!(server = %server_addr, priority, channels = n_affected, "TCP circuit closed");
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        last_rx_at.remove(&circuit);
                         server_minor_version.remove(&circuit);
                         handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
                     }

@@ -3385,14 +3385,6 @@ where
         callback(&intro, body, order);
         drop(delivered);
         events_since_ack += 1;
-        if final_frame {
-            // The relayed update was this stream's last; finish exactly as the
-            // status-only FINISH above does (no ACK — the op is over).
-            if let Some(s) = &state {
-                s.stats.lock().n_delivered += 1;
-            }
-            return td.finished();
-        }
         if let Some(s) = &state {
             let (n_cli_squash, max_queue, n_queue) = stream.counters();
             let mut st = s.stats.lock();
@@ -3411,6 +3403,11 @@ where
             if events_since_ack > st.max_events_per_ack {
                 st.max_events_per_ack = events_since_ack;
             }
+        }
+        if final_frame {
+            // The relayed update was this stream's last; finish exactly as the
+            // status-only FINISH above does (no ACK — the op is over).
+            return td.finished();
         }
         if flow.pipeline && events_since_ack >= flow.ack_at {
             let ack = codec.build_monitor_ack(sid, ioid, events_since_ack);

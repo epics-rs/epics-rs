@@ -31,6 +31,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::client_native::ops_v2::{SubscriptionHandle, SubscriptionStat};
 use epics_pva_rs::proto::{
     BitSet, ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
@@ -338,4 +339,59 @@ async fn raw_monitor_forwards_the_body_carried_on_the_finish_frame() {
     );
 
     drop(handle);
+}
+
+/// Polls until the handle has counted its one delivery. Every counter is
+/// written under the same lock as `n_delivered`, so the snapshot is whole.
+async fn stats_after_one_delivery(h: &SubscriptionHandle) -> SubscriptionStat {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    loop {
+        let s = h.stats(false);
+        if s.n_delivered == 1 {
+            return s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the FINISH frame's update was never counted: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The raw handle counts the FINISH-carried update exactly as the typed handle
+/// does. `n_srv_squash` is left out: the raw path never decodes the overrun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_and_typed_handles_count_the_finish_frame_update_alike() {
+    let typed_addr = spawn_finish_with_update_server(1.5).await;
+    let raw_addr = spawn_finish_with_update_server(1.5).await;
+    let typed_client = PvaClient::builder().build();
+    let raw_client = PvaClient::builder().name_servers(vec![raw_addr]).build();
+
+    let typed = tokio::time::timeout(
+        Duration::from_secs(5),
+        typed_client.pvmonitor_handle_from("FINISH:PV", typed_addr, |_, _| {}, |_| {}),
+    )
+    .await
+    .expect("typed monitor setup timed out")
+    .expect("typed monitor must start");
+    let raw = tokio::time::timeout(
+        Duration::from_secs(5),
+        raw_client.pvmonitor_raw_frames_handle("FINISH:PV", |_, _, _| {}, |_| {}),
+    )
+    .await
+    .expect("raw monitor setup timed out")
+    .expect("raw monitor must start");
+
+    let key = |s: SubscriptionStat| {
+        (
+            s.n_delivered,
+            s.n_queue,
+            s.n_cli_squash,
+            s.max_queue,
+            s.max_events_per_ack,
+        )
+    };
+    let typed_stats = key(stats_after_one_delivery(&typed).await);
+    let raw_stats = key(stats_after_one_delivery(&raw).await);
+    assert_eq!(raw_stats, typed_stats);
 }

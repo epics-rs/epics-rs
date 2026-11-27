@@ -13269,7 +13269,7 @@ mod tests {
                 // is the only arm whose alarm depends on the direction default,
                 // so it exercises the WRITE_ALARM-for-output mapping.
                 return Err(AsynError::Status {
-                    status: crate::protocol::status::AsynStatus::Error,
+                    status: crate::error::AsynStatus::Error,
                     message: "mock write error".into(),
                 });
             }

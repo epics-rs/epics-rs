@@ -251,8 +251,6 @@ dependencies = [
  "named-port",
  "parking_lot",
  "record-seam-gate",
- "serde",
- "serde_json",
  "socket2 0.5.10",
  "source-guard",
  "tempfile",

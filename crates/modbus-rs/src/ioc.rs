@@ -6640,7 +6640,7 @@ mod tests {
         );
     }
 
-    /// A `RuntimeClient::subscribe` ring on the port sees the offset a
+    /// A `subscribe_async_filtered` ring on the port sees the offset a
     /// record is bound at, read with the port's UINT16, not the record's
     /// INT32_LE.
     #[test]

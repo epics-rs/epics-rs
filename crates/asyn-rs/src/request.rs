@@ -18,8 +18,7 @@ use crate::port::{PortDriver, PortDriverBase};
 ///
 /// A request is `Clone`, a closure runs once: the clones share one slot and the
 /// first to reach the actor takes it. A call with nothing left to run — a second
-/// clone, or one rebuilt from a serialized `PortCommand`, which cannot carry
-/// code — is refused by the actor rather than silently succeeding.
+/// clone — is refused by the actor rather than silently succeeding.
 pub struct OnceCall<F: ?Sized>(Arc<Mutex<Option<Box<F>>>>);
 
 /// The closure a [`RequestOp::WithDriver`] or
@@ -1050,7 +1049,7 @@ impl OctetReadOp {
     /// Crate-only: a submitted octet read op is answered only through
     /// [`octet_outcome`].
     pub(crate) fn into_op(self) -> RequestOp {
-        let entry = ReadEntry(());
+        let entry = ReadEntry::new();
         match self {
             OctetReadOp::Read { buf_size } => RequestOp::OctetRead { buf_size, entry },
             OctetReadOp::ReadBinary { buf_size } => RequestOp::OctetReadBinary { buf_size, entry },

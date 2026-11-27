@@ -5081,11 +5081,12 @@ async fn write_admitted(
         AdmittedKind::Value { wire_type, count } => (wire_type, count),
         AdmittedKind::AlarmAck { ack, value, count } => {
             let result = match &entry.target {
+                // The acknowledgement itself is immediate: no record
+                // processes, so there is no completion to await.
                 ChannelTarget::RecordField { record, field } => {
-                    let name: &[u8] = record.name();
-                    // The acknowledgement itself is immediate: no record
-                    // processes, so there is no completion to await.
-                    db.put_alarm_ack_from_ca(name, field, ack, value).await
+                    epics_base_rs::server::database::channel_io::put_alarm_ack(
+                        db, record, field, ack, value,
+                    )
                 }
                 ChannelTarget::SimplePv(_) => Err(epics_base_rs::error::CaError::Protocol(
                     "PUT_ACKT/PUT_ACKS only valid on record-backed channels".to_string(),

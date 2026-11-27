@@ -2570,13 +2570,22 @@ impl PvDatabase {
         field: &'n str,
         value: &EpicsValue,
     ) -> HeldRecord<'n> {
-        let record = record.as_ref();
-        let Ok(gated) = self.gate_put(record, field, Some(value), |name, rec| {
+        self.lock_for_put_at(PutAt::Named(record.as_ref()), field, value)
+    }
+
+    /// [`Self::lock_for_put`] on the record `at` names.
+    pub(super) fn lock_for_put_at<'n>(
+        &self,
+        at: PutAt<'n>,
+        field: &'n str,
+        value: &EpicsValue,
+    ) -> HeldRecord<'n> {
+        let Ok(gated) = self.gate_put_at(at, field, Some(value), |name, rec| {
             Ok::<_, std::convert::Infallible>(self.parse_link_put(name, rec, field, value))
         });
         let (parses, target) = gated.map_or_else(Default::default, |(p, t)| (p, Some(t)));
         HeldRecord {
-            record,
+            record: at.name(),
             field,
             target,
             parses,
@@ -2853,7 +2862,19 @@ impl PvDatabase {
         value: Option<&EpicsValue>,
         prepare: impl FnOnce(&RecordName, &std::sync::Arc<RecordCell>) -> Result<P, E>,
     ) -> Result<Option<(P, GatedRecord)>, E> {
-        let Some((name, rec)) = self.lookup_record(record) else {
+        self.gate_put_at(PutAt::Named(record), field, value, prepare)
+    }
+
+    /// [`Self::gate_put`] on the record `at` names; `Ok(None)` too for a
+    /// cell destroyed since its channel was opened.
+    fn gate_put_at<P, E>(
+        &self,
+        at: PutAt<'_>,
+        field: &str,
+        value: Option<&EpicsValue>,
+        prepare: impl FnOnce(&RecordName, &std::sync::Arc<RecordCell>) -> Result<P, E>,
+    ) -> Result<Option<(P, GatedRecord)>, E> {
+        let Some((name, rec)) = self.resolve_put_at(at) else {
             return Ok(None);
         };
         // Once, as C's `dbPutFieldLink` parses once: a retry repeats only
@@ -2876,7 +2897,18 @@ impl PvDatabase {
             .map(|gated| (prepared, gated)))
     }
 
-    /// [`Self::gate_put`] past a gate that missed `rec`: the gate again, on
+    /// The record `at` names now.
+    #[inline(always)]
+    fn resolve_put_at(&self, at: PutAt<'_>) -> Option<(RecordName, std::sync::Arc<RecordCell>)> {
+        match at {
+            PutAt::Named(record) => self.lookup_record(record),
+            // A destroyed cell stays destroyed, so a retry on it ends.
+            PutAt::Cell(rec) => (!rec.read().is_destroyed())
+                .then(|| (rec.name().clone(), std::sync::Arc::clone(rec))),
+        }
+    }
+
+    /// [`Self::gate_put_at`] past a gate that missed `rec`: the gate again, on
     /// `rec` alone. What `prepare` made is a fact of that record (a
     /// waveform's FTVL decides what its `VAL$` is), so once it is removed
     /// the put is refused, whatever record took its name.
@@ -2903,17 +2935,28 @@ impl PvDatabase {
         }
     }
 
-    /// The gate on the record `record` names, for a caller that holds
-    /// nothing made from it: past a gate taken on a record removed after its
-    /// lookup, the lookup and the gate again.
+    /// [`Self::gate_record_at`] on the record `record` names.
     fn gate_record(
         &self,
         record: &[u8],
         field: &str,
         value: Option<&EpicsValue>,
     ) -> Option<GatedRecord> {
+        self.gate_record_at(PutAt::Named(record), field, value)
+    }
+
+    /// The gate on the record `at` names, for a caller that holds nothing
+    /// made from it: past a gate that missed, `at` resolved and the gate
+    /// taken again, so a name follows a replacement of its record and a
+    /// channel's cell ends with that cell.
+    fn gate_record_at(
+        &self,
+        at: PutAt<'_>,
+        field: &str,
+        value: Option<&EpicsValue>,
+    ) -> Option<GatedRecord> {
         loop {
-            let (name, rec) = self.lookup_record(record)?;
+            let (name, rec) = self.resolve_put_at(at)?;
             let gate = self.acquire_put_gate(&name, &rec, field, value);
             if gate_holds(&rec) {
                 return Some(GatedRecord {
@@ -3672,8 +3715,17 @@ impl PvDatabase {
         field: &str,
         value: EpicsValue,
     ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
-        let record_name = record_name.as_ref();
-        let held = self.lock_for_put(record_name, field, &value);
+        self.put_notify_at(PutAt::Named(record_name.as_ref()), field, value)
+    }
+
+    /// [`Self::put_record_field_notify`] to the record `at` names.
+    pub(super) fn put_notify_at(
+        &self,
+        at: PutAt<'_>,
+        field: &str,
+        value: EpicsValue,
+    ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
+        let held = self.lock_for_put_at(at, field, &value);
         self.put_record_field_notify_already_locked(held, value)
     }
 
@@ -3749,8 +3801,19 @@ impl PvDatabase {
         value: EpicsValue,
         origin: u64,
     ) -> CaResult<()> {
-        let record_name = record_name.as_ref();
-        let held = self.lock_for_put(record_name, field, &value);
+        self.put_no_notify_at(PutAt::Named(record_name.as_ref()), field, value, origin)
+    }
+
+    /// [`Self::put_record_field_from_ca_no_notify_with_origin`] to the
+    /// record `at` names.
+    pub(super) fn put_no_notify_at(
+        &self,
+        at: PutAt<'_>,
+        field: &str,
+        value: EpicsValue,
+        origin: u64,
+    ) -> CaResult<()> {
+        let held = self.lock_for_put_at(at, field, &value);
         let scope = crate::server::record::ambient_write_origin_scope(origin);
         self.put_no_notify_under(held, scope, value, PutSplit::DbPutField)
     }
@@ -4035,10 +4098,20 @@ impl PvDatabase {
         ack: crate::server::record::AlarmAck,
         value: u16,
     ) -> CaResult<()> {
-        let record_name = record_name.as_ref();
+        self.put_alarm_ack_at(PutAt::Named(record_name.as_ref()), field, ack, value)
+    }
+
+    /// [`Self::put_alarm_ack_from_ca`] to the record `at` names.
+    pub(super) fn put_alarm_ack_at(
+        &self,
+        at: PutAt<'_>,
+        field: &str,
+        ack: crate::server::record::AlarmAck,
+        value: u16,
+    ) -> CaResult<()> {
         let held = self
-            .gate_record(record_name, "", None)
-            .ok_or_else(|| channel_not_found(record_name, field))?;
+            .gate_record_at(at, "", None)
+            .ok_or_else(|| channel_not_found(at.name(), field))?;
         let field_upper = held.rec.canonical_field(field);
 
         let mut instance = held.rec.write();
@@ -5315,6 +5388,25 @@ struct GatedRecord {
     /// The name the record is registered under.
     name: RecordName,
     rec: std::sync::Arc<RecordCell>,
+}
+
+/// The record a put lands on: the one a name resolves to when the gate is
+/// taken, or the cell a channel was opened on (C's `dbChannel` `dbAddr`),
+/// which a record registered under its name since does not replace.
+#[derive(Clone, Copy)]
+pub(super) enum PutAt<'a> {
+    Named(&'a [u8]),
+    Cell(&'a std::sync::Arc<RecordCell>),
+}
+
+impl<'a> PutAt<'a> {
+    /// The name a refusal and the settle past the gate use.
+    fn name(self) -> &'a [u8] {
+        match self {
+            PutAt::Named(name) => name,
+            PutAt::Cell(rec) => rec.name(),
+        }
+    }
 }
 
 /// A `dbPut` body's frame: the [`PutTail`] its entry settles, and the chain

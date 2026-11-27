@@ -2525,7 +2525,20 @@ impl PvDatabase {
         let held = self.lock_for_put(base, field, &value);
         let mut visited = super::ProcStack::new();
         let mut chain = PutChain::root(&mut visited);
-        let put = self.put_pv_body(name, value, &mut chain);
+        // `put_pv_body`'s order: a simple PV of the whole name first.
+        let simple = self.simple_pv_bytes(name);
+        let put = match (simple, &held.target) {
+            (Some(pv), _) => {
+                pv.set(value);
+                Ok(())
+            }
+            (None, Some(target)) => {
+                self.put_resolved_pv_body(&target.name, &target.rec, field, value, &mut chain)
+            }
+            (None, None) => Err(CaError::ChannelNotFound(
+                String::from_utf8_lossy(name).into_owned(),
+            )),
+        };
         // The body refuses every link field, so no link text lands.
         self.settle_held(held, false, put, chain.tail)
     }
@@ -2539,9 +2552,12 @@ impl PvDatabase {
     pub fn put_pv_already_locked(&self, held: HeldRecord<'_>, value: EpicsValue) -> CaResult<()> {
         let mut visited = super::ProcStack::new();
         let mut chain = PutChain::root(&mut visited);
-        let put = self
-            .put_record_pv_body(held.record, held.field, value, &mut chain)
-            .unwrap_or_else(|| Err(held.not_found()));
+        let put = match &held.target {
+            Some(target) => {
+                self.put_resolved_pv_body(&target.name, &target.rec, held.field, value, &mut chain)
+            }
+            None => Err(held.not_found()),
+        };
         self.settle_held(held, false, put, chain.tail)
     }
 
@@ -3068,12 +3084,22 @@ impl PvDatabase {
 
         // Records — alias-aware (epics-base PR #336).
         let (canonical, rec) = self.lookup_record(base)?;
+        Some(self.put_resolved_pv_body(&canonical, &rec, field, value, chain))
+    }
+
+    /// [`Self::put_record_pv_body`] on the record `canonical` already
+    /// resolved to `rec`; `field` as the client named it.
+    fn put_resolved_pv_body(
+        &self,
+        canonical: &[u8],
+        rec: &std::sync::Arc<RecordCell>,
+        field: &str,
+        value: EpicsValue,
+        chain: &mut PutChain<'_>,
+    ) -> CaResult<()> {
         let (field, at) =
-            match crate::server::record::record_instance::PutAddr::resolve_named(&rec, field) {
-                Ok(named) => named,
-                Err(e) => return Some(Err(e)),
-            };
-        Some(self.put_record_body(&canonical, &rec, &field, &at, value, chain))
+            crate::server::record::record_instance::PutAddr::resolve_named(rec, field)?;
+        self.put_record_body(canonical, rec, &field, &at, value, chain)
     }
 
     /// [`Self::put_pv_body`] for a record already resolved — C's `dbPut` on a

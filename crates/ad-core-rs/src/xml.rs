@@ -1,8 +1,9 @@
-//! Layout XML front end: libxml2 2.9.4 well-formedness as `verify_xml`
-//! (NDFileHDF5LayoutXML.cpp:161) runs it, parser options 0. Only a libxml
-//! fatal error fails a document; warnings and namespace errors pass, and no
-//! external subset or entity is ever loaded. Productions carry the names of
-//! their parser.c functions.
+//! XML front end for the documents ADCore reads with libxml2: libxml2 2.9.4
+//! well-formedness as `verify_xml` (NDFileHDF5LayoutXML.cpp:161) and
+//! `readNDAttributesFile` (asynNDArrayDriver.cpp:389) run it, parser
+//! options 0. Only a libxml fatal error fails a document; warnings and
+//! namespace errors pass, and no external subset or entity is ever loaded.
+//! Productions carry the names of their parser.c functions.
 //!
 //! Not copied from libxml: a parameter-entity cycle it loops on forever is
 //! refused here (`push_cap`), and PE-hook recursion is capped.
@@ -10,7 +11,30 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{LayoutError, Token};
+/// An element boundary of the outer document, in document order.
+#[derive(Debug, Clone)]
+pub enum Token {
+    /// `<tag attr="val" ...>` — name, attributes, self-closing flag.
+    Open {
+        name: String,
+        attrs: Vec<(String, String)>,
+        self_closing: bool,
+    },
+    /// `</tag>`.
+    Close(String),
+}
+
+/// A document libxml would refuse, or one past this reader's bounds.
+#[derive(Debug, Clone)]
+pub struct XmlError(pub String);
+
+impl std::fmt::Display for XmlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for XmlError {}
 
 struct Fatal(&'static str);
 type R<T = ()> = Result<T, Fatal>;
@@ -132,7 +156,7 @@ struct Parser {
 }
 
 /// Check `bytes` and return its element tokens (outer document only).
-pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Token>, LayoutError> {
+pub fn parse(bytes: &[u8]) -> Result<Vec<Token>, XmlError> {
     let mut p = Parser::default();
     p.run(bytes).map_err(not_well_formed)?;
     let mut tokens = std::mem::take(&mut p.tokens);
@@ -150,12 +174,12 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Token>, LayoutError> {
 }
 
 /// libxml well-formedness only.
-pub(super) fn check(bytes: &[u8]) -> Result<(), LayoutError> {
+pub fn check(bytes: &[u8]) -> Result<(), XmlError> {
     Parser::default().run(bytes).map_err(not_well_formed)
 }
 
-fn not_well_formed(Fatal(msg): Fatal) -> LayoutError {
-    LayoutError(format!("XML not well-formed: {msg}"))
+fn not_well_formed(Fatal(msg): Fatal) -> XmlError {
+    XmlError(format!("XML not well-formed: {msg}"))
 }
 
 impl Default for Parser {
@@ -461,18 +485,21 @@ impl Parser {
             }
             None => decode_8bit(b)?,
         };
-        let mut out = Vec::with_capacity(raw.len());
-        let mut it = raw.into_iter().peekable();
-        while let Some(c) = it.next() {
-            if c == '\r' {
-                it.next_if_eq(&'\n');
-                out.push('\n');
+        let mut out = raw;
+        let (mut r, mut w) = (0, 0);
+        while let Some(&c) = out.get(r) {
+            r += 1;
+            out[w] = if c == '\r' {
+                r += usize::from(out.get(r) == Some(&'\n'));
+                '\n'
             } else if is_char(c) {
-                out.push(c);
+                c
             } else {
                 return fail("invalid character");
-            }
+            };
+            w += 1;
         }
+        out.truncate(w);
         Ok(out)
     }
 
@@ -2410,13 +2437,13 @@ impl Parser {
         Ok(b.out)
     }
 
-    /// Attribute text for the layout reader: `&#38;` and `&name;` that
+    /// Attribute text handed to the reader: `&#38;` and `&name;` that
     /// libxml left in a value, replaced.
-    fn expand(&self, s: &[char], depth: u32, out: &mut String) -> Result<(), LayoutError> {
+    fn expand(&self, s: &[char], depth: u32, out: &mut String) -> Result<(), XmlError> {
         let mut i = 0;
         while let Some(&c) = s.get(i) {
             if out.len() > 10_000_000 {
-                return Err(LayoutError("attribute value expands past 10M bytes".into()));
+                return Err(XmlError("attribute value expands past 10M bytes".into()));
             }
             if c == '&' && s.get(i + 1) == Some(&'#') {
                 let mut j = i;

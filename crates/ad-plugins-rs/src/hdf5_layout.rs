@@ -4,13 +4,13 @@
 //! Builds the group/dataset tree from a user XML file (`HDF5_layoutFilename`),
 //! mirroring `XML_schema/hdf5_xml_layout_schema.xsd`.
 //!
-//! `xml` reads the document as C's libxml2 does; no external XML crate
-//! dependency.
+//! `ad_core_rs::xml` reads the document as C's libxml2 does; no external
+//! XML crate dependency.
 
 use std::borrow::Cow;
 use std::fmt;
 
-mod xml;
+use ad_core_rs::xml::{self, Token};
 
 /// Data source kind for a layout node (schema `dsetSourceEnum`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +216,12 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
+impl From<xml::XmlError> for LayoutError {
+    fn from(e: xml::XmlError) -> Self {
+        LayoutError(e.0)
+    }
+}
+
 impl Hdf5Layout {
     /// Whether an XMLFileName is the layout itself rather than a path: C
     /// loads one containing `<?xml` from memory (NDFileHDF5LayoutXML.cpp:
@@ -232,7 +238,7 @@ impl Hdf5Layout {
     /// C `verifyLayoutXMLFile`'s check of an XMLFileName: libxml
     /// well-formedness only, so a document that is no layout passes.
     pub fn verify(spec: &str) -> Result<(), LayoutError> {
-        xml::check(&Self::read_spec(spec)?)
+        Ok(xml::check(&Self::read_spec(spec)?)?)
     }
 
     fn read_spec(spec: &str) -> Result<Cow<'_, [u8]>, LayoutError> {
@@ -496,22 +502,6 @@ impl Hdf5Layout {
         }
         out
     }
-}
-
-// ===========================================================================
-// Tokens
-// ===========================================================================
-
-#[derive(Debug, Clone)]
-enum Token {
-    /// `<tag attr="val" ...>` — name, attributes, self-closing flag.
-    Open {
-        name: String,
-        attrs: Vec<(String, String)>,
-        self_closing: bool,
-    },
-    /// `</tag>`.
-    Close(String),
 }
 
 // ===========================================================================
@@ -1056,5 +1046,18 @@ mod tests {
         </hdf5_layout>"#;
         let layout = Hdf5Layout::parse(xml).unwrap();
         assert_eq!(layout.groups[0].datasets[0].value, "a & b");
+    }
+
+    /// Line ends are normalized before attribute values: CR LF and a lone CR
+    /// are each one space. A C0 control is not an XML Char.
+    #[test]
+    fn normalizes_line_ends_and_refuses_a_control_char() {
+        let layout = Hdf5Layout::parse(
+            "<hdf5_layout>\r\n<group name=\"g\"><dataset name=\"d\" source=\"constant\" \
+             value=\"a\r\nb\rc\r\r\nd\r\" type=\"string\"/></group></hdf5_layout>\r",
+        )
+        .unwrap();
+        assert_eq!(layout.groups[0].datasets[0].value, "a b c  d ");
+        assert!(Hdf5Layout::parse("<hdf5_layout>\u{1}</hdf5_layout>").is_err());
     }
 }

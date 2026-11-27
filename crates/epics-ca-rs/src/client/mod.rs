@@ -1595,24 +1595,22 @@ impl Drop for ChannelLifecycle {
 /// Mirrors `epics-pva-rs` `CachedGet` — see `pvget_many` in
 /// `client_native/context.rs` for the original design.
 ///
-/// Invalidation: the channel-side caller compares
-/// `(server_addr, sid, data_type, element_count)` against the current
-/// snapshot before each warm-call. On mismatch (reconnect / DBR change /
-/// element-count change) the cached entry is dropped and the
-/// dispatcher's DashMap entry is removed; the next call falls back to
-/// the cold path.
+/// Invalidation: before each warm call the channel-side caller compares
+/// `(io, sid, data_type, element_count)` against the circuit its requests
+/// now go out on and the current snapshot. On mismatch (reconnect / DBR
+/// change / element-count change) the cached entry is dropped and its
+/// waiter removed; the next call falls back to the cold path.
 ///
 /// On disconnect, the circuit's table drops the entry and fails the call
 /// it is armed for. The channel-side `Option<CachedRead>` stays until the
-/// next call takes it: the closed circuit refuses to arm it, and the
-/// (server_addr, sid) mismatch on reconnect re-pulls it into a fresh cold
-/// call.
+/// next call takes it: a reconnected channel's new circuit no longer
+/// matches `io`, even where the server hands back the same sid, and the
+/// closed circuit refuses to arm it.
 pub(crate) struct CachedRead {
     pub(crate) ioid: u32,
     /// The circuit whose table holds the warm waiter.
     pub(crate) io: Arc<CircuitIo>,
     pub(crate) sid: u32,
-    pub(crate) server_addr: SocketAddr,
     pub(crate) data_type: u16,
     pub(crate) element_count: u32,
 }
@@ -2279,7 +2277,6 @@ impl CaChannel {
                 cid: u32,
                 cached_read_slot: Arc<Mutex<Option<CachedRead>>>,
                 sid: u32,
-                server_addr: SocketAddr,
                 data_type: u16,
                 element_count: u32,
             },
@@ -2343,16 +2340,27 @@ impl CaChannel {
                 }
             };
 
-            // Warm-path attempt: take the cached entry iff it matches
-            // the live snapshot. A mismatch (reconnect ⇒ new sid /
-            // server, or DB record edit ⇒ new native type / count)
-            // evicts both the channel-side cached_read and the
-            // circuit-side waiter; the next call falls
-            // through to cold and re-populates from scratch.
+            // No writer ⇒ the circuit is gone; nothing can carry the read,
+            // and a warm entry for it is stale.
+            let Some(writer) = ch.direct_writer(snap.server_addr) else {
+                if let Some(stale) = ch.cached_read.lock().take() {
+                    stale.io.remove_read(stale.ioid);
+                }
+                results[index] = Some(Err(CaError::Disconnected));
+                continue;
+            };
+
+            // Warm-path attempt: take the cached entry iff its waiter sits
+            // in the table of the circuit this read goes out on, for the
+            // live sid, type and count. A mismatch (reconnect ⇒ new
+            // circuit, or DB record edit ⇒ new native type / count) evicts
+            // both the channel-side cached_read and the circuit-side
+            // waiter; the next call falls through to cold and re-populates
+            // from scratch.
             let warm_taken: Option<CachedRead> = {
                 let mut guard = ch.cached_read.lock();
                 let matches = matches!(guard.as_ref(), Some(c)
-                    if c.server_addr == snap.server_addr
+                    if Arc::ptr_eq(&c.io, &writer.io)
                         && c.sid == snap.sid
                         && c.data_type == snap.native_type as u16
                         && c.element_count == snap.element_count);
@@ -2364,15 +2372,6 @@ impl CaChannel {
                 } else {
                     None
                 }
-            };
-
-            // No writer ⇒ the circuit is gone; nothing can carry the read.
-            let Some(writer) = ch.direct_writer(snap.server_addr) else {
-                if let Some(cached) = warm_taken {
-                    cached.io.remove_read(cached.ioid);
-                }
-                results[index] = Some(Err(CaError::Disconnected));
-                continue;
             };
 
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -2413,7 +2412,6 @@ impl CaChannel {
                     cid: ch.cid,
                     cached_read_slot: ch.cached_read.clone(),
                     sid: snap.sid,
-                    server_addr: snap.server_addr,
                     data_type: snap.native_type as u16,
                     element_count: snap.element_count,
                 };
@@ -2505,7 +2503,6 @@ impl CaChannel {
                         cid,
                         cached_read_slot,
                         sid,
-                        server_addr,
                         data_type,
                         element_count,
                         ..
@@ -2531,7 +2528,6 @@ impl CaChannel {
                                     ioid: warm_ioid,
                                     io,
                                     sid,
-                                    server_addr,
                                     data_type,
                                     element_count,
                                 };
@@ -7018,6 +7014,41 @@ mod deadline_tests {
             .await
             .expect("get_many_with_timeout ended");
         assert!(matches!(many[..], [Err(CaError::Disconnected)]), "{many:?}");
+    }
+
+    /// A warm read belongs to the circuit that registered it: after a
+    /// reconnect to the same server, even one that hands back the same sid,
+    /// get_many reads through a waiter in the new circuit's table.
+    #[tokio::test(start_paused = true)]
+    async fn get_many_reads_through_the_new_circuit_after_a_reconnect() {
+        let (ch, mut frames) = connected();
+        let chans = std::slice::from_ref(&ch);
+        let old = circuit(&ch);
+        let (many, ()) = tokio::join!(
+            CaChannel::get_many_with_timeout(chans, BOUND),
+            answer_read(&old, &mut frames)
+        );
+        assert!(matches!(many[..], [Ok(_)]), "{many:?}");
+
+        old.close();
+        let (write_tx, mut frames) = mpsc::unbounded_channel();
+        let new = types::CircuitIo::new();
+        ch.server_writers.insert(
+            (ch.snapshot().unwrap().server_addr, ch.priority),
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                io: new.clone(),
+            },
+        );
+        let (many, ()) = tokio::join!(
+            CaChannel::get_many_with_timeout(chans, BOUND),
+            answer_read(&new, &mut frames)
+        );
+        assert!(
+            matches!(many[..], [Ok((DbFieldType::Double, EpicsValue::Double(v)))] if v == 1.5),
+            "{many:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,6 +8,7 @@ use asyn_rs::port::{PortDriverBase, PortFlags};
 use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::stdlib::{long_to_int, strtol};
 use epics_libcom_rs::runtime::task::{
     StackSizeClass, StackSpec, ThreadPriority, spawn_dedicated_thread,
 };
@@ -157,8 +158,9 @@ fn parse_attributes_xml(
                 )
             }
             "PARAM" => {
-                // C++ paramAttribute: optional `addr` (default 0).
-                let addr = addr.and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                // C `addr = strtol(pAddr, NULL, 0)` into an `int`
+                // (asynNDArrayDriver.cpp:449): hex, octal, a numeric prefix.
+                let addr = addr.map_or(0, |s| long_to_int(strtol(s, 0).0));
                 // The `datatype` attr selects the read/publish type, NOT the
                 // param's runtime type (asynNDArrayDriver.cpp:445-446 →
                 // paramAttribute.cpp:80-95). Omitted → C substitutes the
@@ -3401,6 +3403,29 @@ pub(crate) mod tests {
             .unwrap(),
             ["A", "B"]
         );
+    }
+
+    /// `addr` reads as C `strtol(pAddr, NULL, 0)`: hex, octal, leading
+    /// space, a numeric prefix, and nothing numeric as 0.
+    #[test]
+    fn test_parse_attributes_xml_reads_addr_as_strtol_base_0() {
+        let xml: String = ["0x10", "010", " 3", "2nd", "-1", "none"]
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(r#"<Attribute name="A{i}" type="PARAM" source="GAIN" addr="{a}"/>"#)
+            })
+            .collect();
+        let attrs = parse_attributes_xml(
+            format!("<Attributes>{xml}</Attributes>"),
+            &NDAttributeFunctionRegistry::new(),
+        )
+        .unwrap();
+        let addrs: Vec<i32> = attrs
+            .iter()
+            .map(|a| a.param_source().unwrap().addr)
+            .collect();
+        assert_eq!(addrs, [16, 8, 3, 2, -1, 0]);
     }
 
     #[test]

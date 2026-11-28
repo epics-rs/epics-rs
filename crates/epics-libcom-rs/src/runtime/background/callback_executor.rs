@@ -497,6 +497,14 @@ impl<B: CallbackBody> CallbackCell<B> {
         self.delayed.take_due()
     }
 
+    /// [`take_due`](Self::take_due) for an owner whose start begins a new
+    /// wait, which an expiry fired for the one it replaced must not end:
+    /// `false` too once a start has armed the cell after the fire. The mark
+    /// is taken either way.
+    pub fn take_due_unless_restarted(&self) -> bool {
+        self.delayed.take_due_unless_restarted()
+    }
+
     /// The body, for the owner that keeps state in it.
     pub fn body(&self) -> &B {
         &self.body

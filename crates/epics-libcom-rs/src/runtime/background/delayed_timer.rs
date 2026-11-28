@@ -549,6 +549,15 @@ impl CellTimer {
             .is_some_and(|state| std::mem::take(&mut state.lock().due))
     }
 
+    /// [`take_due`](Self::take_due), but `false` once a start has armed the
+    /// cell after the fire; the mark is taken either way.
+    pub(super) fn take_due_unless_restarted(&self) -> bool {
+        self.0.get().is_some_and(|state| {
+            let mut st = state.lock();
+            std::mem::take(&mut st.due) && matches!(st.arm, Arm::Idle)
+        })
+    }
+
     /// The timer thread's half, for entry `seq` just popped from `timer`: if
     /// it is still the cell's arm, retire it and make `request`. An entry a
     /// restart or cancel replaced while it was being popped is not the arm.
@@ -1282,6 +1291,41 @@ mod tests {
             assert_eq!(rx.recv_timeout(T), Ok(false));
             assert_eq!(handle.scheduled_count(), 0);
         }
+    }
+
+    /// Boundary: a start after the fire, for an owner whose start begins a
+    /// new wait. `take_due_unless_restarted` finds that fire's mark stale and
+    /// takes it; the restarted entry's own fire, and a fire no start came
+    /// after, it finds fresh.
+    #[test]
+    fn a_start_after_the_fire_makes_its_mark_stale() {
+        let pool = CallbackPool::with_config(16, 1);
+        let timer = DelayedTimer::new(pool.handle());
+        let handle = timer.handle();
+        let (cell, rx) = probe();
+        let gate = hold_band(&pool, CallbackPriority::Low);
+        cell.start(&handle, CallbackPriority::Low, Duration::ZERO);
+        drain(&handle);
+        cell.start(&handle, CallbackPriority::Low, Duration::from_secs(60));
+        assert!(
+            !cell.take_due_unless_restarted(),
+            "the replaced fire is fresh"
+        );
+        assert!(!cell.take_due(), "the stale mark was left");
+        handle.expire_all();
+        drain(&handle);
+        assert!(
+            cell.take_due_unless_restarted(),
+            "the restarted fire is stale"
+        );
+        cell.start(&handle, CallbackPriority::Low, Duration::ZERO);
+        drain(&handle);
+        assert!(
+            cell.take_due_unless_restarted(),
+            "an unrestarted fire is stale"
+        );
+        drop(gate);
+        assert_eq!(rx.recv_timeout(T), Ok(false));
     }
 
     /// Boundary: the fire of an entry a restart or cancel replaced after it

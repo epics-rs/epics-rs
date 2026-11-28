@@ -4,7 +4,6 @@
 //! the port's announcements reach `Inner::exception_handler` through the
 //! guard [`DeviceUser::exception_callback_add`] returns.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::Duration;
 
@@ -19,7 +18,8 @@ use asyn_rs::port::QueuePriority;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background_after};
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
 use epics_base_rs::runtime::time::thread_sleep_quantum;
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
@@ -179,17 +179,30 @@ struct Inner {
     /// `intrPvtOctet`: the input interrupt registered by
     /// [`Inner::supports_async_read`], canceled when dropped.
     octet: Mutex<Option<SyncCallbackSubscription>>,
-    /// The `timer`: a start or a cancel moves it on, and a sleeping timer
-    /// task expires only if it still finds the value it was started with.
-    timer: AtomicU64,
+    /// The `timer`, made with the interface: a start restarts it.
+    timer: Arc<CallbackCell<TimerExpiry>>,
 }
 
 /// The [`StreamBusInterface`] [`get_bus_interface`] hands out.
 pub struct AsynDriverInterface(Arc<Inner>);
 
+/// `expire(currentTime)` (AsynDriverInterface.cc:1343-1347): the timer's
+/// expiry, unless a start or a cancel came after the fire.
+struct TimerExpiry(Weak<Inner>);
+
+impl CallbackBody for TimerExpiry {
+    fn run(&self) {
+        if let Some(me) = self.0.upgrade()
+            && me.timer.take_due_unless_restarted()
+        {
+            me.timer_expired();
+        }
+    }
+}
+
 impl Inner {
     /// `AsynDriverInterface(Client*)`
-    fn new(client: Weak<dyn Client>, client_name: String, name: String) -> Self {
+    fn new(me: &Weak<Self>, client: Weak<dyn Client>, client_name: String, name: String) -> Self {
         debug!(format!("AsynDriverInterface({client_name})\n"));
         debug!(format!(
             "AsynDriverInterface({client_name}) createAsynUser\n"
@@ -226,7 +239,7 @@ impl Inner {
             }),
             events: Mutex::new(None),
             octet: Mutex::new(None),
-            timer: AtomicU64::new(0),
+            timer: CallbackCell::new(TimerExpiry(me.clone())),
         }
     }
 
@@ -797,29 +810,18 @@ impl Inner {
     /// and half a sleep quantum, unless started again or canceled first.
     /// C's timer queue thread runs at `epicsThreadPriorityMin + 10`
     /// (epicsTimer.h:84), below every callback band but the lowest.
-    fn start_timer(self: &Arc<Self>, timeout: f64) {
-        let started = self.timer.fetch_add(1, Ordering::AcqRel) + 1;
-        let me = Arc::downgrade(self);
+    ///
+    /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
+    /// the expiry would be refused.
+    fn start_timer(&self, timeout: f64) {
         let delay = Duration::from_secs_f64(timeout + thread_sleep_quantum() * 0.5);
-        drop(spawn_background_after(
-            CallbackPriority::Low,
-            delay,
-            async move {
-                if let Some(me) = me.upgrade()
-                    && me
-                        .timer
-                        .compare_exchange(started, started + 1, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    me.timer_expired();
-                }
-            },
-        ));
+        background_arm();
+        start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
 
     /// `cancelTimer()`
     fn cancel_timer(&self) {
-        self.timer.fetch_add(1, Ordering::AcqRel);
+        self.timer.cancel();
     }
 
     /// `readRequest(replyTimeout_ms, readTimeout_ms, expectedLength, async)`:
@@ -1687,7 +1689,7 @@ pub fn get_bus_interface(
     } else {
         portname.to_string()
     };
-    let interface = Arc::new(Inner::new(client, client_name, name));
+    let interface = Arc::new_cyclic(|me| Inner::new(me, client, client_name, name));
     if interface.connect_to_bus(portname, addr) {
         debug!(format!(
             "AsynDriverInterface::getBusInterface({portname}, {addr}): new interface allocated\n"
@@ -1834,4 +1836,96 @@ pub fn iocsh_commands() -> Vec<epics_base_rs::server::iocsh::registry::CommandDe
             Ok(CommandOutcome::Continue)
         },
     )]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// A record that hears only its events.
+    struct Events(Mutex<mpsc::Sender<StreamIoStatus>>);
+
+    impl Client for Events {
+        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn event_callback(&self, status: StreamIoStatus) {
+            let _ = self.0.lock().send(status);
+        }
+        fn interrupt_accept(&self) -> bool {
+            true
+        }
+        fn get_in_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn get_out_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn name(&self) -> String {
+            "rec".into()
+        }
+    }
+
+    /// startTimer restarts the interface's one timer (timer.cpp:65-126): a
+    /// restarted event timeout leaves none of the starts it replaced
+    /// pending, and the last one expires.
+    #[test]
+    fn a_restarted_timer_keeps_one_pending_expiry() {
+        let (tx, events) = mpsc::channel();
+        let client: Arc<dyn Client> = Arc::new(Events(Mutex::new(tx)));
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        assert!(inner.accept_event(1, 1_000_000));
+        let held = Arc::weak_count(&inner);
+        for _ in 0..1000 {
+            assert!(inner.accept_event(1, 1_000_000));
+        }
+        assert_eq!(
+            Arc::weak_count(&inner),
+            held,
+            "a superseded start is still pending"
+        );
+        assert!(inner.accept_event(1, 1));
+        assert_eq!(
+            events.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(StreamIoStatus::StreamIoTimeout)
+        );
+    }
+
+    /// Boundary: a start after the fire and before the run it requested.
+    /// That expiry was the replaced wait's, so it never times out the new one.
+    #[test]
+    fn a_start_after_the_fire_revokes_its_expiry() {
+        use epics_base_rs::runtime::task::spawn_background;
+        let budget = fact_budget::FACT_BUDGET;
+        let (tx, events) = mpsc::channel();
+        let client: Arc<dyn Client> = Arc::new(Events(Mutex::new(tx)));
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        background_arm();
+        let (started_tx, started) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(budget).unwrap();
+        assert!(inner.accept_event(1, 1));
+        let fired_by = std::time::Instant::now() + budget;
+        while !inner.timer.is_queued() {
+            assert!(
+                std::time::Instant::now() < fired_by,
+                "the timer never fired"
+            );
+            std::thread::yield_now();
+        }
+        assert!(inner.accept_event(1, 1_000_000));
+        let (ran_tx, ran) = mpsc::channel();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            ran_tx.send(()).unwrap();
+        }));
+        release.send(()).unwrap();
+        ran.recv_timeout(budget).unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 }

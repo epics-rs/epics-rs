@@ -173,6 +173,15 @@ struct Inner {
     sink: CallbackHandle,
 }
 
+/// An entry [`Inner::restart`] filed, and whether the timer thread must be
+/// woken for it. The filer wakes it with [`Inner::wake_for`] once it holds no
+/// lock the thread's fire takes, or the thread blocks on that lock as it runs.
+#[must_use]
+struct Filed {
+    key: WakeKey,
+    wake: bool,
+}
+
 impl Inner {
     fn shut_down(&self) {
         let _st = self.state.lock();
@@ -188,16 +197,26 @@ impl Inner {
     /// on a timer that is not pending.
     fn schedule(&self, delay: Duration, entry: TimerEntry) -> Option<WakeKey> {
         self.restart(None, delay, entry)
+            .map(|filed| self.wake_for(filed))
+    }
+
+    /// Wake the timer thread if `filed` needs it; its key.
+    fn wake_for(&self, filed: Filed) -> WakeKey {
+        if filed.wake {
+            self.wake.signal();
+        }
+        filed.key
     }
 
     /// File `entry` `delay` from now in place of the entry under `old`, in
     /// one hold of the queue: C `timer::privateStart` on a pending timer
     /// removes and reinserts it under `timerQueue::mutex` (`timer.cpp:65-126`).
-    /// An `old` already gone (fired, cancelled) removes nothing. Returns the
-    /// new key, or `None` when the timer has shut down and `entry` was
-    /// dropped.
-    #[inline] // `schedule`'s `None` folds away: filing costs what it did.
-    fn restart(&self, old: Option<WakeKey>, delay: Duration, entry: TimerEntry) -> Option<WakeKey> {
+    /// An `old` already gone (fired, cancelled) removes nothing. `None` when
+    /// the timer has shut down and `entry` was dropped.
+    // Always: `schedule`'s `None` folds away, and as a mere hint LLVM traded it
+    // for outlining `cancel`'s queue search, +13 instructions a cancelled wake.
+    #[inline(always)]
+    fn restart(&self, old: Option<WakeKey>, delay: Duration, entry: TimerEntry) -> Option<Filed> {
         let deadline = crate::runtime::time::deadline_from_now(delay);
         let mut st = self.state.lock();
         if self.is_shut_down() {
@@ -230,10 +249,10 @@ impl Inner {
         let head = st.queue.insert(key, entry);
         drop(st);
         drop(removed);
-        if head && asleep_on.is_none_or(|earliest| deadline < earliest) {
-            self.wake.signal();
-        }
-        Some(key)
+        Some(Filed {
+            key,
+            wake: head && asleep_on.is_none_or(|earliest| deadline < earliest),
+        })
     }
 
     /// Remove the entry filed under `key`, dropping its callback now rather
@@ -479,7 +498,7 @@ impl CellTimer {
         // A handle is dropped only once the lock is released: the last one
         // takes its queue, and the closures in it, with it.
         let mut retired = None;
-        let (timer, old) = match std::mem::replace(&mut st.arm, Arm::Idle) {
+        let (filer, old) = match std::mem::replace(&mut st.arm, Arm::Idle) {
             Arm::Armed { timer: t, key } if Arc::ptr_eq(&t.inner, &timer.inner) => (t, Some(key)),
             Arm::Armed { timer: t, key } => {
                 t.inner.cancel(key);
@@ -489,14 +508,18 @@ impl CellTimer {
             Arm::Idle => (timer.clone(), None),
         };
         let entry = TimerEntry::Cell(priority, cell());
-        match timer.inner.restart(old, delay, entry) {
-            Some(key) => {
-                st.arm = Arm::Armed { timer, key };
+        match filer.inner.restart(old, delay, entry) {
+            Some(filed) => {
+                st.arm = Arm::Armed {
+                    timer: filer,
+                    key: filed.key,
+                };
                 drop(st);
+                timer.inner.wake_for(filed);
             }
             None => {
                 drop(st);
-                drop(timer);
+                drop(filer);
             }
         }
         drop(retired);

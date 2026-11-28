@@ -218,7 +218,7 @@ Per-opcode handling (just emits TransportEvent for the coordinator):
 
 | In | Out (TransportEvent) |
 |----|----------------------|
-| VERSION | (cache `server_minor_version` for ECHO vs READ_SYNC choice) |
+| VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
 | READ_NOTIFY | `ReadResponse` or `ReadError` (depending on cid==ECA_NORMAL) |

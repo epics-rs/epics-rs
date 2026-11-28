@@ -1297,13 +1297,6 @@ struct ServerConnection {
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     io: std::sync::Arc<CircuitIo>,
-    /// Peer's minor protocol version, published by `read_loop` when the
-    /// circuit's `CA_PROTO_VERSION` frame arrives. Request framing needs
-    /// it: libca hands `CA_V49 ( minorProtocolVersion )` to
-    /// `comQueSend::insertRequestHeader` as `v49Ok` and refuses the
-    /// extended (24-byte) header for older peers (`comQueSend.cpp:285-363`).
-    /// 0 (pre-V49) until the VERSION frame is seen, matching C's `tcpiiu`.
-    server_minor: std::sync::Arc<std::sync::atomic::AtomicU16>,
     /// Beacon-arrival channel into `read_loop`. `false` = healthy
     /// beacon (refresh idle watchdog deadline); `true` = anomaly
     /// classified by `beacon_monitor` (set the in-loop flag so
@@ -2011,10 +2004,7 @@ fn read_notify_frame(
 }
 
 fn peer_minor_of(connections: &HashMap<CircuitKey, ServerConnection>, circuit: CircuitKey) -> u16 {
-    connections
-        .get(&circuit)
-        .map(|c| c.server_minor.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(0)
+    connections.get(&circuit).map_or(0, |c| c.io.server_minor())
 }
 
 /// Build one CA identity frame — `CA_PROTO_CLIENT_NAME` (user name) or
@@ -2123,11 +2113,6 @@ async fn connect_server(
 
     let (write_tx, write_rx) = mpsc::unbounded_channel();
     let pending_frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // Peer minor version: 0 (pre-V49) until this circuit's VERSION frame
-    // lands in `read_loop`. Shared with the transport manager so request
-    // framing can gate the extended header on it (C: `tcpiiu`'s
-    // `minorProtocolVersion` → `insertRequestHeader`'s `v49Ok`).
-    let server_minor = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
     // C `tcpiiu::unresponsiveCircuit` (`tcpiiu.cpp:899-940`): a single
     // circuit-level flag shared by BOTH the send and receive watchdogs.
     // `sendTimeoutNotify` (send stall) and `receiveTimeoutNotify` /
@@ -2250,7 +2235,6 @@ async fn connect_server(
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
-                server_minor.clone(),
                 watchdog,
             ),
         );
@@ -2287,7 +2271,6 @@ async fn connect_server(
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
-                server_minor.clone(),
                 watchdog,
             ),
         );
@@ -2327,7 +2310,6 @@ async fn connect_server(
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
-                server_minor.clone(),
                 watchdog,
             ),
         );
@@ -2338,7 +2320,6 @@ async fn connect_server(
         write_tx,
         pending_frames,
         io,
-        server_minor,
         #[cfg(ca_beacon_monitor)]
         beacon_arrival_tx,
         _read_task: read_task,
@@ -2540,7 +2521,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     exception_slot: super::types::CaExceptionSlot,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
     bytes_pending_in_os: OsRecvQueueProbe,
-    server_minor: std::sync::Arc<std::sync::atomic::AtomicU16>,
     mut watchdog: CircuitWatchdog,
 ) {
     // Helper: emit an echo (or pre-v4.3 READ_SYNC) request. Used on idle
@@ -2590,7 +2570,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let max_contig_frames = crate::protocol::max_contiguous_frames();
     let mut contig_recv_msg_count: usize = 0;
     let mut flow_control_active = false;
-    let mut server_minor_version: u16 = 0;
     let mut beacon_rx_open = true;
     // C `claim_ciu_reply` (`rsrv/camessage.c:1149-1172`) emits the
     // CA_PROTO_ACCESS_RIGHTS frame BEFORE the CA_PROTO_CREATE_CHAN
@@ -2718,7 +2697,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
                     unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if send_echo(&write_tx, server_minor_version).is_err() {
+                    if send_echo(&write_tx, io.server_minor()).is_err() {
                         let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
@@ -2734,7 +2713,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // long enough for it to expire on the schedule it
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
-                    if send_echo(&write_tx, server_minor_version).is_err() {
+                    if send_echo(&write_tx, io.server_minor()).is_err() {
                         let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
@@ -2885,16 +2864,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             match hdr.cmmd {
                 CA_PROTO_VERSION => {
                     // `versionRespNotify` keeps `m_count`, an annex's included.
-                    server_minor_version = crate::protocol::declared_minor(&hdr);
-                    // Publish to the transport manager: request framing
-                    // gates the extended header on the peer's version
-                    // (C `insertRequestHeader`'s `v49Ok`).
-                    server_minor.store(server_minor_version, std::sync::atomic::Ordering::Relaxed);
-                    let _ = event_tx.send(TransportEvent::ServerVersion {
-                        server_addr,
-                        priority,
-                        minor_version: server_minor_version,
-                    });
+                    io.set_server_minor(crate::protocol::declared_minor(&hdr));
                 }
                 CA_PROTO_ACCESS_RIGHTS => {
                     let access = AccessRights::from_u32(hdr.available);
@@ -3510,6 +3480,26 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 //
 // What they cover — the deadline arithmetic itself — is backend-independent
 // and is covered in the default configuration, which is where they run.
+/// A frame the read loop answers with an event of its own. Written behind
+/// the frames a test is about, its event says the loop has read them all: a
+/// circuit's frames are handled in stream order.
+#[cfg(test)]
+mod read_barrier {
+    use super::{CA_PROTO_CREATE_CH_FAIL, CaHeader, TransportEvent};
+
+    const CID: u32 = 0xBA77_1E00;
+
+    pub(super) fn frame() -> Vec<u8> {
+        let mut hdr = CaHeader::new(CA_PROTO_CREATE_CH_FAIL);
+        hdr.cid = CID;
+        hdr.to_bytes().to_vec()
+    }
+
+    pub(super) fn is_answer(ev: &TransportEvent) -> bool {
+        matches!(ev, TransportEvent::ChannelCreateFailed { cid: CID })
+    }
+}
+
 #[cfg(all(test, tokio_backend))]
 mod read_loop_tests {
     //! Virtual-time tests for the libca-style lazy-echo watchdog.
@@ -3536,7 +3526,9 @@ mod read_loop_tests {
     /// drive the "server" end), an event channel, a frame channel
     /// (where the read loop's outgoing echo requests land), and a
     /// beacon-arrival channel. Returns the handles the test needs.
-    fn spawn_read_loop() -> (
+    fn spawn_read_loop(
+        io: std::sync::Arc<crate::client::types::CircuitIo>,
+    ) -> (
         tokio::io::DuplexStream,                 // server end of pipe
         mpsc::UnboundedReceiver<TransportEvent>, // events emitted
         mpsc::UnboundedReceiver<Vec<u8>>,        // frames the loop wrote
@@ -3555,11 +3547,10 @@ mod read_loop_tests {
             write_tx,
             beacon_rx,
             crate::client::types::InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
+            io,
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
         (server_end, event_rx, write_rx, beacon_tx, task)
@@ -3572,7 +3563,8 @@ mod read_loop_tests {
     /// echo fires before then.
     #[tokio::test(start_paused = true)]
     async fn healthy_beacon_extends_idle_deadline() {
-        let (_server_end, mut events, mut writes, beacon_tx, task) = spawn_read_loop();
+        let (_server_end, mut events, mut writes, beacon_tx, task) =
+            spawn_read_loop(crate::client::types::CircuitIo::new());
 
         // Yield once so the spawned read_loop is actually running
         // before we start manipulating time. Without this, the
@@ -3615,7 +3607,8 @@ mod read_loop_tests {
     /// though healthy beacons kept arriving.
     #[tokio::test(start_paused = true)]
     async fn anomaly_beacon_suppresses_healthy_refresh() {
-        let (_server_end, mut events, mut writes, beacon_tx, task) = spawn_read_loop();
+        let (_server_end, mut events, mut writes, beacon_tx, task) =
+            spawn_read_loop(crate::client::types::CircuitIo::new());
         tokio::task::yield_now().await;
 
         // Anomaly at t=5 s — flag set, deadline UNCHANGED at 30 s.
@@ -3650,35 +3643,32 @@ mod read_loop_tests {
     /// once again refresh.
     #[tokio::test(start_paused = true)]
     async fn data_arrival_clears_anomaly_flag_and_resumes_refresh() {
-        let (mut server_end, mut events, mut writes, beacon_tx, task) = spawn_read_loop();
+        let (mut server_end, mut events, mut writes, beacon_tx, task) =
+            spawn_read_loop(crate::client::types::CircuitIo::new());
         tokio::task::yield_now().await;
 
         // Anomaly at t=5 s.
         tokio::time::sleep(Duration::from_secs(5)).await;
         beacon_tx.send(true).expect("alive");
 
-        // Server sends a CA_PROTO_VERSION frame at t=10 s. This
-        // is real data → flag clears, deadline pushed to 10+30=40.
+        // Server sends a frame at t=10 s. This is real data → flag
+        // clears, deadline pushed to 10+30=40.
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let mut version_hdr = CaHeader::new(CA_PROTO_VERSION);
-        version_hdr.count = 13; // some minor version
         server_end
-            .write_all(&version_hdr.to_bytes())
+            .write_all(&read_barrier::frame())
             .await
             .expect("server end write");
 
-        // Confirm read_loop picked up the version event. This is
-        // also the moment the flag clears.
+        // Confirm read_loop picked the frame up. This is also the
+        // moment the flag clears.
         let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
-            .expect("ServerVersion within 1 s")
+            .expect("the frame's event within 1 s")
             .expect("not closed");
-        match event {
-            TransportEvent::ServerVersion { minor_version, .. } => {
-                assert_eq!(minor_version, 13);
-            }
-            _ => panic!("expected ServerVersion event"),
-        }
+        assert!(
+            read_barrier::is_answer(&event),
+            "expected the frame's event"
+        );
 
         // Healthy beacon at t=15 s — flag is cleared so this
         // refreshes the deadline to 15+30=45.
@@ -3706,25 +3696,29 @@ mod read_loop_tests {
     /// which an extended header carries in its annex.
     #[tokio::test]
     async fn an_extended_version_s_minor_is_its_annex_count() {
-        let (mut server_end, mut events, _writes, _beacon_tx, task) = spawn_read_loop();
+        let io = crate::client::types::CircuitIo::new();
+        let (mut server_end, mut events, _writes, _beacon_tx, task) = spawn_read_loop(io.clone());
+        assert_eq!(io.declared_minor(), None, "no VERSION read yet");
         for (annex, minor) in [(13, 13), (0x1_0003, u16::MAX)] {
             let mut version = CaHeader::new(CA_PROTO_VERSION).to_bytes().to_vec();
             version[2..4].copy_from_slice(&0xFFFFu16.to_be_bytes());
             version.extend_from_slice(&0u32.to_be_bytes());
             version.extend_from_slice(&(annex as u32).to_be_bytes());
+            version.extend_from_slice(&read_barrier::frame());
             server_end
                 .write_all(&version)
                 .await
                 .expect("server end write");
             let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
                 .await
-                .expect("ServerVersion within 1 s");
-            match event {
-                Some(TransportEvent::ServerVersion { minor_version, .. }) => {
-                    assert_eq!(minor_version, minor, "annex count {annex:#x}");
-                }
-                _ => panic!("expected ServerVersion"),
-            }
+                .expect("the barrier's event within 1 s")
+                .expect("not closed");
+            assert!(
+                read_barrier::is_answer(&event),
+                "expected the barrier's event"
+            );
+            assert_eq!(io.declared_minor(), Some(minor), "annex count {annex:#x}");
+            assert_eq!(io.server_minor(), minor, "annex count {annex:#x}");
         }
         task.abort();
     }
@@ -3772,7 +3766,6 @@ mod server_connection_drop_tests {
         let (beacon_arrival_tx, _ba_rx) = mpsc::unbounded_channel::<bool>();
 
         let conn = ServerConnection {
-            server_minor: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             write_tx,
             pending_frames: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             io: crate::client::types::CircuitIo::new(),
@@ -3900,7 +3893,6 @@ mod recv_body_limit_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -3961,7 +3953,6 @@ mod recv_body_limit_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -3977,11 +3968,9 @@ mod recv_body_limit_tests {
         frame.extend_from_slice(&1u32.to_be_bytes());
         frame.resize(24 + BODY, 0);
 
-        // Trailing VERSION frame: proves the framer resynchronised on the
-        // byte after the huge body rather than closing or desyncing.
-        let mut version = CaHeader::new(CA_PROTO_VERSION);
-        version.count = 13;
-        frame.extend_from_slice(&version.to_bytes());
+        // Trailing frame: proves the framer resynchronised on the byte
+        // after the huge body rather than closing or desyncing.
+        frame.extend_from_slice(&read_barrier::frame());
 
         let mut client = client_io;
         tokio::spawn(async move {
@@ -3994,20 +3983,17 @@ mod recv_body_limit_tests {
         let evt = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match event_rx.recv().await {
-                    Some(TransportEvent::ServerVersion { minor_version, .. }) => {
-                        return Some(minor_version);
-                    }
-                    Some(TransportEvent::TcpClosed { .. }) => return None,
+                    Some(ev) if read_barrier::is_answer(&ev) => return true,
+                    Some(TransportEvent::TcpClosed { .. }) => return false,
                     Some(_) => continue,
-                    None => return None,
+                    None => return false,
                 }
             }
         })
         .await
         .expect("read_loop must parse past a 20 MiB body");
-        assert_eq!(
+        assert!(
             evt,
-            Some(13),
             "the frame after a 20 MiB body must still be framed — a large \
              array must not close or desync the circuit"
         );
@@ -4064,7 +4050,6 @@ mod malformed_header_close_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4114,7 +4099,6 @@ mod malformed_header_close_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4160,7 +4144,6 @@ mod malformed_header_close_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4258,9 +4241,9 @@ mod error_echo_dispatch_tests {
     /// be the loop's own verdict on the frame and never an EOF.
     ///
     /// `Quiet` is an absence claim, so it closes on a barrier rather than on a
-    /// window: a `CA_PROTO_VERSION` frame follows the one under test on the
-    /// same stream, and the loop cannot answer it without having finished with
-    /// what came before. Waiting out a window instead would have called a
+    /// window: a [`super::read_barrier`] frame follows the one under test on
+    /// the same stream, and the loop cannot answer it without having finished
+    /// with what came before. Waiting out a window instead would have called a
     /// merely slow reaction `Quiet`.
     async fn verdict_on_error_body(body: &[u8]) -> Verdict {
         let server_addr: SocketAddr = "127.0.0.1:65001".parse().unwrap();
@@ -4282,7 +4265,6 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4293,27 +4275,25 @@ mod error_echo_dispatch_tests {
             .expect("write ERROR frame");
         client.flush().await.expect("flush");
 
-        let mut ver = CaHeader::new(CA_PROTO_VERSION);
-        ver.count = crate::protocol::CA_MINOR_VERSION;
-        match client.write_all(&ver.to_bytes()).await {
+        match client.write_all(&super::read_barrier::frame()).await {
             Ok(()) => client.flush().await.expect("flush"),
             // The loop already closed on the frame under test and dropped its
             // end; its verdict is on `event_rx` all the same.
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(e) => panic!("write the barrier VERSION frame: {e:?}"),
+            Err(e) => panic!("write the barrier frame: {e:?}"),
         }
 
         let verdict = match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
             // The barrier: the loop answered a frame that came after, so it
             // was neither closed nor still chewing on the one under test.
-            Ok(Some(TransportEvent::ServerVersion { .. })) => Verdict::Quiet,
+            Ok(Some(ev)) if super::read_barrier::is_answer(&ev) => Verdict::Quiet,
             Ok(Some(TransportEvent::TcpClosed { .. })) => Verdict::Closed,
             // The loop dropped its sender without saying anything, which is
             // the same close seen from the channel's side.
             Ok(None) => Verdict::Closed,
             Ok(Some(_)) => Verdict::Other,
             Err(_) => panic!(
-                "neither the frame under test nor the VERSION barrier behind \
+                "neither the frame under test nor the barrier behind \
                  it drew anything within {:?}: the verdict would prove nothing",
                 fact_budget::FACT_BUDGET
             ),
@@ -4408,7 +4388,6 @@ mod error_echo_dispatch_tests {
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4499,7 +4478,6 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4527,36 +4505,34 @@ mod error_echo_dispatch_tests {
             "read exceptions uninstall the IO (C: ioExceptionNotifyAndUninstall)"
         );
 
-        // No subscription-scoped delivery for a read echo. The barrier is a
-        // VERSION frame written behind the ERROR one: the loop answers frames
-        // in stream order, so anything the ERROR was going to fan out is
-        // already on the channel when the version reply lands. Draining for a
-        // window instead would have called a slow fan-out an absent one.
-        let mut ver = CaHeader::new(CA_PROTO_VERSION);
-        ver.count = crate::protocol::CA_MINOR_VERSION;
+        // No subscription-scoped delivery for a read echo. The barrier is
+        // written behind the ERROR frame: the loop answers frames in stream
+        // order, so anything the ERROR was going to fan out is already on the
+        // channel when the barrier's event lands. Draining for a window
+        // instead would have called a slow fan-out an absent one.
         client
-            .write_all(&ver.to_bytes())
+            .write_all(&super::read_barrier::frame())
             .await
-            .expect("write the barrier VERSION frame");
+            .expect("write the barrier frame");
         client.flush().await.expect("flush");
 
         #[derive(Debug)]
         enum Seen {
             MonitorStatusError,
-            ServerVersion,
+            Barrier,
             Other,
         }
         fact_budget::barrier::until_async(
             "a READ_NOTIFY echo must not be routed to a subscription",
             |s: &Seen| matches!(s, Seen::MonitorStatusError),
-            |s: &Seen| matches!(s, Seen::ServerVersion),
+            |s: &Seen| matches!(s, Seen::Barrier),
             async |remaining| {
                 let ev = tokio::time::timeout(remaining, event_rx.recv())
                     .await
                     .ok()??;
                 Some(match ev {
                     TransportEvent::MonitorStatusError { .. } => Seen::MonitorStatusError,
-                    TransportEvent::ServerVersion { .. } => Seen::ServerVersion,
+                    ev if super::read_barrier::is_answer(&ev) => Seen::Barrier,
                     _ => Seen::Other,
                 })
             },
@@ -4591,7 +4567,6 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4599,16 +4574,17 @@ mod error_echo_dispatch_tests {
             .write_all(&error_frame(CA_PROTO_READ_NOTIFY, ioid, 0xC4, 0x2A))
             .await
             .expect("write ERROR frame");
-        let mut ver = CaHeader::new(CA_PROTO_VERSION);
-        ver.count = crate::protocol::CA_MINOR_VERSION;
-        client.write_all(&ver.to_bytes()).await.expect("write");
+        client
+            .write_all(&super::read_barrier::frame())
+            .await
+            .expect("write");
         client.flush().await.expect("flush");
         loop {
             let ev = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
-                .expect("the barrier VERSION frame must be answered")
+                .expect("the barrier frame must be answered")
                 .expect("channel open");
-            if matches!(ev, TransportEvent::ServerVersion { .. }) {
+            if super::read_barrier::is_answer(&ev) {
                 break;
             }
         }
@@ -4698,7 +4674,6 @@ mod write_identity_tests {
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -4812,7 +4787,6 @@ mod flow_control_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             probe,
-            Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
         Harness {
@@ -5006,7 +4980,6 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::clone(&unresponsive),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -5020,7 +4993,7 @@ mod recv_watchdog_tests {
             CaHeader::from_bytes(&first).unwrap().cmmd,
             CA_PROTO_READ_SYNC,
             "idle expiry must emit the liveness probe (no VERSION frame was fed \
-             in, so `server_minor_version` is 0 and `send_echo` picks the \
+             in, so the circuit's minor is 0 and `send_echo` picks the \
              pre-v4.3 CA_PROTO_READ_SYNC form)"
         );
         assert!(
@@ -5109,7 +5082,6 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
 
@@ -5152,7 +5124,6 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
         (ioid, client_io, event_rx, loop_handle)
@@ -5229,19 +5200,19 @@ mod recv_watchdog_tests {
             .write_all(&recovery_reply(ioid))
             .await
             .expect("write");
-        // Barrier: the loop answers frames in stream order.
-        let mut ver = CaHeader::new(CA_PROTO_VERSION);
-        ver.count = crate::protocol::CA_MINOR_VERSION;
-        client.write_all(&ver.to_bytes()).await.expect("write");
+        client
+            .write_all(&super::read_barrier::frame())
+            .await
+            .expect("write");
         client.flush().await.expect("flush");
 
         loop {
             match tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
-                .expect("the barrier VERSION frame must be answered")
+                .expect("the barrier frame must be answered")
                 .expect("channel open")
             {
-                TransportEvent::ServerVersion { .. } => break,
+                ev if super::read_barrier::is_answer(&ev) => break,
                 TransportEvent::MonitorData { .. } => {
                     panic!("another circuit's reply was posted to the subscription")
                 }
@@ -6588,7 +6559,7 @@ mod priority_circuit_tests {
                         saw_zero_closed = true;
                     }
                 }
-                Ok(Some(_)) => {} // ServerConnected / ServerVersion / etc.
+                Ok(Some(_)) => {} // ServerConnected etc.
                 Ok(None) => break,
                 Err(_) => {} // 200ms tick, keep polling until the deadline
             }
@@ -7372,7 +7343,6 @@ mod reply_fence_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
-            Arc::new(std::sync::atomic::AtomicU16::new(0)),
             CircuitWatchdog::new(),
         ));
         (client_io, event_rx, in_flight, io)

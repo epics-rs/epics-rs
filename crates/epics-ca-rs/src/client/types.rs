@@ -910,6 +910,10 @@ pub(crate) struct CircuitIo {
     /// before the first frame: libca's per-circuit `tcpRecvWatchdog`,
     /// read by `ca_receive_watchdog_delay`.
     last_rx: parking_lot::Mutex<Option<Instant>>,
+    /// The minor version the server's `CA_PROTO_VERSION` declared (libca's
+    /// `tcpiiu::minorProtocolVersion`), [`Self::UNDECLARED`] until that frame
+    /// arrives.
+    server_minor: AtomicU32,
 }
 
 enum IoTable {
@@ -1010,7 +1014,26 @@ impl CircuitIo {
         Arc::new(Self {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             last_rx: parking_lot::Mutex::new(None),
+            server_minor: AtomicU32::new(Self::UNDECLARED),
         })
+    }
+
+    const UNDECLARED: u32 = u32::MAX;
+
+    /// libca `versionRespNotify` (`tcpiiu.cpp:2196-2199`).
+    pub(crate) fn set_server_minor(&self, minor: u16) {
+        self.server_minor.store(u32::from(minor), Ordering::Relaxed);
+    }
+
+    /// The minor the server declared, `None` before its VERSION frame.
+    pub(crate) fn declared_minor(&self) -> Option<u16> {
+        u16::try_from(self.server_minor.load(Ordering::Relaxed)).ok()
+    }
+
+    /// The minor requests are framed for: 0, `CA_UKN_MINOR_VERSION`, until
+    /// the server declares one.
+    pub(crate) fn server_minor(&self) -> u16 {
+        self.declared_minor().unwrap_or(0)
     }
 
     /// Stamp a receipt from the server, whatever it carried.
@@ -1893,14 +1916,6 @@ pub(crate) enum TransportEvent {
     CircuitResponsive {
         server_addr: SocketAddr,
         priority: u8,
-    },
-    /// Server's CA minor protocol version, parsed from CA_PROTO_VERSION
-    /// during TCP handshake. Mirrors libca `tcpiiu::minorProtocolVersion`
-    /// (d763541 / `ca_host_minor_protocol`).
-    ServerVersion {
-        server_addr: SocketAddr,
-        priority: u8,
-        minor_version: u16,
     },
     /// A fresh TCP circuit was just inserted into the connections map.
     /// Used by the coordinator to issue a `BeaconControl::ResetServer`

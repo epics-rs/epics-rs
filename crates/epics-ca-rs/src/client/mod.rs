@@ -3524,9 +3524,6 @@ async fn run_coordinator(
     // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
     // CA message, so the outstanding-event count and the on/off gate
     // are tracked per `(server_addr, priority)`.
-    // Per-circuit CA minor protocol version, populated from
-    // CA_PROTO_VERSION on TCP handshake. Powers `host_minor_protocol`.
-    let mut server_minor_version: HashMap<types::CircuitKey, u16> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -3606,12 +3603,7 @@ async fn run_coordinator(
                             // `getCount(guard, CA_V413(minor))` (`netIO.h:241-251`)
                             // — so the zero-count autosize contract is only used
                             // with a peer that implements it.
-                            let peer_minor = ch
-                                .server_addr
-                                .and_then(|addr| {
-                                    server_minor_version.get(&(addr, ch.priority)).copied()
-                                })
-                                .unwrap_or(0);
+                            let peer_minor = ch.link.circuit().map_or(0, |c| c.server_minor());
 
                             // allocate the subid here, where the
                             // live subscription table lives, so the wrap
@@ -3675,7 +3667,6 @@ async fn run_coordinator(
                             subid,
                             &mut subscriptions,
                             &channels,
-                            &server_minor_version,
                             &transport_tx,
                         );
                     }
@@ -3686,7 +3677,6 @@ async fn run_coordinator(
                                 subid,
                                 &mut subscriptions,
                                 &channels,
-                                &server_minor_version,
                                 &transport_tx,
                             );
                         }
@@ -3754,13 +3744,10 @@ async fn run_coordinator(
                         let _ = reply.send(delay);
                     }
                     CoordRequest::GetHostMinorProtocol { cid, reply } => {
-                        let v = channels.get(&cid).and_then(|ch| {
-                            if !ch.state().is_operational() {
-                                return None;
-                            }
-                            let addr = ch.server_addr?;
-                            server_minor_version.get(&(addr, ch.priority)).copied()
-                        });
+                        let v = channels
+                            .get(&cid)
+                            .and_then(|ch| ch.link.circuit())
+                            .and_then(|circuit| circuit.declared_minor());
                         let _ = reply.send(v);
                     }
                     CoordRequest::GetIocConnectionCount { reply } => {
@@ -3944,6 +3931,11 @@ async fn run_coordinator(
                             // the next event flows.
                             let previous_native = ch.last_native;
                             let native_changed = previous_native != Some(native_type);
+                            // The circuit's VERSION frame came ahead of the
+                            // CREATE_CHAN reply behind this event, so a
+                            // compliant server's minor is already set; one
+                            // that sent none is framed for as pre-V49.
+                            let server_minor = io.server_minor();
                             ch.link = Link::Connected(native_type, io);
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
@@ -3962,19 +3954,7 @@ async fn run_coordinator(
                                     server_addr,
                                     access_rights: access,
                                     state: ChannelState::Connected,
-                                    // The circuit's VERSION frame is parsed
-                                    // (and its ServerVersion event queued)
-                                    // before the CREATE_CHAN_RESP that
-                                    // produced this event, so the map is
-                                    // populated for any compliant server.
-                                    // A server that never sent VERSION is
-                                    // treated as pre-V49 — C's `tcpiiu`
-                                    // starts from the same conservative
-                                    // minor version.
-                                    server_minor: server_minor_version
-                                        .get(&(server_addr, priority))
-                                        .copied()
-                                        .unwrap_or(0),
+                                    server_minor,
                                 },
                             );
 
@@ -4045,10 +4025,7 @@ async fn run_coordinator(
                                 element_count,
                                 native_changed,
                                 server_addr,
-                                server_minor_version
-                                    .get(&(server_addr, ch.priority))
-                                    .copied()
-                                    .unwrap_or(0),
+                                server_minor,
                                 &transport_tx,
                             );
                             diag.connections.fetch_add(1, Ordering::Relaxed);
@@ -4155,7 +4132,6 @@ async fn run_coordinator(
                                     subid,
                                     &mut subscriptions,
                                     &channels,
-                                    &server_minor_version,
                                     &transport_tx,
                                 );
                             }
@@ -4192,7 +4168,6 @@ async fn run_coordinator(
                                     subid,
                                     &mut subscriptions,
                                     &channels,
-                                    &server_minor_version,
                                     &transport_tx,
                                 );
                             }
@@ -4245,7 +4220,6 @@ async fn run_coordinator(
                             .unwrap_or(0);
                         tracing::warn!(server = %server_addr, priority, channels = n_affected, "TCP circuit closed");
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        server_minor_version.remove(&circuit);
                         handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr } => {
@@ -4338,10 +4312,10 @@ async fn run_coordinator(
                                     if let Some((data_type, req_count)) = rec.kind.request() {
                                         if let Some(ch) = channels.get(&cid) {
                                             if let Some(addr) = ch.server_addr {
-                                                let peer_minor = server_minor_version
-                                                    .get(&(addr, ch.priority))
-                                                    .copied()
-                                                    .unwrap_or(0);
+                                                let peer_minor = ch
+                                                    .link
+                                                    .circuit()
+                                                    .map_or(0, |c| c.server_minor());
                                                 match crate::protocol::read_notify_wire_count(
                                                     req_count,
                                                     ch.element_count,
@@ -4394,14 +4368,6 @@ async fn run_coordinator(
                                 }
                             }
                         }
-                    }
-                    TransportEvent::ServerVersion { server_addr, priority, minor_version } => {
-                        // libca exposes this via `ca_host_minor_protocol`
-                        // (d763541): used by gateways / nameservers to report
-                        // the connected server's CA wire version. Read from
-                        // CA_PROTO_VERSION during TCP handshake; cleared on
-                        // TcpClosed.
-                        server_minor_version.insert((server_addr, priority), minor_version);
                     }
                     #[cfg(feature = "client")]
                     TransportEvent::ServerConnected { server_addr } => {
@@ -4822,7 +4788,6 @@ fn cancel_subscription(
     subid: u32,
     subscriptions: &mut SubscriptionRegistry,
     channels: &HashMap<u32, ChannelInner>,
-    server_minor_version: &HashMap<types::CircuitKey, u16>,
     transport_tx: &mpsc::UnboundedSender<TransportCommand>,
 ) {
     let Some(rec) = subscriptions.remove(subid) else {
@@ -4831,7 +4796,7 @@ fn cancel_subscription(
     // Same predicate as the EVENT_ADD: the server holds the subscription
     // while the circuit is unresponsive.
     if let Some(ch) = channels.get(&rec.cid)
-        && ch.state().is_operational()
+        && let Some(circuit) = ch.link.circuit()
         && let Some((data_type, req_count)) = rec.kind.request()
     {
         let server_addr = ch.server_addr.unwrap();
@@ -4839,10 +4804,7 @@ fn cancel_subscription(
         // re-resolves the wire count through the same
         // `getCount(CA_V413(minor))` gate the EVENT_ADD used, so the cancel
         // echoes the count the server was given.
-        let peer_minor = server_minor_version
-            .get(&(server_addr, ch.priority))
-            .copied()
-            .unwrap_or(0);
+        let peer_minor = circuit.server_minor();
         let _ = transport_tx.send(TransportCommand::Unsubscribe {
             sid: ch.sid,
             subid,

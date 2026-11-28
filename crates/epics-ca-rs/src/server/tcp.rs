@@ -172,20 +172,32 @@ fn parse_opt_cap(raw: Option<String>) -> Option<usize> {
     raw.and_then(|s| s.parse::<usize>().ok()).map(|n| n.max(1))
 }
 
-/// Optional per-client channel cap (`EPICS_CAS_MAX_CHANNELS`).
-/// Default-unbounded (C `claim_ciu_action` parity); opt-in only.
-fn max_channels_per_client() -> Option<usize> {
-    parse_opt_cap(epics_base_rs::runtime::env::get_lossy(
-        "EPICS_CAS_MAX_CHANNELS",
-    ))
+/// The circuit caps a server reads from its environment when it is built, as
+/// `rsrv_init` reads its own variables inside `iocBuild`
+/// (`caservertask.c:491-534`). C has none of these caps, so none is an
+/// `rsrv_init` variable.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ServerCaps {
+    /// `EPICS_CAS_MAX_CHANNELS`, per circuit. Default-unbounded (C
+    /// `claim_ciu_action` parity); opt-in only.
+    channels_per_client: Option<usize>,
+    /// `EPICS_CAS_MAX_SUBS_PER_CHAN`. Default-unbounded (C `event_add_action`
+    /// parity); opt-in only.
+    subs_per_channel: Option<usize>,
+    /// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`, carried by each circuit's
+    /// `EventUser`.
+    subscribers_per_pv: usize,
 }
 
-/// Optional per-channel subscription cap (`EPICS_CAS_MAX_SUBS_PER_CHAN`).
-/// Default-unbounded (C `event_add_action` parity); opt-in only.
-fn max_subs_per_channel() -> Option<usize> {
-    parse_opt_cap(epics_base_rs::runtime::env::get_lossy(
-        "EPICS_CAS_MAX_SUBS_PER_CHAN",
-    ))
+impl ServerCaps {
+    pub(crate) fn from_env() -> Self {
+        let read = |name| parse_opt_cap(epics_base_rs::runtime::env::get_lossy(name));
+        Self {
+            channels_per_client: read("EPICS_CAS_MAX_CHANNELS"),
+            subs_per_channel: read("EPICS_CAS_MAX_SUBS_PER_CHAN"),
+            subscribers_per_pv: epics_base_rs::server::pv::max_subscribers_per_pv(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1081,6 +1093,7 @@ pub(crate) struct ClientState {
     /// The record database.
     db: Arc<PvDatabase>,
     tcp_port: u16,
+    caps: ServerCaps,
     minor: CircuitMinor,
     /// C `client->evuser` (`rsrv/server.h`): this circuit's event user — the
     /// owner of `flowCtrlMode` (EVENTS_OFF/EVENTS_ON) and of the event queue
@@ -1435,6 +1448,7 @@ impl ClientState {
         tcp_port: u16,
         db: Arc<PvDatabase>,
         stats: Option<Arc<super::stats::ServerStats>>,
+        caps: ServerCaps,
     ) -> Self {
         Self {
             channels: HashMap::new(),
@@ -1443,8 +1457,13 @@ impl ClientState {
             rights: Arc::new(CircuitRights::new(acf)),
             db,
             tcp_port,
+            caps,
             minor: CircuitMinor::new(0),
-            event_user: Arc::new(epics_base_rs::server::event_queue::EventUser::new()),
+            event_user: Arc::new(
+                epics_base_rs::server::event_queue::EventUser::with_subscriber_cap(
+                    caps.subscribers_per_pv,
+                ),
+            ),
             channel_limit_warned: false,
             peer: String::new(),
             audit: None,
@@ -1671,6 +1690,8 @@ impl ClientState {
 pub struct BoundTcp {
     listeners: Vec<(Arc<TcpListener>, std::net::Ipv4Addr)>,
     port: u16,
+    /// Read with the bind, so a server's caps are those of its build.
+    caps: ServerCaps,
 }
 
 #[cfg(tokio_backend)]
@@ -1720,6 +1741,7 @@ pub async fn bind_tcp_listeners(port: u16) -> CaResult<BoundTcp> {
     Ok(BoundTcp {
         listeners,
         port: bound_port,
+        caps: ServerCaps::from_env(),
     })
 }
 
@@ -1900,6 +1922,7 @@ pub async fn run_tcp_listener(
     let BoundTcp {
         listeners,
         port: actual_port,
+        caps,
     } = bound;
 
     // One accept-loop task per bound interface. When the parent
@@ -1973,6 +1996,7 @@ pub async fn run_tcp_listener(
             listener,
             intf,
             actual_port,
+            caps,
             db_t,
             acf_t,
             acf_reload_tx_t,
@@ -2013,6 +2037,7 @@ async fn accept_loop(
     listener: Arc<TcpListener>,
     intf: std::net::Ipv4Addr,
     actual_port: u16,
+    caps: ServerCaps,
     db: Arc<PvDatabase>,
     acf: epics_base_rs::server::access_security::AcfCell,
     acf_reload_tx: broadcast::Sender<()>,
@@ -2204,6 +2229,7 @@ async fn accept_loop(
                                     acf,
                                     acf_reload_rx,
                                     actual_port,
+                                    caps,
                                     identity,
                                     authority,
                                     audit,
@@ -2230,6 +2256,7 @@ async fn accept_loop(
                             acf,
                             acf_reload_rx,
                             actual_port,
+                            caps,
                             None,
                             None,
                             audit,
@@ -2253,6 +2280,7 @@ async fn accept_loop(
                         acf,
                         acf_reload_rx,
                         actual_port,
+                        caps,
                         None,
                         None,
                         audit,
@@ -2515,6 +2543,7 @@ async fn handle_client<S>(
     acf: epics_base_rs::server::access_security::AcfCell,
     mut acf_reload_rx: broadcast::Receiver<()>,
     tcp_port: u16,
+    caps: ServerCaps,
     initial_hostname: Option<String>,
     // PR #641 — mTLS issuer DN of the peer's cert. `Some(...)` only
     // when the peer was authenticated via mTLS; gets paired with
@@ -2583,7 +2612,7 @@ where
     // the spawned monitor / put-notify tasks); `outbox_drain` goes to the
     // circuit writer. See `super::outbox` for the invariant this establishes.
     let (outbox, outbox_drain) = crate::server::outbox::channel();
-    let mut state = ClientState::new(acf, tcp_port, db.clone(), stats.clone());
+    let mut state = ClientState::new(acf, tcp_port, db.clone(), stats.clone(), caps);
     #[cfg(feature = "cap-tokens")]
     {
         state.cap_token_verifier = cap_token_verifier;
@@ -3734,11 +3763,11 @@ pub(crate) async fn dispatch_message(
             // `dbChannel_create`, with `RECORD_NAME(dbch)`
             // (`camessage.c:1264`). Default-unbounded (`None`) — C
             // `claim_ciu_action` imposes no per-client channel count
-            // limit (see `max_channels_per_client`). When no cap is configured the
+            // limit (see `ServerCaps`). When no cap is configured the
             // whole block is inert, so a legitimate large-fan-out client
             // (e.g. `caget` over thousands of PVs on one circuit) is never
             // refused at a fixed boundary.
-            if let Some(cap) = max_channels_per_client() {
+            if let Some(cap) = state.caps.channels_per_client {
                 // Pre-warning at 90% — fired once per crossing, not once per
                 // CREATE_CHAN, to avoid log spam.
                 let warn_threshold = (cap * 9) / 10;
@@ -5993,8 +6022,8 @@ pub(crate) fn register_subscription(
     // allocation fails: after `MPTOPCIU`, with `RECORD_NAME(dbch)`
     // (`camessage.c:1840-1851`). Default-unbounded
     // (`None`) — C `event_add_action` imposes no per-channel
-    // subscription count limit (see `max_subs_per_channel`).
-    if let Some(cap) = max_subs_per_channel() {
+    // subscription count limit (see `ServerCaps`).
+    if let Some(cap) = state.caps.subs_per_channel {
         if entry.subscriptions.len() >= cap {
             return Err(refuse_install(
                 writer,
@@ -10334,6 +10363,7 @@ mod postponed_put_resume_tests {
                     acf,
                     acf_reload_rx,
                     5064,
+                    ServerCaps::from_env(),
                     None,
                     None,
                     None,
@@ -10909,6 +10939,7 @@ mod pre_v49_peer_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -11323,6 +11354,7 @@ mod extended_header_split_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -11584,6 +11616,7 @@ mod oversize_request_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -11896,6 +11929,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -11994,6 +12028,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12055,6 +12090,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12111,6 +12147,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12189,6 +12226,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12243,6 +12281,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12297,6 +12336,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12355,6 +12395,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12455,6 +12496,7 @@ mod non_graceful_disconnect_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12639,6 +12681,7 @@ mod write_gate_order_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -12863,6 +12906,7 @@ mod deprecated_read_autosize_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -13037,6 +13081,7 @@ mod deprecated_read_autosize_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -13677,6 +13722,7 @@ mod bfr7_event_context_filter_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -13882,6 +13928,7 @@ mod r46_zero_mask_event_add_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -14012,6 +14059,7 @@ mod r46_zero_mask_event_add_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -14126,6 +14174,7 @@ mod r46_zero_mask_event_add_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -14287,6 +14336,7 @@ mod r46_zero_mask_event_add_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -14381,6 +14431,7 @@ mod r46_zero_mask_event_add_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -14921,6 +14972,7 @@ mod destroyed_channel_teardown_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -15158,6 +15210,7 @@ mod destroyed_channel_teardown_tests {
             5064,
             db.clone(),
             None,
+            ServerCaps::from_env(),
         );
         let (outbox, drain) = crate::server::outbox::channel();
         for frame in [version_frame(), create_chan_frame(1, "AR4:pending")] {
@@ -17102,7 +17155,7 @@ mod destroyed_channel_teardown_tests {
             .await
             .expect("add pv");
         let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55308".parse().unwrap();
         let version = CaHeader::from_bytes(&version_frame()).expect("header");
@@ -17275,6 +17328,7 @@ mod cancel_confirmation_ordering_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -17404,6 +17458,7 @@ mod cancel_confirmation_ordering_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -17708,6 +17763,7 @@ mod string_as_enum_getfail_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -17836,6 +17892,7 @@ mod string_as_enum_getfail_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -17996,6 +18053,7 @@ record(ai, "AK") { field(INP, "5") }"#,
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -18178,6 +18236,7 @@ mod scalar_string_without_nul_tests {
                     acf,
                     acf_reload_rx,
                     5064,
+                    ServerCaps::from_env(),
                     None,
                     None,
                     None,
@@ -18271,6 +18330,7 @@ mod scalar_string_without_nul_tests {
                 acf,
                 acf_reload_rx,
                 5064,
+                ServerCaps::from_env(),
                 None,
                 None,
                 None,
@@ -18378,6 +18438,7 @@ mod circuit_event_order_tests {
             acf,
             acf_rx,
             5064,
+            ServerCaps::from_env(),
             None,
             None,
             None,
@@ -18489,7 +18550,7 @@ mod access_change_walk_tests {
         let acf = epics_base_rs::server::access_security::new_acf_cell(Some(
             epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
         ));
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         state.update_identity(|id| id.username = "ops".into());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55990".parse().unwrap();
@@ -18559,7 +18620,13 @@ mod access_change_walk_tests {
     async fn a_non_utf8_host_name_reaches_the_acf_check_byte_for_byte() {
         use epics_base_rs::server::access_security::{AccessLevel, new_acf_cell, parse_acf};
         let db = Arc::new(PvDatabase::new());
-        let mut state = ClientState::new(new_acf_cell(None), 5064, db.clone(), None);
+        let mut state = ClientState::new(
+            new_acf_cell(None),
+            5064,
+            db.clone(),
+            None,
+            ServerCaps::from_env(),
+        );
         let (outbox, _drain) = crate::server::outbox::channel();
         let payload = b"h\xff\0\0\0\0\0\0".to_vec();
         let mut hdr = CaHeader::new(CA_PROTO_HOST_NAME);
@@ -18601,6 +18668,7 @@ mod access_change_walk_tests {
             5064,
             db.clone(),
             None,
+            ServerCaps::from_env(),
         );
         let (outbox, mut drain) = crate::server::outbox::channel();
         for (name, want) in [
@@ -18643,6 +18711,7 @@ mod access_change_walk_tests {
             5064,
             db.clone(),
             None,
+            ServerCaps::from_env(),
         );
         let (outbox, _drain) = crate::server::outbox::channel();
         let payload = b"op\xff\0\0\0\0\0".to_vec();
@@ -18703,6 +18772,7 @@ mod unrouted_command_tests {
             5064,
             db.clone(),
             None,
+            ServerCaps::from_env(),
         );
         state.minor.set(13);
         let (outbox, mut drain) = crate::server::outbox::channel();
@@ -18750,6 +18820,7 @@ mod unrouted_command_tests {
                 5064,
                 db.clone(),
                 None,
+                ServerCaps::from_env(),
             );
             state.minor.set(13);
             let (outbox, mut drain) = crate::server::outbox::channel();
@@ -18838,7 +18909,8 @@ mod access_change_tests {
     ) {
         db.add_pv("AR:LIVE", EpicsValue::Double(1.5)).await.unwrap();
         let acf = new_acf_cell(Some(parse_acf(READ_WRITE).unwrap()));
-        let mut state = ClientState::new(acf.clone(), 5064, db.clone(), None);
+        let mut state =
+            ClientState::new(acf.clone(), 5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let mut version = CaHeader::new(CA_PROTO_VERSION);
         version.count = CA_MINOR_VERSION;
@@ -19080,6 +19152,7 @@ mod access_change_tests {
             acf.clone(),
             acf_rx,
             5064,
+            ServerCaps::from_env(),
             None,
             None,
             None,
@@ -19186,6 +19259,7 @@ mod access_change_tests {
             acf.clone(),
             acf_rx,
             5064,
+            ServerCaps::from_env(),
             None,
             None,
             None,
@@ -19267,6 +19341,7 @@ mod access_change_tests {
             acf,
             acf_rx,
             5064,
+            ServerCaps::from_env(),
             None,
             None,
             None,
@@ -19326,7 +19401,7 @@ mod clear_channel_revoke_tests {
         let db = Arc::new(PvDatabase::new());
         db.add_pv("CC:VAL", EpicsValue::Double(1.5)).await.unwrap();
         let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55991".parse().unwrap();
 
@@ -19610,6 +19685,7 @@ mod circuit_writer_tests {
             epics_base_rs::server::access_security::new_acf_cell(None),
             acf_reload_rx,
             5064,
+            ServerCaps::from_env(),
             None,
             None,
             Some(logger),

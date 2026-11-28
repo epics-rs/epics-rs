@@ -90,6 +90,8 @@ pub struct BlockingRsrvSockets {
     responders: Vec<udp::BoundResponder>,
     cfg: addr_list::CasUdpConfig,
     beacon: std::net::UdpSocket,
+    /// Read with `rsrv_init`'s own variables, for every listener's server.
+    caps: tcp::ServerCaps,
     tcp_port: u16,
     udp_port: u16,
 }
@@ -100,6 +102,7 @@ impl BlockingRsrvSockets {
     /// OS-picked TCP port when it is taken.
     pub fn bind(udp_port: u16, tcp_port: u16) -> Result<Self, ServeError> {
         epics_base_rs::server::event_queue::configure_events_per_que();
+        let caps = tcp::ServerCaps::from_env();
         let requested_udp = udp_port;
         let intf = tcp::rsrv_intf_addrs().map_err(ServeError::Config)?;
         let (mut listeners, bound_tcp) =
@@ -146,6 +149,7 @@ impl BlockingRsrvSockets {
             responders: bound_udp.into_responders(),
             cfg,
             beacon,
+            caps,
             tcp_port: bound_tcp,
             udp_port,
         })
@@ -202,6 +206,7 @@ impl BlockingCaServing {
             responders,
             cfg,
             beacon: socket,
+            caps,
             tcp_port: bound_tcp,
             udp_port,
         } = sockets;
@@ -218,6 +223,7 @@ impl BlockingCaServing {
                 db.clone(),
                 acf.clone(),
                 stats.clone(),
+                caps,
                 run.clone(),
             )
             .map_err(tcp_err)?;

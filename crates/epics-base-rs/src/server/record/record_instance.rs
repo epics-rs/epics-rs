@@ -14165,7 +14165,7 @@ impl RecordInstance {
         mask: u16,
         context: &crate::server::event_queue::DeliveryContext,
     ) -> Result<EventReader, SubscribeRefused> {
-        let cap = crate::server::pv::max_subscribers_per_pv();
+        let cap = user.subscriber_cap();
         // A destroyed record takes no new monitor, so `destroyed => no
         // subscribers` survives a CREATE_CHAN + EVENT_ADD that races the
         // removal. Both are `&mut self`, so there is no window between them.

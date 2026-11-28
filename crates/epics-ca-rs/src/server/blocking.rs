@@ -156,7 +156,7 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
     AdmittedPut, Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl,
-    LockedClient, ReadStep, SubscriptionDelivery, dispatch_message, finish_write,
+    LockedClient, ReadStep, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
     is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
     print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
     start_reply_owner,
@@ -391,6 +391,8 @@ pub struct BlockingCaServer {
     db: Arc<PvDatabase>,
     acf: SharedAcf,
     tcp_port: u16,
+    /// Read when the server is built, by `rsrv_init` for a serving.
+    caps: ServerCaps,
     /// Whether [`serve`](Self::serve) accepts and the search responders
     /// answer; one for every listener of a
     /// [`BlockingCaServing`](super::blocking_serving::BlockingCaServing).
@@ -562,7 +564,14 @@ impl BlockingCaServer {
         acf: SharedAcf,
         stats: Arc<ServerStats>,
     ) -> std::io::Result<Self> {
-        Self::with_run(listener, db, acf, stats, Arc::new(RunControl::running()))
+        Self::with_run(
+            listener,
+            db,
+            acf,
+            stats,
+            ServerCaps::from_env(),
+            Arc::new(RunControl::running()),
+        )
     }
 
     /// [`from_listener`](Self::from_listener), accepting and answering
@@ -572,6 +581,7 @@ impl BlockingCaServer {
         db: Arc<PvDatabase>,
         acf: SharedAcf,
         stats: Arc<ServerStats>,
+        caps: ServerCaps,
         run: Arc<RunControl>,
     ) -> std::io::Result<Self> {
         // Two fallible calls, two different diagnoses — so they must not
@@ -602,6 +612,7 @@ impl BlockingCaServer {
             db,
             acf,
             tcp_port,
+            caps,
             run,
             stats,
         })
@@ -709,6 +720,7 @@ impl BlockingCaServer {
                     let db = self.db.clone();
                     let acf = self.acf.clone();
                     let tcp_port = self.tcp_port;
+                    let caps = self.caps;
                     let stats = self.stats.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
@@ -754,15 +766,11 @@ impl BlockingCaServer {
                         // Held for the whole client: its `Drop` returns the
                         // slot however this job ends, panic included.
                         let _slot = ClientSlot::take(stats.clone());
-                        if let Err(e) = handle_client_blocking(
-                            event_worker,
-                            stream,
-                            peer,
-                            db,
-                            acf,
-                            tcp_port,
-                            stats,
-                        ) {
+                        let state =
+                            ClientState::new(acf, tcp_port, db.clone(), Some(stats.clone()), caps);
+                        if let Err(e) =
+                            handle_client_blocking(event_worker, stream, peer, state, db, stats)
+                        {
                             tracing::debug!(
                                 target: "epics_ca_rs::server::blocking",
                                 %peer, error = %e,
@@ -1505,13 +1513,13 @@ impl LockedClient for BlockingClient {
 /// client; `event_worker` is the other one, and this function is the only thing
 /// that may dispatch on it. Taken by value, so a caller cannot run the event
 /// task on a worker it did not lease, and cannot serve a client on half a set.
+/// `state` is the circuit its server made for this client.
 fn handle_client_blocking(
     event_worker: Worker,
     stream: TcpStream,
     peer: SocketAddr,
+    mut state: ClientState,
     db: Arc<PvDatabase>,
-    acf: SharedAcf,
-    tcp_port: u16,
     stats: Arc<ServerStats>,
 ) -> CaResult<()> {
     // Every request this thread serves parks it on a handler, and nothing it
@@ -1617,11 +1625,10 @@ fn handle_client_blocking(
 
     let stream = Arc::new(stream);
     let mut reader: &TcpStream = &stream;
-    let activity = Arc::new(CircuitActivity::new(Some(stats.clone())));
+    let activity = Arc::new(CircuitActivity::new(Some(stats)));
     let send_lock = Arc::new(Mutex::new(SendBuf::new(stream.clone(), activity.clone())));
 
     let (outbox, drain) = outbox::channel();
-    let mut state = ClientState::new(acf, tcp_port, db.clone(), Some(stats));
     state.apply_connection_identity(peer, None, None);
 
     // C `create_tcp_client` (`caservertask.c:1526`) sends an unsolicited
@@ -2589,15 +2596,15 @@ mod tests {
             let db = db.clone();
             let job = client_worker.run(move || {
                 let _lease = lease;
-                let _ = handle_client_blocking(
-                    event_worker,
-                    server_sock,
-                    peer,
-                    db,
+                let stats = Arc::new(ServerStats::default());
+                let state = ClientState::new(
                     new_acf(),
                     5064,
-                    Arc::new(ServerStats::default()),
+                    db.clone(),
+                    Some(stats.clone()),
+                    ServerCaps::from_env(),
                 );
+                let _ = handle_client_blocking(event_worker, server_sock, peer, state, db, stats);
             });
             // EOF ends the client body, which drops the control sender and
             // joins the event job.
@@ -2804,7 +2811,7 @@ mod tests {
         dbr_type: u16,
     ) -> Vec<u8> {
         let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -4754,7 +4761,7 @@ mod tests {
     fn event_add_with_truncated_mon_info_drops_silently() {
         let db = seed_db(&[("SHORT:MON", EpicsValue::Double(1.0))]);
         let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -4854,7 +4861,7 @@ mod tests {
         u32,
     ) {
         let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -5178,7 +5185,7 @@ mod tests {
     fn reference_monitor_frames(seed: f64, update: f64, sub_id: u32) -> (Vec<u8>, Vec<u8>) {
         let db = seed_db(&[("REF:MON", EpicsValue::Double(seed))]);
         let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -5739,7 +5746,7 @@ mod tests {
     fn reference_write_notify_completion(put_val: f64, ioid: u32) -> Vec<u8> {
         let db = seed_async_db("REF:ASYW");
         let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None);
+        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, _drain) = outbox::channel();

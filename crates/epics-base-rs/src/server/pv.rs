@@ -45,8 +45,9 @@ impl From<crate::server::event_queue::Closed> for SubscribeRefused {
 /// Per-PV subscriber cap. Default 1024 — comfortably above
 /// any realistic dashboard fan-out, small enough to bound the
 /// per-PV `Vec<Subscriber>` under abuse. Override via
-/// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`.
-pub(crate) fn max_subscribers_per_pv() -> usize {
+/// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`. A server reads it once, when it is
+/// built, and hands the copy to every [`EventUser`] it makes.
+pub fn max_subscribers_per_pv() -> usize {
     crate::runtime::env::get_lossy("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1024)
@@ -1825,7 +1826,7 @@ impl ProcessVariable {
         context: &DeliveryContext,
         filters: FilterChain,
     ) -> Result<EventReader, SubscribeRefused> {
-        let cap = max_subscribers_per_pv();
+        let cap = user.subscriber_cap();
         // Recursive: `add_monitor_on` attaches under its own value hold.
         let kind = crate::server::event_queue::LogKind::of_value(&self.value.read_recursive());
         let (sink, reader) = crate::server::event_queue::attach_with(user, sid, kind, context);

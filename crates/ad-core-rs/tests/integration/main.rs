@@ -18,6 +18,8 @@ mod epics_pv_attributes_are_fed;
 mod nd_codec_settings_saves_c_set;
 mod nd_stats_settings_saves_reset_sseqs;
 mod ndarray_tests;
+mod param_attribute_error_print;
+mod read_attributes_drv_user_create;
 mod reference_nd_array_base_template;
 mod review_c3;
 mod review_c3_r2;

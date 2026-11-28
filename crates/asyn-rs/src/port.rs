@@ -606,6 +606,9 @@ pub type RuntimeHook = Box<
         + Sync,
 >;
 
+/// A step [`PortDriverBase::defer_to_driver`] queued.
+pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
+
 pub struct PortDriverBase {
     pub port_name: Arc<str>,
     pub max_addr: usize,
@@ -741,6 +744,9 @@ pub struct PortDriverBase {
     octet_writer: OctetWriter,
     /// Taken and run by `create_port_runtime_boxed`; see [`Self::on_runtime`].
     pub(crate) runtime_hooks: Vec<RuntimeHook>,
+    /// Run by the port actor after each driver call; see
+    /// [`Self::defer_to_driver`].
+    pub(crate) deferred: Vec<DeferredStep>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -936,6 +942,7 @@ impl PortDriverBase {
             octet_write_rules: Vec::new(),
             octet_writer: OctetWriter::ASYN_PORT_DRIVER,
             runtime_hooks: Vec::new(),
+            deferred: Vec::new(),
             last_connect_disconnect: None,
             connect_retry_at: None,
             seconds_between_port_connect: DEFAULT_SECONDS_BETWEEN_PORT_CONNECT,
@@ -2291,6 +2298,16 @@ impl PortDriverBase {
     /// override that stores the value itself and runs the base's branch.
     pub fn write_octet_rule(&self, reason: usize) -> Option<OctetWriteRule> {
         self.octet_write_rules.get(reason).cloned().flatten()
+    }
+
+    /// Run `f` on the whole driver once the driver call in progress returns,
+    /// before its request completes: the step a hook given only the base (an
+    /// [`OctetWriteRule`]) takes through the driver's own overrides, as C's
+    /// base class calls its subclass's virtual methods. The port actor runs
+    /// it, or as it takes the driver when the base had no actor yet; a base
+    /// never handed to an actor never does.
+    pub fn defer_to_driver(&mut self, f: impl FnOnce(&mut dyn PortDriver) + Send + Sync + 'static) {
+        self.deferred.push(Box::new(f));
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a

@@ -342,6 +342,10 @@ pub struct ParamAttributeSource {
     /// `datatype` and sets a fixed `NDAttrDataType`.
     pub param_type: ParamAttrType,
     cell: std::sync::Arc<LiveValueCell>,
+    /// The reason the port's `drvUserCreate` gave `param_name` at load, as
+    /// C's constructor sets `paramId` (paramAttribute.cpp:65-72); inside,
+    /// `None` is a name the port refused, which C never asks again.
+    index: std::sync::OnceLock<Option<usize>>,
 }
 
 impl ParamAttributeSource {
@@ -355,12 +359,46 @@ impl ParamAttributeSource {
             addr,
             param_type,
             cell: LiveValueCell::new(NDAttrValue::Undefined),
+            index: std::sync::OnceLock::new(),
         })
     }
 
     /// The shared cell the driver writes fresh parameter values into.
     pub fn cell(&self) -> &std::sync::Arc<LiveValueCell> {
         &self.cell
+    }
+
+    /// Set the reason from the driver's `drv_user_create` asked for
+    /// `param_name` at `addr`, as C's constructor asks the port
+    /// (paramAttribute.cpp:58-72). `req` is the caller's buffer, refilled.
+    pub(crate) fn resolve(
+        &self,
+        req: &mut asyn_rs::port::DrvUserRequest,
+        driver: &mut dyn asyn_rs::port::PortDriver,
+    ) {
+        req.drv_info.clone_from(&self.param_name);
+        req.addr = self.addr;
+        let reason = driver.drv_user_create(req).ok().map(|info| info.reason);
+        if reason.is_none() {
+            // C prints through an asynUser on no port (paramAttribute.cpp:26-30).
+            asyn_rs::services::PortServices::global().trace().print(
+                None,
+                None,
+                0,
+                asyn_rs::trace::TraceMask::ERROR,
+                format_args!(
+                    "paramAttribute:paramAttribute: ERROR, cannot find parameter {}\n",
+                    self.param_name
+                ),
+            );
+        }
+        let _ = self.index.set(reason);
+    }
+
+    /// The reason [`Self::resolve`] set; `None` before it and for a name the
+    /// port refused.
+    pub(crate) fn index(&self) -> Option<usize> {
+        self.index.get().copied().flatten()
     }
 }
 

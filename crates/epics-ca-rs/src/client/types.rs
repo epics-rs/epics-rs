@@ -1577,19 +1577,23 @@ pub(crate) enum TransportCommand {
     },
 }
 
+/// Boxed in its event: a channel is created once, but every event
+/// moves at the size of the largest variant.
+pub(crate) struct ChannelCreated {
+    pub(crate) cid: u32,
+    pub(crate) sid: u32,
+    pub(crate) native_type: DbFieldType,
+    pub(crate) element_count: u32,
+    pub(crate) access: AccessRights,
+    pub(crate) server_addr: SocketAddr,
+    /// priority of the circuit the CREATE_CH_RESP arrived
+    /// on. Lets the coordinator clear a late response for an
+    /// already-dropped cid on the right circuit.
+    pub(crate) priority: u8,
+}
+
 pub(crate) enum TransportEvent {
-    ChannelCreated {
-        cid: u32,
-        sid: u32,
-        native_type: DbFieldType,
-        element_count: u32,
-        access: AccessRights,
-        server_addr: SocketAddr,
-        /// priority of the circuit the CREATE_CH_RESP arrived
-        /// on. Lets the coordinator clear a late response for an
-        /// already-dropped cid on the right circuit.
-        priority: u8,
-    },
+    ChannelCreated(Box<ChannelCreated>),
     /// A CREATE_CH_RESP whose native type is no DBF type: the channel is
     /// not created, though the server allocated `sid` for it.
     ChannelRefused {

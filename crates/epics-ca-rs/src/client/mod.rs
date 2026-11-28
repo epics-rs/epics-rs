@@ -4018,7 +4018,8 @@ async fn run_coordinator(
                 // trip through this match (Option C, Phase A/D). This
                 // arm therefore no longer touches `last_rx_at`.
                 match evt {
-                    TransportEvent::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority } => {
+                    TransportEvent::ChannelCreated(ev) => {
+                        let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
                             let was_disconnected = matches!(ch.state(), ChannelState::Disconnected);
                             // epics-base `16877577` parity: detect native

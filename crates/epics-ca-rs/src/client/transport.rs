@@ -3077,7 +3077,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             // legitimate post-create updates that must fire
                             // AccessRightsChanged.
                             known_cids.insert(hdr.cid);
-                            TransportEvent::ChannelCreated {
+                            TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
                                 cid: hdr.cid,
                                 sid: hdr.available,
                                 native_type,
@@ -3085,7 +3085,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 access,
                                 server_addr,
                                 priority,
-                            }
+                            }))
                         }
                         Err(_) => TransportEvent::ChannelRefused {
                             cid: hdr.cid,

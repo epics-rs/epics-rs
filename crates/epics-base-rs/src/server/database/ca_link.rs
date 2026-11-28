@@ -27,7 +27,7 @@ use super::link_set::{
     LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission,
 };
 use super::{
-    CaLinkInit, ExternalCpProcess, LinkHolder, LinkStamp, LinkStampSlot, PvDatabase,
+    CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
     PvDatabaseInner,
 };
 use crate::runtime::sync::oneshot;
@@ -641,8 +641,7 @@ impl LinkSet for CaLinks {
 /// What a local link's monitors share with the link: C `caLink`'s
 /// cached value and its `CA_DBPROCESS` request.
 struct LocalState {
-    cache: ArcSwapOption<Snapshot>,
-    stamp: LinkStampSlot,
+    store: LinkEventStore,
     process: ExternalCpProcess,
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
@@ -738,8 +737,7 @@ impl LocalLink {
     ) -> Option<Arc<Self>> {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
-            cache: ArcSwapOption::empty(),
-            stamp: LinkStampSlot::default(),
+            store: LinkEventStore::default(),
             process: ExternalCpProcess::awaiting_first_event(link),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),
@@ -921,6 +919,7 @@ impl LocalLink {
             state: self.state.clone(),
             notify,
             feed,
+            native_count: self.channel.element_count(),
         });
         (monitor, pre_chain, slot)
     }
@@ -952,15 +951,15 @@ impl LocalLink {
 
     /// `testInitReady`: connected, and a `DBF_INLINK` has its first event.
     fn init_ready(&self) -> bool {
-        self.is_connected() && (!self.state.inlink || self.state.cache.load().is_some())
+        self.is_connected() && (!self.state.inlink || self.with_value(|_| ()).is_some())
     }
 
     fn with_value<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
-        self.state.cache.load().as_deref().map(f)
+        self.state.store.with_native(|s, _| f(s))
     }
 
     fn stamp(&self) -> Option<LinkStamp> {
-        self.state.stamp.load()
+        self.state.store.stamp()
     }
 
     /// `dbCaGetLink` (`dbCa.c:419-506`), which marks a connected link a
@@ -1238,6 +1237,8 @@ struct LinkMonitor {
     state: Arc<LocalState>,
     notify: StateNotify,
     feed: Feed,
+    /// `dbChannelElements`, fixed: a local channel connects once.
+    native_count: u32,
 }
 
 impl LinkMonitor {
@@ -1251,15 +1252,11 @@ impl LinkMonitor {
                 // dbCa's native monitor is of count 0 (`dbCa.c:1290-1293`).
                 match self.notify.state_notify(event, 0) {
                     Some(snapshot) => {
-                        // A native ENUM event scans only while no string
-                        // monitor exists (`dbCa.c:932-933`).
-                        let scan = !(matches!(snapshot.value, EpicsValue::Enum(_))
-                            && state.input_string.load(Ordering::Relaxed));
-                        // The stamp first, so a read that sees this value
-                        // sees its stamp.
-                        state.stamp.store(&snapshot.alarm, snapshot.timestamp);
-                        state.cache.store(Some(Arc::new(snapshot)));
-                        if scan {
+                        let string_wanted = state.input_string.load(Ordering::Relaxed);
+                        if state
+                            .store
+                            .note_native(snapshot, self.native_count, string_wanted)
+                        {
                             #[cfg(test)]
                             tests::run_hook(&tests::BEFORE_REQUEST, state);
                             state.process.request();
@@ -1277,19 +1274,17 @@ impl LinkMonitor {
                 }
             }
             // `CA_MONITOR_STRING` asks for one element (`dbCa.c:1239`).
-            Feed::String => match self.notify.state_notify(event, 1) {
-                Some(Snapshot {
-                    value: EpicsValue::String(s),
-                    alarm,
-                    timestamp,
-                    ..
-                }) => {
-                    state.stamp.store(&alarm, timestamp);
-                    state.string.store(Some(Arc::new(s)));
+            Feed::String => {
+                if self
+                    .notify
+                    .state_notify(event, 1)
+                    .is_some_and(|s| state.store.note_string(&state.string, s))
+                {
                     state.process.request();
+                } else {
+                    tracing::debug!("local CA link string event not deliverable, keeping last");
                 }
-                _ => tracing::debug!("local CA link string event not deliverable, keeping last"),
-            },
+            }
         }
         state.taken.fetch_add(1, Ordering::SeqCst);
         state.process.notify_settled();

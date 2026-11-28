@@ -1381,7 +1381,7 @@ impl AsyncDbHandle {
     }
 
     /// Whether a `callbackRequest` made now would run.
-    pub(crate) fn admits_callback_request(&self) -> bool {
+    pub fn admits_callback_request(&self) -> bool {
         self.db()
             .is_some_and(|db| admits_callback_request(db.scan_control()))
     }

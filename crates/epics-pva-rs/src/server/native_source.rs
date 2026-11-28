@@ -1601,7 +1601,7 @@ impl ChannelSource for PvDatabaseSource {
                 &ctx,
                 (&cn, &filters),
                 &rec,
-                RecordPut::Write(value),
+                RecordPut::Write(&value),
                 &opts,
             )
             .await
@@ -1629,9 +1629,8 @@ impl ChannelSource for PvDatabaseSource {
         delta: &PvField,
         ctx: crate::server_native::ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-        use crate::pvdata::encode::{default_value_for, fill_unmarked_from_prior, prune_to_marked};
+        use crate::pvdata::encode::{default_value_for, fill_unmarked_from_prior};
         let db = self.db.clone();
-        let delta = delta.clone();
         async move {
             if !checked.allows_write() {
                 return Err(crate::server_native::source::put_denied(&checked, &ctx));
@@ -1643,26 +1642,39 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, PvEntry::Record(rec), filters)) = entry else {
                 let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
                 let merged = match prior {
-                    Some(prior) => fill_unmarked_from_prior(&desc, &changed, 0, delta, &prior),
-                    None => delta,
+                    Some(prior) => {
+                        fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &prior)
+                    }
+                    None => delta.clone(),
                 };
                 return self.put_value_checked(checked, merged, ctx).await;
             };
             let opts = put_options_from_ctx(&ctx);
-            let value_marked = matches!(
-                prune_to_marked(&desc, &changed, 0, &delta),
-                Some(PvField::Structure(s)) if s.get_field("value").is_some()
-            );
+            // `delta` is decoded against `desc`, so `value` is marked when any
+            // bit of its span, or the root's, is set.
+            let value_marked = desc
+                .bit_span_for_path("value")
+                .is_some_and(|(a, b)| changed.get(0) || changed.any_in(a..b));
+            let default;
             let put = match RecordPutKind::decide(&desc, value_marked, &opts) {
                 RecordPutKind::Nothing => RecordPut::Nothing,
                 RecordPutKind::PostProcess => RecordPut::PostProcess,
-                RecordPutKind::Write => RecordPut::Write(fill_unmarked_from_prior(
-                    &desc,
-                    &changed,
-                    0,
-                    delta,
-                    &default_value_for(&desc),
-                )),
+                // Only the value leaf (`value.index` on an NTEnum) is written.
+                // With its own, its parent's and the root's bits clear it
+                // holds an earlier EXEC's data, and reads as the default.
+                RecordPutKind::Write => RecordPut::Write(
+                    if changed.get(0)
+                        || ["value", "value.index"]
+                            .into_iter()
+                            .filter_map(|p| desc.bit_for_path(p))
+                            .any(|b| changed.get(b))
+                    {
+                        delta
+                    } else {
+                        default = default_value_for(&desc);
+                        &default
+                    },
+                ),
             };
             put_record(&db, &checked, &ctx, (&cn, &filters), &rec, put, &opts).await
         }
@@ -2420,9 +2432,9 @@ where
 }
 
 /// What a record channel's PUT does to the record.
-enum RecordPut {
+enum RecordPut<'a> {
     /// Write this value, then process as the options ask.
-    Write(PvField),
+    Write(&'a PvField),
     /// Write nothing and post-process: pvxs's `putArray` of a null array.
     PostProcess,
     /// Write nothing, process nothing, reply once the record is free:
@@ -2439,7 +2451,7 @@ async fn put_record(
     ctx: &crate::server_native::ChannelContext,
     (cn, filters): (&ChannelName, &FilterChain),
     rec: &epics_base_rs::server::record::RecordCell,
-    put: RecordPut,
+    put: RecordPut<'_>,
     opts: &PutOptions,
 ) -> Result<(), OpError> {
     let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.db_put_message());
@@ -2450,7 +2462,7 @@ async fn put_record(
     let put = async move {
         match put {
             RecordPut::Write(value) => {
-                let (epics, char_address) = record_put_value(db, rec, cn, &value, filters)?;
+                let (epics, char_address) = record_put_value(db, rec, cn, value, filters)?;
                 trapped_put(db, checked, ctx, cn, rec, epics, |v| {
                     put_record_field(db, cn, (v, char_address), opts)
                 })
@@ -2578,7 +2590,7 @@ fn record_put_value(
 fn put_payload_to_epics(value: &PvField) -> Result<EpicsValue, OpError> {
     let scalar = extract_put_value_leaf(value)
         .ok_or_else(|| OpError::failed("PUT missing 'value' field"))?;
-    pv_field_to_epics(&scalar)
+    pv_field_to_epics(scalar)
         .ok_or_else(|| OpError::failed("PUT value not representable as EpicsValue"))
 }
 
@@ -2586,13 +2598,13 @@ fn put_payload_to_epics(value: &PvField) -> Result<EpicsValue, OpError> {
 /// NT structure, or the field itself for a bare scalar/array. An NTEnum
 /// PUT carries `value` as an `enum_t { index, choices }`; pvxs writes
 /// through `value.index` (`ioc/iocsource.cpp:589-593`).
-fn extract_put_value_leaf(value: &PvField) -> Option<PvField> {
+fn extract_put_value_leaf(value: &PvField) -> Option<&PvField> {
     match value {
         PvField::Structure(s) => match s.get_field("value") {
-            Some(PvField::Structure(inner)) => inner.get_field("index").cloned(),
-            other => other.cloned(),
+            Some(PvField::Structure(inner)) => inner.get_field("index"),
+            other => other,
         },
-        other => Some(other.clone()),
+        other => Some(other),
     }
 }
 
@@ -2623,7 +2635,7 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
 /// reflects the last posted value for unmarked members).
 fn pv_field_to_snapshot(value: &PvField, prior: &Snapshot) -> Option<Snapshot> {
     let leaf = extract_put_value_leaf(value)?;
-    let epics = pv_field_to_epics(&leaf)?;
+    let epics = pv_field_to_epics(leaf)?;
     let mut snap = prior.clone();
     snap.value = epics;
     if let PvField::Structure(s) = value {
@@ -5924,7 +5936,7 @@ ASG(DEFAULT) {
                     .expect("stream open");
             assert_eq!(
                 extract_put_value_leaf(&update.value),
-                Some(PvField::Scalar(ScalarValue::Double(v)))
+                Some(&PvField::Scalar(ScalarValue::Double(v)))
             );
         }
 

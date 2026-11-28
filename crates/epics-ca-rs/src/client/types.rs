@@ -1774,6 +1774,8 @@ pub(crate) enum TransportCommand {
         ioid: u32,
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that assigned `sid`; the command goes out on no other.
+        circuit: Arc<CircuitIo>,
     },
     Subscribe {
         sid: u32,
@@ -1783,6 +1785,8 @@ pub(crate) enum TransportCommand {
         mask: u16,
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that assigned `sid`; the command goes out on no other.
+        circuit: Arc<CircuitIo>,
     },
     Unsubscribe {
         sid: u32,
@@ -1797,12 +1801,16 @@ pub(crate) enum TransportCommand {
         count: u32,
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that assigned `sid`; the command goes out on no other.
+        circuit: Arc<CircuitIo>,
     },
     ClearChannel {
         cid: u32,
         sid: u32,
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that assigned `sid`; the command goes out on no other.
+        circuit: Arc<CircuitIo>,
     },
     /// Beacon arrival routed from the beacon monitor to the per-circuit
     /// receive watchdog. `anomaly = false` for healthy beacons (mirrors
@@ -1853,6 +1861,8 @@ pub(crate) enum TransportEvent {
         data_type: u16,
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit whose server allocated `sid`.
+        circuit: Arc<CircuitIo>,
     },
     MonitorData {
         subid: u32,

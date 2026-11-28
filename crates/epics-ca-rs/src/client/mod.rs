@@ -3530,10 +3530,9 @@ async fn run_coordinator(
                             // An installed channel chooses a derived pair now;
                             // otherwise its first connect does.
                             let mut kind = kind;
-                            let request = ch
-                                .link
-                                .installed()
-                                .map(|native| kind.connect(native, ch.element_count, false));
+                            let request = ch.link.circuit_and_type().map(|(native, circuit)| {
+                                (kind.connect(native, ch.element_count, false), circuit.clone())
+                            });
                             // C keeps the user's cap in `netSubscription::count`
                             // and resolves the WIRE count per request via
                             // `getCount(guard, CA_V413(minor))` (`netIO.h:241-251`)
@@ -3562,7 +3561,7 @@ async fn run_coordinator(
                                 nreplace: 0,
                             });
 
-                            if let Some((data_type, count)) = request {
+                            if let Some(((data_type, count), circuit)) = request {
                                 // C `tcpiiu::subscriptionRequest`
                                 // (`tcpiiu.cpp:1572-1585`): resolve the wire
                                 // count, then bound it against what the circuit
@@ -3591,6 +3590,7 @@ async fn run_coordinator(
                                     mask,
                                     server_addr,
                                     priority,
+                                    circuit,
                                 });
                             }
                             let _ = reply.send(Ok(subid));
@@ -3620,12 +3620,13 @@ async fn run_coordinator(
                         // Clear channel on server + clean reverse index
                         let mut cleared_on_server = false;
                         if let Some(ch) = channels.get(&cid) {
-                            if ch.state().is_operational() {
+                            if let Some(circuit) = ch.link.circuit() {
                                 let _ = transport_tx.send(TransportCommand::ClearChannel {
                                     cid,
                                     sid: ch.sid,
                                     server_addr: ch.server_addr.unwrap(),
                                     priority: ch.priority,
+                                    circuit: circuit.clone(),
                                 });
                                 cleared_on_server = true;
                             }
@@ -3701,15 +3702,16 @@ async fn run_coordinator(
                     CoordRequest::Shutdown { reply } => {
                         // Send ClearChannel for all connected channels
                         for ch in channels.values() {
-                            if ch.state().is_operational() {
-                                if let Some(addr) = ch.server_addr {
-                                    let _ = transport_tx.send(TransportCommand::ClearChannel {
-                                        cid: ch.cid,
-                                        sid: ch.sid,
-                                        server_addr: addr,
-                                        priority: ch.priority,
-                                    });
-                                }
+                            if let Some(circuit) = ch.link.circuit()
+                                && let Some(addr) = ch.server_addr
+                            {
+                                let _ = transport_tx.send(TransportCommand::ClearChannel {
+                                    cid: ch.cid,
+                                    sid: ch.sid,
+                                    server_addr: addr,
+                                    priority: ch.priority,
+                                    circuit: circuit.clone(),
+                                });
                             }
                         }
                         let _ = reply.send(());
@@ -3871,8 +3873,9 @@ async fn run_coordinator(
                             // CREATE_CHAN reply behind this event, so a
                             // compliant server's minor is already set; one
                             // that sent none is framed for as pre-V49.
-                            let server_minor = writer.io.server_minor();
-                            ch.link = Link::Connected(native_type, writer.io.clone());
+                            let circuit = writer.io.clone();
+                            let server_minor = circuit.server_minor();
+                            ch.link = Link::Connected(native_type, circuit.clone());
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
                             ch.element_count = element_count;
@@ -3962,7 +3965,7 @@ async fn run_coordinator(
                                 element_count,
                                 native_changed,
                                 server_addr,
-                                server_minor,
+                                &circuit,
                                 &transport_tx,
                             );
                             diag.connections.fetch_add(1, Ordering::Relaxed);
@@ -4012,6 +4015,7 @@ async fn run_coordinator(
                                 sid,
                                 server_addr,
                                 priority,
+                                circuit: writer.io,
                             });
                         }
                     }
@@ -4020,12 +4024,13 @@ async fn run_coordinator(
                     // only the refused channel is cleared here, and it
                     // searches again on the search engine's disconnect
                     // governor tick.
-                    TransportEvent::ChannelRefused { cid, sid, data_type, server_addr, priority } => {
+                    TransportEvent::ChannelRefused { cid, sid, data_type, server_addr, priority, circuit } => {
                         let _ = transport_tx.send(TransportCommand::ClearChannel {
                             cid,
                             sid,
                             server_addr,
                             priority,
+                            circuit,
                         });
                         if let Some(ch) = channels.get_mut(&cid) {
                             epics_libcom_rs::stderr_println!(
@@ -4273,9 +4278,12 @@ async fn run_coordinator(
                                                         // circuit's table
                                                         // records the reply's
                                                         // owner.
-                                                        let Some(Ok(ioid)) = ch.link.circuit().map(|circuit| {
-                                                            circuit.register_sub_update(&in_flight, cid, sub_id)
-                                                        }) else {
+                                                        let Some(circuit) = ch.link.circuit() else {
+                                                            continue;
+                                                        };
+                                                        let Ok(ioid) = circuit
+                                                            .register_sub_update(&in_flight, cid, sub_id)
+                                                        else {
                                                             continue;
                                                         };
                                                         let _ = transport_tx.send(
@@ -4286,6 +4294,7 @@ async fn run_coordinator(
                                                                 ioid,
                                                                 server_addr: addr,
                                                                 priority: ch.priority,
+                                                                circuit: circuit.clone(),
                                                             },
                                                         );
                                                     }
@@ -4753,6 +4762,7 @@ fn cancel_subscription(
             ),
             server_addr,
             priority: ch.priority,
+            circuit: circuit.clone(),
         });
     }
 }

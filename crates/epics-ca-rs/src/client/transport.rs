@@ -1745,16 +1745,19 @@ fn process_command(
             ioid,
             server_addr,
             priority,
+            circuit,
         } => {
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
-            let Some(frame) = read_notify_frame(sid, data_type, count, ioid, peer_minor) else {
-                if let Some(conn) = connections.get(&(server_addr, priority)) {
-                    dispatch_read_error(
-                        &conn.io,
-                        ioid,
-                        Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
-                    );
-                }
+            if !rides(connections, (server_addr, priority), &circuit) {
+                return;
+            }
+            let Some(frame) =
+                read_notify_frame(sid, data_type, count, ioid, circuit.server_minor())
+            else {
+                dispatch_read_error(
+                    &circuit,
+                    ioid,
+                    Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
+                );
                 return;
             };
             send_frame(
@@ -1773,8 +1776,12 @@ fn process_command(
             mask,
             server_addr,
             priority,
+            circuit,
         } => {
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
+            if !rides(connections, (server_addr, priority), &circuit) {
+                return;
+            }
+            let peer_minor = circuit.server_minor();
             let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
             hdr.postsize = 16;
             hdr.data_type = data_type;
@@ -1814,7 +1821,11 @@ fn process_command(
             count,
             server_addr,
             priority,
+            circuit,
         } => {
+            if !rides(connections, (server_addr, priority), &circuit) {
+                return;
+            }
             let mut hdr = CaHeader::new(CA_PROTO_EVENT_CANCEL);
             hdr.data_type = data_type;
             // Include the subscription's original
@@ -1826,7 +1837,7 @@ fn process_command(
             // the count to u16 and used `to_bytes()`, so a CANCEL
             // for a >= 65,535-element monitor lost the count and
             // diverged from libca byte-for-byte.
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
+            let peer_minor = circuit.server_minor();
             if hdr.set_payload_size(0, count, peer_minor).is_err() {
                 // Unreachable: the matching EVENT_ADD could not have
                 // been framed for this peer either.
@@ -1852,7 +1863,11 @@ fn process_command(
             sid,
             server_addr,
             priority,
+            circuit,
         } => {
+            if !rides(connections, (server_addr, priority), &circuit) {
+                return;
+            }
             let mut hdr = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
             hdr.cid = sid;
             hdr.available = cid;
@@ -1925,12 +1940,6 @@ fn send_frame(
     }
 }
 
-/// Peer minor protocol version of an established circuit, or 0 (pre-V49)
-/// when the circuit is gone or has not yet announced its version.
-///
-/// Single reader of the per-circuit version published by `read_loop`, so
-/// every request framed by [`process_command`] gates the extended header
-/// on the same value libca feeds `insertRequestHeader` as `v49Ok`.
 /// A `CA_PROTO_READ_NOTIFY` header, in the extended form for
 /// `nElem >= 0xffff` (`comQueSend.cpp:285`), as `build_read_notify_frame` in
 /// client/mod.rs frames the fast path; `None` when the peer predates it.
@@ -1953,8 +1962,17 @@ fn read_notify_frame(
     Some(hdr.to_bytes_extended().to_vec())
 }
 
-fn peer_minor_of(connections: &HashMap<CircuitKey, ServerConnection>, circuit: CircuitKey) -> u16 {
-    connections.get(&circuit).map_or(0, |c| c.io.server_minor())
+/// Whether `circuit` still holds `key`. A sid names a channel only on the
+/// circuit that assigned it, and libca frames a channel's requests on that
+/// circuit alone (`netSubscription.cpp:149,159,168`, `nciu.cpp:91`).
+fn rides(
+    connections: &HashMap<CircuitKey, ServerConnection>,
+    key: CircuitKey,
+    circuit: &std::sync::Arc<CircuitIo>,
+) -> bool {
+    connections
+        .get(&key)
+        .is_some_and(|c| std::sync::Arc::ptr_eq(&c.io, circuit))
 }
 
 /// Build one CA identity frame — `CA_PROTO_CLIENT_NAME` (user name) or
@@ -2927,6 +2945,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             data_type: hdr.data_type,
                             server_addr,
                             priority,
+                            circuit: writer.io.clone(),
                         },
                     };
                     let _ = event_tx.send(event);
@@ -3776,6 +3795,118 @@ mod server_connection_drop_tests {
             drain_elapsed < Duration::from_millis(500),
             "abort cascade took {drain_elapsed:?} — far over the \
              tens-of-milliseconds budget (#477 reproducer)"
+        );
+    }
+}
+
+// Host/tokio-only for the same reason as `server_connection_drop_tests`.
+#[cfg(all(test, tokio_backend))]
+mod circuit_bound_command_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn key() -> CircuitKey {
+        ("127.0.0.1:5064".parse().unwrap(), 0)
+    }
+
+    /// An established circuit whose frames land in the returned receiver.
+    fn established() -> (ServerConnection, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (write_tx, frames) = mpsc::unbounded_channel();
+        #[cfg(ca_beacon_monitor)]
+        let (beacon_arrival_tx, _) = mpsc::unbounded_channel();
+        let conn = ServerConnection {
+            write_tx,
+            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            io: CircuitIo::new(),
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx,
+            _read_task: tokio::spawn(std::future::pending()),
+            _write_task: tokio::spawn(std::future::pending()),
+        };
+        (conn, frames)
+    }
+
+    /// The four channel commands, each carrying `circuit` as the one that
+    /// assigned sid 7.
+    fn commands(circuit: &Arc<CircuitIo>) -> [TransportCommand; 4] {
+        let (server_addr, priority) = key();
+        [
+            TransportCommand::Subscribe {
+                sid: 7,
+                data_type: 6,
+                count: 1,
+                subid: 1,
+                mask: 5,
+                server_addr,
+                priority,
+                circuit: circuit.clone(),
+            },
+            TransportCommand::SubscriptionUpdate {
+                sid: 7,
+                data_type: 6,
+                count: 1,
+                ioid: 2,
+                server_addr,
+                priority,
+                circuit: circuit.clone(),
+            },
+            TransportCommand::Unsubscribe {
+                sid: 7,
+                subid: 1,
+                data_type: 6,
+                count: 1,
+                server_addr,
+                priority,
+                circuit: circuit.clone(),
+            },
+            TransportCommand::ClearChannel {
+                cid: 3,
+                sid: 7,
+                server_addr,
+                priority,
+                circuit: circuit.clone(),
+            },
+        ]
+    }
+
+    /// libca frames a channel's subscribe, cancel, update and clear on the
+    /// channel's own circuit (`netSubscription.cpp:149,159,168`,
+    /// `nciu.cpp:91`). A command of a channel still on dead circuit A, read
+    /// after the transport dialed B to the same server, carries A's sid.
+    #[tokio::test]
+    async fn a_command_of_a_dead_circuit_is_not_sent_on_its_successor() {
+        let (b, mut frames_b) = established();
+        let b_io = b.io.clone();
+        let mut connections = HashMap::from([(key(), b)]);
+        let writers = DirectServerWriters::default();
+        let (event_tx, _events) = mpsc::unbounded_channel();
+
+        for cmd in commands(&CircuitIo::new()) {
+            process_command(cmd, &mut connections, &writers, &event_tx);
+        }
+        let sent = frames_b.try_recv().ok();
+        assert!(
+            sent.is_none(),
+            "a command of dead A went out on B: {:?}",
+            sent.map(|f| u16::from_be_bytes([f[0], f[1]]))
+        );
+
+        for cmd in commands(&b_io) {
+            process_command(cmd, &mut connections, &writers, &event_tx);
+        }
+        let mut sent = Vec::new();
+        while let Ok(f) = frames_b.try_recv() {
+            sent.push(u16::from_be_bytes([f[0], f[1]]));
+        }
+        assert_eq!(
+            sent,
+            [
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_READ_NOTIFY,
+                CA_PROTO_EVENT_CANCEL,
+                CA_PROTO_CLEAR_CHANNEL
+            ],
+            "B's own commands go out on B"
         );
     }
 }
@@ -6587,6 +6718,7 @@ mod priority_circuit_tests {
                 sid: 0,
                 server_addr: addr,
                 priority: 5,
+                circuit: sw.get(&(addr, 5)).unwrap().io.clone(),
             })
             .unwrap();
         let mut s5 = socks.remove(&5).expect("priority-5 server socket");

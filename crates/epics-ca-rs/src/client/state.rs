@@ -71,17 +71,13 @@ impl Link {
         }
     }
 
-    /// The native type of a channel installed in its server.
-    pub fn installed(&self) -> Option<DbFieldType> {
-        self.circuit_and_type().map(|(native, _)| native)
-    }
-
     /// The circuit a channel installed in its server rides on.
     pub fn circuit(&self) -> Option<&Arc<CircuitIo>> {
         self.circuit_and_type().map(|(_, circuit)| circuit)
     }
 
-    fn circuit_and_type(&self) -> Option<(DbFieldType, &Arc<CircuitIo>)> {
+    /// The native type and circuit of a channel installed in its server.
+    pub fn circuit_and_type(&self) -> Option<(DbFieldType, &Arc<CircuitIo>)> {
         match self {
             Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
                 Some((*native, circuit))

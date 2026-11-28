@@ -116,8 +116,8 @@ pub struct ConnConfig {
 /// exerts no back-pressure on it. pvxs bounds exactly the same thing and
 /// nothing else (`MonitorOp::queueSize`, `clientmon.cpp:52,683-699`).
 pub(crate) enum IoidSlot {
-    /// Ops whose replies each answer one request (GET, the one-call PUT):
-    /// FIFO queue of oneshots, one per awaited reply.
+    /// Ops whose replies each answer one request (GET, the one-call PUT,
+    /// RPC): FIFO queue of oneshots, one per awaited reply.
     ///
     /// The registrant owns the entry's lifetime: `unregister_ioid` (the
     /// op's `IoidGuard`) removes it, or the warm-GET path replaces it
@@ -127,7 +127,7 @@ pub(crate) enum IoidSlot {
     /// delete the `Reusable` slot the next GET reply is routed to.
     TwoShot(VecDeque<oneshot::Sender<Reply>>),
     /// Multi-frame ops whose frame count the op itself bounds (GetField,
-    /// `PutOp`, RPC): unbounded channel.
+    /// `PutOp`): unbounded channel.
     Stream(mpsc::UnboundedSender<Reply>),
     /// MONITOR: the server-driven stream, bounded at the subscription's
     /// `queueSize` with pvxs's tail squash
@@ -1278,7 +1278,7 @@ impl ServerConn {
     }
 
     /// Register a stream of frames matching a particular ioid, for an op
-    /// whose reply count the op itself bounds (GetField, `PutOp`, RPC).
+    /// whose reply count the op itself bounds (GetField, `PutOp`).
     ///
     /// NOT for MONITOR — see `Self::register_ioid_monitor`.
     pub fn register_ioid_stream(

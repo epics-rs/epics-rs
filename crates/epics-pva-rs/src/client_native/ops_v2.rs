@@ -669,15 +669,21 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     const COMMAND: Command = Command::Get;
     const NAME: &'static str = "GET";
 
-    fn pv_request(&self, big_endian: bool) -> Self::Request {
+    fn pv_request(&self, order: ByteOrder) -> Self::Request {
         match self.raw_pv_req {
             Some(b) => std::borrow::Cow::Borrowed(b),
             None if self.fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
-            None => std::borrow::Cow::Owned(build_pv_request_fields(self.fields, big_endian)),
+            None => std::borrow::Cow::Owned(build_pv_request_fields(self.fields, order.is_big())),
         }
     }
 
-    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8> {
+    fn init_frame(
+        codec: &PvaCodec,
+        sid: u32,
+        ioid: u32,
+        _: ByteOrder,
+        pv_request: &[u8],
+    ) -> Vec<u8> {
         codec.build_get_init(sid, ioid, pv_request)
     }
 
@@ -1014,11 +1020,17 @@ where
     const COMMAND: Command = Command::Put;
     const NAME: &'static str = "PUT";
 
-    fn pv_request(&self, big_endian: bool) -> Q {
-        (self.pv_request)(big_endian)
+    fn pv_request(&self, order: ByteOrder) -> Q {
+        (self.pv_request)(order.is_big())
     }
 
-    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8> {
+    fn init_frame(
+        codec: &PvaCodec,
+        sid: u32,
+        ioid: u32,
+        _: ByteOrder,
+        pv_request: &[u8],
+    ) -> Vec<u8> {
         codec.build_put_init(sid, ioid, pv_request)
     }
 
@@ -1066,9 +1078,15 @@ trait OneShotOp: Copy {
     const NAME: &'static str;
 
     /// The INIT pvRequest, for the server's byte order.
-    fn pv_request(&self, big_endian: bool) -> Self::Request;
+    fn pv_request(&self, order: ByteOrder) -> Self::Request;
 
-    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8>;
+    fn init_frame(
+        codec: &PvaCodec,
+        sid: u32,
+        ioid: u32,
+        order: ByteOrder,
+        pv_request: &[u8],
+    ) -> Vec<u8>;
 
     /// Whether the exec needs the present value first: pvxs's `GetOPut`
     /// phase, a PUT's alone.
@@ -1138,7 +1156,7 @@ async fn one_shot_attempt<O: OneShotOp>(
     let codec = PvaCodec { big_endian };
     let ioid = alloc_ioid();
 
-    let pv_req = op.pv_request(big_endian);
+    let pv_req = op.pv_request(order);
     let (init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, ioid, O::COMMAND.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
@@ -1150,7 +1168,10 @@ async fn one_shot_attempt<O: OneShotOp>(
     // gets the whole circuit reset with no MESSAGE and no Status
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
-    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, pv_req.as_ref()))?;
+    server.send_for_channel_sync(
+        sid,
+        O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
+    )?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
     let desc = op_init_reply(&server, &init_frame, O::NAME)?;
     ioid_guard.arm_destroy(sid);
@@ -3895,118 +3916,107 @@ pub async fn op_rpc(
     arg: RpcArg<'_>,
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_rpc_attempt(channel, request_desc, request_value, arg, budget)
-    })
-    .await
+    let rpc = OneShotRpc {
+        request_desc,
+        request_value,
+        arg,
+    };
+    run_one_shot(channel, op_timeout, rpc).await
 }
 
-/// One attempt of [`op_rpc`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_rpc_attempt(
-    channel: &Arc<Channel>,
-    request_desc: &FieldDesc,
-    request_value: &PvField,
-    arg: RpcArg<'_>,
-    op_timeout: Duration,
-) -> PvaResult<RpcReply> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
+/// The RPC through [`run_one_shot`].
+#[derive(Clone, Copy)]
+struct OneShotRpc<'a> {
+    request_desc: &'a FieldDesc,
+    request_value: &'a PvField,
+    arg: RpcArg<'a>,
+}
 
-    // pvxs serverget.cpp:369 calls from_wire_type_value (type+value); type-only fails.
-    let mut pv_req = Vec::new();
-    encode_type_desc(request_desc, order, &mut pv_req);
-    encode_pv_field(request_value, request_desc, order, &mut pv_req);
+impl OneShotOp for OneShotRpc<'_> {
+    type Request = Vec<u8>;
+    // An RPC INIT reply carries no prototype: the data reply brings its own
+    // type.
+    type Intro = ();
+    type Out = RpcReply;
+    const COMMAND: Command = Command::Rpc;
+    const NAME: &'static str = "RPC";
 
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Rpc.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    // INIT
-    let mut init = Vec::with_capacity(9 + pv_req.len());
-    init.put_u32(sid, order);
-    init.put_u32(ioid, order);
-    init.put_u8(QosFlags::INIT);
-    init.extend_from_slice(&pv_req);
-    let init_h = PvaHeader::application(false, order, Command::Rpc.code(), init.len() as u32);
-    let mut init_frame = Vec::with_capacity(8 + init.len());
-    init_h.write_into(&mut init_frame);
-    init_frame.extend_from_slice(&init);
-    server.send_for_channel(sid, init_frame).await?;
-
-    let init_resp_frame = await_frame(&mut stream, op_timeout).await?;
-    let init_resp = match decode_op_or_reset(&server, &init_resp_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            server.unregister_ioid(ioid);
-            return Err(PvaError::Protocol(format!(
-                "expected RPC INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init_resp.status.is_success() {
-        server.unregister_ioid(ioid);
-        return Err(PvaError::RemoteError(init_resp.status));
+    fn pv_request(&self, order: ByteOrder) -> Vec<u8> {
+        // pvxs serverget.cpp:369 calls from_wire_type_value (type+value); type-only fails.
+        let mut pv_req = Vec::new();
+        encode_type_desc(self.request_desc, order, &mut pv_req);
+        encode_pv_field(self.request_value, self.request_desc, order, &mut pv_req);
+        pv_req
     }
-    ioid_guard.arm_destroy(sid);
-    let response_intro = init_resp.introspection;
 
-    // DATA — RPC argument. pvxs clientget.cpp:307-311 writes the
-    // argument descriptor then the value body *only when the arg is
-    // valid*; a top-level null arg is the single 0xff null-type tag
-    // with no body. `encode_rpc_exec_arg` owns that distinction.
-    let mut data = Vec::new();
-    data.put_u32(sid, order);
-    data.put_u32(ioid, order);
-    data.put_u8(0x00);
-    encode_rpc_exec_arg(&arg, order, &mut data);
-    let data_h = PvaHeader::application(false, order, Command::Rpc.code(), data.len() as u32);
-    let mut data_frame = Vec::with_capacity(8 + data.len());
-    data_h.write_into(&mut data_frame);
-    data_frame.extend_from_slice(&data);
-    server.send_for_channel(sid, data_frame).await?;
+    fn init_frame(_: &PvaCodec, sid: u32, ioid: u32, order: ByteOrder, pv_req: &[u8]) -> Vec<u8> {
+        let mut init = Vec::with_capacity(9 + pv_req.len());
+        init.put_u32(sid, order);
+        init.put_u32(ioid, order);
+        init.put_u8(QosFlags::INIT);
+        init.extend_from_slice(pv_req);
+        let init_h = PvaHeader::application(false, order, Command::Rpc.code(), init.len() as u32);
+        let mut init_frame = Vec::with_capacity(8 + init.len());
+        init_h.write_into(&mut init_frame);
+        init_frame.extend_from_slice(&init);
+        init_frame
+    }
 
-    let resp_frame = await_frame(&mut stream, op_timeout).await?;
-    // RPC response carries its own type — `response_intro` from INIT is
-    // unused (RPC INIT has no introspection per pvxs).
-    let _ = response_intro;
-    let result = match decode_op_or_reset(&server, &resp_frame, None)? {
-        OpResponse::Data(d) => {
-            if d.status.is_success() {
-                // An RPC DATA response carries its own type descriptor, so
-                // `response_desc == None` here means the server sent the NULL
-                // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
-                // which its client decodes to an empty `Value`
-                // (`clientget.cpp:415-421`).
-                Ok(match d.response_desc {
-                    Some(desc) => RpcReply::Value(desc, d.value),
-                    None => RpcReply::Empty,
-                })
-            } else {
-                Err(PvaError::RemoteError(d.status))
+    fn exec_frame(
+        &self,
+        _: &PvaCodec,
+        sid: u32,
+        ioid: u32,
+        order: ByteOrder,
+        _: &FieldDesc,
+        _: Option<&PvField>,
+    ) -> PvaResult<Vec<u8>> {
+        // DATA — RPC argument. pvxs clientget.cpp:307-311 writes the
+        // argument descriptor then the value body *only when the arg is
+        // valid*; a top-level null arg is the single 0xff null-type tag
+        // with no body. `encode_rpc_exec_arg` owns that distinction.
+        let mut data = Vec::new();
+        data.put_u32(sid, order);
+        data.put_u32(ioid, order);
+        data.put_u8(0x00);
+        encode_rpc_exec_arg(&self.arg, order, &mut data);
+        let data_h = PvaHeader::application(false, order, Command::Rpc.code(), data.len() as u32);
+        let mut data_frame = Vec::with_capacity(8 + data.len());
+        data_h.write_into(&mut data_frame);
+        data_frame.extend_from_slice(&data);
+        Ok(data_frame)
+    }
+
+    fn intro(_: FieldDesc) {}
+
+    fn exec_reply(server: &ServerConn, frame: &Frame, _: &()) -> PvaResult<PvaResult<RpcReply>> {
+        Ok(match decode_op_or_reset(server, frame, None)? {
+            OpResponse::Data(d) => {
+                if d.status.is_success() {
+                    // An RPC DATA response carries its own type descriptor, so
+                    // `response_desc == None` here means the server sent the NULL
+                    // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
+                    // which its client decodes to an empty `Value`
+                    // (`clientget.cpp:415-421`).
+                    Ok(match d.response_desc {
+                        Some(desc) => RpcReply::Value(desc, d.value),
+                        None => RpcReply::Empty,
+                    })
+                } else {
+                    Err(PvaError::RemoteError(d.status))
+                }
             }
-        }
-        OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-        other => {
-            // Wrong response kind for the RPC data step == impossible op
-            // state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected RPC data, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
-    result
+            OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
+            other => {
+                // Wrong response kind for the RPC data step == impossible op
+                // state → connection-fatal (pvxs clientget.cpp:456-493).
+                server.close();
+                Err(PvaError::Protocol(format!(
+                    "expected RPC data, got {other:?}"
+                )))
+            }
+        })
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────

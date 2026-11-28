@@ -25,6 +25,7 @@ mod monitor_finish_body;
 mod multi_pv_streaming;
 mod put_bench;
 mod put_two_phase;
+mod pv_request_follows_reconnect_order;
 mod pva_server_builder_resolves_a_pva_link;
 mod pvxs_registrar_binds_before_the_script;
 mod qsrv2_decision;

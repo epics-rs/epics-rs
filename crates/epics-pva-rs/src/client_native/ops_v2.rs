@@ -463,22 +463,19 @@ pub async fn op_get_marked(
 /// [`op_get_raw`] keeping the reply's marked leaves. See [`MarkedRead`].
 pub async fn op_get_raw_marked(
     channel: &Arc<Channel>,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     op_timeout: Duration,
 ) -> PvaResult<MarkedRead> {
     op_get_inner(channel, &[], Some(pv_req), op_timeout).await
 }
 
-/// `op_get` variant accepting a pre-built pvRequest blob (bytes
-/// produced by [`crate::pv_request::PvRequestExpr::encode`] or one of
-/// the `build_pv_request_*` helpers). Lets callers feed
-/// `record[pipeline=true,queueSize=N]` etc. through the convenience
-/// surface — pvxs `Context::get(name).pvRequest(...)` parity. The raw
-/// bytes win over the `fields` path when supplied; pass `None` to
-/// fall back to the field-list builder.
+/// `op_get` variant carrying a caller pvRequest (a
+/// [`crate::pv_request::PvRequestExpr`] or a decoded [`PvField`]). Lets
+/// callers feed `record[pipeline=true,queueSize=N]` etc. through the
+/// convenience surface — pvxs `Context::get(name).pvRequest(...)` parity.
 pub async fn op_get_raw(
     channel: &Arc<Channel>,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     op_timeout: Duration,
 ) -> PvaResult<(FieldDesc, PvField)> {
     op_get_inner(channel, &[], Some(pv_req), op_timeout)
@@ -577,10 +574,10 @@ where
 async fn op_get_inner(
     channel: &Arc<Channel>,
     fields: &[&str],
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<MarkedRead> {
-    let get = OneShotGet { fields, raw_pv_req };
+    let get = OneShotGet { fields, request };
     if !get.is_default() {
         return run_one_shot(channel, op_timeout, get).await;
     }
@@ -648,17 +645,17 @@ async fn op_get_default_attempt(
     one_shot_attempt(channel, op_timeout, get).await
 }
 
-/// The GET through [`run_one_shot`]. `raw_pv_req` wins over `fields`; with
+/// The GET through [`run_one_shot`]. `request` wins over `fields`; with
 /// neither it is the default GET, whose success caches the warm GET.
 #[derive(Clone, Copy)]
 struct OneShotGet<'a> {
     fields: &'a [&'a str],
-    raw_pv_req: Option<&'a [u8]>,
+    request: Option<&'a dyn EncodePvRequest>,
 }
 
 impl OneShotGet<'_> {
     fn is_default(&self) -> bool {
-        self.raw_pv_req.is_none() && self.fields.is_empty()
+        self.request.is_none() && self.fields.is_empty()
     }
 }
 
@@ -670,8 +667,8 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     const NAME: &'static str = "GET";
 
     fn pv_request(&self, order: ByteOrder) -> Self::Request {
-        match self.raw_pv_req {
-            Some(b) => std::borrow::Cow::Borrowed(b),
+        match self.request {
+            Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
             None if self.fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
             None => std::borrow::Cow::Owned(build_pv_request_fields(self.fields, order.is_big())),
         }
@@ -881,15 +878,14 @@ pub async fn op_put(
     op_put_inner(channel, value_str, None, op_timeout).await
 }
 
-/// `op_put` variant accepting a pre-built pvRequest blob. Lets
-/// callers thread `record[process=true]` (RPC-like blocking puts) or
-/// custom field-mask selections through. Bytes typically built via
-/// [`crate::pv_request::PvRequestBuilder::build`] +
-/// [`crate::pv_request::PvRequestExpr::encode`]. pvxs
+/// `op_put` variant carrying a caller pvRequest. Lets callers thread
+/// `record[process=true]` (RPC-like blocking puts) or custom field-mask
+/// selections through, typically built via
+/// [`crate::pv_request::PvRequestBuilder::build`]. pvxs
 /// `Context::put(name).pvRequest(...)` parity.
 pub async fn op_put_raw(
     channel: &Arc<Channel>,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
@@ -913,7 +909,7 @@ pub async fn op_put_raw(
 /// (`ioc/pvalink_channel.cpp:257-263`).
 pub async fn op_put_empty(
     channel: &Arc<Channel>,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     op_timeout: Duration,
 ) -> PvaResult<()> {
     op_put_inner_build(
@@ -942,12 +938,12 @@ pub async fn op_put_empty(
 pub async fn op_put_tokens(
     channel: &Arc<Channel>,
     tokens: &[String],
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
     op_put_inner_build(
         channel,
-        raw_pv_req,
+        request,
         op_timeout,
         value_target_is_enum,
         |intro, previous| build_put_value_mode(intro, tokens, previous),
@@ -962,25 +958,31 @@ pub async fn op_put_tokens(
 /// prototype, otherwise it is a bare string value (when `.value` is a
 /// string) or warned-and-ignored — exactly pvAccessCPP
 /// `pvtoolsSrc/pvput.cpp:109-235`. No CLI-side guess is made before the
-/// structure is known. When `raw_pv_req` is `None` the INIT pvRequest
+/// structure is known. When `request` is `None` the INIT pvRequest
 /// selects all fields (pvAccessCPP's empty default request), so the
 /// full writable prototype is available to classify against.
 pub async fn op_put_args(
     channel: &Arc<Channel>,
     tokens: &[String],
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    // Default to the select-all sentinel (not value-only) so the server
-    // returns every writable field for classification, matching
-    // pvAccessCPP's empty default request (pvutils.cpp:31).
-    let pv_req = raw_pv_req.unwrap_or_else(|| sentinel_all_fields());
-    op_put_inner_build(
+    run_one_shot(
         channel,
-        Some(pv_req),
         op_timeout,
-        value_target_is_enum,
-        |intro, previous| build_put_from_args(intro, tokens, previous),
+        OneShotPut {
+            // Default to the select-all sentinel (not value-only) so the
+            // server returns every writable field for classification,
+            // matching pvAccessCPP's empty default request (pvutils.cpp:31).
+            pv_request: |order: ByteOrder| match request {
+                Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
+                None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+            },
+            fetch_present: value_target_is_enum,
+            delta: |intro: &FieldDesc, previous: Option<&PvField>| {
+                build_put_from_args(intro, tokens, previous)
+            },
+        },
     )
     .await
 }
@@ -1009,7 +1011,7 @@ fn without_present(_: &FieldDesc) -> bool {
 
 impl<R, Q, W, D> OneShotOp for OneShotPut<R, W, D>
 where
-    R: Fn(bool) -> Q + Copy,
+    R: Fn(ByteOrder) -> Q + Copy,
     Q: AsRef<[u8]>,
     W: Fn(&FieldDesc) -> bool + Copy,
     D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
@@ -1021,7 +1023,7 @@ where
     const NAME: &'static str = "PUT";
 
     fn pv_request(&self, order: ByteOrder) -> Q {
-        (self.pv_request)(order.is_big())
+        (self.pv_request)(order)
     }
 
     fn init_frame(
@@ -1316,11 +1318,11 @@ pub async fn op_put_field(
         OneShotPut {
             // pvRequest selects exactly the target field so server-side bitset
             // bookkeeping aligns with the descriptor we'll get back.
-            pv_request: |big_endian: bool| {
+            pv_request: |order: ByteOrder| {
                 if field_path.is_empty() {
                     std::borrow::Cow::Borrowed(sentinel_all_fields())
                 } else {
-                    std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], big_endian))
+                    std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], order.is_big()))
                 }
             },
             fetch_present: without_present,
@@ -1365,7 +1367,7 @@ fn assign_at_path(root: &mut PvField, parts: &[&str], leaf: PvField) {
 /// PUT multiple `field=value` assignments as a single delta. Mirrors
 /// pvxs `pvxput` (`tools/put.cpp:115-134`): build from the channel
 /// prototype, assign every requested field by dotted path, and mark
-/// only the assigned fields in the changed BitSet. `pv_req_override`
+/// only the assigned fields in the changed BitSet. `request`
 /// supplies the INIT pvRequest (e.g. `-r record[process=true]`); when
 /// `None`, the request selects exactly the assigned field paths.
 ///
@@ -1378,14 +1380,14 @@ fn assign_at_path(root: &mut PvField, parts: &[&str], leaf: PvField) {
 pub async fn op_put_fields(
     channel: &Arc<Channel>,
     assignments: &[(String, String)],
-    pv_req_override: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
     let typed: Vec<(String, PutLeaf)> = assignments
         .iter()
         .map(|(p, v)| (p.clone(), PutLeaf::Str(v.clone())))
         .collect();
-    op_put_fields_inner(channel, &typed, pv_req_override, op_timeout).await
+    op_put_fields_inner(channel, &typed, request, op_timeout).await
 }
 
 /// PUT multiple field assignments as a single delta, with each leaf
@@ -1398,14 +1400,14 @@ pub async fn op_put_fields(
 pub async fn op_put_fields_typed(
     channel: &Arc<Channel>,
     assignments: &[(String, PutLeaf)],
-    pv_req_override: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    op_put_fields_inner(channel, assignments, pv_req_override, op_timeout).await
+    op_put_fields_inner(channel, assignments, request, op_timeout).await
 }
 
 /// Shared machinery for the multi-field PUT: INIT (with the caller's
-/// `pv_req_override` or a request derived from the assigned paths),
+/// `request` or one derived from the assigned paths),
 /// build the delta from the prototype via the single owner
 /// [`build_field_delta`], send, await completion. Both [`op_put_fields`]
 /// and [`op_put_fields_typed`] funnel through here so the INIT/await/
@@ -1414,7 +1416,7 @@ pub async fn op_put_fields_typed(
 async fn op_put_fields_inner(
     channel: &Arc<Channel>,
     assignments: &[(String, PutLeaf)],
-    pv_req_override: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
     if assignments.is_empty() {
@@ -1424,11 +1426,11 @@ async fn op_put_fields_inner(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |big_endian: bool| match pv_req_override {
-                Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+            pv_request: |order: ByteOrder| match request {
+                Some(req) => req.encode_pv_request(order),
                 None => {
                     let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
-                    std::borrow::Cow::Owned(build_pv_request_fields(&paths, big_endian))
+                    build_pv_request_fields(&paths, order.is_big())
                 }
             },
             // Build the delta from the prototype default, marking only the
@@ -1443,7 +1445,7 @@ async fn op_put_fields_inner(
 }
 
 /// PUT a single dotted-path field using a caller-provided pvRequest.
-/// Like [`op_put_field`] but INIT uses `pv_req` bytes supplied by the
+/// Like [`op_put_field`] but INIT uses the `pv_req` supplied by the
 /// caller (typically `field() record[process=..,block=..]`) instead of
 /// a derived `field(<path>)` selector. The DATA phase still targets
 /// `field_path` exclusively. `field_path` must be non-empty.
@@ -1454,7 +1456,7 @@ async fn op_put_fields_inner(
 pub async fn op_put_field_with_request(
     channel: &Arc<Channel>,
     field_path: &str,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
@@ -1462,7 +1464,7 @@ pub async fn op_put_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |_: bool| pv_req,
+            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 build_field_delta(
@@ -1493,7 +1495,7 @@ pub async fn op_put_field_with_request(
 pub async fn op_put_value_field_with_request(
     channel: &Arc<Channel>,
     field_path: &str,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
@@ -1501,7 +1503,7 @@ pub async fn op_put_value_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |_: bool| pv_req,
+            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
             // Resolve the effective leaf path: if the introspected field at
             // `field_path` is an NT-style struct carrying a `value` child,
             // drill one level deeper so the typed value lands on the actual
@@ -1574,7 +1576,7 @@ pub async fn op_put_value(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: build_pv_request_value_only,
+            pv_request: |order: ByteOrder| build_pv_request_value_only(order.is_big()),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1583,13 +1585,13 @@ pub async fn op_put_value(
 }
 
 /// PUT a pre-built [`PvField`] with a caller-provided pvRequest.
-/// Like [`op_put_value`] but INIT uses the caller's `pv_req` bytes
+/// Like [`op_put_value`] but INIT uses the caller's `pv_req`
 /// (for `record._options` like `process` / `block`) instead of the
 /// default `field(value)` selector. DATA still targets the `"value"`
 /// bit. pvxs `pvxs/ioc/pvalink_channel.cpp:268` parity for typed OUT arrays.
 pub async fn op_put_value_raw(
     channel: &Arc<Channel>,
-    pv_req: &[u8],
+    pv_req: &dyn EncodePvRequest,
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
@@ -1597,7 +1599,7 @@ pub async fn op_put_value_raw(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |_: bool| pv_req,
+            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1608,12 +1610,12 @@ pub async fn op_put_value_raw(
 async fn op_put_inner(
     channel: &Arc<Channel>,
     value_str: &str,
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
     op_put_inner_build(
         channel,
-        raw_pv_req,
+        request,
         op_timeout,
         // No get-first snapshot: the programmatic single-value put has no
         // choice menu to match an enum label against, so it stays one round
@@ -1653,7 +1655,7 @@ async fn op_put_inner(
 /// op's ioid and a late reply would desync the exec await.
 pub(crate) async fn op_put_inner_build<FB, WP>(
     channel: &Arc<Channel>,
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
     wants_previous: WP,
     build_value: FB,
@@ -1666,9 +1668,9 @@ where
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |big_endian: bool| match raw_pv_req {
-                Some(b) => std::borrow::Cow::Borrowed(b),
-                None => std::borrow::Cow::Owned(build_pv_request_value_only(big_endian)),
+            pv_request: |order: ByteOrder| match request {
+                Some(req) => req.encode_pv_request(order),
+                None => build_pv_request_value_only(order.is_big()),
             },
             fetch_present: &wants_previous,
             delta: &build_value,
@@ -2536,6 +2538,28 @@ fn classify_raw_monitor_frame(payload: &[u8], order: ByteOrder) -> RawMonitorFra
     )))
 }
 
+/// A caller pvRequest the op engines serialize themselves, for the byte
+/// order of the connection each INIT goes out on, as pvxs encodes it per
+/// INIT with the circuit's current `sendBE` (`clientget.cpp:364-370`,
+/// `clientmon.cpp:352-358`). Bytes encoded ahead of the INIT would be
+/// replayed onto a re-queued op's or a reconnected monitor's new server.
+pub trait EncodePvRequest: Send + Sync {
+    /// The request's `descriptor + value` wire form in `order`.
+    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8>;
+}
+
+impl EncodePvRequest for crate::pv_request::PvRequestExpr {
+    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8> {
+        self.encode(order.is_big())
+    }
+}
+
+impl EncodePvRequest for PvField {
+    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8> {
+        encode_pv_request_value(self, order)
+    }
+}
+
 /// Serialize a pvRequest VALUE to its on-wire `descriptor + value`
 /// form in `order`. This is the byte shape a MONITOR INIT pvRequest
 /// takes (pvxs `clientmon.cpp:345-346` writes `desc(pvRequest)` then
@@ -2773,7 +2797,7 @@ where
 /// A decoded subscription delivering the merged value.
 struct TypedCycle<F, C> {
     fields: Vec<String>,
-    raw_pv_req: Option<Vec<u8>>,
+    request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
     callback: F,
     conn: ConnEventOwner<C>,
@@ -2808,7 +2832,7 @@ where
             server,
             sid,
             &self.fields,
-            self.raw_pv_req.as_deref(),
+            self.request.as_deref(),
             self.flow,
             Deliver {
                 callback: adapter,
@@ -2839,7 +2863,7 @@ where
 /// through one callback, with the pvxs `maskConnected` / `maskDisconnected`
 /// gates.
 struct EventsCycle<F> {
-    raw_pv_req: Option<Vec<u8>>,
+    request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
     mask: MonitorEventMask,
     callback: F,
@@ -2872,7 +2896,7 @@ where
             server,
             sid,
             &[],
-            self.raw_pv_req.as_deref(),
+            self.request.as_deref(),
             self.flow,
             Deliver { callback: data, on },
             state,
@@ -3531,7 +3555,7 @@ where
             on,
             TypedCycle {
                 fields: fields_owned,
-                raw_pv_req: None,
+                request: None,
                 flow: MonitorFlow::window(pipeline_size),
                 callback,
                 conn: ConnEventOwner::unobserved(),
@@ -3541,15 +3565,14 @@ where
     .await
 }
 
-/// `op_monitor` variant accepting a pre-built pvRequest blob. Threads
+/// `op_monitor` variant carrying a caller pvRequest. Threads
 /// `record[queueSize=N,pipeline=true,...]` and custom field-mask
 /// selections through to MONITOR INIT. pvxs
-/// `Context::monitor(name).pvRequest(...)` parity. The raw bytes win
-/// over the field-list path; field reconnect-replay still works
-/// because the bytes are reused on every reconnect cycle.
+/// `Context::monitor(name).pvRequest(...)` parity. Every reconnect cycle
+/// encodes the request again for the new connection's byte order.
 pub async fn op_monitor_raw<F>(
     channel: &Arc<Channel>,
-    pv_req: Vec<u8>,
+    pv_req: Box<dyn EncodePvRequest>,
     flow: MonitorFlow,
     callback: F,
 ) -> PvaResult<()>
@@ -3564,7 +3587,7 @@ where
             on,
             TypedCycle {
                 fields: Vec::new(),
-                raw_pv_req: Some(pv_req),
+                request: Some(pv_req),
                 flow,
                 callback,
                 conn: ConnEventOwner::unobserved(),
@@ -3616,7 +3639,7 @@ where
             on,
             TypedCycle {
                 fields: fields_owned,
-                raw_pv_req: None,
+                request: None,
                 flow,
                 callback,
                 // Single owner of this subscription's connection-state transitions.
@@ -3637,7 +3660,7 @@ where
 /// `Connected`/`Disconnected`/`Finished` events surface or stay
 /// suppressed (pvxs `maskConnected` / `maskDisconnected`).
 ///
-/// `raw_pv_req` is the caller's serialized pvRequest (`None` = the
+/// `request` is the caller's pvRequest (`None` = the
 /// default all-fields request); `flow` carries the negotiated
 /// `record._options.{pipeline,queueSize}` window. The descriptor handed
 /// to every [`MonitorEvent::Data`] is the monitor's own INIT
@@ -3645,7 +3668,7 @@ where
 /// projected shape — no separate GET_FIELD is needed.
 pub async fn op_monitor_events<F>(
     channel: &Arc<Channel>,
-    raw_pv_req: Option<Vec<u8>>,
+    request: Option<Box<dyn EncodePvRequest>>,
     flow: MonitorFlow,
     mask: MonitorEventMask,
     callback: F,
@@ -3660,7 +3683,7 @@ where
             None,
             on,
             EventsCycle {
-                raw_pv_req,
+                request,
                 flow,
                 mask,
                 callback,
@@ -3826,7 +3849,7 @@ fn run_monitor_loop<F>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     fields: &[String],
-    raw_pv_req: Option<&[u8]>,
+    request: Option<&dyn EncodePvRequest>,
     flow: MonitorFlow,
     deliver: Deliver<'_, F>,
     state: Option<Arc<SubscriptionState>>,
@@ -3835,16 +3858,17 @@ where
     F: FnMut(&FieldDesc, &PvField, Option<&std::collections::HashSet<String>>) + Send,
 {
     let Deliver { callback, on } = deliver;
-    let big_endian = matches!(server.byte_order(), ByteOrder::Big);
+    let order = server.byte_order();
+    let big_endian = matches!(order, ByteOrder::Big);
 
-    // A caller-supplied `raw_pv_req` is sent verbatim — `flow` was
-    // derived from that same request's `record._options`, so the wire
+    // A caller-supplied `request` is encoded for this connection — `flow`
+    // was derived from that same request's `record._options`, so the wire
     // pipeline/queueSize and the INIT `nack` trailer below share one
     // origin. The auto-built pvRequest (no caller request) injects the
     // pipeline options only when `flow.pipeline`, i.e. the client's
     // configured window is on.
-    let pv_req: std::borrow::Cow<'_, [u8]> = match raw_pv_req {
-        Some(b) => std::borrow::Cow::Borrowed(b),
+    let pv_req: std::borrow::Cow<'_, [u8]> = match request {
+        Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
         None if flow.pipeline => {
             // Empty field list → empty `field {}` (= whole structure);
             // see `op_monitor_raw_frames`. Forcing `field(value)` broke

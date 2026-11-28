@@ -986,32 +986,41 @@ pub async fn op_put_args(
 }
 
 /// The parts of a one-call PUT that differ between the `op_put_*` entry
-/// points; [`run_one_shot`] owns the rest. Both run again on every attempt:
+/// points; [`run_one_shot`] owns the rest. All run again on every attempt:
 /// a re-queued op may land on a server of the other byte order, and its
-/// value is rebuilt against the prototype the new channel returns. Both
+/// value is rebuilt against the prototype the new channel returns. All
 /// borrow the caller's arguments, so each attempt takes its own copy.
 #[derive(Clone, Copy)]
-struct OneShotPut<R, D> {
+struct OneShotPut<R, W, D> {
     /// The INIT pvRequest, for the server's byte order.
     pv_request: R,
+    /// Whether this INIT prototype needs the present value before the
+    /// delta is built.
+    fetch_present: W,
     /// The value and the changed bitset that selects it, from the INIT
-    /// prototype.
+    /// prototype and, when fetched, the present value.
     delta: D,
+}
+
+/// [`OneShotPut::fetch_present`] for a delta built from the prototype alone.
+fn without_present(_: &FieldDesc) -> bool {
+    false
 }
 
 /// The one-call PUT: INIT, DATA, completion and DESTROY on one ioid, as
 /// pvxs's `GPROp` runs it (`clientget.cpp:110`), re-queued on a lost channel
 /// by [`requeue_on_disconnect`]. The ioid's [`IoidGuard`] releases its router
 /// slot on every exit.
-fn run_one_shot<R, Q, D>(
+fn run_one_shot<R, Q, W, D>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
-    put: OneShotPut<R, D>,
+    put: OneShotPut<R, W, D>,
 ) -> impl std::future::Future<Output = PvaResult<()>>
 where
     R: Fn(bool) -> Q + Copy,
     Q: AsRef<[u8]>,
-    D: Fn(&FieldDesc) -> PvaResult<(PvField, BitSet)> + Copy,
+    W: Fn(&FieldDesc) -> bool + Copy,
+    D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
 {
     requeue_on_disconnect(channel, op_timeout, move |budget| {
         one_shot_attempt(channel, budget, put)
@@ -1019,15 +1028,16 @@ where
 }
 
 /// One attempt of [`run_one_shot`].
-async fn one_shot_attempt<R, Q, D>(
+async fn one_shot_attempt<R, Q, W, D>(
     channel: &Arc<Channel>,
     op_timeout: Duration,
-    put: OneShotPut<R, D>,
+    put: OneShotPut<R, W, D>,
 ) -> PvaResult<()>
 where
     R: Fn(bool) -> Q,
     Q: AsRef<[u8]>,
-    D: Fn(&FieldDesc) -> PvaResult<(PvField, BitSet)>,
+    W: Fn(&FieldDesc) -> bool,
+    D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)>,
 {
     let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
     let order = server.byte_order();
@@ -1059,7 +1069,28 @@ where
     ioid_guard.arm_destroy(sid);
     let intro = init.introspection;
 
-    let (value, changed) = (put.delta)(&intro)?;
+    // pvxs reads the present value via `GPROp::GetOPut` — a CMD_PUT
+    // data-phase frame with `subcmd=0x40` and no value body, on THIS put's
+    // own `ioid`, so the server returns it through the put's own pvRequest
+    // mask before the exec (clientget.cpp:258,299-300,536). An error STATUS
+    // reply stays best-effort (`None`): the delta falls back to its
+    // no-snapshot path. A transport failure (send / timeout / malformed
+    // reply) fails the op instead: a late snapshot reply on this op's frame
+    // stream would desync the exec done-frame await. A malformed reply also
+    // resets the circuit (pvxs `M.fault()`), via `decode_op_or_reset`.
+    let present = if (put.fetch_present)(&intro) {
+        let get_oput = codec.build_put_get(sid, ioid);
+        server.send_for_channel(sid, get_oput).await?;
+        let snap_frame = await_frame(&mut stream, op_timeout).await?;
+        match decode_op_or_reset(&server, &snap_frame, Some(&intro))? {
+            OpResponse::Data(d) => Some(d.value),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let (value, changed) = (put.delta)(&intro, present.as_ref())?;
 
     let mut payload = Vec::new();
     payload.put_u32(sid, order);
@@ -1132,7 +1163,8 @@ pub async fn op_put_field(
                     std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], big_endian))
                 }
             },
-            delta: |intro: &FieldDesc| {
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 build_field_delta(
                     intro,
                     &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
@@ -1243,7 +1275,8 @@ async fn op_put_fields_inner(
             // assigned fields' bits. Shared with the deferred CLI token
             // classifier (`build_put_from_args`) so both produce identical wire
             // deltas for the same assignments.
-            delta: |intro: &FieldDesc| build_field_delta(intro, assignments),
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| build_field_delta(intro, assignments),
         },
     )
     .await
@@ -1270,7 +1303,8 @@ pub async fn op_put_field_with_request(
         op_timeout,
         OneShotPut {
             pv_request: |_: bool| pv_req,
-            delta: |intro: &FieldDesc| {
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 build_field_delta(
                     intro,
                     &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
@@ -1312,7 +1346,8 @@ pub async fn op_put_value_field_with_request(
             // `field_path` is an NT-style struct carrying a `value` child,
             // drill one level deeper so the typed value lands on the actual
             // scalar/array leaf (pvxs `linkBuildPut:138-143`).
-            delta: |intro: &FieldDesc| {
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 let effective_path = effective_typed_put_path(intro, field_path);
                 build_field_delta(intro, &[(effective_path, PutLeaf::Typed(value.clone()))])
             },
@@ -1380,7 +1415,8 @@ pub async fn op_put_value(
         op_timeout,
         OneShotPut {
             pv_request: build_pv_request_value_only,
-            delta: |intro: &FieldDesc| value_put_delta(intro, value),
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
     )
     .await
@@ -1402,7 +1438,8 @@ pub async fn op_put_value_raw(
         op_timeout,
         OneShotPut {
             pv_request: |_: bool| pv_req,
-            delta: |intro: &FieldDesc| value_put_delta(intro, value),
+            fetch_present: without_present,
+            delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
     )
     .await
@@ -1432,8 +1469,8 @@ async fn op_put_inner(
     .await
 }
 
-/// Single owner of the PUT INIT → DATA → done wire dance. The value to
-/// send is produced by `build_value` *after* the server returns the
+/// The one-call PUT through [`run_one_shot`] for a value built by the
+/// caller. The value to send is produced by `build_value` *after* the server returns the
 /// prototype introspection, so callers whose value parsing depends on
 /// the prototype (e.g. the legacy positional array form, where
 /// "scalar array" vs "scalar" decides whether the first token is a
@@ -1465,137 +1502,19 @@ where
     FB: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)>,
     WP: Fn(&FieldDesc) -> bool,
 {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_inner_build_attempt(channel, raw_pv_req, budget, &wants_previous, &build_value)
-    })
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: |big_endian: bool| match raw_pv_req {
+                Some(b) => std::borrow::Cow::Borrowed(b),
+                None => std::borrow::Cow::Owned(build_pv_request_value_only(big_endian)),
+            },
+            fetch_present: &wants_previous,
+            delta: &build_value,
+        },
+    )
     .await
-}
-
-/// One attempt of [`op_put_inner_build`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op. The builders are
-/// borrowed, not consumed, because a re-issued PUT rebuilds its value
-/// against the prototype the *new* channel returns.
-async fn op_put_inner_build_attempt<FB, WP>(
-    channel: &Arc<Channel>,
-    raw_pv_req: Option<&[u8]>,
-    op_timeout: Duration,
-    wants_previous: &WP,
-    build_value: &FB,
-) -> PvaResult<()>
-where
-    FB: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)>,
-    WP: Fn(&FieldDesc) -> bool,
-{
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let pv_req = match raw_pv_req {
-        Some(b) => b.to_vec(),
-        None => build_pv_request_value_only(big_endian),
-    };
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    // INIT
-    let init_req = codec.build_put_init(sid, ioid, &pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            server.unregister_ioid(ioid);
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        server.unregister_ioid(ioid);
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    // Get-first snapshot for builders that resolve against the current
-    // value (e.g. an enum write matched by choice label). Fetched only when
-    // the prototype calls for it. pvput.cpp:409 (get=true) / pvput.cpp:186-188.
-    //
-    // pvxs reads the snapshot via `GPROp::GetOPut` — a CMD_PUT data-phase
-    // frame with `subcmd=0x40` and no value body, on THIS put's own `ioid`,
-    // so the server returns the current value through the put's own
-    // pvRequest mask before the exec (clientget.cpp:258,299-300,536). The
-    // previous code opened a separate `ChannelGet` with an empty all-fields
-    // pvRequest — an extra op/RTT, a fresh ioid, and a wider field read than
-    // the put mask. An error STATUS reply stays best-effort (`None`): the
-    // builder runs and falls back to its no-snapshot path (an enum-by-label
-    // build then fails on its own). But because the snapshot now shares this
-    // op's frame stream, a transport failure (send / timeout / malformed
-    // reply) must fail the op rather than fall back — a late snapshot reply
-    // would desync the exec done-frame await. A malformed reply also resets
-    // the circuit (pvxs `M.fault()`), via `decode_op_or_reset`.
-    let previous = if wants_previous(&intro) {
-        let get_oput = codec.build_put_get(sid, ioid);
-        server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_frame(&mut stream, op_timeout).await?;
-        match decode_op_or_reset(&server, &snap_frame, Some(&intro))? {
-            OpResponse::Data(d) => Some(d.value),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    // Build the value AND its changed-bitset against the prototype. The
-    // builder owns the changed-bit decision because only it knows which
-    // fields it actually wrote: a bare `.value` write marks the value
-    // bit, a deferred field=value delta marks each assigned path's bit.
-    let (value, changed) = build_value(&intro, previous.as_ref())?;
-
-    // DATA
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
-    // only the fields whose bit is set. Encode consistently.
-    encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
-    result
 }
 
 // ── Two-phase PUT ──────────────────────────────────────────────────────

@@ -754,8 +754,9 @@ pub fn decode_op_response_cached(
 /// equivalent.
 ///
 /// `cache` holds the type-cache slots (pvxs `rxRegistry`); `introspection`
-/// maps an in-flight IOID to the FieldDesc captured from its INIT response,
-/// so a later DATA frame's `any`-bearing value can be walked. Both are
+/// maps an in-flight IOID to the FieldDesc captured from its INIT response
+/// when that type can hold a variant, so a later DATA frame's `any`-bearing
+/// value can be walked. Both are
 /// owned by the reader task and threaded across every frame in wire order.
 /// The introspection entry is dropped on MONITOR FINISH here, and on any
 /// op's teardown via
@@ -805,10 +806,13 @@ pub fn flatten_type_cache_markers(
             }
             if subcmd & 0x08 != 0 {
                 // INIT: flatten the single introspection descriptor and
-                // capture it for the matching DATA frame(s).
+                // capture it for the matching DATA frame(s) when it can
+                // hold a variant; no other value can carry a marker.
                 if let Some(descs) = rewrite_after_status(frame, order, cache, 5, 1) {
                     if let Some(d) = descs.into_iter().next() {
-                        introspection.insert(ioid, d);
+                        if crate::pvdata::encode::desc_contains_variant(&d) {
+                            introspection.insert(ioid, d);
+                        }
                     }
                 }
                 return;
@@ -904,17 +908,13 @@ fn flatten_op_data_value(
     ioid: u32,
     introspection: &dashmap::DashMap<u32, FieldDesc>,
 ) {
-    // Clone the captured introspection and drop the DashMap read guard
-    // before the (potentially multi-MiB) value walk — never hold a shard
-    // lock across the walk.
+    // Only a variant-bearing type is captured, so a value without an entry
+    // cannot carry a marker and goes verbatim. Clone the entry and drop the
+    // DashMap read guard before the (potentially multi-MiB) value walk —
+    // never hold a shard lock across the walk.
     let Some(intro) = introspection.get(&ioid).map(|r| r.value().clone()) else {
         return;
     };
-    // Cheap gate: a value with no Variant/VariantArray anywhere cannot
-    // carry an embedded marker — keep the zero-copy verbatim path.
-    if !crate::pvdata::encode::desc_contains_variant(&intro) {
-        return;
-    }
 
     // Locate the `changed | value | [overrun]` region, then decode the changed
     // BitSet that precedes the value. Any early return leaves the frame as-is.
@@ -1523,6 +1523,73 @@ mod tests {
                 other => panic!("expected Structure value, got {other:?}"),
             },
             other => panic!("expected Data, got {other:?}"),
+        }
+    }
+
+    /// The reader keeps an INIT type only when it can hold a variant: no
+    /// other DATA value can carry a marker, so a plain type captures nothing,
+    /// whether its descriptor came inline or through a `0xFD` define, and its
+    /// DATA goes verbatim.
+    #[test]
+    fn reader_captures_no_introspection_for_a_type_without_a_variant() {
+        use crate::proto::WriteExt;
+        use crate::pvdata::{PvField, ScalarType, ScalarValue};
+
+        let order = ByteOrder::Little;
+        let intro = FieldDesc::Structure {
+            struct_id: "x".into(),
+            fields: vec![("v".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let mut inline = Vec::new();
+        crate::pvdata::encode::encode_type_desc(&intro, order, &mut inline);
+        let mut defined = vec![0xFD, 0x07, 0x00];
+        defined.extend_from_slice(&inline);
+
+        let mut reader_cache = crate::pvdata::encode::TypeCache::new();
+        let reader_intro = dashmap::DashMap::new();
+        for (ioid, desc) in [(9u32, &inline), (10u32, &defined)] {
+            let mut init = Vec::new();
+            init.put_u32(ioid, order);
+            init.put_u8(0x08);
+            Status::ok().write_into(order, &mut init);
+            init.extend_from_slice(desc);
+            let mut init_frame = Frame {
+                header: PvaHeader::application(true, order, Command::Get.code(), init.len() as u32),
+                payload: init,
+            };
+            flatten_type_cache_markers(&mut init_frame, &mut reader_cache, &reader_intro);
+            assert!(
+                reader_intro.is_empty(),
+                "ioid {ioid}: a plain type was captured"
+            );
+
+            let mut data = Vec::new();
+            data.put_u32(ioid, order);
+            data.put_u8(0x00);
+            Status::ok().write_into(order, &mut data);
+            let mut changed = BitSet::new();
+            changed.set(1);
+            data.extend_from_slice(&changed.encode(order));
+            data.put_u32(42, order);
+            let mut data_frame = Frame {
+                header: PvaHeader::application(true, order, Command::Get.code(), data.len() as u32),
+                payload: data,
+            };
+            let pre = data_frame.payload.clone();
+            flatten_type_cache_markers(&mut data_frame, &mut reader_cache, &reader_intro);
+            assert_eq!(data_frame.payload, pre);
+            match decode_op_response(&data_frame, Some(&intro)).unwrap() {
+                OpResponse::Data(d) => match d.value {
+                    PvField::Structure(s) => {
+                        assert!(matches!(
+                            s.fields[0].1,
+                            PvField::Scalar(ScalarValue::Int(42))
+                        ))
+                    }
+                    other => panic!("expected Structure value, got {other:?}"),
+                },
+                other => panic!("expected Data, got {other:?}"),
+            }
         }
     }
 

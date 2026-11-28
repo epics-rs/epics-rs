@@ -13655,3 +13655,50 @@ fn review_deferred_limit_is_asked_once() {
     let asked = device.0.load(Ordering::Relaxed);
     assert_eq!((asked, sent(&mut rx)), (1, vec![MotorCommand::Poll]));
 }
+
+#[test]
+fn test_retry_on_idle_record_clears_dmov_before_the_move_block() {
+    // Closed-loop DOL skips the button collection (C 1994), so a JOGF
+    // press parks MIP_JOG_REQ on the idle record and the next callback
+    // runs maybeRetry (1431). Its DMOV clear (1077) lets too_small
+    // (2333-2343) end the too-small retry as MIP_DONE.
+    let mut rec = retried_under_rdbd_in_steps();
+    rec.links.omsl = 1;
+    rec.links.dol = "setpoint_src.VAL".into();
+    rec.set_link_type("DOL", LinkType::Db);
+    rec.init_record(1).unwrap();
+    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4998.0, 16659.0, false,
+    )));
+    let e = rec.do_process();
+    assert_eq!(rec.retry.rcnt, 2);
+    assert!(e.commands.is_empty());
+    assert!(rec.stat.mip.is_empty(), "mip {:?}", rec.stat.mip);
+    assert_eq!(rec.stat.dmov, 1);
+}
+
+#[test]
+fn test_in_position_retry_on_idle_record_clears_dmov() {
+    // The same retry under RMOD_I: maybeRetry clears DMOV (1077) before
+    // postProcess re-arms the settle delay (1432-1438).
+    let mut rec = retried_under_rdbd_in_steps();
+    rec.retry.rmod = RetryMode::InPosition;
+    rec.links.omsl = 1;
+    rec.links.dol = "setpoint_src.VAL".into();
+    rec.set_link_type("DOL", LinkType::Db);
+    rec.init_record(1).unwrap();
+    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4998.0, 16659.0, false,
+    )));
+    let e = rec.do_process();
+    assert!(e.commands.is_empty());
+    assert!(e.schedule_delay.is_some());
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
+    assert_eq!((rec.retry.rcnt, rec.stat.dmov), (2, 0));
+}

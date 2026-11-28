@@ -645,6 +645,10 @@ impl MotorRecord {
                 // after enter_do_work's LVIO has seen MIP_DONE.
                 return BlockExit::Collect;
             }
+            // C 1077-1078: DMOV FALSE, unposted, on both retry kinds, so
+            // the move block enters on !dmov (2241) and its too_small
+            // restore (2333) applies.
+            self.stat.dmov = 0;
             if self.retry.rmod == RetryMode::InPosition {
                 // C RMOD_I (motorRecord.cc:1432-1438): no move is
                 // re-issued — callbackRequestDelayed(dly) re-arms the
@@ -685,9 +689,6 @@ impl MotorRecord {
                 self.plan_absolute_move(effects);
                 return BlockExit::MoveBlock;
             }
-            // C 1077-1078: DMOV FALSE, unposted, so Go's move block
-            // enters on !dmov (2241).
-            self.stat.dmov = 0;
         } else {
             // Close enough or RTRY disabled. C maybeRetry: the
             // close-enough else-branch clears MISS

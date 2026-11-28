@@ -4,7 +4,7 @@ mod access_commands;
 /// is its other caller (`iocInit.c:187`).
 #[cfg(test)]
 pub(crate) use access_commands::AsInitOutcome;
-pub(crate) use access_commands::{as_init, as_shutdown};
+pub(crate) use access_commands::{as_init, as_set_filename, as_set_substitutions, as_shutdown};
 mod breakpoint_commands;
 mod commands;
 pub use commands::{DbLoadRecordsHook, db_load_records_hook, set_db_load_records_hook};

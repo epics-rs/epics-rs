@@ -40,13 +40,24 @@ struct AsState {
     /// Macro substitutions applied when reading the ACF, set by
     /// `asSetSubstitutions`.
     substitutions: Option<Vec<u8>>,
-    /// C's `firstTime` (`asDbLib.c:113`), inverted so that `Default`
-    /// carries C's initial value. `asInitCommon` flips it through an
-    /// `epicsThreadOnce` at the TOP of the function (`:122`), before any
-    /// branch, so it is set even on the early return — and the flip is what
-    /// splits the silent "access security will NEVER be turned on" of a
-    /// first bare `asInit` from the diagnosed refusal every later one makes.
-    as_init_ran: bool,
+    /// C's `firstTime` and `asActive`, both process-wide.
+    activity: AsActivity,
+}
+
+/// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
+/// as one state. Both belong to the process, not to the policy cell an
+/// `asInit` is handed, so whether a later `asInit` is refused cannot depend
+/// on which cell its shell holds.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum AsActivity {
+    /// `firstTime` is TRUE: no `asInit` has run.
+    #[default]
+    FirstTime,
+    /// An `asInit` ran and access security is not on, so every later one is
+    /// refused (`asDbLib.c:130-134`).
+    Off,
+    /// A policy is active (`asLibRoutines.c:169`).
+    On,
 }
 
 fn as_state() -> &'static Mutex<AsState> {
@@ -86,14 +97,15 @@ pub(crate) fn reset_as_state_for_test() {
 /// the silent "never turned on" one. C's other half, freeing `pasbase`, has
 /// nothing to free here: the live policy is the IOC's own
 /// [`AcfCell`](crate::server::access_security::AcfCell), which no later IOC
-/// is handed.
+/// is handed. `asActive` goes back too, since that next cell starts empty;
+/// C leaves it set over the freed `pasbase`.
 ///
 /// Deviation, a C bug not copied: C's `firstTime` is cleared only by the
 /// `epicsThreadOnce` at `asDbLib.c:126`, which never runs again, so after
 /// `asShutdown` sets it (`:160`) every later `asInit` takes the first-time
 /// branch and skips `asCaStop`. Here the next `asInit` alone sees it.
 pub(crate) fn as_shutdown() {
-    as_state().lock().unwrap().as_init_ran = false;
+    as_state().lock().unwrap().activity = AsActivity::FirstTime;
 }
 
 /// Register the `as*` command family on `registry`.
@@ -146,26 +158,39 @@ fn cmd_as_set_filename() -> CommandDef {
         }],
         "asSetFilename <ascf> — Set path+file of ACF file. Run asInit to (re)load.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            // C frees `pacf` unconditionally and only re-allocates when `acf`
-            // is non-NULL (`asDbLib.c:70-89`), so an argument-less call CLEARS
-            // the deferred path and returns 0 — no warning, no failed line.
-            let ArgValue::String(path) = &args[0] else {
-                as_state().lock().unwrap().filename = None;
-                return Ok(CommandOutcome::Continue);
+            let path = match &args[0] {
+                ArgValue::String(path) => Some(path.as_bytes()),
+                _ => None,
             };
-            let path = path.as_bytes().to_vec();
-            // C `asDbLib.c:79-83`: the ONLY thing this command prints, and
-            // only for a path that will be resolved against the IOC's
-            // working directory at `asInit` time rather than against the
-            // startup script. `strchr(pacf, ':')` is C's, and it spares a
-            // Windows drive letter as much as a `host:path`.
-            if !path.starts_with(b"/") && !path.contains(&b':') {
-                ctx.println("asSetFilename: Warning - relative paths won't usually work");
-            }
-            as_state().lock().unwrap().filename = Some(path);
+            as_set_filename(path, &|line| ctx.println(line));
             Ok(CommandOutcome::Continue)
         },
     )
+}
+
+/// C `asSetFilename` (`asDbLib.c:70-89`), for the iocsh command and
+/// [`IocBuilder::as_set_filename`](crate::server::ioc_builder::IocBuilder::as_set_filename).
+/// `out` is the caller's stdout.
+pub(crate) fn as_set_filename(path: Option<&[u8]>, out: &dyn Fn(&str)) {
+    // C frees `pacf` unconditionally and only re-allocates when `acf` is
+    // non-NULL, so a NULL CLEARS the deferred path — no warning.
+    let Some(path) = path else {
+        as_state().lock().unwrap().filename = None;
+        return;
+    };
+    // C `asDbLib.c:79-83`: the ONLY thing it prints, and only for a path
+    // that will be resolved against the IOC's working directory at `asInit`
+    // time rather than against the startup script. `strchr(pacf, ':')` is
+    // C's, and it spares a Windows drive letter as much as a `host:path`.
+    if !path.starts_with(b"/") && !path.contains(&b':') {
+        out("asSetFilename: Warning - relative paths won't usually work");
+    }
+    as_state().lock().unwrap().filename = Some(path.to_vec());
+}
+
+/// C `asSetSubstitutions` (`asDbLib.c:91-105`); `None` clears them.
+pub(crate) fn as_set_substitutions(substitutions: Option<&[u8]>) {
+    as_state().lock().unwrap().substitutions = substitutions.map(<[u8]>::to_vec);
 }
 
 /// `asSetSubstitutions <substitutions>` — record macro substitutions
@@ -179,14 +204,12 @@ fn cmd_as_set_substitutions() -> CommandDef {
         }],
         "asSetSubstitutions <subs> — Set substitutions used when reading the ACF file.",
         |args: &[ArgValue], _ctx: &CommandContext| {
-            // Same shape as `asSetFilename` above: C stores NULL and returns 0
-            // (`asDbLib.c:91-105`), which clears any substitutions a previous
-            // call left behind.
-            let ArgValue::String(subs) = &args[0] else {
-                as_state().lock().unwrap().substitutions = None;
-                return Ok(CommandOutcome::Continue);
-            };
-            as_state().lock().unwrap().substitutions = Some(subs.as_bytes().to_vec());
+            // An argument-less call is C's NULL, which clears any
+            // substitutions a previous call left behind.
+            as_set_substitutions(match &args[0] {
+                ArgValue::String(subs) => Some(subs.as_bytes()),
+                _ => None,
+            });
             Ok(CommandOutcome::Continue)
         },
     )
@@ -264,17 +287,24 @@ pub(crate) fn as_init(
     // with that snapshot, as C's `epicsThreadOnce` does.
     let (was_first_time, filename, substitutions) = {
         let mut st = as_state().lock().unwrap();
-        let was_first_time = !st.as_init_ran;
-        st.as_init_ran = true;
+        let was_first_time = st.activity == AsActivity::FirstTime;
+        if was_first_time {
+            // The first call is handed the IOC's cell; one its builder
+            // already loaded is C's `asActive` set before `iocInit`.
+            st.activity = if acf.load().is_some() {
+                AsActivity::On
+            } else {
+                AsActivity::Off
+            };
+        } else if st.activity == AsActivity::Off {
+            return AsInitOutcome::NotActive;
+        }
         (
             was_first_time,
             st.filename.clone(),
             st.substitutions.clone(),
         )
     };
-    if !was_first_time && acf.load().is_none() {
-        return AsInitOutcome::NotActive;
-    }
     let Some(filename) = filename else {
         return if was_first_time {
             AsInitOutcome::NeverEnabled
@@ -290,6 +320,7 @@ pub(crate) fn as_init(
     // ACCESS_RIGHTS and policy caches drop (C: `asInitialize` swaps `pasbase`
     // and re-computes every ASGCLIENT, asLibRoutines.c `asInitCommon`).
     acf.install(config);
+    as_state().lock().unwrap().activity = AsActivity::On;
     AsInitOutcome::Loaded
 }
 

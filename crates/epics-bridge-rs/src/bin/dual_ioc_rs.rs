@@ -228,9 +228,9 @@ async fn run() -> ExitCode {
     // double-scans.
     let db = ioc.database().clone();
 
-    // One live policy cell for both protocol servers, so an ACF
+    // The build's policy cell for both protocol servers, so an ACF
     // (re)load gates CA and PVA together.
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
+    let acf = ioc.acf().clone();
     // RSRV's sockets, bound at init, served once `iocRun` has run.
     let mut servers = std::mem::take(ioc.servers());
     ioc.run().await;

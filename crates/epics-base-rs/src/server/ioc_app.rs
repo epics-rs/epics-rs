@@ -1280,9 +1280,7 @@ fn soft_main_to_ioc_init(
             Some(decision) => SoftMainEnd::NotRunning {
                 interactive: decision.interactive,
             },
-            None => SoftMainEnd::Failed(IocRunFailure::Startup(CaError::InvalidValue(
-                "iocBuild: asInit Failed.".into(),
-            ))),
+            None => SoftMainEnd::Failed(IocRunFailure::Startup(as_init_failed())),
         },
     }
 }
@@ -2021,6 +2019,12 @@ pub(crate) fn build_as_init(
         return false;
     }
     true
+}
+
+/// What a build that stopped at [`build_as_init`] returns as an error, its
+/// lines already printed.
+pub(crate) fn as_init_failed() -> CaError {
+    CaError::InvalidValue("iocBuild: asInit Failed.".into())
 }
 
 /// The link-set half of C `dbCaLinkInit`: every external link set is

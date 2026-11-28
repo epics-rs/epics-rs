@@ -35,17 +35,9 @@ async fn main() -> CaResult<()> {
         .db_file(&db_file, &HashMap::new())?
         .build_ioc()
         .await?;
-    let db = ioc.database().clone();
+    let (db, acf) = (ioc.database().clone(), ioc.acf().clone());
     ioc.run().await;
-    let server = CaServer::from_parts(
-        db,
-        port,
-        Some(port),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .await?;
+    let server = CaServer::from_parts(db, port, Some(port), acf, None, None).await?;
     epics_base_rs::stderr_println!("[ioc] serving {db_file} on CA port {port}");
     server.run().await
 }

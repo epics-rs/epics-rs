@@ -80,9 +80,9 @@ async fn main() -> CaResult<()> {
     let db = Arc::clone(ioc.database());
 
     // ── Build both servers from the same database ──
-    // One policy cell for both protocols, so an `asInit` from the shell
-    // (or a future ACF reload) gates CA and PVA together.
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
+    // The policy cell the build's `asInit` loaded, for both protocols and the
+    // shell, so a shell `asInit` reloads what CA and PVA enforce together.
+    let acf = ioc.acf().clone();
     // Group PVs (PVA-only) from the records' info(Q:group) tags and then the
     // group file, as every QSRV IOC builds them.
     let group_files: Vec<GroupLoadRequest> = group_file
@@ -178,6 +178,21 @@ async fn parse_and_build(script: &str) -> CaResult<(BareIoc, Option<String>)> {
                     }
                 }
                 ioc = ioc.db_file(&path, &db_macros)?;
+            }
+            continue;
+        }
+
+        // Before `iocInit`, where C's `asInit` reads them (`iocInit.c:187`).
+        if line.starts_with("asSetFilename") {
+            if let Some(path) = parse_single_arg(line) {
+                ioc = ioc.as_set_filename(&expand_macros(&path, &macros));
+            }
+            continue;
+        }
+
+        if line.starts_with("asSetSubstitutions") {
+            if let Some(subs) = parse_single_arg(line) {
+                ioc = ioc.as_set_substitutions(&expand_macros(&subs, &macros));
             }
             continue;
         }

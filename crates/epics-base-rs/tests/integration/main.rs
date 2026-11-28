@@ -303,6 +303,7 @@ mod build_arms_callback_bands;
 mod build_ioc_announces_c_build_hooks;
 mod build_ioc_ca_link_init_precedes_pini;
 mod build_ioc_pini_hook;
+mod build_ioc_runs_as_init;
 mod build_ioc_runs_dset_init_passes;
 mod build_ioc_scans_from_ioc_run;
 mod build_runs_ca_link_init_before_init_record;

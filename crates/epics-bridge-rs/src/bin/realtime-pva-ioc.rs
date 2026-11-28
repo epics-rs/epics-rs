@@ -739,11 +739,11 @@ mod ioc {
         //      finalizes the groups before it returns the store that exposes
         //      them, so the `add_source` below cannot run early.
         //
-        //      A fresh cell holding no ACF: this entry point loads no
-        //      access-security file, and an empty cell grants like
-        //      `AllowAllAccess` — which is what an IOC with no ACF means
-        //      on the CA side too.
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
+        //      The build's policy cell. This entry point names no
+        //      access-security file, so `asInit` left it empty, and an empty
+        //      cell grants like `AllowAllAccess` — which is what an IOC with
+        //      no ACF means on the CA side too.
+        let acf = ioc.acf().clone();
         let mount: QsrvMount = match block_on_sync(build_qsrv_mount(&db, acf, &group_files)) {
             Ok(m) => m,
             Err(_) => {

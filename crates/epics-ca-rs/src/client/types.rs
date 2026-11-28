@@ -19,8 +19,8 @@ use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 /// `(sockaddr_in, ca_uint8_t pri)` — so two channels to the same IOC at
 /// different priorities open independent TCP circuits. The Rust client
 /// mirrors that: every map that used to be keyed by `SocketAddr`
-/// (`connections`, `DirectServerWriters`, the per-circuit flow-control
-/// state) is keyed by `CircuitKey`, and every `TransportCommand` carries the
+/// (`connections`, the per-circuit flow-control state) is keyed by
+/// `CircuitKey`, and every `TransportCommand` carries the
 /// `priority` so the transport manager can route to the right circuit.
 ///
 /// `priority` is the libca CA priority (`0..=99`, `cacChannel::priorityMax`);
@@ -84,14 +84,6 @@ impl DirectServerWriter {
         Ok(())
     }
 }
-
-/// Shared server-writer registry. Transport manager publishes; channel hot
-/// paths read.
-///
-/// keyed by [`CircuitKey`]. A channel's hot path looks up its
-/// writer by `(server_addr, priority)`, so two priorities to one server
-/// write to their own circuits.
-pub(crate) type DirectServerWriters = Arc<DashMap<CircuitKey, DirectServerWriter>>;
 
 // --- Channel snapshot sidecar (Option C, Phase B) ---
 

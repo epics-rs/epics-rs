@@ -934,7 +934,6 @@ impl CaClient {
         let in_flight = InFlightOps::new();
         let cid_alloc = CidAllocator::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
-        let server_writers: DirectServerWriters = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
             Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // Built before the transport, because the circuit's receive path — not
@@ -952,7 +951,6 @@ impl CaClient {
                     transport_evt_tx,
                     in_flight.clone(),
                     exception_slot.clone(),
-                    server_writers.clone(),
                     client_identity.clone(),
                     tls_arc,
                     config.tls_server_name.clone(),
@@ -967,7 +965,6 @@ impl CaClient {
                     transport_evt_tx,
                     in_flight.clone(),
                     exception_slot.clone(),
-                    server_writers.clone(),
                     client_identity.clone(),
                 ))
             }
@@ -7021,19 +7018,6 @@ mod deadline_tests {
         (ch, frames)
     }
 
-    /// [`connected`], its circuit registered in `registry` under its key as
-    /// the transport registers each circuit it dials.
-    fn connected_in(
-        registry: &DirectServerWriters,
-    ) -> (CaChannel, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (ch, frames) = connected();
-        let (addr, writer) = ch
-            .with_snapshot(|s| Ok((s.server_addr, s.writer.clone())))
-            .unwrap();
-        registry.insert((addr, 0), writer);
-        (ch, frames)
-    }
-
     /// The circuit the channel's requests go out on.
     fn circuit(ch: &CaChannel) -> Arc<types::CircuitIo> {
         ch.with_snapshot(|s| Ok(s.writer.io.clone()))
@@ -7151,24 +7135,11 @@ mod deadline_tests {
     /// The transport retired the channel's circuit before the coordinator
     /// handled its close, and may have dialed the server again. A request
     /// still goes to the channel's own circuit (`nciu.cpp:326-328`), so it
-    /// fails at once and leaves no waiter, and none carries the dead sid
-    /// onto the successor.
+    /// fails at once and leaves no waiter.
     #[tokio::test(start_paused = true)]
     async fn a_request_on_a_retired_circuit_fails_at_once() {
-        let registry = DirectServerWriters::default();
-        let (ch, frames) = connected_in(&registry);
-        let retired = circuit(&ch);
+        let (ch, frames) = connected();
         drop(frames);
-        let (write_tx, mut successor_frames) = mpsc::unbounded_channel();
-        let successor = types::CircuitIo::new();
-        registry.insert(
-            (ch.with_snapshot(|s| Ok(s.server_addr)).unwrap(), 0),
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                io: successor.clone(),
-            },
-        );
         let got = task::timeout(BOUND, ch.get_with_timeout(AN_HOUR)).await;
         assert!(
             matches!(got, Ok(Err(CaError::Disconnected))),
@@ -7192,16 +7163,11 @@ mod deadline_tests {
             matches!(nowait, Err(CaError::Disconnected)),
             "put_nowait: {nowait:?}"
         );
+        let io = circuit(&ch);
         assert!(
-            successor_frames.try_recv().is_err(),
-            "a request reached the successor"
+            io.pending_reads().is_empty() && io.pending_writes().is_empty(),
+            "a failed send left its waiter"
         );
-        for io in [&retired, &successor] {
-            assert!(
-                io.pending_reads().is_empty() && io.pending_writes().is_empty(),
-                "a failed send left its waiter"
-            );
-        }
     }
 
     /// Answer the next READ_NOTIFY `frames` carries from `io`'s table, as

@@ -43,8 +43,8 @@ use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
-    Answer, CircuitIo, CircuitKey, DirectServerWriter, DirectServerWriters, ReadClaim, ReadReply,
-    ReadReplyMode, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadReply, ReadReplyMode,
+    SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -1377,14 +1377,9 @@ impl Drop for CircuitDeathGuard {
 /// Retire the circuit a pump reported dead. Both pumps report, and the
 /// second report can come after the key was dialed again, so only the
 /// reporting circuit is removed.
-fn retire(
-    connections: &mut HashMap<CircuitKey, ServerConnection>,
-    server_writers: &DirectServerWriters,
-    (key, io): DeadCircuit,
-) {
+fn retire(connections: &mut HashMap<CircuitKey, ServerConnection>, (key, io): DeadCircuit) {
     if rides(connections, key, &io) {
         connections.remove(&key);
-        server_writers.remove(&key);
     }
 }
 
@@ -1429,7 +1424,6 @@ pub(crate) async fn run_transport_manager(
     // Handing it to the coordinator as an event instead lets a reply that
     // takes the in-flight fast path overtake the exception it should follow.
     exception_slot: super::types::CaExceptionSlot,
-    server_writers: DirectServerWriters,
     // Shared client identity (user / host). Cloned per connect so each
     // new circuit handshakes with the value current at connect time.
     client_identity: super::types::ClientIdentitySlot,
@@ -1517,7 +1511,7 @@ pub(crate) async fn run_transport_manager(
                 // handles the fan-out). It never starts or waits on a
                 // connect, so it skips the per-circuit queue entirely.
                 let Some(circuit) = cmd_circuit_key(&cmd) else {
-                    process_command(cmd, &mut connections, &server_writers, &event_tx);
+                    process_command(cmd, &mut connections, &event_tx);
                     continue;
                 };
 
@@ -1546,7 +1540,6 @@ pub(crate) async fn run_transport_manager(
                         // dead. Abort the dead pair before
                         // spawning a fresh connect.
                         if let Some(old) = connections.remove(&circuit) {
-                            server_writers.remove(&circuit);
                             old._read_task.abort();
                             old._write_task.abort();
                         }
@@ -1609,7 +1602,7 @@ pub(crate) async fn run_transport_manager(
                     note_create_queued(&event_tx, &cmd, &connections[&circuit].io);
                 }
 
-                process_command(cmd, &mut connections, &server_writers, &event_tx);
+                process_command(cmd, &mut connections, &event_tx);
             }
             Some(joined) = pending_connects.join_next() => {
                 let (circuit, io, result) = match joined {
@@ -1627,14 +1620,6 @@ pub(crate) async fn run_transport_manager(
                     .unwrap_or_default();
                 match result {
                     Some(conn) => {
-                        server_writers.insert(
-                            circuit,
-                            DirectServerWriter {
-                                write_tx: conn.write_tx.clone(),
-                                pending_frames: conn.pending_frames.clone(),
-                                io: conn.io.clone(),
-                            },
-                        );
                         connections.insert(circuit, conn);
                         // libca bhe-on-connect parity: announce the
                         // fresh circuit so the coordinator can ask the
@@ -1645,16 +1630,10 @@ pub(crate) async fn run_transport_manager(
                         #[cfg(feature = "client")]
                         let _ = event_tx.send(TransportEvent::ServerConnected { server_addr });
                         for queued_cmd in queued {
-                            process_command(
-                                queued_cmd,
-                                &mut connections,
-                                &server_writers,
-                                &event_tx,
-                            );
+                            process_command(queued_cmd, &mut connections, &event_tx);
                         }
                     }
                     None => {
-                        server_writers.remove(&circuit);
                         // Connect failed. The close comes first, while the
                         // queued creates still ride the circuit, as C's
                         // receive thread runs `cac::destroyIIU` on a failed
@@ -1692,9 +1671,8 @@ pub(crate) async fn run_transport_manager(
                 // the RST never woke (RTEMS libbsd). Idempotent: the sibling
                 // pump's guard fires a second `dead`, which finds the key
                 // empty or held by a newer circuit — so exactly one retirement
-                // runs per circuit. `server_writers` is cleared in lockstep so
-                // no command is framed onto a socket that is being torn down.
-                retire(&mut connections, &server_writers, dead);
+                // runs per circuit.
+                retire(&mut connections, dead);
             }
         }
     }
@@ -1766,7 +1744,6 @@ fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
 fn process_command(
     cmd: TransportCommand,
     connections: &mut HashMap<CircuitKey, ServerConnection>,
-    server_writers: &DirectServerWriters,
     event_tx: &mpsc::UnboundedSender<TransportEvent>,
 ) {
     match cmd {
@@ -1783,13 +1760,7 @@ fn process_command(
             create_hdr.available = CA_MINOR_VERSION as u32;
             let mut frame = create_hdr.to_bytes().to_vec();
             frame.extend_from_slice(&pv_payload);
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
+            send_frame(connections, (server_addr, priority), frame, event_tx);
         }
         TransportCommand::SubscriptionUpdate {
             sid,
@@ -1813,13 +1784,7 @@ fn process_command(
                 );
                 return;
             };
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
+            send_frame(connections, (server_addr, priority), frame, event_tx);
         }
         TransportCommand::Subscribe {
             sid,
@@ -1859,13 +1824,7 @@ fn process_command(
             mask_payload[12..14].copy_from_slice(&mask.to_be_bytes());
 
             let frame = [&hdr.to_bytes_extended()[..], &mask_payload[..]].concat();
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
+            send_frame(connections, (server_addr, priority), frame, event_tx);
         }
         TransportCommand::Unsubscribe {
             sid,
@@ -1905,7 +1864,6 @@ fn process_command(
             hdr.available = subid;
             send_frame(
                 connections,
-                server_writers,
                 (server_addr, priority),
                 hdr.to_bytes_extended().to_vec(),
                 event_tx,
@@ -1926,7 +1884,6 @@ fn process_command(
             hdr.available = cid;
             send_frame(
                 connections,
-                server_writers,
                 (server_addr, priority),
                 hdr.to_bytes().to_vec(),
                 event_tx,
@@ -1960,7 +1917,6 @@ fn process_command(
 
 fn send_frame(
     connections: &mut HashMap<CircuitKey, ServerConnection>,
-    server_writers: &DirectServerWriters,
     circuit: CircuitKey,
     frame: Vec<u8>,
     event_tx: &mpsc::UnboundedSender<TransportEvent>,
@@ -1984,7 +1940,6 @@ fn send_frame(
         false
     };
     if failed && let Some(conn) = connections.remove(&circuit) {
-        server_writers.remove(&circuit);
         let _ = event_tx.send(TransportEvent::TcpClosed {
             server_addr,
             priority,
@@ -3991,11 +3946,10 @@ mod circuit_bound_command_tests {
         let (b, mut frames_b) = established();
         let b_io = b.io.clone();
         let mut connections = HashMap::from([(key(), b)]);
-        let writers = DirectServerWriters::default();
         let (event_tx, _events) = mpsc::unbounded_channel();
 
         for cmd in commands(&CircuitIo::new()) {
-            process_command(cmd, &mut connections, &writers, &event_tx);
+            process_command(cmd, &mut connections, &event_tx);
         }
         let sent = frames_b.try_recv().ok();
         assert!(
@@ -4005,7 +3959,7 @@ mod circuit_bound_command_tests {
         );
 
         for cmd in commands(&b_io) {
-            process_command(cmd, &mut connections, &writers, &event_tx);
+            process_command(cmd, &mut connections, &event_tx);
         }
         let mut sent = Vec::new();
         while let Ok(f) = frames_b.try_recv() {
@@ -4031,14 +3985,13 @@ mod circuit_bound_command_tests {
         let (b, _frames_b) = established();
         let b_io = b.io.clone();
         let mut connections = HashMap::from([(key(), b)]);
-        let writers = DirectServerWriters::default();
 
-        retire(&mut connections, &writers, (key(), CircuitIo::new()));
+        retire(&mut connections, (key(), CircuitIo::new()));
         assert!(
             rides(&connections, key(), &b_io),
             "A's late death report retired B"
         );
-        retire(&mut connections, &writers, (key(), b_io));
+        retire(&mut connections, (key(), b_io));
         assert!(connections.is_empty(), "B's own report retires it");
     }
 }
@@ -6558,20 +6511,16 @@ mod priority_circuit_tests {
     }
 
     /// Spawn a transport manager wired to fresh channels; return its
-    /// command sender, event receiver, and the (observable) per-circuit
-    /// writer registry.
+    /// command sender and event receiver.
     // Only the gated async circuit tests use this.
     #[cfg(tokio_backend)]
     fn spawn_manager() -> (
         mpsc::UnboundedSender<TransportCommand>,
         mpsc::UnboundedReceiver<TransportEvent>,
-        DirectServerWriters,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let in_flight = InFlightOps::new();
-        let server_writers: DirectServerWriters = Arc::new(dashmap::DashMap::new());
-        let observable = server_writers.clone();
         let identity = test_identity();
         #[cfg(not(feature = "experimental-rust-tls"))]
         tokio::spawn(run_transport_manager(
@@ -6581,7 +6530,6 @@ mod priority_circuit_tests {
             event_tx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            server_writers,
             identity,
         ));
         #[cfg(feature = "experimental-rust-tls")]
@@ -6592,13 +6540,12 @@ mod priority_circuit_tests {
             event_tx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            server_writers,
             identity,
             None,
             None,
             std::sync::Arc::new(crate::client::SniOverrides::default()),
         ));
-        (cmd_tx, event_rx, observable)
+        (cmd_tx, event_rx)
     }
 
     /// Read the client's full handshake off a freshly accepted server
@@ -6627,18 +6574,63 @@ mod priority_circuit_tests {
         pri
     }
 
+    /// A server's CREATE_CHAN answer naming `cid` a one-element DOUBLE.
+    #[cfg(tokio_backend)]
+    pub(super) fn create_chan_reply(cid: u32) -> [u8; 16] {
+        let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        hdr.data_type = DbFieldType::Double as u16;
+        hdr.count = 1;
+        hdr.cid = cid;
+        hdr.available = cid;
+        hdr.to_bytes()
+    }
+
+    /// Read the client's CREATE_CHAN off `stream` and answer it, so the
+    /// client hands the channel's circuit writer out in `ChannelCreated`.
     // Only the gated async circuit tests use this.
     #[cfg(tokio_backend)]
-    async fn wait_for_writers(sw: &DirectServerWriters, n: usize) {
+    async fn answer_create_chan(stream: &mut TcpStream) {
+        let mut head = [0u8; 16];
+        stream
+            .read_exact(&mut head)
+            .await
+            .expect("read CREATE_CHAN header");
+        let hdr = CaHeader::from_bytes(&head).expect("parse CREATE_CHAN");
+        assert_eq!(hdr.cmmd, CA_PROTO_CREATE_CHAN);
+        let mut name = vec![0u8; hdr.postsize as usize];
+        stream
+            .read_exact(&mut name)
+            .await
+            .expect("read the PV name");
+        stream
+            .write_all(&create_chan_reply(hdr.cid))
+            .await
+            .expect("answer CREATE_CHAN");
+    }
+
+    /// The circuit writers the next `n` `ChannelCreated` events hand out,
+    /// keyed by the priority of the circuit each arrived on.
+    // Only the gated async circuit tests use this.
+    #[cfg(tokio_backend)]
+    async fn created_writers(
+        event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        n: usize,
+    ) -> HashMap<u8, DirectServerWriter> {
         let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(5));
-        while sw.len() < n {
+        let (mut writers, mut created) = (HashMap::new(), 0);
+        while created < n {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "expected {n} circuit writers, saw {}",
-                sw.len()
+                "expected {n} ChannelCreated, saw {created}"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Ok(Some(TransportEvent::ChannelCreated(c))) =
+                tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await
+            {
+                created += 1;
+                writers.insert(c.priority, c.writer);
+            }
         }
+        writers
     }
 
     /// Test 1: two channels to the same server at different priorities
@@ -6660,12 +6652,13 @@ mod priority_circuit_tests {
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let pri = drain_handshake(&mut s).await;
+                answer_create_chan(&mut s).await;
                 pri_log.lock().await.push(pri);
                 keep.lock().await.push(s); // hold the socket so the circuit stays up
             }
         });
 
-        let (cmd_tx, _event_rx, sw) = spawn_manager();
+        let (cmd_tx, mut event_rx) = spawn_manager();
         cmd_tx
             .send(TransportCommand::CreateChannel {
                 cid: 1,
@@ -6683,18 +6676,12 @@ mod priority_circuit_tests {
             })
             .unwrap();
 
-        wait_for_writers(&sw, 2).await;
+        let writers = created_writers(&mut event_rx, 2).await;
+        let (Some(zero), Some(seven)) = (writers.get(&0), writers.get(&7)) else {
+            panic!("each channel is created on its own priority's circuit");
+        };
         assert!(
-            sw.contains_key(&(addr, 0)),
-            "priority-0 circuit writer missing"
-        );
-        assert!(
-            sw.contains_key(&(addr, 7)),
-            "priority-7 circuit writer missing"
-        );
-        assert_eq!(
-            sw.len(),
-            2,
+            !Arc::ptr_eq(&zero.io, &seven.io),
             "two priorities to one server must yield two independent circuits"
         );
 
@@ -6724,11 +6711,12 @@ mod priority_circuit_tests {
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let pri = drain_handshake(&mut s).await;
+                answer_create_chan(&mut s).await;
                 let _ = sock_tx.send((pri, s));
             }
         });
 
-        let (cmd_tx, mut event_rx, sw) = spawn_manager();
+        let (cmd_tx, mut event_rx) = spawn_manager();
         cmd_tx
             .send(TransportCommand::CreateChannel {
                 cid: 1,
@@ -6756,7 +6744,7 @@ mod priority_circuit_tests {
                 .expect("acceptor closed early");
             socks.insert(pri, s);
         }
-        wait_for_writers(&sw, 2).await;
+        let writers = created_writers(&mut event_rx, 2).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), acceptor).await;
 
         // Tear down the priority-0 circuit by closing its server socket.
@@ -6792,10 +6780,13 @@ mod priority_circuit_tests {
             "dropping the priority-0 server socket must emit TcpClosed{{priority:0}}"
         );
 
-        // The priority-5 circuit is still alive: its writer remains, and a
+        // The priority-5 circuit is still alive: its writer is open, and a
         // fresh frame sent on it actually reaches the server socket.
+        let five = writers
+            .get(&5)
+            .expect("the priority-5 channel's circuit writer");
         assert!(
-            sw.contains_key(&(addr, 5)),
+            !five.write_tx.is_closed(),
             "priority-5 circuit writer must survive the priority-0 teardown"
         );
         cmd_tx
@@ -6804,7 +6795,7 @@ mod priority_circuit_tests {
                 sid: 0,
                 server_addr: addr,
                 priority: 5,
-                circuit: sw.get(&(addr, 5)).unwrap().io.clone(),
+                circuit: five.io.clone(),
             })
             .unwrap();
         let mut s5 = socks.remove(&5).expect("priority-5 server socket");
@@ -6813,6 +6804,10 @@ mod priority_circuit_tests {
         assert!(
             read.is_ok() && read.unwrap().is_ok(),
             "surviving priority-5 circuit must still carry frames after the sibling closed"
+        );
+        assert_eq!(
+            u16::from_be_bytes([frame[0], frame[1]]),
+            CA_PROTO_CLEAR_CHANNEL
         );
         let _ = s5.shutdown().await;
     }
@@ -6849,7 +6844,7 @@ mod circuit_retirement_tests {
     //! any later `CreateChannel`.
     use super::*;
     use crate::client::types::InFlightOps;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -6868,13 +6863,10 @@ mod circuit_retirement_tests {
     fn spawn_manager() -> (
         mpsc::UnboundedSender<TransportCommand>,
         mpsc::UnboundedReceiver<TransportEvent>,
-        DirectServerWriters,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let in_flight = InFlightOps::new();
-        let server_writers: DirectServerWriters = Arc::new(dashmap::DashMap::new());
-        let observable = server_writers.clone();
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
@@ -6886,7 +6878,6 @@ mod circuit_retirement_tests {
             event_tx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            server_writers,
             identity,
         ));
         #[cfg(feature = "experimental-rust-tls")]
@@ -6897,26 +6888,28 @@ mod circuit_retirement_tests {
             event_tx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            server_writers,
             identity,
             None,
             None,
             std::sync::Arc::new(crate::client::SniOverrides::default()),
         ));
-        (cmd_tx, event_rx, observable)
+        (cmd_tx, event_rx)
     }
 
-    /// Accept one client, drain its handshake + CREATE_CHAN, then force an RST
-    /// with `SO_LINGER 0` — the forged-RST-after-establish shape libslirp
-    /// produced on the box, reproduced locally with a real socket.
-    fn accept_then_rst_after_create_chan(listener: std::net::TcpListener) {
+    /// Accept one client, drain its handshake + CREATE_CHAN, answer it so the
+    /// client hands out the channel's writer, and return the socket once the
+    /// test signals `kill` (it has the writer).
+    fn accept_and_create_chan(
+        listener: std::net::TcpListener,
+        kill: std::sync::mpsc::Receiver<()>,
+    ) -> std::net::TcpStream {
         let (sock, _) = listener.accept().expect("accept");
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 4096];
         let mut total = 0usize;
         // The client's handshake is 80 bytes here (VERSION + CLIENT_NAME +
         // HOST_NAME for this process's identity); wait until CREATE_CHAN's
-        // 16-byte header is also in before killing the socket.
+        // 16-byte header is also in before answering it.
         for _ in 0..8 {
             match (&sock).read(&mut buf) {
                 Ok(0) => break,
@@ -6929,52 +6922,76 @@ mod circuit_retirement_tests {
                 Err(_) => break,
             }
         }
+        (&sock)
+            .write_all(&super::priority_circuit_tests::create_chan_reply(1))
+            .expect("answer CREATE_CHAN");
+        // Killing the socket before the client has read the answer could
+        // discard it with the RST.
+        let _ = kill.recv_timeout(Duration::from_secs(10));
+        sock
+    }
+
+    /// Answer CREATE_CHAN, then force an RST with `SO_LINGER 0` — the
+    /// forged-RST-after-establish shape libslirp produced on the box,
+    /// reproduced locally with a real socket.
+    fn accept_then_rst_after_create_chan(
+        listener: std::net::TcpListener,
+        kill: std::sync::mpsc::Receiver<()>,
+    ) {
+        let sock = accept_and_create_chan(listener, kill);
         let s2 = socket2::Socket::from(sock);
         s2.set_linger(Some(Duration::ZERO)).expect("SO_LINGER 0");
         drop(s2);
     }
 
-    /// Wait for `ServerConnected` (establishment) and `TcpClosed` (death) on
-    /// the event stream, then poll the writer map for retirement. Shared by
-    /// both cases. Returns `(established, saw_closed, retired)`.
+    /// Wait for `ServerConnected` (establishment), take the channel's writer
+    /// from `ChannelCreated` and signal the peer to `kill` the socket, wait
+    /// for `TcpClosed` (death), then poll that writer for retirement. Shared
+    /// by both cases. Returns `(established, saw_closed, retired)`.
     async fn observe_establish_close_retire(
         event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
-        sw: &DirectServerWriters,
-        circuit: CircuitKey,
+        kill: std::sync::mpsc::Sender<()>,
     ) -> (bool, bool, bool) {
         let mut established = false;
         let mut saw_closed = false;
+        let mut writer = None;
         let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(15));
         while tokio::time::Instant::now() < deadline && !(established && saw_closed) {
             match tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await {
                 Ok(Some(TransportEvent::ServerConnected { .. })) => established = true,
+                Ok(Some(TransportEvent::ChannelCreated(c))) => {
+                    writer = Some(c.writer);
+                    let _ = kill.send(());
+                }
                 Ok(Some(TransportEvent::TcpClosed { .. })) => saw_closed = true,
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(_) => {}
             }
         }
-        // Retirement: with NO reconnect CreateChannel sent, the writer entry
-        // must become absent on its own. Pre-fix it lingers until a later
-        // CreateChannel (which a prolonged outage never delivers) → this poll
-        // times out and `retired` stays false → the test fails, as it must on
-        // the pre-fix commit.
+        let writer = writer.expect("the answered CREATE_CHAN hands out the circuit's writer");
+        // Retirement: with NO reconnect CreateChannel sent, the circuit's
+        // writer must close on its own, as retiring it aborts its write pump.
+        // Pre-fix the circuit lingers until a later CreateChannel (which a
+        // prolonged outage never delivers) → this poll times out and
+        // `retired` stays false → the test fails, as it must on the pre-fix
+        // commit.
         let retire_by = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(5));
-        while tokio::time::Instant::now() < retire_by && sw.contains_key(&circuit) {
+        while tokio::time::Instant::now() < retire_by && !writer.write_tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let retired = !sw.contains_key(&circuit);
-        (established, saw_closed, retired)
+        (established, saw_closed, writer.write_tx.is_closed())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn rst_after_create_chan_retires_the_circuit_without_a_reconnect() {
         let (std_listener, addr) = std_listener();
 
-        let (cmd_tx, mut event_rx, sw) = spawn_manager();
+        let (cmd_tx, mut event_rx) = spawn_manager();
 
         let l1 = std_listener.try_clone().unwrap();
-        let peer = std::thread::spawn(move || accept_then_rst_after_create_chan(l1));
+        let (kill, kill_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || accept_then_rst_after_create_chan(l1, kill_rx));
 
         cmd_tx
             .send(TransportCommand::CreateChannel {
@@ -6986,7 +7003,7 @@ mod circuit_retirement_tests {
             .unwrap();
 
         let (established, saw_closed, retired) =
-            observe_establish_close_retire(&mut event_rx, &sw, (addr, 0)).await;
+            observe_establish_close_retire(&mut event_rx, kill).await;
         peer.join().unwrap();
 
         assert!(
@@ -7010,30 +7027,14 @@ mod circuit_retirement_tests {
     async fn clean_peer_close_also_retires_the_circuit() {
         let (std_listener, addr) = std_listener();
 
-        let (cmd_tx, mut event_rx, sw) = spawn_manager();
+        let (cmd_tx, mut event_rx) = spawn_manager();
 
         let l1 = std_listener.try_clone().unwrap();
+        let (kill, kill_rx) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
-            let (sock, _) = l1.accept().expect("accept");
-            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut buf = [0u8; 4096];
-            // Establish fully first — drain handshake + CREATE_CHAN — so the
-            // circuit registers before we close; only then a plain FIN.
-            let mut total = 0usize;
-            for _ in 0..8 {
-                match (&sock).read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        if total >= 80 + 16 {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            // Plain FIN: drop without SO_LINGER.
-            drop(sock);
+            // Establish fully first, so the circuit registers before we
+            // close; only then a plain FIN: drop without SO_LINGER.
+            drop(accept_and_create_chan(l1, kill_rx));
         });
 
         cmd_tx
@@ -7046,7 +7047,7 @@ mod circuit_retirement_tests {
             .unwrap();
 
         let (established, saw_closed, retired) =
-            observe_establish_close_retire(&mut event_rx, &sw, (addr, 0)).await;
+            observe_establish_close_retire(&mut event_rx, kill).await;
         peer.join().unwrap();
 
         assert!(established, "the circuit must establish first");

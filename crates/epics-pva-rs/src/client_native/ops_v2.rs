@@ -985,52 +985,61 @@ pub async fn op_put_args(
     .await
 }
 
-/// PUT a single dotted-path field of the channel's structure (e.g.
-/// `"alarm.severity"`, `"value"`, `"display.units"`). pvxs
-/// `PutBuilder::set("path", val)` parity. Server receives a value
-/// where only `field_path` carries the parsed string and every other
-/// field is a default; the changed bitset has only the path's bit
-/// set so the server applies just that one field.
-///
-/// pvRequest is forced to `field(<path>)` so the server INIT
-/// negotiation matches the field layout we'll send.
-pub async fn op_put_field(
-    channel: &Arc<Channel>,
-    field_path: &str,
-    value_str: &str,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_field_attempt(channel, field_path, value_str, budget)
-    })
-    .await
+/// The parts of a one-call PUT that differ between the `op_put_*` entry
+/// points; [`run_one_shot`] owns the rest. Both run again on every attempt:
+/// a re-queued op may land on a server of the other byte order, and its
+/// value is rebuilt against the prototype the new channel returns. Both
+/// borrow the caller's arguments, so each attempt takes its own copy.
+#[derive(Clone, Copy)]
+struct OneShotPut<R, D> {
+    /// The INIT pvRequest, for the server's byte order.
+    pv_request: R,
+    /// The value and the changed bitset that selects it, from the INIT
+    /// prototype.
+    delta: D,
 }
 
-/// One attempt of [`op_put_field`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_field_attempt(
+/// The one-call PUT: INIT, DATA, completion and DESTROY on one ioid, as
+/// pvxs's `GPROp` runs it (`clientget.cpp:110`), re-queued on a lost channel
+/// by [`requeue_on_disconnect`]. The ioid's [`IoidGuard`] releases its router
+/// slot on every exit.
+fn run_one_shot<R, Q, D>(
     channel: &Arc<Channel>,
-    field_path: &str,
-    value_str: &str,
     op_timeout: Duration,
-) -> PvaResult<()> {
+    put: OneShotPut<R, D>,
+) -> impl std::future::Future<Output = PvaResult<()>>
+where
+    R: Fn(bool) -> Q + Copy,
+    Q: AsRef<[u8]>,
+    D: Fn(&FieldDesc) -> PvaResult<(PvField, BitSet)> + Copy,
+{
+    requeue_on_disconnect(channel, op_timeout, move |budget| {
+        one_shot_attempt(channel, budget, put)
+    })
+}
+
+/// One attempt of [`run_one_shot`].
+async fn one_shot_attempt<R, Q, D>(
+    channel: &Arc<Channel>,
+    op_timeout: Duration,
+    put: OneShotPut<R, D>,
+) -> PvaResult<()>
+where
+    R: Fn(bool) -> Q,
+    Q: AsRef<[u8]>,
+    D: Fn(&FieldDesc) -> PvaResult<(PvField, BitSet)>,
+{
     let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
     let order = server.byte_order();
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
     let ioid = alloc_ioid();
 
-    // pvRequest selects exactly the target field so server-side bitset
-    // bookkeeping aligns with the descriptor we'll get back.
-    let pv_req = if field_path.is_empty() {
-        std::borrow::Cow::Borrowed(sentinel_all_fields())
-    } else {
-        std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], big_endian))
-    };
+    let pv_req = (put.pv_request)(big_endian);
     let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
-    let init_req = codec.build_put_init(sid, ioid, &pv_req);
+    let init_req = codec.build_put_init(sid, ioid, pv_req.as_ref());
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame(&mut stream, op_timeout).await?;
     let init = match decode_op_or_reset(&server, &init_frame, None)? {
@@ -1039,23 +1048,18 @@ async fn op_put_field_attempt(
             // Wrong response kind for this op step == impossible op state.
             // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
             server.close();
-            server.unregister_ioid(ioid);
             return Err(PvaError::Protocol(format!(
                 "expected PUT INIT, got {other:?}"
             )));
         }
     };
     if !init.status.is_success() {
-        server.unregister_ioid(ioid);
         return Err(PvaError::RemoteError(init.status));
     }
     ioid_guard.arm_destroy(sid);
     let intro = init.introspection;
 
-    let (value, changed) = build_field_delta(
-        &intro,
-        &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
-    )?;
+    let (value, changed) = (put.delta)(&intro)?;
 
     let mut payload = Vec::new();
     payload.put_u32(sid, order);
@@ -1094,8 +1098,49 @@ async fn op_put_field_attempt(
     ioid_guard.disarm();
     let destroy = codec.build_destroy_request(sid, ioid);
     let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
+    // Free the router slot before this attempt's frames: freed after them,
+    // glibc's free lists cost a multi-field PUT 0.4% more instructions.
+    drop(ioid_guard);
     result
+}
+
+/// PUT a single dotted-path field of the channel's structure (e.g.
+/// `"alarm.severity"`, `"value"`, `"display.units"`). pvxs
+/// `PutBuilder::set("path", val)` parity. Server receives a value
+/// where only `field_path` carries the parsed string and every other
+/// field is a default; the changed bitset has only the path's bit
+/// set so the server applies just that one field.
+///
+/// pvRequest is forced to `field(<path>)` so the server INIT
+/// negotiation matches the field layout we'll send.
+pub async fn op_put_field(
+    channel: &Arc<Channel>,
+    field_path: &str,
+    value_str: &str,
+    op_timeout: Duration,
+) -> PvaResult<()> {
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            // pvRequest selects exactly the target field so server-side bitset
+            // bookkeeping aligns with the descriptor we'll get back.
+            pv_request: |big_endian: bool| {
+                if field_path.is_empty() {
+                    std::borrow::Cow::Borrowed(sentinel_all_fields())
+                } else {
+                    std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], big_endian))
+                }
+            },
+            delta: |intro: &FieldDesc| {
+                build_field_delta(
+                    intro,
+                    &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
+                )
+            },
+        },
+    )
+    .await
 }
 
 /// Clone the sub-value at a dotted path out of a value tree.
@@ -1180,106 +1225,28 @@ async fn op_put_fields_inner(
     pv_req_override: Option<&[u8]>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_fields_inner_attempt(channel, assignments, pv_req_override, budget)
-    })
-    .await
-}
-
-/// One attempt of [`op_put_fields_inner`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_fields_inner_attempt(
-    channel: &Arc<Channel>,
-    assignments: &[(String, PutLeaf)],
-    pv_req_override: Option<&[u8]>,
-    op_timeout: Duration,
-) -> PvaResult<()> {
     if assignments.is_empty() {
         return Err(PvaError::InvalidValue("no field assignments".into()));
     }
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let derived_req;
-    let pv_req: &[u8] = match pv_req_override {
-        Some(bytes) => bytes,
-        None => {
-            let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
-            derived_req = build_pv_request_fields(&paths, big_endian);
-            &derived_req
-        }
-    };
-
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    let init_req = codec.build_put_init(sid, ioid, pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            server.unregister_ioid(ioid);
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        server.unregister_ioid(ioid);
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    // Build the delta from the prototype default, marking only the
-    // assigned fields' bits. Shared with the deferred CLI token
-    // classifier (`build_put_from_args`) so both produce identical wire
-    // deltas for the same assignments.
-    let (value, changed) = build_field_delta(&intro, assignments)?;
-
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
-    result
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: |big_endian: bool| match pv_req_override {
+                Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+                None => {
+                    let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
+                    std::borrow::Cow::Owned(build_pv_request_fields(&paths, big_endian))
+                }
+            },
+            // Build the delta from the prototype default, marking only the
+            // assigned fields' bits. Shared with the deferred CLI token
+            // classifier (`build_put_from_args`) so both produce identical wire
+            // deltas for the same assignments.
+            delta: |intro: &FieldDesc| build_field_delta(intro, assignments),
+        },
+    )
+    .await
 }
 
 /// PUT a single dotted-path field using a caller-provided pvRequest.
@@ -1298,93 +1265,20 @@ pub async fn op_put_field_with_request(
     value_str: &str,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_field_with_request_attempt(channel, field_path, pv_req, value_str, budget)
-    })
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: |_: bool| pv_req,
+            delta: |intro: &FieldDesc| {
+                build_field_delta(
+                    intro,
+                    &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
+                )
+            },
+        },
+    )
     .await
-}
-
-/// One attempt of [`op_put_field_with_request`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_field_with_request_attempt(
-    channel: &Arc<Channel>,
-    field_path: &str,
-    pv_req: &[u8],
-    value_str: &str,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    let init_req = codec.build_put_init(sid, ioid, pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            server.unregister_ioid(ioid);
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        server.unregister_ioid(ioid);
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    let (value, changed) = build_field_delta(
-        &intro,
-        &[(field_path.to_string(), PutLeaf::Str(value_str.to_string()))],
-    )?;
-
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
-    result
 }
 
 /// PUT a pre-built [`PvField`] into a single dotted-path field of the
@@ -1409,96 +1303,22 @@ pub async fn op_put_value_field_with_request(
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_value_field_with_request_attempt(channel, field_path, pv_req, value, budget)
-    })
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: |_: bool| pv_req,
+            // Resolve the effective leaf path: if the introspected field at
+            // `field_path` is an NT-style struct carrying a `value` child,
+            // drill one level deeper so the typed value lands on the actual
+            // scalar/array leaf (pvxs `linkBuildPut:138-143`).
+            delta: |intro: &FieldDesc| {
+                let effective_path = effective_typed_put_path(intro, field_path);
+                build_field_delta(intro, &[(effective_path, PutLeaf::Typed(value.clone()))])
+            },
+        },
+    )
     .await
-}
-
-/// One attempt of [`op_put_value_field_with_request`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_value_field_with_request_attempt(
-    channel: &Arc<Channel>,
-    field_path: &str,
-    pv_req: &[u8],
-    value: &PvField,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    let init_req = codec.build_put_init(sid, ioid, pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            server.unregister_ioid(ioid);
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        server.unregister_ioid(ioid);
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    // Resolve the effective leaf path: if the introspected field at
-    // `field_path` is an NT-style struct carrying a `value` child,
-    // drill one level deeper so the typed value lands on the actual
-    // scalar/array leaf (pvxs `linkBuildPut:138-143`).
-    let effective_path = effective_typed_put_path(&intro, field_path);
-    let (put_value, changed) =
-        build_field_delta(&intro, &[(effective_path, PutLeaf::Typed(value.clone()))])?;
-
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    encode_pv_field_with_bitset(&put_value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    server.unregister_ioid(ioid);
-    result
 }
 
 /// Resolve the effective leaf path for a typed field-targeted PUT, as pvxs
@@ -1555,87 +1375,15 @@ pub async fn op_put_value(
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_value_attempt(channel, value, budget)
-    })
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: build_pv_request_value_only,
+            delta: |intro: &FieldDesc| value_put_delta(intro, value),
+        },
+    )
     .await
-}
-
-/// One attempt of [`op_put_value`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_value_attempt(
-    channel: &Arc<Channel>,
-    value: &PvField,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let pv_req = build_pv_request_value_only(big_endian);
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    let init_req = codec.build_put_init(sid, ioid, &pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    let (put_value, changed) = value_put_delta(&intro, value)?;
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
-    // only the fields whose bit is set. Encode consistently.
-    encode_pv_field_with_bitset(&put_value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    result
 }
 
 /// PUT a pre-built [`PvField`] with a caller-provided pvRequest.
@@ -1649,85 +1397,15 @@ pub async fn op_put_value_raw(
     value: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<()> {
-    requeue_on_disconnect(channel, op_timeout, |budget| {
-        op_put_value_raw_attempt(channel, pv_req, value, budget)
-    })
+    run_one_shot(
+        channel,
+        op_timeout,
+        OneShotPut {
+            pv_request: |_: bool| pv_req,
+            delta: |intro: &FieldDesc| value_put_delta(intro, value),
+        },
+    )
     .await
-}
-
-/// One attempt of [`op_put_value_raw`]; [`requeue_on_disconnect`] runs it
-/// again from the top when the channel is lost mid-op.
-async fn op_put_value_raw_attempt(
-    channel: &Arc<Channel>,
-    pv_req: &[u8],
-    value: &PvField,
-    op_timeout: Duration,
-) -> PvaResult<()> {
-    let (server, sid) = ensure_active_with_op_timeout(channel, op_timeout).await?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
-    let ioid = alloc_ioid();
-
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
-
-    let init_req = codec.build_put_init(sid, ioid, pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        return Err(PvaError::RemoteError(init.status));
-    }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
-
-    let (put_value, changed) = value_put_delta(&intro, value)?;
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(0x00);
-    changed.write_into(order, &mut payload);
-    encode_pv_field_with_bitset(&put_value, &intro, &changed, 0, order, &mut payload);
-    let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-    let mut frame = Vec::new();
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
-
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    result
 }
 
 async fn op_put_inner(

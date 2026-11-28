@@ -98,7 +98,7 @@
 //! event thread awaits it in its `select` and writes the deferred WRITE_NOTIFY
 //! reply under the SAME send lock, so the dispatch thread stays responsive and
 //! there is ONE owner of async socket writes. The one thing that does park the
-//! dispatch thread is a postponed request, waited out in `rerun_after` with the
+//! dispatch thread is a postponed request, waited out in `resume_after` with the
 //! client lock let go — among them the channel-level wait below, which is C
 //! parking the client's receive thread on `blockSem`. The event thread's reply releases it, and
 //! that thread takes the client lock to retire a destroyed channel, so no

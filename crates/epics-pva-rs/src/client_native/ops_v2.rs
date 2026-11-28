@@ -1047,22 +1047,22 @@ where
     let ioid = alloc_ioid();
 
     let pv_req = (put.pv_request)(big_endian);
-    let mut stream = server.register_ioid_stream(sid, ioid, Command::Put.code());
+    let (init_rx, mut reply_rx) = server.register_ioid_twoshot(sid, ioid, Command::Put.code());
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let init_req = codec.build_put_init(sid, ioid, pv_req.as_ref());
-    server.send_for_channel(sid, init_req).await?;
-    let init_frame = await_frame(&mut stream, op_timeout).await?;
+    server.send_for_channel_sync(sid, init_req)?;
+    let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
     let intro = put_init_reply(&server, &init_frame)?;
     ioid_guard.arm_destroy(sid);
 
     // A transport failure (send / timeout / malformed reply) fails the op:
-    // a late snapshot reply on this op's frame stream would desync the
-    // exec done-frame await.
+    // a late snapshot reply on this op's ioid would desync the exec
+    // done-frame await.
     let present = if (put.fetch_present)(&intro) {
-        let get_oput = codec.build_put_get(sid, ioid);
-        server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_frame(&mut stream, op_timeout).await?;
+        let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
+        server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
+        let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
         put_readback_reply(&server, &snap_frame, &intro)?.map(|d| d.value)
     } else {
         None
@@ -1070,14 +1070,13 @@ where
 
     let (value, changed) = (put.delta)(&intro, present.as_ref())?;
     let frame = put_data_frame(sid, ioid, order, &intro, &value, &changed);
-    server.send_for_channel(sid, frame).await?;
+    server.send_for_channel_sync(sid, frame)?;
 
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
+    let done_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
     let result = put_done_reply(&server, &done_frame, &intro)?;
 
     ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
+    let _ = server.send_for_channel_sync(sid, codec.build_destroy_request(sid, ioid));
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
     drop(ioid_guard);
@@ -1527,7 +1526,7 @@ async fn op_put_inner(
 /// error *status* is best-effort (`None`): the builder still runs and falls
 /// back to the no-snapshot path. A transport failure (send / timeout /
 /// malformed reply) fails the op instead, because the snapshot shares the
-/// op's frame stream and a late reply would desync the exec await.
+/// op's ioid and a late reply would desync the exec await.
 pub(crate) async fn op_put_inner_build<FB, WP>(
     channel: &Arc<Channel>,
     raw_pv_req: Option<&[u8]>,

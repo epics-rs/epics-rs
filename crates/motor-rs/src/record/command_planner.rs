@@ -754,6 +754,8 @@ impl MotorRecord {
                 // during the retry replays (1384-1397), overriding the
                 // STOP. That C defect is not copied: the parked target is
                 // adopted into the lasts, so nothing replays.
+                self.stat.mip = MipFlags::empty();
+                self.mark(m::MIP);
                 self.finalize_motion(effects);
                 self.internal.lval = self.pos.val;
                 self.internal.ldvl = self.pos.dval;

@@ -396,15 +396,12 @@ impl MotorRecord {
         BlockExit::Collect
     }
 
-    /// Finalize motion: set Idle, DMOV=true.
+    /// Finalize motion: set Idle, DMOV=true. MIP is the caller's: C sets it
+    /// per site (maybeRetry 1055/1063/1088, the stop during a retry 1878).
     // Inlined into retry_test, it costs every callback pass a saved register.
     #[inline(never)]
     pub(crate) fn finalize_motion(&mut self, effects: &mut ProcessEffects) {
         self.set_phase(MotionPhase::Idle);
-        // C maybeRetry `mip &= MIP_JOG_REQ` (1055, 1088): a jog request
-        // parked under Pause outlives the completion.
-        self.stat.mip &= MipFlags::JOG_REQ;
-        self.mark(m::MIP);
         self.set_dmov(true);
         self.set_movn(false);
         // RCNT is NOT zeroed at completion: C resets it only at dispatch
@@ -598,10 +595,8 @@ impl MotorRecord {
         }
         // Nothing more runs: DMOV is TRUE from 1351, and a MIP left
         // without that edge (an idle Pause's MIP_STOP under DLY) stays.
-        if self.stat.phase != MotionPhase::Idle && !self.stat.mip.contains(MipFlags::DELAY_REQ) {
+        if dmov_edge {
             self.finalize_motion(effects);
-        } else if dmov_edge {
-            self.set_dmov(true);
         }
         BlockExit::DoWork
     }
@@ -671,11 +666,14 @@ impl MotorRecord {
                 // (1055/1088 `mip &= MIP_JOG_REQ`), which only PRESERVE an
                 // already-set bit and during a positional move read 0 because
                 // special() arms MIP_JOG_REQ only at mip==MIP_DONE (3042-3053).
-                self.stat.mip.set(
-                    MipFlags::JOG_REQ,
-                    (self.ctrl.jogf != 0 && self.limits.hls == 0)
-                        || (self.ctrl.jogr != 0 && self.limits.lls == 0),
-                );
+                self.stat.mip = if (self.ctrl.jogf != 0 && self.limits.hls == 0)
+                    || (self.ctrl.jogr != 0 && self.limits.lls == 0)
+                {
+                    MipFlags::JOG_REQ
+                } else {
+                    MipFlags::empty()
+                };
+                self.mark(m::MIP);
                 // dmov stays TRUE through give-up, so do_work re-fires the
                 // armed jog/home in the SAME process pass (1489 `pmr->dmov`),
                 // after enter_do_work's LVIO has seen MIP_DONE.
@@ -743,6 +741,10 @@ impl MotorRecord {
                 self.set_phase(MotionPhase::Idle);
                 return self.retry_move_block(effects);
             }
+            // C 1088: a jog request parked under Pause outlives the
+            // completion.
+            self.stat.mip &= MipFlags::JOG_REQ;
+            self.mark(m::MIP);
             self.finalize_motion(effects);
         }
         BlockExit::Retried

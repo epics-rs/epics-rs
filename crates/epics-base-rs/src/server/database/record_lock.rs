@@ -4431,16 +4431,15 @@ mod tests {
         db.build_lock_sets();
         let rec = db.get_record("WD:ARM").expect("record");
         cell.set(Arc::downgrade(&rec)).expect("cell set once");
-        let generation = rec.read().watchdog_generation.clone();
-        let before = generation.load(Ordering::Acquire);
+        let before = crate::runtime::task::background_timer_scheduled_total();
 
         let mut visited = crate::server::database::ProcStack::new();
         db.execute_process_actions(b"WD:ARM", &rec, [ProcessAction::ArmWatchdog], &mut visited);
 
         assert_eq!(
-            generation.load(Ordering::Acquire),
+            crate::runtime::task::background_timer_scheduled_total(),
             before + 1,
-            "the arm bumped the watchdog generation once"
+            "the arm started the watchdog once"
         );
         assert_eq!(
             *depths.lock().expect("probe mutex"),

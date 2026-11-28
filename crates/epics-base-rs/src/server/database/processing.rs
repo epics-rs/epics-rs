@@ -716,44 +716,196 @@ impl TokenWatch {
     }
 }
 
-/// The timers of a record's [`DelayedCallback`]s, one generation each and
-/// none shared with `reprocess_generation`: C gives every `CALLBACK` its own
-/// timer, so arming or cancelling one leaves the record's others and its
-/// async re-entry pending.
+/// A record's delayed `CALLBACK`s, one [`CallbackCell`] each, built at its
+/// first start: C gives every `CALLBACK` its own timer, so starting or
+/// cancelling one leaves the record's others pending, and a restart keeps the
+/// one timer entry (`timer.cpp:65-126`).
+///
+/// Each start and cancel holds the record's gate (C `dbScanLock`), as does the
+/// run that asks [`CallbackCell::take_due`]; only
+/// [`PvDatabase::cancel_async_reentry`] cancels without it, as C's
+/// `callbackCancelDelayed` does.
+///
+/// [`CallbackCell`]: crate::runtime::background::CallbackCell
+/// [`CallbackCell::take_due`]: crate::runtime::background::CallbackCell::take_due
 #[derive(Default)]
-pub(crate) struct DelayedCallbackTimers(Arc<[AtomicU64; DelayedCallback::COUNT]>);
+pub(crate) struct DelayedCallbackTimers(std::sync::OnceLock<Box<RecordTimers>>);
+
+type TimerCell<B> = Arc<crate::runtime::background::CallbackCell<B>>;
+
+#[derive(Default)]
+struct RecordTimers {
+    callbacks: [std::sync::OnceLock<TimerCell<CallbackTimer>>; DelayedCallback::COUNT],
+    reentry: std::sync::OnceLock<TimerCell<ReentryTimer>>,
+    watchdog: std::sync::OnceLock<TimerCell<WatchdogTimer>>,
+}
 
 impl DelayedCallbackTimers {
-    /// C `callbackRequestDelayed` on one `CALLBACK`: supersede its pending
-    /// timer and answer the one that replaces it.
-    fn arm(&self, name: &[u8], callback: DelayedCallback) -> DelayedCallbackArm {
-        let epoch = PvDatabase::advance_generation(&self.0[callback.index()]);
-        DelayedCallbackArm {
-            name: RecordName::from(name),
-            timers: self.0.clone(),
-            callback,
-            epoch,
-        }
+    fn timers(&self) -> &RecordTimers {
+        self.0.get_or_init(Default::default)
+    }
+
+    fn callback_cell(&self, callback: DelayedCallback) -> Option<&TimerCell<CallbackTimer>> {
+        self.0.get()?.callbacks[callback.index()].get()
+    }
+
+    fn reentry_cell(&self) -> Option<&TimerCell<ReentryTimer>> {
+        self.0.get()?.reentry.get()
+    }
+
+    fn watchdog_cell(&self) -> Option<&TimerCell<WatchdogTimer>> {
+        self.0.get()?.watchdog.get()
     }
 
     /// C `epicsTimerCancel` on one `CALLBACK`.
     fn cancel(&self, callback: DelayedCallback) {
-        PvDatabase::advance_generation(&self.0[callback.index()]);
+        if let Some(cell) = self.callback_cell(callback) {
+            cell.cancel();
+        }
     }
 }
 
-/// One pending timer of a [`DelayedCallback`], current until that callback
-/// is armed again or cancelled.
-struct DelayedCallbackArm {
-    name: RecordName,
-    timers: Arc<[AtomicU64; DelayedCallback::COUNT]>,
-    callback: DelayedCallback,
-    epoch: u64,
+/// Start one of a record's [`DelayedCallbackTimers`] cells. C starts a
+/// record's timers only after `iocBuild`'s `callbackInit` (`iocInit.c:152`);
+/// a database no build ran on processes records too, so this arms bands still
+/// in `cbInit`, as the I/O Intr pump does, or the fire would be refused.
+fn start_timer<B: crate::runtime::background::CallbackBody>(
+    priority: crate::runtime::task::CallbackPriority,
+    delay: std::time::Duration,
+    cell: &TimerCell<B>,
+) {
+    crate::runtime::task::background_arm();
+    crate::runtime::task::start_cell_background(priority, delay, cell);
 }
 
-impl DelayedCallbackArm {
-    fn is_current(&self) -> bool {
-        self.timers[self.callback.index()].load(Ordering::Acquire) == self.epoch
+/// The record a [`DelayedCallbackTimers`] cell runs on, held by name and the
+/// database weakly, as [`ProcessReentry`] holds it.
+struct TimerTarget {
+    db: std::sync::Weak<super::PvDatabaseInner>,
+    name: RecordName,
+}
+
+impl TimerTarget {
+    fn new(db: &PvDatabase, name: &[u8]) -> Self {
+        Self {
+            db: Arc::downgrade(&db.inner),
+            name: RecordName::from(name),
+        }
+    }
+
+    /// `due` in one hold of the record's gate, if `body`'s cell is still the
+    /// record's and the fire that requested this run is still due.
+    fn run_due<B: crate::runtime::background::CallbackBody>(
+        &self,
+        body: &B,
+        cell_of: impl FnOnce(&DelayedCallbackTimers) -> Option<&TimerCell<B>>,
+        due: impl FnOnce(&PvDatabase, InFrame<'_>, &TimerCell<B>),
+    ) {
+        let Some(inner) = self.db.upgrade() else {
+            return;
+        };
+        let db = PvDatabase { inner };
+        let Some(rec) = db.get_record_no_resolve(&self.name) else {
+            return;
+        };
+        let gate = FrameGate::Taken(db.lock_instance(&rec));
+        let frame = gate.frame(&rec);
+        let cell = cell_of(frame.read().delayed_callbacks())
+            .filter(|cell| std::ptr::eq(cell.body(), body))
+            .cloned();
+        if let Some(cell) = cell.filter(|cell| cell.take_due()) {
+            due(&db, frame, &cell);
+        }
+    }
+}
+
+/// The body of a [`DelayedCallback`]'s cell: `boRecord.c::myCallbackFunc`
+/// and its kin.
+struct CallbackTimer {
+    target: TimerTarget,
+    callback: DelayedCallback,
+}
+
+impl crate::runtime::background::CallbackBody for CallbackTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        let callback = self.callback;
+        self.target.run_due(
+            self,
+            |timers| timers.callback_cell(callback),
+            |db, frame, cell| {
+                if let Some(again) = db.delayed_callback_in(&self.target.name, frame, callback) {
+                    let prio = frame.read().common.callback_priority();
+                    start_timer(prio, again, cell);
+                }
+            },
+        );
+    }
+}
+
+/// The body of the record's re-entry cell, which
+/// [`PvDatabase::schedule_delayed_reprocess`] and
+/// [`PvDatabase::schedule_value_put`] start. They share
+/// `reprocess_generation`, so they share one cell.
+struct ReentryTimer {
+    target: TimerTarget,
+    /// The `reprocess_generation` epoch the last start minted.
+    epoch: AtomicU64,
+    /// Whether the last start was [`PvDatabase::schedule_value_put`]'s.
+    value_put: std::sync::atomic::AtomicBool,
+}
+
+impl crate::runtime::background::CallbackBody for ReentryTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        self.target
+            .run_due(self, DelayedCallbackTimers::reentry_cell, |db, frame, _| {
+                let current = frame.read().reprocess_generation.load(Ordering::Acquire);
+                // A token minted, or a cancel, since the start supersedes it.
+                if current != self.epoch.load(Ordering::Relaxed) {
+                    return;
+                }
+                let name = &self.target.name;
+                if self.value_put.load(Ordering::Relaxed) {
+                    db.value_put_in(name, frame, &mut ProcStack::new());
+                } else {
+                    let target = ProcessTarget::Resolved(name, frame.unframed());
+                    let _ = db.run_process_frame(target, &mut ProcStack::new(), false, true, false);
+                }
+            });
+    }
+}
+
+/// The body of the record's monitor watchdog cell:
+/// `histogramRecord.c::wdogCallback` (`:102-124`).
+struct WatchdogTimer {
+    target: TimerTarget,
+}
+
+impl crate::runtime::background::CallbackBody for WatchdogTimer {
+    fn admits(&self) -> bool {
+        admits_cell_request(&self.target.db)
+    }
+
+    fn run(&self) {
+        self.target.run_due(
+            self,
+            DelayedCallbackTimers::watchdog_cell,
+            |db, frame, cell| {
+                db.watchdog_tick_in(frame);
+                // C: `if (prec->sdel > 0)` restarts the timer.
+                if let Some(interval) = frame.read().record.watchdog_interval() {
+                    let prio = crate::runtime::task::CallbackPriority::Low;
+                    start_timer(prio, interval, cell);
+                }
+            },
+        );
     }
 }
 
@@ -4626,14 +4778,17 @@ impl PvDatabase {
     /// Cancel any outstanding async re-entry token for `name` (C
     /// `callbackCancelDelayed`): advance the record's generation counter so
     /// every previously-minted [`AsyncToken`] for it becomes stale and its
-    /// `fire` is a no-op. A subsequent [`Self::mint_async_token`] produces a
-    /// fresh, current token. No-op if the record is absent.
+    /// `fire` is a no-op, and cancel the pending delayed re-entry or value
+    /// put. A subsequent [`Self::mint_async_token`] produces a fresh, current
+    /// token. No-op if the record is absent.
     pub fn cancel_async_reentry(&self, name: impl AsRef<[u8]>) {
         let name = name.as_ref();
         if let Some(rec) = self.get_record_no_resolve(name) {
-            rec.read()
-                .reprocess_generation
-                .fetch_add(1, Ordering::AcqRel);
+            let instance = rec.read();
+            Self::advance_generation(&instance.reprocess_generation);
+            if let Some(cell) = instance.delayed_callbacks().reentry_cell() {
+                cell.cancel();
+            }
         }
     }
 
@@ -4658,25 +4813,48 @@ impl PvDatabase {
         }
     }
 
-    /// Schedule a delayed re-process of `name` — the single owner of the
-    /// "mint a fresh [`AsyncToken`], wait, then fire" pattern. Used by both
+    /// Schedule a delayed re-process of `name`. Used by both
     /// [`ProcessAction::ReprocessAfter`](crate::server::record::ProcessAction::ReprocessAfter) (record-driven owner re-entry: ODLY
     /// output delay, swait, sequence DLYn) and the `SDLY` async-simulation
-    /// defer ([`SimOutcome::DeferRead`]). Minting advances the record's
-    /// generation so a newer schedule supersedes any pending one; a stale
-    /// token's `fire` is a structural no-op. No-op if the record is absent.
+    /// defer ([`SimOutcome::DeferRead`]). See [`Self::start_reentry`].
     fn schedule_delayed_reprocess(
         &self,
         name: &[u8],
         rec: InFrame<'_>,
         delay: std::time::Duration,
     ) {
-        let token = Self::mint_async_token_in(name, rec);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            let _ = token.fire(&db).await;
-        });
+        self.start_reentry(name, rec, delay, false);
+    }
+
+    /// C `callbackRequestDelayed` of the record's re-entry `CALLBACK`: advance
+    /// its generation, as minting an [`AsyncToken`] does, so every
+    /// outstanding token is superseded, and restart the record's one
+    /// re-entry cell for the epoch that is now current. A start that fired
+    /// and has not run runs for that epoch, as C's queued callback does.
+    fn start_reentry(
+        &self,
+        name: &[u8],
+        rec: InFrame<'_>,
+        delay: std::time::Duration,
+        value_put: bool,
+    ) {
+        let instance = rec.read();
+        let epoch = Self::advance_generation(&instance.reprocess_generation);
+        let cell = instance
+            .delayed_callbacks()
+            .timers()
+            .reentry
+            .get_or_init(|| {
+                crate::runtime::background::CallbackCell::new(ReentryTimer {
+                    target: TimerTarget::new(self, name),
+                    epoch: AtomicU64::new(0),
+                    value_put: std::sync::atomic::AtomicBool::new(false),
+                })
+            });
+        cell.body().epoch.store(epoch, Ordering::Relaxed);
+        cell.body().value_put.store(value_put, Ordering::Relaxed);
+        let prio = instance.common.callback_priority();
+        start_timer(prio, delay, cell);
     }
 
     /// Schedule C `callbackRequestDelayed` with a record-owned handler body —
@@ -4686,7 +4864,7 @@ impl PvDatabase {
     /// The fire runs [`Self::delayed_callback_in`] in one frame of the record
     /// gate (C `dbScanLock`). The handler's mutation is therefore reachable
     /// from the timer alone: no record flag survives the arm, so no other
-    /// process cycle can consume the one-shot. Re-arming `callback` replaces
+    /// process cycle can consume the one-shot. Re-arming `callback` restarts
     /// its pending timer, exactly as C's re-`callbackRequestDelayed` does, and
     /// leaves the record's other callbacks alone ([`DelayedCallbackTimers`]).
     fn schedule_delayed_callback(
@@ -4696,42 +4874,28 @@ impl PvDatabase {
         delay: std::time::Duration,
         callback: DelayedCallback,
     ) {
-        let mut arm = rec.read().delayed_callbacks().arm(name, callback);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            loop {
-                let Some(rec) = db.get_record_no_resolve(&arm.name) else {
-                    return;
-                };
-                let rearm = {
-                    let gate = FrameGate::Taken(db.lock_instance(&rec));
-                    // Tested under the gate every arm and cancel of the
-                    // callback holds, so neither lands between test and fire.
-                    if !arm.is_current() {
-                        return;
-                    }
-                    db.delayed_callback_in(&arm.name, gate.frame(&rec), arm.callback)
-                };
-                let Some((fresh, again)) = rearm else {
-                    return;
-                };
-                arm = fresh;
-                crate::runtime::task::sleep_background(again).await;
-            }
-        });
+        let instance = rec.read();
+        let cell =
+            instance.delayed_callbacks().timers().callbacks[callback.index()].get_or_init(|| {
+                crate::runtime::background::CallbackCell::new(CallbackTimer {
+                    target: TimerTarget::new(self, name),
+                    callback,
+                })
+            });
+        let prio = instance.common.callback_priority();
+        start_timer(prio, delay, cell);
     }
 
     /// C `myCallbackFunc` inside its one `dbScanLock` (`boRecord.c:107-119`,
     /// `busyRecord.c:112-124`): the PACT test, the handler's VAL=0 and the
     /// `dbProcess` that drives it out share the frame, so no put lands between
-    /// the zero and its pass. Answers the re-arm, minted under the same hold.
+    /// the zero and its pass. Answers the re-arm's delay.
     fn delayed_callback_in(
         &self,
         name: &[u8],
         rec: InFrame<'_>,
         callback: DelayedCallback,
-    ) -> Option<(DelayedCallbackArm, std::time::Duration)> {
+    ) -> Option<std::time::Duration> {
         let outcome = rec.write().delayed_callback_fire_and_drain(callback);
         match outcome {
             crate::server::record::DelayedCallbackOutcome::Reprocess => {
@@ -4746,9 +4910,7 @@ impl PvDatabase {
                 self.scan_once(name);
                 None
             }
-            crate::server::record::DelayedCallbackOutcome::Rearm(again) => {
-                Some((rec.read().delayed_callbacks().arm(name, callback), again))
-            }
+            crate::server::record::DelayedCallbackOutcome::Rearm(again) => Some(again),
             crate::server::record::DelayedCallbackOutcome::Drop => None,
         }
     }
@@ -4756,21 +4918,10 @@ impl PvDatabase {
     /// Schedule [`ProcessAction::ValuePutAfter`](crate::server::record::ProcessAction::ValuePutAfter):
     /// C throttle's `callbackRequestDelayed(&delayFuncCb, delay)`
     /// (`throttleRecord.c:593`). Shares the record's reprocess generation, so
-    /// a newer arm supersedes a pending one as C's single callback does.
+    /// a newer arm supersedes a pending one as C's single callback does. See
+    /// [`Self::start_reentry`].
     fn schedule_value_put(&self, name: &[u8], rec: InFrame<'_>, delay: std::time::Duration) {
-        let token = Self::mint_async_token_in(name, rec);
-        let prio = rec.read().common.callback_priority();
-        let db = self.clone();
-        self.spawn_callback_after(prio, delay, async move {
-            if !token.is_current() {
-                return;
-            }
-            let Some(rec) = db.get_record_no_resolve(&token.name) else {
-                return;
-            };
-            let gate = FrameGate::Taken(db.lock_instance(&rec));
-            db.value_put_in(&token.name, gate.frame(&rec), &mut ProcStack::new());
-        });
+        self.start_reentry(name, rec, delay, true);
     }
 
     /// C `delayFuncCallback` (`throttleRecord.c:530-538`): `valuePut` under
@@ -4818,17 +4969,18 @@ impl PvDatabase {
     /// [`ProcessAction::ArmWatchdog`](crate::server::record::ProcessAction::ArmWatchdog), which a record's `special()` emits when
     /// a put changed the period (histogram SDEL, `:266-268`).
     ///
-    /// Arming bumps the record's `watchdog_generation`, so a tick already in
-    /// flight is superseded and simply exits — C's `callbackRequestDelayed`
-    /// replacing an outstanding delayed callback. The task re-reads the
-    /// interval on every iteration, so an SDEL put to 0 stops the watchdog at
-    /// its next fire without a separate cancel path.
+    /// Arming restarts the record's watchdog cell, as C's
+    /// `callbackRequestDelayed` restarts its pending timer; a tick that fired
+    /// and has not run still runs, as C's queued `wdogCallback` does. An
+    /// SDEL put to 0 leaves a pending tick to fire once, as C's `wdogInit`
+    /// does nothing then (`histogramRecord.c:128`); a tick re-reads the
+    /// interval to restart itself.
     ///
     /// The tick is NOT a process cycle: it takes the record lock (C
     /// `dbScanLock`), lets the record perform its own state change, stamps the
     /// record (C `recGblGetTimeStamp`) and posts `DBE_VALUE | DBE_LOG` monitors
     /// for the fields the record named — no `add_count`, no alarm tail, no
-    /// FLNK. A record with no watchdog (`watchdog_interval() == None`) spawns
+    /// FLNK. A record with no watchdog (`watchdog_interval() == None`) starts
     /// nothing.
     pub(crate) fn arm_watchdog(&self, name: &[u8]) {
         if let Some(rec) = self.get_record_no_resolve(name) {
@@ -4838,73 +4990,46 @@ impl PvDatabase {
 
     /// [`Self::arm_watchdog`] for a caller inside the record's frame.
     pub(crate) fn arm_watchdog_in(&self, frame: InFrame<'_>) {
-        let (generation, epoch, interval) = {
-            let instance = frame.read();
-            let Some(interval) = instance.record.watchdog_interval() else {
-                // Bumping the generation still cancels a watchdog left running
-                // by an earlier arm — an SDEL put to 0 comes through here.
-                instance
-                    .watchdog_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                return;
-            };
-            let generation = instance.watchdog_generation.clone();
-            let epoch = generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            (generation, epoch, interval)
+        let instance = frame.read();
+        let timers = instance.delayed_callbacks();
+        let Some(interval) = instance.record.watchdog_interval() else {
+            return;
         };
-        let rec = frame.unframed().clone();
-        // C `histogramRecord.c::wdogCallback` stamps with `recGblGetTimeStamp`
-        // (`:113`), TSEL and all, so the tick owes the TSEL read too. Weak, so
-        // a live watchdog never keeps the database alive — the tick simply
-        // stamps without TSEL if the database is already gone.
-        let db = self.async_handle();
+        let cell = timers.timers().watchdog.get_or_init(|| {
+            crate::runtime::background::CallbackCell::new(WatchdogTimer {
+                target: TimerTarget::new(self, &instance.name),
+            })
+        });
         // C `wdogInit` pins the tick to `priorityLow` (`histogramRecord.c:141`),
         // whatever the record's PRIO.
         let prio = crate::runtime::task::CallbackPriority::Low;
-        self.spawn_callback_after(prio, interval, async move {
-            loop {
-                // A newer arm superseded this task while it waited.
-                if generation.load(std::sync::atomic::Ordering::Acquire) != epoch {
-                    return;
-                }
-                'tick: {
-                    // C `wdogCallback`'s one `dbScanLock` (`histogramRecord.c:
-                    // 112-116`): the count reset, the stamp and the post share
-                    // it, so no pass of the record lands between them.
-                    let gate = FrameGate::of_held(rec.lock_record());
-                    let frame = gate.frame(&rec);
-                    let fields = frame.write().record.watchdog_fire();
-                    if fields.is_empty() {
-                        // C `wdogCallback`: `mcnt == 0` -> no stamp, no post;
-                        // the timer still re-arms. C tests `prec->mcnt` before
-                        // it even takes `dbScanLock` (`histogramRecord.c:
-                        // 111-112`), so no TSEL read happens on an empty tick
-                        // either.
-                        break 'tick;
-                    }
-                    let tsel = match db.db() {
-                        // A tick is a chain of its own, as C's `wdogCallback` is.
-                        Some(db) => db.read_tsel(frame, &mut ProcStack::new()),
-                        None => super::TselStamp::None,
-                    };
-                    let mut instance = frame.write();
-                    let inst = &mut *instance;
-                    tsel.stamp(&inst.name, &mut inst.common, || false);
-                    for field in fields {
-                        instance.notify_field(
-                            field,
-                            crate::server::recgbl::EventMask::VALUE
-                                | crate::server::recgbl::EventMask::LOG,
-                        );
-                    }
-                }
-                let Some(interval) = rec.read().record.watchdog_interval() else {
-                    // C: `if (prec->sdel > 0)` fails -> no re-arm.
-                    return;
-                };
-                crate::runtime::task::sleep_background(interval).await;
-            }
-        });
+        start_timer(prio, interval, cell);
+    }
+
+    /// C `wdogCallback`'s one `dbScanLock` (`histogramRecord.c:112-116`): the
+    /// count reset, the stamp and the post share it, so no pass of the record
+    /// lands between them.
+    fn watchdog_tick_in(&self, frame: InFrame<'_>) {
+        let fields = frame.write().record.watchdog_fire();
+        if fields.is_empty() {
+            // C `wdogCallback`: `mcnt == 0` -> no stamp, no post; the timer
+            // still re-arms. C tests `prec->mcnt` before it even takes
+            // `dbScanLock` (`histogramRecord.c:111-112`), so no TSEL read
+            // happens on an empty tick either.
+            return;
+        }
+        // C stamps with `recGblGetTimeStamp` (`:113`), TSEL and all. A tick is
+        // a chain of its own, as C's `wdogCallback` is.
+        let tsel = self.read_tsel(frame, &mut ProcStack::new());
+        let mut instance = frame.write();
+        let inst = &mut *instance;
+        tsel.stamp(&inst.name, &mut inst.common, || false);
+        for field in fields {
+            instance.notify_field(
+                field,
+                crate::server::recgbl::EventMask::VALUE | crate::server::recgbl::EventMask::LOG,
+            );
+        }
     }
 
     /// Post an async-side field update for `name` — the C `db_post_events`

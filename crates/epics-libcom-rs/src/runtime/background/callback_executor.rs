@@ -492,6 +492,7 @@ impl<B: CallbackBody> CallbackCell<B> {
     /// once, to the run the fire requested. The body asks it under the lock
     /// its owner starts and cancels the cell under, so the answer holds for
     /// the rest of the run.
+    #[inline]
     pub fn take_due(&self) -> bool {
         self.delayed.take_due()
     }

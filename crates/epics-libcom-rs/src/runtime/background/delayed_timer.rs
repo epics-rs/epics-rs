@@ -542,6 +542,7 @@ impl CellTimer {
     }
 
     /// Whether a fire is due and untaken; taking it clears the mark.
+    #[inline]
     pub(super) fn take_due(&self) -> bool {
         self.0
             .get()

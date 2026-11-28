@@ -236,9 +236,9 @@ impl MotorRecord {
                 // C: the backlash move armed pp (2523), so a target parked
                 // during the first leg is replayed (1384-1397).
                 if std::mem::take(&mut self.internal.pp) != 0
-                    && self.replay_overtaken_target(effects)
+                    && let Some(exit) = self.replay_overtaken_target(effects)
                 {
-                    return BlockExit::MoveBlock;
+                    return exit;
                 }
                 self.start_backlash_final(effects);
                 return BlockExit::DoWork;
@@ -246,9 +246,9 @@ impl MotorRecord {
             if mip.contains(MipFlags::MOVE_BL) {
                 // The final leg armed pp too (C 975).
                 if std::mem::take(&mut self.internal.pp) != 0
-                    && self.replay_overtaken_target(effects)
+                    && let Some(exit) = self.replay_overtaken_target(effects)
                 {
-                    return BlockExit::MoveBlock;
+                    return exit;
                 }
                 return self.retry_test(effects);
             }
@@ -270,8 +270,8 @@ impl MotorRecord {
                 // the write is dropped by its sync, like C postProcess.
                 self.stat.mip = MipFlags::empty();
                 self.mark(m::MIP);
-                if self.replay_overtaken_target(effects) {
-                    return BlockExit::MoveBlock;
+                if let Some(exit) = self.replay_overtaken_target(effects) {
+                    return exit;
                 }
                 // C: with mip collapsed to MIP_DONE, postProcess matches
                 // none of its re-fire branches — the backlash correction
@@ -291,8 +291,8 @@ impl MotorRecord {
             if mip.contains(MipFlags::JOG_BL2) {
                 // C: MIP_JOG_BL2 passes the replay gate (1385) — a VAL
                 // written during the jog backlash re-fires here.
-                if self.replay_overtaken_target(effects) {
-                    return BlockExit::MoveBlock;
+                if let Some(exit) = self.replay_overtaken_target(effects) {
+                    return exit;
                 }
                 // BL2 complete: postProcess keeps the drive fields
                 // (826-829) and saves them as the lasts (1031-1033); mip is
@@ -326,8 +326,8 @@ impl MotorRecord {
                 // move block's 2457 gate — replay it instead of syncing it
                 // away. The button clear above doubles as C's VAL-HOMF-VAL
                 // infinite-home-loop guard (1389-1393).
-                if self.replay_overtaken_target(effects) {
-                    return BlockExit::MoveBlock;
+                if let Some(exit) = self.replay_overtaken_target(effects) {
+                    return exit;
                 }
                 // Sync positions after homing; postProcess drops the
                 // direction bit, leaving MIP_DONE (897-904).
@@ -360,8 +360,8 @@ impl MotorRecord {
             //
             // C 1384-1399: a target written before the pp pass is
             // replayed, not synced away.
-            if self.replay_overtaken_target(effects) {
-                return BlockExit::MoveBlock;
+            if let Some(exit) = self.replay_overtaken_target(effects) {
+                return exit;
             }
             self.postprocess_sync();
         }
@@ -485,11 +485,11 @@ impl MotorRecord {
     /// legs, a jog the controller stopped on its own, jog backlash, home
     /// and external-move done.
     /// Commanded stops (`MIP_STOP`, `MIP_JOG_STOP`, 1385-1386) never call it.
-    /// Returns true when the write was replayed (a sub-step replay
-    /// quiesces inside plan_absolute_move).
-    fn replay_overtaken_target(&mut self, effects: &mut ProcessEffects) -> bool {
+    /// Returns the block's exit when the write was replayed (a sub-step
+    /// replay quiesces inside plan_absolute_move).
+    fn replay_overtaken_target(&mut self, effects: &mut ProcessEffects) -> Option<BlockExit> {
         if self.pos.val == self.internal.lval {
-            return false;
+            return None;
         }
         // C 1395 leaves MIP unmarked; do_work's dispatch marks it (2462).
         self.stat.mip = MipFlags::empty();
@@ -500,13 +500,20 @@ impl MotorRecord {
             self.internal.backlash_pending = false;
             self.set_dmov(true);
             self.internal.pp = 1;
-            return true;
+            return Some(BlockExit::MoveBlock);
+        }
+        if self.put_rides() {
+            // The do_work the replay enters (1397) is the riding put's, so
+            // its move block takes the target; DMOV is TRUE from 1351.
+            self.internal.backlash_pending = false;
+            self.set_dmov(true);
+            return Some(BlockExit::Collect);
         }
         // The replayed do_work's collection (2187-2235) derives DVAL.
         if !self.collect_drive_fields() {
             self.plan_absolute_move(effects);
         }
-        true
+        Some(BlockExit::MoveBlock)
     }
 
     /// C enter_do_work LVIO re-evaluation (motorRecord.cc:1463-1483).
@@ -728,8 +735,10 @@ impl MotorRecord {
             // maybeRetry leaves the lasts alone and the same pass enters
             // do_work (1489), whose move block takes a target parked during
             // the motion; under Pause it stays parked for Go, and its
-            // dispatch gate (2455) refuses it beside a jog request.
-            if self.pos.dval != self.internal.ldvl && self.can_accept_command() {
+            // dispatch gate (2455) refuses it beside a jog request. A put
+            // riding the pass owns that do_work.
+            if self.pos.dval != self.internal.ldvl && self.can_accept_command() && !self.put_rides()
+            {
                 self.plan_absolute_move(effects);
                 if !self.stat.mip.contains(MipFlags::MOVE) {
                     self.finalize_motion(effects);

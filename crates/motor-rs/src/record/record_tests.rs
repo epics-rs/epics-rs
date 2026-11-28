@@ -9501,6 +9501,68 @@ fn test_sync_waits_out_a_sub_step_replay() {
     assert_eq!(rec.pos.val, 5.0);
 }
 
+/// A SYNC put riding the completion pass of `rec`, whose parked target 5.4
+/// is within one step of the rest position 5.0: the pass's one do_work
+/// takes the move block (2241), which too_small quiesces (2332-2348), so
+/// the SYNC arm (2540) waits for the next pass.
+fn sync_riding_a_sub_step_completion(mut rec: MotorRecord) {
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(5.0, false)));
+    let e = rec.do_process();
+    assert!(
+        !e.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
+        "{:?}",
+        e.commands
+    );
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+    assert_eq!(rec.internal.lval, 5.4, "the move block took the target");
+    assert_eq!(rec.stat.dmov, 1);
+
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(5.0, false)));
+    rec.do_process();
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert_eq!(rec.pos.val, 5.0);
+}
+
+/// The pp completion replays the target written during the home (1384-1397).
+#[test]
+fn test_sync_riding_a_sub_step_replay_waits_for_the_next_pass() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    rec.init_record(1).unwrap();
+    rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    rec.stat.msta = MstaFlags::MOVING;
+    rec.stat.movn = 1;
+    rec.put_field("VAL", EpicsValue::Double(5.4)).unwrap();
+    rec.do_process();
+    assert!(rec.stat.mip.contains(MipFlags::HOMF));
+    sync_riding_a_sub_step_completion(rec);
+}
+
+/// maybeRetry's close-enough branch leaves the target written during the
+/// move to do_work's move block (1084-1103, 1489).
+#[test]
+fn test_sync_riding_a_close_enough_pass_waits_for_the_next_pass() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    rec.init_record(1).unwrap();
+    rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
+    rec.do_process();
+    rec.stat.msta = MstaFlags::MOVING;
+    rec.stat.movn = 1;
+    rec.put_field("VAL", EpicsValue::Double(5.4)).unwrap();
+    rec.do_process();
+    assert_eq!(rec.internal.ldvl, 5.0, "parked behind the move");
+    sync_riding_a_sub_step_completion(rec);
+}
+
 /// C 1874-1888: a stop during a retry returns from do_work before its
 /// chain end, so a latched SYNC is not applied on that pass.
 #[test]

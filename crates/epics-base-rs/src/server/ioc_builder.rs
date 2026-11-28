@@ -557,9 +557,7 @@ impl IocBuilder {
             let (db, path) = (db.clone(), autosave_cfg.save_path.clone());
             hooks.after_init_database.push(Box::new(move || {
                 Box::pin(async move {
-                    autosave::restore_from_file(&db, &path, autosave::RestorePass::One)
-                        .await
-                        .map(drop)
+                    crate::server::ioc_app::restore_save_set(&db, &path).await;
                 })
             }));
         }
@@ -573,7 +571,7 @@ impl IocBuilder {
             &|line: &str| crate::stderr_println!("{line}"),
             hooks,
         )
-        .await?;
+        .await;
         Ok((db, self.autosave_config, begun))
     }
 }

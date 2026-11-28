@@ -264,6 +264,10 @@ impl Record for AiRecord {
         crate::server::record::CycleHooks::NONE
     }
 
+    fn process_owner(&mut self) -> Option<&mut dyn crate::server::record::ProcessOwner> {
+        Some(self)
+    }
+
     /// C `aiRecord.c:448-467`.
     fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
         use crate::server::recgbl::{EventMask, check_deadband};
@@ -595,6 +599,27 @@ impl Record for AiRecord {
             Err(e) => return Some(Err(e)),
         };
         Some(Ok(()))
+    }
+}
+
+/// C `aiRecord.c:136-173` under `devAiSoft`, whose `read_ai` returns 2 for a
+/// constant INP: no `convert()`.
+impl crate::server::record::ProcessOwner for AiRecord {
+    fn process_in(&mut self, cx: &mut crate::server::record::Cycle<'_>) -> crate::error::DbResult {
+        cx.stamp();
+        self.skip_convert = false;
+        let common = cx.common();
+        common.udf = self.val.is_nan() as u8;
+        Record::check_alarms(self, common);
+        cx.check_udf();
+        let common = cx.common();
+        if common.analog_alarm.is_some() {
+            crate::server::record::analog_alarm_ladder(self, common);
+        }
+        Record::monitor(self, &mut cx.monitor());
+        cx.fwd_link();
+        self.init = 0;
+        Ok(())
     }
 }
 

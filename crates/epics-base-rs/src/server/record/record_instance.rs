@@ -2178,6 +2178,11 @@ pub(crate) enum CyclePlan {
     /// the general stage otherwise. Any other request is General: the arm's
     /// slot carries an `f64`, so the arm itself is the request.
     DbSoftIn,
+    /// [`Self::ConstSoftIn`] of a type that is its own
+    /// [`Record::process_owner`], under a plain `Soft Channel` dset whose TSE
+    /// does not stamp from TSEL and with no cycle hook:
+    /// [`RecordInstance::run_owned_process`] runs the cycle.
+    OwnedSoftIn,
 }
 
 /// Instance answers a cycle would otherwise test on every process, resolved
@@ -7243,6 +7248,55 @@ impl RecordInstance {
         crate::server::database::alarm_field_posts(&self.common, &alarm_result)
     }
 
+    /// One [`CyclePlan::OwnedSoftIn`] cycle from `readValue` to
+    /// `recGblFwdLink`: `entered` with the record's name, its
+    /// [`ProcessOwner::process_in`](crate::server::record::ProcessOwner::process_in),
+    /// then the posts its `monitor()` named and the FLNK it fired. `None`,
+    /// with nothing run, when [`Record::process_owner`] answers `None`.
+    #[inline(always)]
+    pub(crate) fn run_owned_process(
+        &mut self,
+        snapshot: &mut ProcessSnapshot,
+        entered: impl FnOnce(&crate::types::RecordName),
+    ) -> Option<(
+        crate::error::DbResult,
+        Option<FwdLink>,
+        crate::server::database::AlarmPosts,
+    )> {
+        let (status, reset, fires_fwd) = {
+            let Self {
+                name,
+                record,
+                common,
+                udf_alarm,
+                subscribers,
+                monitor_plan,
+                ..
+            } = self;
+            let owner = record.process_owner()?;
+            entered(name);
+            let mut cx = crate::server::record::Cycle::new(
+                name.as_bytes(),
+                common,
+                *udf_alarm,
+                monitor_plan.fields,
+                monitor_plan.val_desc,
+                subscribers,
+                snapshot,
+            );
+            let status = owner.process_in(&mut cx);
+            (status, cx.reset, cx.fires_fwd)
+        };
+        if !snapshot.is_empty() {
+            self.read_monitor_posts(snapshot, 0);
+        }
+        let reset = reset
+            .unwrap_or_else(|| crate::server::recgbl::AlarmResetResult::unchanged(&self.common));
+        let posts = crate::server::database::alarm_field_posts(&self.common, &reset);
+        let call = if fires_fwd { self.fwd_link() } else { None };
+        Some((status, call, posts))
+    }
+
     /// The value of each watched post `monitor()` named, from `first` on:
     /// none for a reference-log field, which is read at delivery.
     #[inline(never)]
@@ -7334,7 +7388,7 @@ impl RecordInstance {
         let arm = match self.cycle_plan.1 {
             // What the stamp does not own: the device slot is set by init,
             // and a continuation re-enters with PACT held.
-            CyclePlan::ConstSoftIn | CyclePlan::DbSoftIn
+            CyclePlan::ConstSoftIn | CyclePlan::DbSoftIn | CyclePlan::OwnedSoftIn
                 if is_continuation || self.device.is_some() =>
             {
                 CyclePlan::General
@@ -7402,7 +7456,16 @@ impl RecordInstance {
         let arm = if !plain || self.inp_is_pn_link() {
             CyclePlan::General
         } else if !self.dset_reads_inp() {
-            CyclePlan::ConstSoftIn
+            if self.record.process_owner().is_some()
+                && self.parsed_inp.is_constant()
+                && self.common.dtyp.soft() == Some(crate::server::device_support::SoftDtyp::Plain)
+                && self.common.stamp_mode() != crate::server::record::StampMode::FromTsel
+                && self.monitor_plan.hooks == crate::server::record::CycleHooks::NONE
+            {
+                CyclePlan::OwnedSoftIn
+            } else {
+                CyclePlan::ConstSoftIn
+            }
         } else if reads_double() {
             CyclePlan::DbSoftIn
         } else {

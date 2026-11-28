@@ -105,7 +105,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "const INP, alarm limits, runtime INP put",
-        arms: "PPPPPP",
+        arms: "OOOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "3.5") field(DTYP, "Soft Channel") field(FLNK, "F")
                 field(HIHI, "5") field(HHSV, "MAJOR") field(HIGH, "4") field(HSV, "MINOR")
@@ -123,7 +123,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "DB link INP, source changes between cycles",
-        arms: "DDDDP",
+        arms: "DDDDO",
         db: with_fixtures!(
             r#"record(ai, "S") { field(VAL, "1") }
                record(ai, "T") { field(INP, "S") field(DTYP, "Soft Channel") field(FLNK, "F")
@@ -140,7 +140,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIMM enabled and disabled across cycles",
-        arms: "PGGPGG",
+        arms: "OGGOGG",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -158,7 +158,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIML and SDIS link text edited at runtime",
-        arms: "PGGPGGP",
+        arms: "OGGOGGO",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -228,7 +228,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "DTYP and FLNK edited at runtime",
-        arms: "PPPPPPPPP",
+        arms: "OOOOOOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "2") field(DTYP, "Soft Channel") field(FLNK, "F") }"#
         ),
@@ -247,7 +247,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "constant SDIS, DISA put by a client",
-        arms: "PPPPP",
+        arms: "OOOOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "5") field(SDIS, "1") field(DTYP, "Soft Channel")
                 field(FLNK, "F") field(DISS, "MAJOR") }"#
@@ -257,7 +257,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SSCN set, SIMM toggled",
-        arms: "PGGGGPP",
+        arms: "OGGGGOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -284,7 +284,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SDLY continuation",
-        arms: "PGGPP",
+        arms: "OGGOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(SIOL, "SS")
@@ -296,7 +296,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "TPRO set",
-        arms: "PPP",
+        arms: "OOO",
         db: with_fixtures!(
             r#"record(ai, "T") { field(INP, "7") field(DTYP, "Soft Channel") field(TPRO, "1")
                 field(FLNK, "F") }"#
@@ -306,7 +306,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "OUT link writes T.SIML",
-        arms: "PPPPP",
+        arms: "OOOOO",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -325,7 +325,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIML stored by post_fields and post_property",
-        arms: "PGGGG",
+        arms: "OGGGG",
         db: with_fixtures!(
             r#"record(ai, "SM") { field(VAL, "1") }
                record(ai, "SS") { field(VAL, "42") }
@@ -343,7 +343,7 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "SIOL text and INP const-to-link at runtime",
-        arms: "PDGGDPP",
+        arms: "ODGGDOO",
         db: with_fixtures!(
             r#"record(ai, "SS") { field(VAL, "42") }
                record(ai, "S2") { field(VAL, "43") }
@@ -858,6 +858,7 @@ async fn observe(sc: &Scenario, general: bool) -> (Vec<String>, String) {
             CyclePlan::General => 'G',
             CyclePlan::ConstSoftIn => 'P',
             CyclePlan::DbSoftIn => 'D',
+            CyclePlan::OwnedSoftIn => 'O',
         });
         for n in ["T", "F", "C", "SS"] {
             if n == "SS" && db.get_record(n).is_none() {

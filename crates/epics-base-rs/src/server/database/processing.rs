@@ -3883,6 +3883,76 @@ impl LinkInputs {
     }
 }
 
+/// C `dbProcess`'s `disa == disv` return (`dbAccess.c:570-593`), with
+/// `$diss` the DISS it raises. The engine arm expands it in place: called
+/// out of line, even cold, it cost calc ~30 instructions a cycle that never
+/// takes it. The owned arm reaches it through [`PvDatabase::process_disabled`].
+macro_rules! disabled_exit {
+    ($guard:ident, $traced:ident, $diss:ident) => {{
+        let notify = {
+            let instance = $guard.hold();
+            // C `dbAccess.c:570-571`.
+            if $traced {
+                trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
+            }
+            // C `dbAccess.c:575-577` — clear rpro/putf and arm
+            // notifyCompletion BEFORE the alarm check. Disabled
+            // records skip processing entirely, so any pending
+            // reprocess request is dropped (the next non-
+            // disabled cycle will pick up fresh state) and the
+            // CA put-notify caller must be released. A disabled
+            // record drives no FLNK/OUT chain, so leaving the
+            // wait-set here is its whole contribution.
+            instance.common.rpro = 0;
+            instance.common.putf = false;
+            let notify = instance.notify.take();
+
+            // Reset nsta/nsev so stale alarm state doesn't bleed
+            // into a subsequent (re-enabled) cycle. C resets
+            // them after the sevr/stat transition; doing it
+            // first here is observationally identical because
+            // the SDIS bail short-circuits any record-support
+            // path that could read them.
+            instance.common.nsta = 0;
+            instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
+
+            // C `dbAccess.c:580-581` — if already in
+            // DISABLE_ALARM, the alarm post is skipped entirely
+            // (the alarm cycle is debounced). The rpro/putf
+            // clear above still ran, matching C's pre-`goto
+            // all_done` ordering.
+            if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
+                use crate::server::recgbl::EventMask;
+                instance.common.sevr = crate::server::record::AlarmSeverity::from_u16($diss as u16);
+                instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
+                // C `dbAccess.c:586-593` posts each field with
+                // its own mask:
+                //   db_post_events(&stat, DBE_VALUE);
+                //   db_post_events(&sevr, DBE_VALUE);
+                //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
+                // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
+                // subscriber on `.STAT`/`.SEVR` must NOT receive
+                // this disable event. Only the value field
+                // carries DBE_ALARM.
+                instance.notify_field("STAT", EventMask::VALUE);
+                instance.notify_field("SEVR", EventMask::VALUE);
+                instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
+            }
+            notify
+        };
+        $guard.release();
+        // Fire dbNotifyCompletion outside the record lock —
+        // C `dbAccess.c:622-623` runs it at `all_done` after
+        // the disable bail. Without this, a CA WRITE_NOTIFY
+        // landing on a disabled record stalls until socket
+        // disconnect. `leave` fires the completion oneshot when
+        // this empties the wait-set.
+        if let Some(ws) = notify {
+            ws.leave();
+        }
+    }};
+}
+
 impl PvDatabase {
     /// Process a record by name, as a C `dbProcess` does.
     /// Alias-aware (epics-base PR #336).
@@ -6988,29 +7058,48 @@ impl PvDatabase {
             // Never written: a frame that is no hop frame runs its tail in
             // place.
             let unused = &mut ManuallyDrop::new(None);
-            return match cycle_plan {
-                CyclePlan::General => self.process_cycle::<false, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-            };
+            let mut arm = cycle_plan;
+            loop {
+                return match arm {
+                    CyclePlan::General => self.process_cycle::<false, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::OwnedSoftIn => {
+                        match self.process_owned_cycle(
+                            name,
+                            traced,
+                            &mut cycle_end,
+                            &mut guard,
+                            visited,
+                        ) {
+                            Some(result) => result,
+                            // The arm replan would have given it.
+                            None => {
+                                arm = CyclePlan::ConstSoftIn;
+                                continue;
+                            }
+                        }
+                    }
+                };
+            }
         }
         let parked = visited.parked();
         let mut tail = None;
@@ -7022,13 +7111,15 @@ impl PvDatabase {
                 visited,
                 &mut tail,
             ),
-            CyclePlan::ConstSoftIn => self.process_cycle_outlined::<true, false>(
-                ctx,
-                &mut cycle_end,
-                &mut guard,
-                visited,
-                &mut tail,
-            ),
+            // A hop frame parks its FLNK: the engine arm the owned one folds.
+            CyclePlan::ConstSoftIn | CyclePlan::OwnedSoftIn => self
+                .process_cycle_outlined::<true, false>(
+                    ctx,
+                    &mut cycle_end,
+                    &mut guard,
+                    visited,
+                    &mut tail,
+                ),
             CyclePlan::DbSoftIn => self.process_cycle_outlined::<true, true>(
                 ctx,
                 &mut cycle_end,
@@ -7046,6 +7137,58 @@ impl PvDatabase {
             std::mem::forget(guard);
         }
         result
+    }
+
+    /// A [`CyclePlan::OwnedSoftIn`](crate::server::record::record_instance::CyclePlan::OwnedSoftIn)
+    /// cycle, or `None` with nothing run for a record that no longer answers
+    /// [`Record::process_owner`](crate::server::record::Record::process_owner).
+    /// SDIS is a constant on this arm, so its disable test reads DISA alone.
+    #[inline(never)]
+    fn process_owned_cycle(
+        &self,
+        name: &[u8],
+        traced: bool,
+        cycle_end: &mut CycleEndGuard<'_>,
+        guard: &mut DataGuard<'_>,
+        visited: &mut ProcStack,
+    ) -> Option<CaResult<()>> {
+        let (status, call) = {
+            let instance = guard.hold();
+            if instance.common.disa == instance.common.disv {
+                let diss = instance.common.diss;
+                Self::process_disabled(guard, traced, diss);
+                return Some(Ok(()));
+            }
+            let mut snapshot = crate::server::record::ProcessSnapshot::new();
+            let (status, call, posts) = instance.run_owned_process(&mut snapshot, |name| {
+                if traced {
+                    trace_dbprocess(format_args!("dbProcess of '{name}'"));
+                }
+            })?;
+            cycle_end.merge_in(instance.pact_exit_without_release());
+            publish_cycle(instance, &snapshot, posts);
+            (status, call)
+        };
+        let mut cycle_status = CycleStatus::OK;
+        cycle_status.record(status);
+        Some(self.run_full_tail(
+            name,
+            call,
+            &crate::server::record::record_instance::ProcessPlan::PLAIN_INPUT,
+            false,
+            &mut crate::server::record::ProcessActions::new(),
+            &cycle_status,
+            cycle_end,
+            guard,
+            visited,
+        ))
+    }
+
+    /// [`disabled_exit!`] for the owned arm, kept out of its line.
+    #[cold]
+    #[inline(never)]
+    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool, diss: i16) {
+        disabled_exit!(guard, traced, diss);
     }
 
     /// [`Self::process_cycle`] in a frame of its own, for a hop frame: the
@@ -7184,68 +7327,7 @@ impl PvDatabase {
                 None => disa,
             };
             if disa == disv {
-                let notify = {
-                    let instance = guard.hold();
-                    // C `dbAccess.c:570-571`.
-                    if traced {
-                        trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
-                    }
-                    // C `dbAccess.c:575-577` — clear rpro/putf and arm
-                    // notifyCompletion BEFORE the alarm check. Disabled
-                    // records skip processing entirely, so any pending
-                    // reprocess request is dropped (the next non-
-                    // disabled cycle will pick up fresh state) and the
-                    // CA put-notify caller must be released. A disabled
-                    // record drives no FLNK/OUT chain, so leaving the
-                    // wait-set here is its whole contribution.
-                    instance.common.rpro = 0;
-                    instance.common.putf = false;
-                    let notify = instance.notify.take();
-
-                    // Reset nsta/nsev so stale alarm state doesn't bleed
-                    // into a subsequent (re-enabled) cycle. C resets
-                    // them after the sevr/stat transition; doing it
-                    // first here is observationally identical because
-                    // the SDIS bail short-circuits any record-support
-                    // path that could read them.
-                    instance.common.nsta = 0;
-                    instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
-
-                    // C `dbAccess.c:580-581` — if already in
-                    // DISABLE_ALARM, the alarm post is skipped entirely
-                    // (the alarm cycle is debounced). The rpro/putf
-                    // clear above still ran, matching C's pre-`goto
-                    // all_done` ordering.
-                    if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
-                        use crate::server::recgbl::EventMask;
-                        instance.common.sevr =
-                            crate::server::record::AlarmSeverity::from_u16(diss as u16);
-                        instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
-                        // C `dbAccess.c:586-593` posts each field with
-                        // its own mask:
-                        //   db_post_events(&stat, DBE_VALUE);
-                        //   db_post_events(&sevr, DBE_VALUE);
-                        //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
-                        // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
-                        // subscriber on `.STAT`/`.SEVR` must NOT receive
-                        // this disable event. Only the value field
-                        // carries DBE_ALARM.
-                        instance.notify_field("STAT", EventMask::VALUE);
-                        instance.notify_field("SEVR", EventMask::VALUE);
-                        instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
-                    }
-                    notify
-                };
-                guard.release();
-                // Fire dbNotifyCompletion outside the record lock —
-                // C `dbAccess.c:622-623` runs it at `all_done` after
-                // the disable bail. Without this, a CA WRITE_NOTIFY
-                // landing on a disabled record stalls until socket
-                // disconnect. `leave` fires the completion oneshot when
-                // this empties the wait-set.
-                if let Some(ws) = notify {
-                    ws.leave();
-                }
+                disabled_exit!(guard, traced, diss);
                 return sdis_status.map_err(CaError::ProcessStatus);
             }
         }

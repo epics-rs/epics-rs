@@ -3851,6 +3851,12 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         self.process()
     }
 
+    /// `Some` for a type that runs its whole C `process()` itself on a
+    /// soft-channel cycle with a constant INP.
+    fn process_owner(&mut self) -> Option<&mut dyn super::ProcessOwner> {
+        None
+    }
+
     /// Get a field value by name.
     fn get_field(&self, name: &str) -> Option<EpicsValue>;
 

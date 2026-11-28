@@ -3,6 +3,7 @@ pub mod bpt_generated;
 mod common_fields;
 mod constant_link;
 mod contributed_dbd;
+mod cycle;
 pub mod dbd_generated;
 mod declared_field_registry;
 mod device_menu_registry;
@@ -36,6 +37,7 @@ pub use contributed_dbd::{ContributedDbd, register_contributed_dbd};
 pub(crate) use contributed_dbd::{
     menus, record_declaration_order, record_fields, record_no_prompt, record_types,
 };
+pub use cycle::{Cycle, ProcessOwner};
 pub use declared_field_registry::{
     declared_field, declared_field_table, declared_fields, register_declared_fields,
 };

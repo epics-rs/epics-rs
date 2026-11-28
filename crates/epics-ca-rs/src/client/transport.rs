@@ -1374,12 +1374,63 @@ impl Drop for CircuitDeathGuard {
     }
 }
 
-/// Retire the circuit a pump reported dead. Both pumps report, and the
-/// second report can come after the key was dialed again, so only the
-/// reporting circuit is removed.
-fn retire(connections: &mut HashMap<CircuitKey, ServerConnection>, (key, io): DeadCircuit) {
-    if rides(connections, key, &io) {
-        connections.remove(&key);
+/// The close owner of every circuit the transport manager dials: only this
+/// module can make a [`TransportEvent::TcpClosed`], as the field of
+/// [`close::Owner`] is private to it. A pump, however it ends, only reports
+/// through its [`CircuitDeathGuard`].
+pub(super) mod close {
+    use super::{
+        CircuitIo, CircuitKey, DeadCircuit, ServerConnection, TransportEvent, mpsc, rides,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// Marks a close event as made by the circuit's close owner.
+    pub(crate) struct Owner(());
+
+    #[cfg(test)]
+    impl Owner {
+        /// For a coordinator test standing in for the transport.
+        pub(crate) fn forged() -> Self {
+            Owner(())
+        }
+    }
+
+    fn emit(
+        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        (server_addr, priority): CircuitKey,
+        circuit: Arc<CircuitIo>,
+    ) {
+        let _ = event_tx.send(TransportEvent::TcpClosed {
+            server_addr,
+            priority,
+            circuit,
+            _owner: Owner(()),
+        });
+    }
+
+    /// Retire `io` and emit its close, if it still rides `key`. A circuit
+    /// enters the map once, so it closes once: both pumps report, and the
+    /// second report finds the key empty or dialed again.
+    pub(super) fn retire(
+        connections: &mut HashMap<CircuitKey, ServerConnection>,
+        (key, io): DeadCircuit,
+        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    ) {
+        if rides(connections, key, &io) {
+            connections.remove(&key);
+            emit(event_tx, key, io);
+        }
+    }
+
+    /// A dial that failed: the circuit never entered the map, so this is its
+    /// only close.
+    pub(super) fn dial_failed(
+        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        key: CircuitKey,
+        io: Arc<CircuitIo>,
+    ) {
+        emit(event_tx, key, io);
     }
 }
 
@@ -1476,10 +1527,9 @@ pub(crate) async fn run_transport_manager(
     // `CircuitDeathGuard` that fires this channel on exit (return, `?`, panic,
     // or abort). This is the ONLY circuit-death signal the manager acts on for
     // retirement, so a dead circuit is retired the moment a pump stops — not
-    // deferred to the next `CreateChannel`. A pump also still emits
-    // `TransportEvent::TcpClosed` to the coordinator for the redial decision;
-    // the two are independent, and the manager owns retirement while the
-    // coordinator owns reconnect.
+    // deferred to the next `CreateChannel`. Retiring a circuit is what emits
+    // its one `TransportEvent::TcpClosed` (`close::retire`), on which the
+    // coordinator decides the redial.
     let (circuit_dead_tx, mut circuit_dead_rx) = mpsc::unbounded_channel::<DeadCircuit>();
 
     // Helper: resolve the right SNI / cert-verification name for a
@@ -1535,13 +1585,12 @@ pub(crate) async fn run_transport_manager(
                         .map(|c| !c._read_task.is_finished() && !c._write_task.is_finished())
                         .unwrap_or(false);
                     if !alive {
-                        // Either no connection at all, or a
-                        // stale entry whose tasks are already
-                        // dead. Abort the dead pair before
-                        // spawning a fresh connect.
-                        if let Some(old) = connections.remove(&circuit) {
-                            old._read_task.abort();
-                            old._write_task.abort();
+                        // Either no connection at all, or a stale entry
+                        // whose death report is not read yet: it closes
+                        // here, and the report then finds it gone.
+                        if let Some(old) = connections.get(&circuit) {
+                            let dead = (circuit, old.io.clone());
+                            close::retire(&mut connections, dead, &event_tx);
                         }
                         let (server_addr, priority) = circuit;
                         let event_tx_clone = event_tx.clone();
@@ -1613,7 +1662,6 @@ pub(crate) async fn run_transport_manager(
                     // we can't recover from here) and continue.
                     Err(_) => continue,
                 };
-                let (server_addr, priority) = circuit;
                 let queued = queued_per_server
                     .remove(&circuit)
                     .map(|(_, queued)| queued)
@@ -1628,7 +1676,7 @@ pub(crate) async fn run_transport_manager(
                         // reset is observed before any subsequent
                         // anomaly classification on this circuit.
                         #[cfg(feature = "client")]
-                        let _ = event_tx.send(TransportEvent::ServerConnected { server_addr });
+                        let _ = event_tx.send(TransportEvent::ServerConnected { server_addr: circuit.0 });
                         for queued_cmd in queued {
                             process_command(queued_cmd, &mut connections, &event_tx);
                         }
@@ -1640,11 +1688,7 @@ pub(crate) async fn run_transport_manager(
                         // connect (`tcpiiu.cpp:436-450`); then a
                         // ChannelCreateFailed per queued CreateChannel puts
                         // the server in the search penalty box.
-                        let _ = event_tx.send(TransportEvent::TcpClosed {
-                            server_addr,
-                            priority,
-                            circuit: io.clone(),
-                        });
+                        close::dial_failed(&event_tx, circuit, io.clone());
                         for queued_cmd in queued {
                             if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
                                 let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
@@ -1670,9 +1714,10 @@ pub(crate) async fn run_transport_manager(
                 // frees a reader pump still parked in a blocking `read` that
                 // the RST never woke (RTEMS libbsd). Idempotent: the sibling
                 // pump's guard fires a second `dead`, which finds the key
-                // empty or held by a newer circuit — so exactly one retirement
-                // runs per circuit.
-                retire(&mut connections, dead);
+                // empty or held by a newer circuit — so exactly one retirement,
+                // and one close event, runs per circuit, a panicking pump's
+                // included.
+                close::retire(&mut connections, dead, &event_tx);
             }
         }
     }
@@ -1921,7 +1966,7 @@ fn send_frame(
     frame: Vec<u8>,
     event_tx: &mpsc::UnboundedSender<TransportEvent>,
 ) {
-    let (server_addr, priority) = circuit;
+    let server_addr = circuit.0;
     let failed = if let Some(conn) = connections.get(&circuit) {
         let pending = conn
             .pending_frames
@@ -1939,12 +1984,9 @@ fn send_frame(
     } else {
         false
     };
-    if failed && let Some(conn) = connections.remove(&circuit) {
-        let _ = event_tx.send(TransportEvent::TcpClosed {
-            server_addr,
-            priority,
-            circuit: conn.io.clone(),
-        });
+    if failed && let Some(conn) = connections.get(&circuit) {
+        let dead = (circuit, conn.io.clone());
+        close::retire(connections, dead, event_tx);
     }
 }
 
@@ -2193,7 +2235,6 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
-                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2234,7 +2275,6 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
-                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2278,7 +2318,6 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
-                io.clone(),
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2433,7 +2472,6 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
-    io: std::sync::Arc<CircuitIo>,
 ) {
     let (server_addr, priority) = circuit;
     // The send rule itself lives in `send_on_circuit`; what belongs here is
@@ -2475,14 +2513,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             SendEnd::OnWire => {}
             // Both end the circuit. This policy never returns `Stop`, so in
             // practice this arm is the dead socket.
-            SendEnd::Dead | SendEnd::Abandoned => {
-                let _ = event_tx.send(TransportEvent::TcpClosed {
-                    server_addr,
-                    priority,
-                    circuit: io.clone(),
-                });
-                return;
-            }
+            SendEnd::Dead | SendEnd::Abandoned => return,
         }
         // Whole batch is on the wire — decrement the backpressure counter.
         // `pending_frames` decides when `send_frame` should treat a stalled
@@ -2699,7 +2730,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // channels and its subscriptions, with no re-search.
                     unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
                     if send_echo(write_tx, io.server_minor()).is_err() {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
                     continue;
@@ -2715,7 +2745,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
                     if send_echo(write_tx, io.server_minor()).is_err() {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
                     if suspend_wake {
@@ -2744,10 +2773,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // behind a `Pending` waiting for a socket that has no more bytes.
             read_result = reader.read(&mut buf) => {
                 match read_result {
-                    Ok(0) | Err(_) => {
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
-                        return;
-                    }
+                    Ok(0) | Err(_) => return,
                     Ok(n) => n,
                 }
             }
@@ -2787,15 +2813,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // message with `false`, and its caller answers that with
         // `initiateAbortShutdown` (`tcpiiu.cpp:515-525`). One exit here, so a
         // malformed case cannot be added that logs the peer and keeps reading
-        // from it.
-        let close_circuit = |reason: &FrameError| {
+        // from it. Out of line and cold, so the per-frame path keeps its
+        // registers.
+        #[cold]
+        #[inline(never)]
+        fn close_circuit(server_addr: SocketAddr, reason: &FrameError) {
             epics_libcom_rs::stderr_println!("CA: {server_addr}: {reason}, closing");
-            let _ = event_tx.send(TransportEvent::TcpClosed {
-                server_addr,
-                priority,
-                circuit: io.clone(),
-            });
-        };
+        }
 
         let mut offset = 0;
         loop {
@@ -2812,7 +2836,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // via `align8` (the prior behavior) lets a malicious
                     // server desync our framer; drop the circuit so the
                     // reconnect loop rebuilds from a clean state.
-                    close_circuit(&e);
+                    close_circuit(server_addr, &e);
                     return;
                 }
                 Frame::Header {
@@ -3212,7 +3236,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // the header copy and the string.
                     let Some(echo) = EchoedRequest::parse(&accumulated[data_start..data_end])
                     else {
-                        close_circuit(&FrameError::ShortErrorEcho(actual_post));
+                        close_circuit(server_addr, &FrameError::ShortErrorEcho(actual_post));
                         return;
                     };
                     let msg = if actual_post > echo.diagnostic_at {
@@ -3406,20 +3430,15 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // silently — a broken or hostile server could
                     // inject response frames that libca uses to
                     // tear down the circuit while Rust quietly
-                    // advanced past them. Emit TcpClosed so the
-                    // coordinator drops the circuit; the
-                    // surrounding reconnect path will rebuild.
+                    // advanced past them. Return, so the manager
+                    // closes the circuit; the surrounding
+                    // reconnect path will rebuild.
                     tracing::warn!(
                         server = %server_addr,
                         cmd = unknown,
                         "unknown TCP response opcode; closing circuit (C badTCPRespAction parity)"
                     );
                     metrics::counter!("ca_client_bad_tcp_response_total").increment(1);
-                    let _ = event_tx.send(TransportEvent::TcpClosed {
-                        server_addr,
-                        priority,
-                        circuit: io.clone(),
-                    });
                     return;
                 }
             }
@@ -3461,11 +3480,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 .send(CaHeader::new(cmd).to_bytes().to_vec())
                 .is_err()
             {
-                let _ = event_tx.send(TransportEvent::TcpClosed {
-                    server_addr,
-                    priority,
-                    circuit: io.clone(),
-                });
                 return;
             }
             flow_control_active = want_flow_control;
@@ -3985,14 +3999,63 @@ mod circuit_bound_command_tests {
         let (b, _frames_b) = established();
         let b_io = b.io.clone();
         let mut connections = HashMap::from([(key(), b)]);
+        let (event_tx, _events) = mpsc::unbounded_channel();
 
-        retire(&mut connections, (key(), CircuitIo::new()));
+        close::retire(&mut connections, (key(), CircuitIo::new()), &event_tx);
         assert!(
             rides(&connections, key(), &b_io),
             "A's late death report retired B"
         );
-        retire(&mut connections, (key(), b_io));
+        close::retire(&mut connections, (key(), b_io), &event_tx);
         assert!(connections.is_empty(), "B's own report retires it");
+    }
+
+    /// A pump that panics never reaches a close of its own, so while the
+    /// pumps emitted their circuit's close, a panic left the coordinator
+    /// with a dead circuit it was never told about.
+    #[tokio::test]
+    async fn a_panicking_pump_closes_its_circuit_once() {
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (dead_tx, mut dead_rx) = mpsc::unbounded_channel();
+        let io = CircuitIo::new();
+        let (write_tx, _frames) = mpsc::unbounded_channel();
+        #[cfg(ca_beacon_monitor)]
+        let (beacon_arrival_tx, _) = mpsc::unbounded_channel();
+        let conn = ServerConnection {
+            write_tx,
+            pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            io: io.clone(),
+            #[cfg(ca_beacon_monitor)]
+            beacon_arrival_tx,
+            _read_task: spawn_guarded_pump(&reactor, dead_tx.clone(), key(), io.clone(), async {
+                panic!("a deliberate read pump panic")
+            }),
+            _write_task: spawn_guarded_pump(
+                &reactor,
+                dead_tx,
+                key(),
+                io.clone(),
+                std::future::pending(),
+            ),
+        };
+        let mut connections = HashMap::from([(key(), conn)]);
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+
+        // The manager's death arm, for the panicked pump's report and then
+        // its sibling's, which the retirement aborts.
+        for _ in 0..2 {
+            let dead = dead_rx.recv().await.expect("each pump reports its exit");
+            close::retire(&mut connections, dead, &event_tx);
+        }
+        let mut closes = 0;
+        while let Ok(ev) = events.try_recv() {
+            if let TransportEvent::TcpClosed { circuit, .. } = ev {
+                assert!(Arc::ptr_eq(&circuit, &io), "the close names its circuit");
+                closes += 1;
+            }
+        }
+        assert_eq!(closes, 1, "a panicking pump's circuit closes once");
     }
 }
 
@@ -4251,16 +4314,13 @@ mod malformed_header_close_tests {
         client.write_all(&frame).await.expect("write bad header");
         client.flush().await.expect("flush");
 
-        // The read loop must close — emit TcpClosed and return — WITHOUT
+        // The read loop must close — return, dropping its sender — WITHOUT
         // waiting for more bytes. We keep the write half open so this
         // only passes if the loop closes on its own.
         let closed = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
             .await
             .expect("read_loop must close on a misaligned payload, not spin");
-        assert!(
-            matches!(closed, Some(TransportEvent::TcpClosed { .. })),
-            "misaligned payload must emit TcpClosed"
-        );
+        assert!(closed.is_none(), "misaligned payload must close the loop");
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
         drop(client);
     }
@@ -4439,9 +4499,8 @@ mod error_echo_dispatch_tests {
             // The barrier: the loop answered a frame that came after, so it
             // was neither closed nor still chewing on the one under test.
             Ok(Some(ev)) if super::read_barrier::is_answer(&ev) => Verdict::Quiet,
-            Ok(Some(TransportEvent::TcpClosed { .. })) => Verdict::Closed,
-            // The loop dropped its sender without saying anything, which is
-            // the same close seen from the channel's side.
+            // The loop returned, dropping its sender: its close, which the
+            // transport manager reports.
             Ok(None) => Verdict::Closed,
             Ok(Some(_)) => Verdict::Other,
             Err(_) => panic!(
@@ -5263,8 +5322,8 @@ mod recv_watchdog_tests {
             .await
             .expect("EOF must close promptly");
         assert!(
-            matches!(closed, Some(TransportEvent::TcpClosed { .. })),
-            "a real socket error must still emit TcpClosed"
+            closed.is_none(),
+            "a real socket error must still close the loop"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
     }
@@ -5534,7 +5593,6 @@ mod circuit_send_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
-            crate::client::types::CircuitIo::new(),
         )
         .await;
 
@@ -5692,7 +5750,6 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
-            crate::client::types::CircuitIo::new(),
         ));
 
         pending_frames.fetch_add(1, Ordering::SeqCst);
@@ -5759,7 +5816,6 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
-            crate::client::types::CircuitIo::new(),
         ));
 
         let frame = vec![0xAAu8; 32];
@@ -5828,7 +5884,6 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
-            crate::client::types::CircuitIo::new(),
         ));
 
         write_tx
@@ -6947,23 +7002,24 @@ mod circuit_retirement_tests {
     /// Wait for `ServerConnected` (establishment), take the channel's writer
     /// from `ChannelCreated` and signal the peer to `kill` the socket, wait
     /// for `TcpClosed` (death), then poll that writer for retirement. Shared
-    /// by both cases. Returns `(established, saw_closed, retired)`.
+    /// by both cases. Returns `(established, closes, retired)`, `closes`
+    /// counting every `TcpClosed` up to a quiet spell after retirement.
     async fn observe_establish_close_retire(
         event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
         kill: std::sync::mpsc::Sender<()>,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, usize, bool) {
         let mut established = false;
-        let mut saw_closed = false;
+        let mut closes = 0;
         let mut writer = None;
         let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(15));
-        while tokio::time::Instant::now() < deadline && !(established && saw_closed) {
+        while tokio::time::Instant::now() < deadline && !(established && closes > 0) {
             match tokio::time::timeout(Duration::from_millis(200), event_rx.recv()).await {
                 Ok(Some(TransportEvent::ServerConnected { .. })) => established = true,
                 Ok(Some(TransportEvent::ChannelCreated(c))) => {
                     writer = Some(c.writer);
                     let _ = kill.send(());
                 }
-                Ok(Some(TransportEvent::TcpClosed { .. })) => saw_closed = true,
+                Ok(Some(TransportEvent::TcpClosed { .. })) => closes += 1,
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(_) => {}
@@ -6980,7 +7036,14 @@ mod circuit_retirement_tests {
         while tokio::time::Instant::now() < retire_by && !writer.write_tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        (established, saw_closed, writer.write_tx.is_closed())
+        // Both pumps are gone by now, the dead one and its aborted sibling,
+        // and each reported its exit.
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
+        {
+            closes += usize::from(matches!(ev, TransportEvent::TcpClosed { .. }));
+        }
+        (established, closes, writer.write_tx.is_closed())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7002,7 +7065,7 @@ mod circuit_retirement_tests {
             })
             .unwrap();
 
-        let (established, saw_closed, retired) =
+        let (established, closes, retired) =
             observe_establish_close_retire(&mut event_rx, kill).await;
         peer.join().unwrap();
 
@@ -7010,7 +7073,7 @@ mod circuit_retirement_tests {
             established,
             "the circuit must establish (ServerConnected) before it can wedge"
         );
-        assert!(saw_closed, "the RST must be classified as TcpClosed");
+        assert_eq!(closes, 1, "the RST must be classified as one TcpClosed");
         assert!(
             retired,
             "a circuit killed by a peer RST must be retired by the manager the \
@@ -7022,7 +7085,8 @@ mod circuit_retirement_tests {
     /// The owner path: a clean peer close (FIN, no lingering data) must retire
     /// the circuit the same way — the death guard fires on the read pump's EOF
     /// exit, not only on an RST. Guards against a fix that keyed on the RST
-    /// error specifically rather than on "the pump exited".
+    /// error specifically rather than on "the pump exited". The circuit closes
+    /// once, though both its pumps report their exit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn clean_peer_close_also_retires_the_circuit() {
         let (std_listener, addr) = std_listener();
@@ -7046,12 +7110,15 @@ mod circuit_retirement_tests {
             })
             .unwrap();
 
-        let (established, saw_closed, retired) =
+        let (established, closes, retired) =
             observe_establish_close_retire(&mut event_rx, kill).await;
         peer.join().unwrap();
 
         assert!(established, "the circuit must establish first");
-        assert!(saw_closed, "a clean close must be classified as TcpClosed");
+        assert_eq!(
+            closes, 1,
+            "a clean close must be classified as one TcpClosed"
+        );
         assert!(
             retired,
             "a circuit whose peer closed cleanly must also be retired at once"

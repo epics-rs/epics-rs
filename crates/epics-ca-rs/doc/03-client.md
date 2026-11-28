@@ -106,14 +106,15 @@ channel creating on the new one alone.
 ### Disconnect handling
 
 `handle_disconnect` (`mod.rs:1338`) is the centerpiece of reconnection.
-On `TransportEvent::TcpClosed { server_addr, priority, circuit }`:
+On `TransportEvent::TcpClosed { server_addr, priority, circuit }`, which
+each circuit's close owner, the transport manager, emits exactly once:
 
 0. Close the circuit's IO table (`CircuitIo::close`): every get and
    put-callback pending on it fails with `CaError::Disconnected`, and one
    that reaches it later fails at once (libca `tcpiiu::disconnectAllIO`)
 1. Raise ECA_DISCONN if any channel is installed or creating on
    `circuit` (libca `cac::destroyIIU` gates it on `channelCount`), before
-   any channel callback. A repeat report of the same close finds none.
+   any channel callback.
 2. Every channel creating on `circuit` goes back to search with no
    callback (libca `tcpiiu::disconnectAllChannels` hands it to
    `installDisconnectedChannel` alone).
@@ -228,6 +229,8 @@ Source: `transport.rs:401`. Implements:
   immediately enter echo_pending without waiting for idle timeout
 - Reassemble framed messages, dispatch by `cmmd`
 - 1 MB cap on accumulated buffer (DoS guard)
+- On EOF, an I/O error or a malformed frame it returns; it never emits
+  `TcpClosed` itself (see the write loop)
 
 Per-opcode handling (just emits TransportEvent for the coordinator):
 
@@ -249,7 +252,10 @@ Per-opcode handling (just emits TransportEvent for the coordinator):
 Drains outgoing frames from mpsc, batches them into a single
 `writer.write_all`, with a 10-second send timeout
 (`SEND_BACKPRESSURE_FRAMES = 4096` triggers connection close on
-backpressure). On any I/O error → emit `TcpClosed`.
+backpressure). On any I/O error it returns. However a pump ends,
+returning or panicking, its death guard reports the circuit to the
+transport manager, which retires it and emits its one `TcpClosed`
+(`close::retire`); only that module can make the event.
 
 ### Backpressure
 

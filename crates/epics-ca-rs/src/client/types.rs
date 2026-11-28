@@ -1916,6 +1916,8 @@ pub(crate) enum TransportEvent {
         /// The circuit that closed. The coordinator closes its IO table
         /// before any channel on it hears `Disconnected`.
         circuit: Arc<CircuitIo>,
+        /// Only the circuit's close owner makes this event, once per circuit.
+        _owner: super::transport::close::Owner,
     },
     ServerDisconnect {
         cid: u32,

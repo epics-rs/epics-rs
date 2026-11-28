@@ -4176,7 +4176,7 @@ async fn run_coordinator(
                             }
                         }
                     }
-                    TransportEvent::TcpClosed { server_addr, priority, circuit: io } => {
+                    TransportEvent::TcpClosed { server_addr, priority, circuit: io, .. } => {
                         let circuit = (server_addr, priority);
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
                         handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
@@ -4606,7 +4606,7 @@ fn handle_disconnect(
     // Only this circuit's channels are touched, as `destroyIIU` takes only
     // the dying iiu's: a channel rides a circuit from the CreateChannel
     // routed onto it, so another circuit at the same address never selects
-    // it. A second report of the same close finds the channels gone.
+    // it.
     let carried = channels
         .values()
         .filter(|ch| ch.link.carrier().is_some_and(|on| Arc::ptr_eq(on, io)))
@@ -6392,6 +6392,7 @@ mod receive_watchdog_delay_tests {
                 server_addr: addr,
                 priority: 0,
                 circuit,
+                _owner: transport::close::Owner::forged(),
             })
             .unwrap();
         while conn_rx.recv().await.expect("connection events") != ConnectionEvent::Disconnected {}
@@ -6565,19 +6566,18 @@ mod disconnect_transition_tests {
     }
 
     /// C `cac::destroyIIU` acts on the dying tcpiiu itself
-    /// (`cac.cpp:1232-1263`). Both pumps of a circuit can report its close,
-    /// so a report of A can be read after the server's address passed to B;
-    /// it must leave B's channels, its creates and IO, and the exception
-    /// hook alone.
+    /// (`cac.cpp:1232-1263`), and a server carries one circuit per priority:
+    /// A's close must leave B's channels, its creates and IO, and the
+    /// exception hook alone.
     #[test]
-    fn a_late_close_of_a_leaves_the_address_to_b() {
+    fn a_close_of_a_leaves_the_servers_other_priority_alone() {
         let a = types::CircuitIo::new();
         let b = types::CircuitIo::new();
         let mut channels = HashMap::new();
-        let (mut on_b, _rx_b) = connected_channel(42, 0);
+        let (mut on_b, _rx_b) = connected_channel(42, 1);
         on_b.link = Link::Connected(DbFieldType::Double, b.clone());
         channels.insert(42u32, on_b);
-        let (mut creating, _rx_c) = connected_channel(43, 0);
+        let (mut creating, _rx_c) = connected_channel(43, 1);
         creating.link = Link::Connecting(b.clone());
         channels.insert(43u32, creating);
         let (tx, mut rx) = oneshot::channel();
@@ -6601,8 +6601,6 @@ mod disconnect_transition_tests {
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
 
-        // A's first report, read before 42 and 43 moved to B, closed it.
-        a.close();
         handle_disconnect(
             &mut channels,
             &mut subscriptions,
@@ -6616,16 +6614,17 @@ mod disconnect_transition_tests {
 
         assert!(
             matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-            "A's late close failed a get pending on B"
+            "A's close failed a get pending on B"
         );
         assert_eq!(channels[&42].state(), ChannelState::Connected);
         assert!(channels[&43].link.awaits_reply_on(&b));
         assert_eq!(raised.load(Ordering::Relaxed), 0, "spurious ECA_DISCONN");
     }
 
-    /// Both pumps of circuit A feed one event queue, so A's CREATE_CHAN reply
-    /// can be read after A's close sent the channel back to search. It must
-    /// not connect the channel on dead A, where no later report of A would
+    /// A's read pump and its close owner feed one event queue, and retiring A
+    /// does not stop a pump mid-dispatch, so A's CREATE_CHAN reply can be
+    /// read after A's close sent the channel back to search. It must
+    /// not connect the channel on dead A, where no later close of A would
     /// find it; the channel connects once, on B.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
@@ -6702,6 +6701,7 @@ mod disconnect_transition_tests {
                 server_addr: addr(),
                 priority: 0,
                 circuit: a.clone(),
+                _owner: transport::close::Owner::forged(),
             })
             .unwrap();
         event_tx.send(created(&a)).unwrap();
@@ -7742,6 +7742,7 @@ mod review_race_tests {
             server_addr: addr(),
             priority: 0,
             circuit: io.clone(),
+            _owner: transport::close::Owner::forged(),
         }
     }
 

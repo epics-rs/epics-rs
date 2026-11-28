@@ -1946,10 +1946,11 @@ pub(crate) struct BuildHooks {
     pub(crate) after_init_database: Vec<BuildHook>,
 }
 
-/// C `iocBuild` from `dbCaLinkInit` through `scanInit` (`iocInit.c:153-186`,
-/// `:217`), the one sequence every build runs: an [`IocApplication`]'s, an
+/// C `iocBuild` from `dbCaLinkInit` through `scanInit`
+/// (`iocInit.c:153-186`, `:217`), the one sequence every build runs: an
+/// [`IocApplication`]'s, an
 /// [`IocBuilder`](crate::server::ioc_builder::IocBuilder)'s and the bare
-/// shell's. An IOC's build goes on to `asInit`, when it has an ACF, and
+/// shell's. An IOC's build goes on to [`build_as_init`] and
 /// [`BuildSequence::finish`].
 ///
 /// `open_links` runs `initDatabase`'s link passes; `err` is the building
@@ -1985,6 +1986,32 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     // Leaves scanning paused (`dbScan.c:199`) until `iocRun`'s `scanRun`.
     scan_init(db).await;
     Ok(())
+}
+
+/// C `iocBuild_2`'s `asInit()` (`iocInit.c:187-191`), after [`ioc_build`]'s
+/// `scanInit`, on the policy cell the IOC's servers enforce. `out` and `err`
+/// are the building thread's stdout and stderr. False when it failed, with
+/// C's two lines already on the errlog: the build ends there, in
+/// `iocBuilding`. Nothing here re-words the REASON: C `asInitFile` reports
+/// an unreadable or unparseable ACF itself and hands back only a status
+/// (`asLibRoutines.c:174-190`).
+#[must_use]
+pub(crate) fn build_as_init(
+    acf: &access_security::AcfCell,
+    out: &dyn Fn(&str),
+    err: &dyn Fn(&str),
+) -> bool {
+    let as_init = crate::server::iocsh::as_init(acf, err);
+    if let Some(message) = as_init.message() {
+        out(message);
+    }
+    if as_init.failed() {
+        crate::runtime::log::errlog_printf(&as_init_failed_message(
+            crate::runtime::log::errlog_console_paints(),
+        ));
+        return false;
+    }
+    true
 }
 
 /// The link-set half of C `dbCaLinkInit`: every external link set is
@@ -2130,13 +2157,18 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
 
 /// C `iocBuild` for the bare shell's `iocBuild`/`iocInit`: the record-load
 /// close, then [`initial_process`], inside [`BuildSequence`]. False when
-/// `iocBuild_1` refused. `out` is the building thread's stdout.
-pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn(&str)) -> bool {
-    let Some(mut build) = BuildSequence::begin(out) else {
+/// `iocBuild_1` refused or `asInit` failed. `acf` is the shell's policy cell;
+/// `out` is the building thread's stdout.
+pub(crate) async fn build_without_application(
+    db: &Arc<PvDatabase>,
+    acf: &access_security::AcfCell,
+    out: impl Fn(&str),
+) -> bool {
+    let Some(mut build) = BuildSequence::begin(&out) else {
         return false;
     };
     let err = |line: &str| crate::stderr_println!("{line}");
-    // With no hook and no server init, neither half can fail.
+    // With no hook and no server init, only `asInit` can stop the build.
     ioc_build(
         &mut build,
         db,
@@ -2147,6 +2179,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
     )
     .await
     .is_ok()
+        && build_as_init(acf, &out, &err)
         && build.finish(db, Vec::new()).await.is_ok()
 }
 
@@ -2349,28 +2382,7 @@ impl IocBuild {
         // ran.
         access_security::start_acf_watchers(&db, &acf);
         ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await?;
-
-        // C `iocBuild_2` (`iocInit.c:186-191`): `scanInit()`, then `asInit()`,
-        // then `initHookAfterScanInit`. THIS is the second caller of
-        // `asInitCommon`, and the port had only the iocsh command — so
-        // `softioc-rs` queued a literal `asInit` line to stand in for it,
-        // which ran before the startup script rather than after it and left
-        // an `st.cmd` that names its own ACF with access security off.
-        //
-        // A non-zero `asInit` fails the build in C, and the two lines it then
-        // writes are [`as_init_failed_message`]. Nothing here re-words the
-        // REASON: C `asInitFile` reports an unreadable or unparseable ACF
-        // itself, on stderr, and hands `asInitCommon` only a status
-        // (`asLibRoutines.c:174-190`), which is why `as_init` returns an
-        // outcome and not a message.
-        let as_init = crate::server::iocsh::as_init(&acf, &err);
-        if let Some(message) = as_init.message() {
-            out(message);
-        }
-        if as_init.failed() {
-            crate::runtime::log::errlog_printf(&as_init_failed_message(
-                crate::runtime::log::errlog_console_paints(),
-            ));
+        if !build_as_init(&acf, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
             // does — and a non-zero `iocInit()` is REPORTED, not fatal:
             // C `softMain.cpp:239-243` prints one line and falls through to
@@ -5124,7 +5136,8 @@ mod lifecycle_tests {
 
     /// [`build_and_run`] over a database the test already loaded.
     async fn build_and_run_on(db: &Arc<PvDatabase>) {
-        assert!(build_without_application(db, |line| println!("{line}")).await);
+        let acf = crate::server::access_security::new_acf_cell(None);
+        assert!(build_without_application(db, &acf, |line| println!("{line}")).await);
         assert_eq!(get_ioc_state(), IocState::Built);
         assert_eq!(ioc_run(), 0);
     }

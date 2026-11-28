@@ -26,6 +26,7 @@ mod a_bare_ca_link_reads_only_the_ca_link_set;
 mod a_bare_ioc_s_banner_follows_the_thread_stdout;
 mod a_bare_shell_ioc_init_runs_scan_init;
 mod a_bare_shell_ioc_init_runs_the_after_ioc_running_queue;
+mod a_bare_shell_s_ioc_init_runs_as_init;
 mod a_build_runs_driver_init_before_after_init_drv_sup;
 mod a_bus_entry_puts_a_link_field_after_its_hold;
 mod a_ca_array_read_ignores_a_failed_element_convert;

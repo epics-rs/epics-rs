@@ -5924,6 +5924,7 @@ fn cmd_ioc_init() -> CommandDef {
                 crate::server::ioc_app::ShellTransition::NotOurs => {
                     if !ctx.block_on(crate::server::ioc_app::build_without_application(
                         ctx.db(),
+                        ctx.acf(),
                         |line| ctx.println(line),
                     )) {
                         return Ok(CommandOutcome::Failed);

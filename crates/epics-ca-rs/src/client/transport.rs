@@ -1682,11 +1682,6 @@ fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
             priority,
             ..
         }
-        | TransportCommand::Write {
-            server_addr,
-            priority,
-            ..
-        }
         | TransportCommand::Subscribe {
             server_addr,
             priority,
@@ -1760,51 +1755,6 @@ fn process_command(
                         Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
                     );
                 }
-                return;
-            };
-            send_frame(
-                connections,
-                server_writers,
-                (server_addr, priority),
-                frame,
-                event_tx,
-            );
-        }
-        TransportCommand::Write {
-            sid,
-            cid,
-            data_type,
-            admit,
-            server_addr,
-            priority,
-        } => {
-            let peer_minor = peer_minor_of(connections, (server_addr, priority));
-            let (count, payload) = admit.into_parts();
-            // Same framing owner as the direct-writer path
-            // (`CaChannel::build_write_frame`): C
-            // `comQueSend::insertRequestWithPayLoad`.
-            let Ok(frame) = crate::protocol::build_put_frame(
-                CA_PROTO_WRITE,
-                sid,
-                data_type,
-                count,
-                Some(cid),
-                payload,
-                peer_minor,
-            ) else {
-                // No IOID on a fire-and-forget WRITE, so there is no
-                // waiter to fail — libca's `ca_array_put` would have
-                // returned ECA_BADCOUNT to the caller synchronously
-                // (`comQueSend.cpp:313`). The channel-side gate does
-                // that; reaching here means the request slipped past
-                // it, so drop the frame rather than emit a header the
-                // peer cannot parse.
-                epics_libcom_rs::stderr_println!(
-                    "CA: {server_addr}: dropping WRITE for sid {sid}: \
-                     libca would throw cacChannel::outOfBounds for this \
-                     payload against a peer speaking CA minor {peer_minor} \
-                     — ECA_BADCOUNT"
-                );
                 return;
             };
             send_frame(
@@ -2228,10 +2178,13 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                write_tx.clone(),
+                DirectServerWriter {
+                    write_tx: write_tx.clone(),
+                    pending_frames: pending_frames.clone(),
+                    io: io.clone(),
+                },
                 beacon_arrival_rx,
                 in_flight.clone(),
-                io.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
@@ -2264,10 +2217,13 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                write_tx.clone(),
+                DirectServerWriter {
+                    write_tx: write_tx.clone(),
+                    pending_frames: pending_frames.clone(),
+                    io: io.clone(),
+                },
                 beacon_arrival_rx,
                 in_flight.clone(),
-                io.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
@@ -2303,10 +2259,13 @@ async fn connect_server(
                 server_addr,
                 priority,
                 event_tx,
-                write_tx.clone(),
+                DirectServerWriter {
+                    write_tx: write_tx.clone(),
+                    pending_frames: pending_frames.clone(),
+                    io: io.clone(),
+                },
                 beacon_arrival_rx,
                 in_flight.clone(),
-                io.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
                 bytes_pending_in_os.clone(),
@@ -2508,10 +2467,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     server_addr: SocketAddr,
     priority: u8,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    // The circuit's send side and tables, which each channel created on it
+    // is handed whole.
+    writer: DirectServerWriter,
     mut beacon_arrival_rx: mpsc::UnboundedReceiver<bool>,
     in_flight: super::types::InFlightOps,
-    io: std::sync::Arc<CircuitIo>,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
     // `executeResponse` on the circuit's receive thread, so an exception is
@@ -2539,6 +2499,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         write_tx.send(echo_hdr.to_bytes().to_vec()).map_err(|_| ())
     }
 
+    let DirectServerWriter { write_tx, io, .. } = &writer;
     let mut buf = vec![0u8; 8192];
     let mut accumulated = Vec::new();
     // Every subscription update this circuit forwards, so a reply read after
@@ -2697,7 +2658,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
                     unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if send_echo(&write_tx, io.server_minor()).is_err() {
+                    if send_echo(write_tx, io.server_minor()).is_err() {
                         let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
@@ -2713,7 +2674,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // long enough for it to expire on the schedule it
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
-                    if send_echo(&write_tx, io.server_minor()).is_err() {
+                    if send_echo(write_tx, io.server_minor()).is_err() {
                         let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io.clone() });
                         return;
                     }
@@ -2957,7 +2918,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 access,
                                 server_addr,
                                 priority,
-                                circuit: io.clone(),
+                                writer: writer.clone(),
                             }))
                         }
                         Err(_) => TransportEvent::ChannelRefused {
@@ -3239,7 +3200,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     match echo.cmmd {
                         CA_PROTO_READ_NOTIFY => {
                             dispatch_read_error(
-                                &io,
+                                io,
                                 ioid,
                                 Answer::new(
                                     Err(epics_base_rs::error::CaError::ServerError(eca_status)),
@@ -3544,10 +3505,13 @@ mod read_loop_tests {
             test_addr(),
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io,
+            },
             beacon_rx,
             crate::client::types::InFlightOps::new(),
-            io,
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -3886,10 +3850,13 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -3946,10 +3913,13 @@ mod recv_body_limit_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4043,10 +4013,13 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4092,10 +4065,13 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: io.clone(),
+            },
             ba_rx,
             in_flight,
-            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4137,10 +4113,13 @@ mod malformed_header_close_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4258,10 +4237,13 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4381,10 +4363,13 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4471,10 +4456,13 @@ mod error_echo_dispatch_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: io.clone(),
+            },
             ba_rx,
             in_flight.clone(),
-            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4560,10 +4548,13 @@ mod error_echo_dispatch_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: io.clone(),
+            },
             ba_rx,
             in_flight,
-            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4667,10 +4658,13 @@ mod write_identity_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             in_flight,
-            crate::client::types::CircuitIo::new(),
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -4780,10 +4774,13 @@ mod flow_control_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             super::super::types::InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             probe,
@@ -4973,10 +4970,13 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             super::super::types::InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             Arc::clone(&unresponsive),
             drained_socket_probe(),
@@ -5075,10 +5075,13 @@ mod recv_watchdog_tests {
             server_addr,
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: crate::client::types::CircuitIo::new(),
+            },
             ba_rx,
             super::super::types::InFlightOps::new(),
-            crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -5117,10 +5120,13 @@ mod recv_watchdog_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io,
+            },
             ba_rx,
             in_flight,
-            io,
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),
@@ -7336,10 +7342,13 @@ mod reply_fence_tests {
             "127.0.0.1:5064".parse().unwrap(),
             0,
             event_tx,
-            write_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: io.clone(),
+            },
             ba_rx,
             in_flight.clone(),
-            io.clone(),
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new()),
             drained_socket_probe(),

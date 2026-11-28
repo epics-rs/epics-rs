@@ -9,7 +9,6 @@ use epics_base_rs::runtime::sync::{mpsc, oneshot};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::channel::AccessRights;
-use crate::client::WriteAdmit;
 use crate::client::state::ChannelState;
 use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 
@@ -39,10 +38,10 @@ pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
 
 /// Cloneable write handle for an established virtual circuit.
 ///
-/// Hot one-shot operations (`CaChannel::get` / `put`) use this sidecar
-/// to enqueue frames straight to the per-server writer task, bypassing
-/// the transport manager actor after the channel has already reached
-/// `Operational`. Lifecycle operations still go through the transport
+/// Each channel's snapshot carries the one of the circuit it was created
+/// on, so hot one-shot operations (`CaChannel::get` / `put`) enqueue
+/// frames straight to that circuit's writer task, bypassing the transport
+/// manager actor. Lifecycle operations still go through the transport
 /// manager so connection setup/teardown remains centralized.
 #[derive(Clone)]
 pub(crate) struct DirectServerWriter {
@@ -111,7 +110,6 @@ pub(crate) type DirectServerWriters = Arc<DashMap<CircuitKey, DirectServerWriter
 /// state change; that's acceptable because the request will either
 /// fail at the server (which already knows the new state) or get
 /// retried on disconnect drain.
-#[derive(Clone)]
 pub(crate) struct ChannelSnapshotPublic {
     pub sid: u32,
     pub native_type: DbFieldType,
@@ -119,6 +117,10 @@ pub(crate) struct ChannelSnapshotPublic {
     pub server_addr: SocketAddr,
     pub access_rights: AccessRights,
     pub state: ChannelState,
+    /// The circuit the channel was created on, which carries every request
+    /// framed from this snapshot: a later circuit under the same key never
+    /// sees this connection's sid.
+    pub writer: DirectServerWriter,
     /// Minor protocol version of the server owning this channel's
     /// circuit, as announced by its `CA_PROTO_VERSION` frame. Every
     /// request framed for this channel needs it: libca's
@@ -1773,19 +1775,6 @@ pub(crate) enum TransportCommand {
         server_addr: SocketAddr,
         priority: u8,
     },
-    Write {
-        sid: u32,
-        /// Client cid of the channel the write is issued on. Goes on the
-        /// wire in `m_available`, where libca puts it
-        /// (`tcpiiu::writeRequest`, `tcpiiu.cpp:1430-1432`) so the server's
-        /// echo in a `CA_PROTO_ERROR` names the channel back
-        /// (`cac::writeExcep` reads `hdr.m_available`).
-        cid: u32,
-        data_type: u16,
-        admit: WriteAdmit,
-        server_addr: SocketAddr,
-        priority: u8,
-    },
     Subscribe {
         sid: u32,
         data_type: u16,
@@ -1851,7 +1840,7 @@ pub(crate) struct ChannelCreated {
     /// already-dropped cid on the right circuit.
     pub(crate) priority: u8,
     /// The circuit the channel is now installed on.
-    pub(crate) circuit: Arc<CircuitIo>,
+    pub(crate) writer: DirectServerWriter,
 }
 
 pub(crate) enum TransportEvent {

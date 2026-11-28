@@ -419,6 +419,11 @@ mod announce_tests {
                 server_addr: ch.server_addr.unwrap(),
                 access_rights: GRANTED,
                 state: held_state,
+                writer: crate::client::types::DirectServerWriter {
+                    write_tx: epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                    pending_frames: Default::default(),
+                    io: crate::client::types::CircuitIo::new(),
+                },
                 server_minor: 13,
             },
         );

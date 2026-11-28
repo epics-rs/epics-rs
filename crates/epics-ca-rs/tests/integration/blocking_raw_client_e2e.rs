@@ -526,7 +526,7 @@ fn a_udp_search_leads_to_a_working_tcp_circuit() {
 
     drop(c);
     server.shutdown();
-    accept.join().unwrap();
+    accept.join().unwrap().unwrap();
     udp_thread.join().unwrap().expect("responder exits cleanly");
 }
 

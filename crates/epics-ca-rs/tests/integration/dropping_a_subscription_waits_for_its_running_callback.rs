@@ -162,7 +162,7 @@ impl Iocs {
         );
         let port = server.local_addr().expect("local_addr").port();
         let srv = server.clone();
-        let accept = thread::spawn(move || srv.serve());
+        let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
         // SAFETY: `#[serial(epics_env)]` keeps the tests apart; the client
         // reads these when the resolver first builds it.
         unsafe {

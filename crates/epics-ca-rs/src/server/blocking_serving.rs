@@ -71,7 +71,7 @@ impl std::error::Error for ServeError {}
 /// `casr` source is published once the serving runs.
 pub struct BlockingCaServing {
     servers: Vec<Arc<BlockingCaServer>>,
-    tcp: Vec<thread::JoinHandle<()>>,
+    tcp: Vec<thread::JoinHandle<CaResult<()>>>,
     udp: Vec<thread::JoinHandle<CaResult<()>>>,
     /// `None` only inside [`Self::serve`], before the beacon has started.
     beacon: Option<thread::JoinHandle<()>>,
@@ -322,13 +322,15 @@ impl BlockingCaServing {
         self.run.stop();
     }
 
-    /// Wait for the serving threads; the first name-search failure is the
-    /// result. Returns once every accept loop has ended.
+    /// Wait for the serving threads; the first accept-loop or name-search
+    /// failure is the result. Returns once every accept loop has ended.
     pub fn join(self) -> CaResult<()> {
-        for t in self.tcp {
-            let _ = t.join();
-        }
         let mut result = Ok(());
+        for t in self.tcp {
+            if let (Ok(Err(e)), Ok(())) = (t.join(), &result) {
+                result = Err(e);
+            }
+        }
         let beacon = self.beacon.map_or(Ok(()), |b| {
             b.join()
                 .map_err(|_| CaError::InvalidValue("the CA beacon thread panicked".into()))

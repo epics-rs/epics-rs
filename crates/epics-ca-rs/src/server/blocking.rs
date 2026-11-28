@@ -55,8 +55,9 @@
 //! The wire logic is NOT reimplemented. This driver constructs the shared
 //! `ClientState` and drives the shared `dispatch_message` — the exact
 //! per-command handlers the async server runs — to completion on the client
-//! thread via [`block_on_sync`]. With no async runtime entered on this
-//! thread, `block_on_sync` selects `park_on`: it polls the handler future and
+//! thread via [`ParkToken::block_on`], taken once when the thread starts
+//! serving: with no async runtime entered on this thread it is
+//! [`block_on_sync`]'s `park_on` arm, which polls the handler future and
 //! parks the thread between polls. The handlers on the read/lifecycle path
 //! only ever suspend on runtime-agnostic `tokio::sync` primitives (the DB /
 //! PV / ACF locks), which another thread completes; for a local record they
@@ -77,14 +78,14 @@
 //!
 //! Covered: GET/read, the connection lifecycle (handshake, channel
 //! create/clear), MONITORS (S1c part a), and — as of S1c part (b) — WRITE /
-//! WRITE_NOTIFY. EVENT_ADD / EVENT_CANCEL are served by dedicated branches
-//! (ahead of the allowlist) that share the async server's
-//! `register_subscription` / `send_event` parity logic; each subscription
-//! stays on its channel and a second per-client event thread
-//! (`run_event_task`, the C `dbEvent` `event_task` analogue) delivers the
-//! circuit's queue instead of a task per subscription. EVENTS_ON / EVENTS_OFF
-//! flow-control the shared `EventUser` that queue belongs to, so gating
-//! matches the async server.
+//! WRITE_NOTIFY. Every command is answered by the handler `dispatch_message`'s
+//! arm for it calls — straight for READ, EVENT_ADD, EVENT_CANCEL and WRITE,
+//! through `dispatch_message` for the rest — so the two drivers cannot route
+//! an opcode apart. Each subscription stays on its channel and a second
+//! per-client event thread (`run_event_task`, the C `dbEvent` `event_task`
+//! analogue) delivers the circuit's queue instead of a task per subscription.
+//! EVENTS_ON / EVENTS_OFF flow-control the shared `EventUser` that queue
+//! belongs to, so gating matches the async server.
 //!
 //! WRITE / WRITE_NOTIFY (S1c part b) run the shared `serve_write_head` — the
 //! SAME SID/type/access gates, payload convert, DB write, trap-write bracket,
@@ -92,18 +93,16 @@
 //! synchronous head on THIS thread via `park_on`. C `camsgtask` never blocks on
 //! the async put-callback (`dbNotify.c` callDone fires later on a background
 //! thread), so when a record's process cycle goes async the head returns the
-//! completion receiver and the dispatch thread hands it to the event thread
-//! (`EventTaskControl::WriteComplete`); the event thread awaits it in its
-//! `select` and writes the deferred WRITE_NOTIFY reply under the SAME send lock,
-//! so the dispatch thread stays responsive and there is ONE owner of async
-//! socket writes. The one thing that does park the dispatch thread is a
-//! postponed request, waited out in `rerun_after` with the client lock let go
-//! — among them the channel-level wait below, which is C parking the client's
-//! receive thread on `blockSem`. The event thread's reply releases it, and
+//! completion receiver and the shared core hands it to the event thread
+//! (`SubscriptionDelivery::HandOff`, `EventTaskControl::WriteComplete`); the
+//! event thread awaits it in its `select` and writes the deferred WRITE_NOTIFY
+//! reply under the SAME send lock, so the dispatch thread stays responsive and
+//! there is ONE owner of async socket writes. The one thing that does park the
+//! dispatch thread is a postponed request, waited out in `rerun_after` with the
+//! client lock let go — among them the channel-level wait below, which is C
+//! parking the client's receive thread on `blockSem`. The event thread's reply releases it, and
 //! that thread takes the client lock to retire a destroyed channel, so no
 //! wait is ever taken under it. A plain fire-and-forget WRITE is always synchronous (no reply).
-//! `command_drives_without_spawn` stays a *fail-closed* allowlist for
-//! everything not handled by a dedicated branch.
 //!
 //! The CHANNEL-level put-callback registration is not this driver's to keep:
 //! `serve_write_head` registers and consults it (`PutNotifySlot`), so both loops
@@ -142,28 +141,25 @@ use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io;
 use epics_base_rs::runtime::socket::AcceptWaker;
 use epics_base_rs::runtime::task::{
-    StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
+    ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use epics_base_rs::server::database::PvDatabase;
 use tokio::sync::mpsc;
 
 use crate::protocol::{
-    CA_MINOR_VERSION, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CLIENT_NAME, CA_PROTO_CREATE_CHAN,
-    CA_PROTO_ECHO, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_EVENTS_OFF,
-    CA_PROTO_EVENTS_ON, CA_PROTO_HOST_NAME, CA_PROTO_READ, CA_PROTO_READ_NOTIFY,
-    CA_PROTO_READ_SYNC, CA_PROTO_SEARCH, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY,
-    CaHeader,
+    CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
+    CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use crate::server::outbox::{self, OutboxDrain};
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
     AdmittedPut, Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl,
-    LockedClient, ReadStep, SubscriptionDelivery, WriteHeadOutcome, cancel_subscription_reply,
-    dispatch_message, is_peer_disconnect, log_circuit, on_read, print_forcing_disconnect,
-    refuse_bad_tcp_command, register_subscription, report_gate_error, resume_dispatch,
-    resume_write, run_event_task, serve_write_head,
+    LockedClient, ReadStep, SubscriptionDelivery, dispatch_message, finish_write,
+    is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
+    print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
+    start_reply_owner,
 };
 use crate::server::udp::{self, SearchReplyBatch};
 
@@ -640,7 +636,8 @@ impl BlockingCaServer {
     /// Run the accept loop until [`shutdown`](Self::shutdown) is requested.
     /// Blocks the calling thread; run it on its own `std::thread`. A held
     /// server accepts nothing before it runs; one shut down first returns
-    /// without accepting.
+    /// without accepting. On a thread that may not park, inside an async
+    /// runtime of either flavour, it returns an error before anything else.
     ///
     /// Each accepted connection **borrows** its two threads — the C `camsgtask`
     /// receiver (`caservertask.c:109`) and its event sender — as one set from
@@ -648,7 +645,15 @@ impl BlockingCaServer {
     /// returns its set when it disconnects. Borrowing is also the admission
     /// point: a set that cannot be borrowed is a client that cannot be served,
     /// and is refused through `refuse_client` with the socket still open.
-    pub fn serve(&self) {
+    pub fn serve(&self) -> CaResult<()> {
+        // A client job enters this thread's runtime only when it is
+        // multi-thread (`InheritedRuntime`), so the flavour alone would decide
+        // whether its clients may park; refusing here is one rule for both.
+        if ParkToken::here().is_none() {
+            return Err(CaError::Protocol(
+                "blocking CA server: thread is inside an async runtime".into(),
+            ));
+        }
         // The band belongs to the loop, not to whoever spawned the thread:
         // `serve` is what actually blocks here, on every path that reaches it.
         //
@@ -673,7 +678,7 @@ impl BlockingCaServer {
             None,
         );
         if !self.run.wait_for_run() {
-            return;
+            return Ok(());
         }
         let mut backoff = AcceptBackoff::new();
         // Read before every `accept` as well as after: a stop that lands while
@@ -784,6 +789,7 @@ impl BlockingCaServer {
                 }
             }
         }
+        Ok(())
     }
 
     /// Ask the accept loop to stop and unblock it. Idempotent. Also stops the
@@ -1276,35 +1282,6 @@ fn handle_udp_search_blocking(
     Ok(())
 }
 
-/// Read/lifecycle commands whose shared dispatch handler drives to completion
-/// without spawning a task or awaiting genuine network I/O — i.e. the ones
-/// `park_on` can run on a runtime-less thread. This is an ALLOWLIST: it fails
-/// closed. EVENT_ADD / EVENT_CANCEL (S1c part a), WRITE / WRITE_NOTIFY (S1c
-/// part b) and READ / READ_NOTIFY are absent because they have dedicated
-/// branches ahead of it, NOT because they are refused.
-///
-/// It answers ONE question — does this command need a spawn — and no longer
-/// doubles as "is this a legal CA opcode". That second meaning is
-/// [`crate::protocol::is_legal_tcp_command`]'s, enforced by the receive gate
-/// for both drivers, and conflating the two is what made this driver answer a
-/// damaged opcode with a keep-serving `ECA_UNAVAILINSERV` where C tears the
-/// circuit down.
-fn command_drives_without_spawn(cmmd: u16) -> bool {
-    matches!(
-        cmmd,
-        CA_PROTO_VERSION
-            | CA_PROTO_ECHO
-            | CA_PROTO_HOST_NAME
-            | CA_PROTO_CLIENT_NAME
-            | CA_PROTO_CREATE_CHAN
-            | CA_PROTO_EVENTS_ON
-            | CA_PROTO_EVENTS_OFF
-            | CA_PROTO_READ_SYNC
-            | CA_PROTO_CLEAR_CHANNEL
-            | CA_PROTO_SEARCH
-    )
-}
-
 /// `WouldBlock` / `TimedOut` from a blocking read mean the read timeout fired
 /// (`SO_RCVTIMEO`, set portably via `std`'s `set_read_timeout`).
 fn is_read_timeout(kind: std::io::ErrorKind) -> bool {
@@ -1478,15 +1455,12 @@ struct BlockingClient {
     send_lock: Arc<Mutex<SendBuf>>,
 }
 
-/// Take the client lock from a thread with no runtime.
-fn lock_client(
-    client: &tokio::sync::Mutex<BlockingClient>,
-) -> CaResult<tokio::sync::MutexGuard<'_, BlockingClient>> {
-    block_on_sync(client.lock()).map_err(|_| {
-        CaError::Protocol(
-            "blocking CA driver: client lock not blockable in this thread context".into(),
-        )
-    })
+/// Take the client lock on the thread `park` was taken on.
+fn lock_client<'a>(
+    client: &'a tokio::sync::Mutex<BlockingClient>,
+    park: &ParkToken,
+) -> tokio::sync::MutexGuard<'a, BlockingClient> {
+    park.block_on(client.lock())
 }
 
 /// Wait out a postponed request with the client lock let go, as pcas lets
@@ -1500,18 +1474,18 @@ fn resume_after<'a>(
     client: &'a tokio::sync::Mutex<BlockingClient>,
     mut blocked: Blocked,
     ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
-) -> CaResult<(
+    park: &ParkToken,
+) -> (
     tokio::sync::MutexGuard<'a, BlockingClient>,
     Option<AdmittedPut>,
-)> {
+) {
     drop(guard);
-    // Not blockable here, the resumed request refuses the same.
-    let _ = block_on_sync(blocked.signalled());
+    park.block_on(blocked.signalled());
     let (ack, swept) = tokio::sync::oneshot::channel();
     if ev_tx.send(EventTaskControl::Sweep(ack)).is_ok() {
-        let _ = block_on_sync(swept);
+        let _ = park.block_on(swept);
     }
-    Ok((lock_client(client)?, blocked.into_resume()))
+    (lock_client(client, park), blocked.into_resume())
 }
 
 impl LockedClient for BlockingClient {
@@ -1540,6 +1514,11 @@ fn handle_client_blocking(
     tcp_port: u16,
     stats: Arc<ServerStats>,
 ) -> CaResult<()> {
+    // Every request this thread serves parks it on a handler, and nothing it
+    // runs enters a runtime, so whether it may park is asked once, here.
+    let park = ParkToken::here().ok_or_else(|| {
+        CaError::Protocol("blocking CA driver: client thread is inside an async runtime".into())
+    })?;
     // C `create_client` sets both of these and refuses the client —
     // `destroy_client`, `return NULL` — when either `setsockopt` fails
     // (`caservertask.c:1445`, `:1456`), so neither is best-effort here. The
@@ -1728,7 +1707,8 @@ fn handle_client_blocking(
             // pipelined burst coalesces into one write.
             match blocking_io::pending_bytes(reader) {
                 Ok(0) | Err(_) => {
-                    let drained = drain_outbox_locked(&send_lock, &mut lock_client(&client)?.drain);
+                    let drained =
+                        drain_outbox_locked(&send_lock, &mut lock_client(&client, &park).drain);
                     match drained {
                         Ok(()) => {}
                         Err(ref e) if is_peer_disconnect(e.kind()) => break,
@@ -1791,7 +1771,7 @@ fn handle_client_blocking(
             //
             // The batch runs under the client lock, as pcas `processMsg` holds
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
-            let mut guard = lock_client(&client)?;
+            let mut guard = lock_client(&client, &park);
             loop {
                 let c = &mut *guard;
                 let (hdr, payload) = match accumulated.next_message(c.state.client_minor_version())
@@ -1827,138 +1807,69 @@ fn handle_client_blocking(
                     }
                 };
 
-                if hdr.cmmd == CA_PROTO_EVENT_ADD {
-                    // The SHARED parity logic installs the subscription on its
-                    // channel; the event thread delivers it from the circuit's
-                    // queue.
-                    if let Err(e) = register_subscription(&hdr, &payload, &mut c.state, &outbox) {
-                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                        print_forcing_disconnect(peer);
-                        return Err(e);
-                    }
-                } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
-                    // Shared cancel (bad-SID / bad-mon-id / cancel / ACK).
-                    if let Err(e) = cancel_subscription_reply(&hdr, &mut c.state, &outbox) {
-                        // The CA_PROTO_ERROR is queued; ship it, then end the
-                        // circuit (C `event_cancel_reply` RSRV_ERROR).
-                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                        print_forcing_disconnect(peer);
-                        return Err(e);
-                    }
-                } else if hdr.cmmd == CA_PROTO_WRITE || hdr.cmmd == CA_PROTO_WRITE_NOTIFY {
-                    // Drive the SYNCHRONOUS head of the write on this dispatch
-                    // thread via `park_on` (the DB/PV locks are runtime-agnostic).
-                    // `serve_write_head` is the SAME wire logic the async server
-                    // runs (one copy): SID/type/access gates, payload convert, the
-                    // DB write, the trap-write bracket, and every sync/error reply.
-                    // C `camsgtask` must NOT block on the async put-callback
-                    // completion (`dbNotify.c` callDone fires later on a background
-                    // thread), so an async record returns `AsyncPending` and this
-                    // thread returns at once, staying responsive to further
-                    // commands.
-                    // A postponed write blocks this thread, which reads
-                    // nothing more, until the PV or the channel's previous
-                    // put-callback signals; then the PV's is served again
-                    // (pcas `S_casApp_postponeAsyncIO`) and the put callback
-                    // resumes where it waited. The event thread keeps
-                    // sending meanwhile.
-                    let mut postponed: Option<Blocked> = None;
-                    loop {
-                        let mut resume = None;
-                        if let Some(blocked) = postponed.take() {
-                            (guard, resume) = resume_after(guard, &client, blocked, &ev_tx)?;
-                        }
-                        let c = &mut *guard;
-                        let head = match resume {
-                            Some(put) => block_on_sync(resume_write(
-                                &hdr, &payload, put, &c.state, &db, &outbox,
-                            )),
-                            None => block_on_sync(serve_write_head(
-                                &hdr, &payload, &c.state, &db, &outbox,
-                            )),
-                        };
-                        match head {
-                            Ok(Ok(WriteHeadOutcome::Postponed(blocked))) => {
-                                let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                                postponed = Some(blocked);
-                                continue;
-                            }
-                            // Any error frame is already queued in `outbox`; it
-                            // flushes at the loop top under the send lock. A sync
-                            // WRITE_NOTIFY's Completion is the event thread's to
-                            // stage, behind the monitor updates its put posted.
-                            Ok(Ok(WriteHeadOutcome::Done)) => {}
-                            Ok(Ok(WriteHeadOutcome::AsyncPending(pending))) => {
-                                // The record's process cycle went async. Do NOT park
-                                // this thread on `rx`: hand the completion to the event
-                                // thread, which awaits the oneshot in its `select` and
-                                // writes the deferred WRITE_NOTIFY reply under the SAME
-                                // send lock (single owner of async socket writes). A
-                                // plain WRITE never reaches here (fire-and-forget is
-                                // always synchronous). If the event thread is already
-                                // gone the client is ending — drop the completion.
-                                let _ =
-                                    ev_tx.send(EventTaskControl::WriteComplete(Box::new(pending)));
-                            }
-                            Ok(Err(e)) => {
-                                // A protocol violation (bad SID/type/payload) queued its
-                                // error frame; ship it, then end the circuit — same rule
-                                // as the async server (RSRV_ERROR).
-                                let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                                print_forcing_disconnect(peer);
-                                return Err(e);
-                            }
-                            Err(_not_blockable) => {
-                                return Err(CaError::Protocol(
-                                    "blocking CA driver: WRITE head not blockable in this \
-                                     thread context"
-                                        .into(),
-                                ));
-                            }
-                        }
-                        break;
-                    }
-                } else if hdr.cmmd == CA_PROTO_READ || hdr.cmmd == CA_PROTO_READ_NOTIFY {
+                // Every opcode is answered by the handler `dispatch_message`'s
+                // arm for it calls; the shortcuts below only skip that future.
+                let ran = if hdr.cmmd == CA_PROTO_READ || hdr.cmmd == CA_PROTO_READ_NOTIFY {
                     // No READ is postponed, and one that would park has no
                     // completion owner here (see the module doc).
-                    let read = match on_read(&hdr, &c.state, &db, &outbox) {
+                    match on_read(&hdr, &c.state, &db, &outbox) {
                         Ok(ReadStep::Done) => Ok(()),
                         #[cfg(tokio_backend)]
                         Ok(ReadStep::Park(_)) => {
                             Err(crate::server::tcp::read_has_no_completion_owner())
                         }
                         Err(e) => Err(e),
-                    };
-                    if let Err(e) = read {
-                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                        print_forcing_disconnect(peer);
-                        return Err(e);
                     }
-                } else if command_drives_without_spawn(hdr.cmmd) {
-                    // Drive the shared handler to completion on this thread. No
-                    // async runtime is entered, so `block_on_sync` uses `park_on`:
-                    // the handler may only suspend on runtime-agnostic tokio::sync
-                    // locks (DB / PV / ACF), which for a local record are Ready on
-                    // the first poll. Spawning commands are gated out above.
-                    // A postponed request blocks this thread as a WRITE does.
+                } else if hdr.cmmd == CA_PROTO_EVENT_ADD {
+                    let delivery = SubscriptionDelivery::HandOff(&ev_tx);
+                    on_event_add(&hdr, &payload, &mut c.state, &outbox, peer, None, &delivery)
+                } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
+                    on_event_cancel(&hdr, &mut c.state, &outbox, peer, None)
+                } else {
+                    // `park` drives the handler: it may only suspend on runtime-agnostic
+                    // tokio::sync locks (DB / PV / ACF), Ready on the first
+                    // poll for a local record. C `camsgtask` never blocks on
+                    // an async put callback (`dbNotify.c` callDone fires later
+                    // on a background thread): the handler hands it to the
+                    // event thread, which writes the WRITE_NOTIFY reply.
+                    // A postponed request blocks this thread, which reads
+                    // nothing more, until the PV or the channel's previous
+                    // put callback signals; then it is served again (pcas
+                    // `S_casApp_postponeAsyncIO`) and a put callback resumes
+                    // where it waited. The event thread keeps sending
+                    // meanwhile.
                     let mut postponed: Option<Blocked> = None;
                     loop {
                         let mut resume = None;
                         if let Some(blocked) = postponed.take() {
-                            (guard, resume) = resume_after(guard, &client, blocked, &ev_tx)?;
+                            (guard, resume) = resume_after(guard, &client, blocked, &ev_tx, &park);
                         }
                         let c = &mut *guard;
-                        let dispatched = match resume {
-                            Some(put) => block_on_sync(resume_dispatch(
-                                &hdr,
-                                &payload,
-                                put,
-                                &mut c.state,
-                                &db,
-                                &outbox,
-                                SubscriptionDelivery::HandOff,
-                            )),
-                            None => block_on_sync(dispatch_message(
+                        let delivery = SubscriptionDelivery::HandOff(&ev_tx);
+                        // Each branch matches its own result in place: merged
+                        // into one before the match, the outcome is copied
+                        // twice more on every WRITE.
+                        let dispatched = if resume.is_some()
+                            || hdr.cmmd == CA_PROTO_WRITE
+                            || hdr.cmmd == CA_PROTO_WRITE_NOTIFY
+                        {
+                            start_reply_owner(&hdr, &mut c.state, &outbox, &delivery);
+                            let head = match resume {
+                                Some(put) => park.block_on(resume_write(
+                                    &hdr, &payload, put, &c.state, &db, &outbox,
+                                )),
+                                None => park.block_on(serve_write_head(
+                                    &hdr, &payload, &c.state, &db, &outbox,
+                                )),
+                            };
+                            match head {
+                                Ok(outcome) => {
+                                    finish_write(outcome, &mut c.state, &outbox, &delivery)
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        } else {
+                            match park.block_on(dispatch_message(
                                 &hdr,
                                 &payload,
                                 &mut c.state,
@@ -1966,46 +1877,26 @@ fn handle_client_blocking(
                                 &outbox,
                                 peer,
                                 None,
-                                SubscriptionDelivery::HandOff,
-                            )),
+                                delivery,
+                            )) {
+                                Ok(dispatched) => dispatched,
+                                Err(e) => break Err(e),
+                            }
                         };
                         match dispatched {
-                            Ok(Ok(Dispatched::Postponed(blocked))) => {
+                            Dispatched::Done => break Ok(()),
+                            Dispatched::Postponed(blocked) => {
                                 let _ = drain_outbox_locked(&send_lock, &mut c.drain);
                                 postponed = Some(blocked);
-                                continue;
-                            }
-                            Ok(Ok(Dispatched::Done)) => {}
-                            Ok(Err(e)) => {
-                                // Ship anything an earlier handler in this burst (or
-                                // this handler's own error frame) queued, then end.
-                                let _ = drain_outbox_locked(&send_lock, &mut c.drain);
-                                print_forcing_disconnect(peer);
-                                return Err(e);
-                            }
-                            Err(_not_blockable) => {
-                                // Only possible inside a current-thread tokio runtime;
-                                // a blocking client thread never enters one.
-                                return Err(CaError::Protocol(
-                                "blocking CA driver: handler not blockable in this thread context"
-                                    .into(),
-                            ));
                             }
                         }
-                        break;
                     }
-                } else {
-                    // A legal opcode this driver does not route; the set is
-                    // empty (`every_legal_tcp_command_is_routed_by_this_driver`).
-                    // C has no such opcode and answers any unhandled one with
-                    // `bad_tcp_cmd_action`.
-                    let e = refuse_bad_tcp_command(
-                        &outbox,
-                        &hdr,
-                        peer,
-                        c.state.channel_addr(hdr.cid),
-                        c.state.client_minor_version(),
-                    );
+                };
+                if let Err(e) = ran {
+                    // Ship anything an earlier handler in this burst (or this
+                    // handler's own error frame) queued, then end the circuit
+                    // (C RSRV_ERROR).
+                    let c = &mut *guard;
                     let _ = drain_outbox_locked(&send_lock, &mut c.drain);
                     print_forcing_disconnect(peer);
                     return Err(e);
@@ -2022,10 +1913,9 @@ fn handle_client_blocking(
 
     // Every exit path cancels the circuit's subscriptions before its event
     // task is told to exit, C `destroy_tcp_client` (`caservertask.c:1221-1226`).
-    // Not blockable here only inside a runtime, which this thread never enters.
-    if let Ok(mut c) = lock_client(&client) {
-        c.state.cancel_all_subscriptions(peer, None);
-    }
+    lock_client(&client, &park)
+        .state
+        .cancel_all_subscriptions(peer, None);
     // Dropping the control sender ends `run_event_task`; join so the event
     // worker is finished with this client before its set can be handed to
     // another (C `db_close_events` + `event_task` exit). The pool would not
@@ -2044,8 +1934,14 @@ mod send_buf_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ECA_TOLARGE;
-    use crate::server::tcp::SubscriptionOutcome;
+    use crate::protocol::{
+        CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CLIENT_NAME, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO,
+        CA_PROTO_EVENTS_OFF, CA_PROTO_EVENTS_ON, CA_PROTO_HOST_NAME, CA_PROTO_SEARCH, ECA_TOLARGE,
+    };
+    use crate::server::tcp::{
+        SubscriptionOutcome, WriteHeadOutcome, ended_event_thread, register_subscription,
+        serve_write_head,
+    };
     use source_guard::{Comments, production};
     use std::sync::atomic::AtomicUsize;
 
@@ -2603,7 +2499,7 @@ mod tests {
         // Each of the two loops that a caller hands a bare `thread::Builder`
         // takes its band at its own top, so the spawn site cannot forget it.
         for (entry, band) in [
-            ("pub fn serve(&self) {", "CAS_TCP_PRIORITY"),
+            ("pub fn serve(&self) -> CaResult<()> {", "CAS_TCP_PRIORITY"),
             ("pub fn serve_udp_search(", "CAS_UDP_PRIORITY"),
             ("pub(crate) fn serve_beacons(", "CAS_BEACON_PRIORITY"),
         ] {
@@ -2925,7 +2821,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             ))
             .unwrap()
             .unwrap();
@@ -2942,6 +2838,38 @@ mod tests {
             }
         }
         reply.expect("reference produced a READ_NOTIFY reply")
+    }
+
+    /// `serve` inside a runtime of either flavour refuses before its run
+    /// gate: a server shut down first would otherwise return `Ok`.
+    #[cfg(tokio_backend)]
+    fn assert_serve_refused_inside(rt: tokio::runtime::Runtime) {
+        let server = BlockingCaServer::bind("127.0.0.1:0", seed_db(&[]), new_acf()).unwrap();
+        server.shutdown();
+        let _entered = rt.enter();
+        let res = server.serve();
+        assert!(matches!(res, Err(CaError::Protocol(_))), "{res:?}");
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn serve_inside_a_current_thread_runtime_refuses_at_entry() {
+        assert_serve_refused_inside(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn serve_inside_a_multi_thread_runtime_refuses_at_entry() {
+        assert_serve_refused_inside(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap(),
+        );
     }
 
     /// The status-PV source: a served client is counted, and the count comes
@@ -3027,7 +2955,7 @@ mod tests {
 
         let (done, ended) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            server.serve();
+            server.serve().expect("serve on a plain thread");
             let _ = done.send(());
         });
         assert!(
@@ -3054,7 +2982,7 @@ mod tests {
                 let (done, ended) = std::sync::mpsc::channel();
                 let srv = server.clone();
                 thread::spawn(move || {
-                    srv.serve();
+                    srv.serve().expect("serve on a plain thread");
                     drop(srv);
                     let _ = done.send(());
                 });
@@ -3103,7 +3031,7 @@ mod tests {
         let prod = production(include_str!("blocking.rs"), Comments::Strip);
         let serve = {
             let at = prod
-                .find("pub fn serve(&self) {")
+                .find("pub fn serve(&self) -> CaResult<()> {")
                 .expect("serve moved; update this guard");
             let tail = &prod[at..];
             &tail[..tail.find("\n    }\n").expect("serve body")]
@@ -3227,7 +3155,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// `bytes_in` / `bytes_out` count this driver's circuit, as they do the
@@ -3284,7 +3212,7 @@ mod tests {
         assert_eq!(counts(), (sent, received), "(bytes_in, bytes_out)");
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// `(channels opened, closed, subscriptions opened, closed)`, once it
@@ -3366,7 +3294,7 @@ mod tests {
         assert_eq!(table_counts_settle(&stats, (1, 1, 2, 2)), (1, 1, 2, 2));
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A client that leaves without clearing anything closes, in the
@@ -3396,7 +3324,7 @@ mod tests {
         assert_eq!(table_counts_settle(&stats, (1, 1, 1, 1)), (1, 1, 1, 1));
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// rsrv answers a record's put callback from `event_task`'s extra labor
@@ -3442,7 +3370,7 @@ mod tests {
         }
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// (ii) A client that disconnects mid-session terminates its server
@@ -3477,7 +3405,7 @@ mod tests {
         drop(c2);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// Build an attacker-shaped extended-form READ_NOTIFY header: 24 bytes
@@ -3581,7 +3509,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// The paired negative control: a declared body EXACTLY AT the ceiling is
@@ -3616,7 +3544,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// The drain half of C's refusal (`camessage.c:2375-2384` preamble +
@@ -3673,7 +3601,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// The RTEMS driver's socket handles must be SHARED, never duplicated.
@@ -3893,59 +3821,6 @@ mod tests {
             "read timeout must surface as WouldBlock/TimedOut, got {:?}",
             err.kind()
         );
-    }
-
-    /// The dedicated-branch commands (EVENT_ADD / EVENT_CANCEL from S1c part a,
-    /// WRITE / WRITE_NOTIFY from S1c part b, READ / READ_NOTIFY) are
-    /// deliberately ABSENT from the spawn-free allowlist — they are handled by
-    /// their own branches ahead of it, not refused. The allowlist still fails
-    /// closed for a genuinely unknown command.
-    #[test]
-    fn dedicated_and_allowlisted_commands_are_classified() {
-        // Handled by dedicated branches, so not spawn-free-allowlisted.
-        assert!(!command_drives_without_spawn(CA_PROTO_WRITE));
-        assert!(!command_drives_without_spawn(CA_PROTO_WRITE_NOTIFY));
-        assert!(!command_drives_without_spawn(CA_PROTO_EVENT_ADD));
-        assert!(!command_drives_without_spawn(CA_PROTO_EVENT_CANCEL));
-        assert!(!command_drives_without_spawn(CA_PROTO_READ));
-        assert!(!command_drives_without_spawn(CA_PROTO_READ_NOTIFY));
-        // Driven inline through the shared dispatch handler.
-        assert!(command_drives_without_spawn(CA_PROTO_CREATE_CHAN));
-        // An unknown command falls through to the fail-closed refusal.
-        assert!(!command_drives_without_spawn(0xEEEE));
-    }
-
-    /// The fail-closed `else` arm of the dispatch chain must be *vacuous*:
-    /// every opcode C's `tcpJumpTable` binds to a real handler is routed by
-    /// this driver, either by a dedicated branch or by
-    /// [`command_drives_without_spawn`].
-    ///
-    /// This is what keeps the two facts apart now that
-    /// [`crate::protocol::is_legal_tcp_command`] owns legality. The `else`
-    /// arm answers C's `bad_tcp_cmd_action`, so a legal opcode reaching it
-    /// would cost the peer its circuit for a routing gap in this file; this
-    /// test is the thing that reports one.
-    #[test]
-    fn every_legal_tcp_command_is_routed_by_this_driver() {
-        // The commands with a dedicated branch ahead of the allowlist.
-        const DEDICATED: [u16; 6] = [
-            CA_PROTO_EVENT_ADD,
-            CA_PROTO_EVENT_CANCEL,
-            CA_PROTO_WRITE,
-            CA_PROTO_WRITE_NOTIFY,
-            CA_PROTO_READ,
-            CA_PROTO_READ_NOTIFY,
-        ];
-        for cmmd in 0u16..=u16::MAX {
-            if !crate::protocol::is_legal_tcp_command(cmmd) {
-                continue;
-            }
-            assert!(
-                DEDICATED.contains(&cmmd) || command_drives_without_spawn(cmmd),
-                "legal TCP command {cmmd} reaches the else arm, which tears the \
-                 circuit down as C does only for an illegal opcode"
-            );
-        }
     }
 
     /// A UDP VERSION prelude with a valid sequence number
@@ -4577,7 +4452,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     // ---- S1c part (a): the monitor event-task (EVENT_ADD / EVENT_CANCEL) ----
@@ -4676,7 +4551,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// The blocking driver answers a put callback in flight on a destroyed PV
@@ -4776,7 +4651,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// Two monitors on ONE channel produce ONE retirement frame.
@@ -4867,7 +4742,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// epics-base #934 (4128a7c07): `event_add_action` refuses a truncated
@@ -4896,7 +4771,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             ))
             .unwrap()
             .unwrap();
@@ -4995,7 +4870,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             ))
             .unwrap()
             .unwrap();
@@ -5046,7 +4921,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         ))
         .unwrap();
         assert!(
@@ -5099,7 +4974,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         ))
         .unwrap()
         .unwrap();
@@ -5147,7 +5022,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         ))
         .unwrap();
         assert!(
@@ -5185,7 +5060,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         ))
         .unwrap()
         .map(|_| ());
@@ -5237,7 +5112,7 @@ mod tests {
                     &outbox,
                     peer,
                     None,
-                    SubscriptionDelivery::HandOff,
+                    SubscriptionDelivery::HandOff(&ended_event_thread()),
                 ))
                 .unwrap();
                 let what = format!("cmmd {cmmd}, {} bytes", body.len());
@@ -5320,7 +5195,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             ))
             .unwrap()
             .unwrap();
@@ -5416,7 +5291,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A monitor whose get fails keeps its subscription. softIoc on
@@ -5461,7 +5336,7 @@ mod tests {
         assert_eq!(monitor_reply_value(&value), 1.5);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// C `event_add_action` installs a read-denied monitor disabled, and
@@ -5497,7 +5372,7 @@ mod tests {
         assert_eq!(u32::from_be_bytes(initial[12..16].try_into().unwrap()), 9);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// An ACF reload under a live channel moves both what the server enforces
@@ -5542,7 +5417,7 @@ mod tests {
         assert_eq!(put(&mut c, 2), ECA_NOWTACCESS);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// (S1c-a-ii) EVENTS_OFF gates monitor delivery; EVENTS_ON releases the
@@ -5613,7 +5488,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// (S1c-a-iii) A client disconnect terminates its event thread cleanly: the
@@ -5686,7 +5561,7 @@ mod tests {
         drop(c2);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     // ---- S1c part (b): WRITE / WRITE_NOTIFY ----
@@ -5881,7 +5756,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             ))
             .unwrap()
             .unwrap();
@@ -5975,7 +5850,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// (S1c-b-ii) A deprecated fire-and-forget CA_PROTO_WRITE performs the write
@@ -6025,7 +5900,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A compound buffer type on a WRITE_NOTIFY is a **failed put**, not a
@@ -6085,7 +5960,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// The deprecated fire-and-forget `CA_PROTO_WRITE` goes further than the
@@ -6145,7 +6020,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// `DBR_CLASS_NAME` sits inside C's protocol bound but outside
@@ -6190,7 +6065,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// C arms the put-log bracket before it can know whether the put will
@@ -6256,7 +6131,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
 
         let got = events.lock().unwrap().clone();
         assert_eq!(
@@ -6325,7 +6200,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// (S1c-b-iii) While a WRITE_NOTIFY is pending (its record chain is still
@@ -6384,7 +6259,7 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A put callback waiting on its channel's previous one is postponed with
@@ -6434,7 +6309,7 @@ mod tests {
         assert_eq!(answered, [(ECA_NORMAL, 1), (ECA_NORMAL, 2)]);
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A put callback whose channel is retired while it waits on its
@@ -6482,7 +6357,7 @@ mod tests {
             .unwrap();
         let _ = read_until_cmmd(&mut c, CA_PROTO_ECHO);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// With ca-gateway's `maxSimlWriteIO` (100) put callbacks in flight, the
@@ -6552,7 +6427,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// A write postponed on a PV that is destroyed runs again only after its
@@ -6659,7 +6534,7 @@ mod tests {
 
         drop(c);
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// Remove `name` on a thread of its own, holding the destroy's wake-up
@@ -6776,7 +6651,7 @@ mod tests {
         let rest = frames_to_eof(&mut c);
         assert!(rest.is_empty(), "retired once, then {rest:?}");
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// An EVENT_ADD on a channel whose PV is destroyed leaves the channel to
@@ -6835,7 +6710,7 @@ mod tests {
             "the sid left the table, and the channel is retired once"
         );
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 
     /// C `clear_channel_reply` (`rsrv/camessage.c:1890-1903`) drains the
@@ -6901,6 +6776,6 @@ mod tests {
         );
 
         server.shutdown();
-        accept.join().unwrap();
+        accept.join().unwrap().unwrap();
     }
 }

@@ -17,7 +17,7 @@
 //! # What routes where
 //!
 //! * **Server front-end** — [`BlockingCaServer`], all `std::thread`s, driven by
-//!   `block_on_sync` → `park_on`. No tokio runtime, no `runtime::task::spawn`.
+//!   `park_on`. No tokio runtime, no `runtime::task::spawn`.
 //!   The per-client thread that handles the `WRITE_NOTIFY` *parks* on the
 //!   put-notify completion oneshot while the record is async.
 //! * **Async completion** — with `EPICS_RS_BUILD_EXEC_BACKEND=thread`,
@@ -341,7 +341,10 @@ async fn async_write_notify_completion_runs_on_background_executor() {
     // Teardown.
     drop(stream);
     server.shutdown();
-    tcp_thread.join().expect("accept thread joins");
+    tcp_thread
+        .join()
+        .expect("accept thread joins")
+        .expect("the accept loop serves");
     udp_thread
         .join()
         .expect("udp thread joins")

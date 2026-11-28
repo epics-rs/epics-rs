@@ -948,6 +948,9 @@ mod exec_model {
 
         drop(booted);
         server.shutdown();
-        accept.join().expect("the accept thread exits on shutdown");
+        accept
+            .join()
+            .expect("the accept thread exits on shutdown")
+            .expect("the accept loop serves");
     }
 }

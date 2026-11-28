@@ -425,7 +425,7 @@ mod spawn_capability_guard {
         let anchors = [
             ("ca_server.rs", "pub async fn run("),
             ("tcp.rs", "fn write_notify_queue("),
-            ("blocking.rs", "fn command_drives_without_spawn("),
+            ("blocking.rs", "fn handle_client_blocking("),
             ("monitor.rs", "fn deliver_monitor_event"),
         ];
 

@@ -103,7 +103,10 @@ async fn first_value(count: u32) -> EpicsValue {
         .expect("the subscription ended");
 
     server.shutdown();
-    accept.join().expect("the accept thread exits on shutdown");
+    accept
+        .join()
+        .expect("the accept thread exits on shutdown")
+        .expect("the accept loop serves");
     value
 }
 

@@ -1113,6 +1113,7 @@ pub(crate) struct ClientState {
     /// `putNotifyQue` and the single `write_notify_reply` drain that empties
     /// it. `None` until the first WRITE_NOTIFY forks async, because most
     /// circuits never have one. See [`WriteNotifyQueue`].
+    #[cfg(tokio_backend)]
     write_notify_queue: Option<WriteNotifyQueue>,
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
@@ -1451,6 +1452,7 @@ impl ClientState {
             cap_token_verifier: None,
             #[cfg(feature = "cap-tokens")]
             tls_channel_binding: None,
+            #[cfg(tokio_backend)]
             write_notify_queue: None,
             parked_reads: ParkedReads::default(),
             circuit_monitors: None,
@@ -1465,6 +1467,7 @@ impl ClientState {
     /// the overwhelming majority — at zero extra tasks, and starting it HERE
     /// rather than at each fork is what makes it the single owner: there is
     /// no second place a completion could be settled from.
+    #[cfg(tokio_backend)]
     fn write_notify_queue(
         &mut self,
         outbox: &Outbox,
@@ -1485,7 +1488,7 @@ impl ClientState {
     }
 
     /// Start this circuit's event task if it is not running. Lazily, as
-    /// [`Self::write_notify_queue`] is, and for the same single-owner reason.
+    /// `Self::write_notify_queue` is, and for the same single-owner reason.
     fn start_circuit_monitors(
         &mut self,
         outbox: &Outbox,
@@ -2966,6 +2969,7 @@ where
     // the end of the scope, so the owner is gone before the events below are
     // emitted. Dropping it is what aborts it — see `impl Drop for
     // WriteNotifyQueue`.
+    #[cfg(tokio_backend)]
     drop(state.write_notify_queue.take());
     drop(state.circuit_monitors.take());
 
@@ -3032,6 +3036,7 @@ fn destroy_channel(
     // put-callbacks. Without it a stuck async record could later emit a
     // stale WRITE_NOTIFY response carrying the cleared channel's ioid —
     // confusing the client's ioid demultiplex.
+    #[cfg(tokio_backend)]
     if let Some(queue) = &state.write_notify_queue {
         queue.free_channel(sid);
     }
@@ -3397,11 +3402,10 @@ pub(crate) async fn dispatch_message(
     writer: &Outbox,
     peer: SocketAddr,
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
-    // How this driver wants a fresh subscription delivered. The async server
-    // passes `AsyncSpawn` with its own executor; the blocking driver passes
-    // `HandOff` and never routes CA_PROTO_EVENT_ADD here at all
-    // (`command_drives_without_spawn`), so its own event thread owns delivery.
-    delivery: SubscriptionDelivery,
+    // Who delivers this circuit's monitors and async put callbacks: the async
+    // server passes `AsyncSpawn` with its own executor, the blocking driver
+    // `HandOff` with its event thread's sender.
+    delivery: SubscriptionDelivery<'_>,
 ) -> CaResult<Dispatched> {
     // The "client version too old" (ECA_DEFUNCT) gate is not here: it is
     // `RecvAccumulator::next_message`'s, shared with the blocking driver.
@@ -3886,61 +3890,16 @@ pub(crate) async fn dispatch_message(
         },
 
         CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
-            // Thin caller: the shared wire logic (SID/type/access gates, payload
-            // convert, the DB write, trap-write bracket, sync/error replies) lives
-            // in `serve_write_head` — ONE copy, shared with the blocking RTEMS
-            // driver. Only the async-completion handling differs per front-end:
-            // here the async server spawns a task to await the record's chain and
-            // send the deferred WRITE_NOTIFY reply; the blocking driver hands the
-            // receiver to its event thread. Wire behavior is unchanged.
             start_reply_owner(hdr, state, writer, &delivery);
             let outcome = serve_write_head(hdr, payload, state, db, writer).await?;
-            return queue_write_outcome(outcome, state, writer, &delivery);
+            return Ok(finish_write(outcome, state, writer, &delivery));
         }
 
         CA_PROTO_EVENT_ADD => {
-            // Thin caller: the parity logic lives in `register_subscription`
-            // (shared with the blocking RTEMS driver), which installs the
-            // monitor on its channel; the circuit's event task delivers it.
-            if let Some(reactor) = delivery.spawn_on() {
-                state.start_circuit_monitors(writer, reactor);
-            }
-            // The destruction's wake-up runs the sweep that retires a gone one.
-            if let SubscriptionOutcome::Installed { mask } =
-                register_subscription(hdr, payload, state, writer)?
-                && let Some(tx) = conn_events
-            {
-                let pv_name = state
-                    .channels
-                    .get(&hdr.cid)
-                    .map(|e| e.pv_name.clone())
-                    .unwrap_or_default();
-                let _ = tx.send(ServerConnectionEvent::SubscriptionOpened {
-                    peer,
-                    pv_name,
-                    sub_id: hdr.available,
-                    mask,
-                });
-            }
+            on_event_add(hdr, payload, state, writer, peer, conn_events, &delivery)?
         }
 
-        CA_PROTO_EVENT_CANCEL => {
-            // Thin caller: the bad-SID / bad-mon-id / cancel / ACK logic lives
-            // in `cancel_subscription_reply` (shared with the blocking driver).
-            cancel_subscription_reply(hdr, state, writer)?;
-            if let Some(tx) = conn_events {
-                let pv_name = state
-                    .channels
-                    .get(&hdr.cid)
-                    .map(|e| e.pv_name.clone())
-                    .unwrap_or_default();
-                let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
-                    peer,
-                    pv_name,
-                    sub_id: hdr.available,
-                });
-            }
-        }
+        CA_PROTO_EVENT_CANCEL => on_event_cancel(hdr, state, writer, peer, conn_events)?,
 
         CA_PROTO_EVENTS_OFF | CA_PROTO_EVENTS_ON => {
             // C `db_event_flow_ctrl_mode_on/off` on this circuit's event user
@@ -4190,62 +4149,133 @@ pub(crate) async fn dispatch_message(
 
     Ok(Dispatched::Done)
 }
-/// What a WRITE / WRITE_NOTIFY head left for the async server's loop: an
-/// async put callback goes on the circuit's completion queue.
-fn queue_write_outcome(
+
+/// The tail of the WRITE / WRITE_NOTIFY arm of [`dispatch_message`], after
+/// [`start_reply_owner`] and the head ([`serve_write_head`], or
+/// [`resume_write`] for the put callback a [`Blocked::PutNotify`] held); a
+/// driver that runs those itself finishes here. Small so it inlines: out of
+/// line, or as an async wrapper around the head, it costs every WRITE 80-130
+/// instructions of copying the outcome.
+#[inline]
+pub(crate) fn finish_write(
     outcome: WriteHeadOutcome,
     state: &mut ClientState,
     writer: &Outbox,
-    delivery: &SubscriptionDelivery,
-) -> CaResult<Dispatched> {
+    delivery: &SubscriptionDelivery<'_>,
+) -> Dispatched {
     match outcome {
-        WriteHeadOutcome::Done => {}
-        WriteHeadOutcome::Postponed(blocked) => return Ok(Dispatched::Postponed(blocked)),
+        WriteHeadOutcome::Done => Dispatched::Done,
+        WriteHeadOutcome::Postponed(blocked) => Dispatched::Postponed(blocked),
         WriteHeadOutcome::AsyncPending(pending) => {
-            // Registration and the ECA_PUTCBINPROG rule both live in
-            // `serve_write_head`; all this loop owes the put-callback is
-            // to put it on the circuit's completion queue. Waiting for
-            // it, and framing the reply, belong to that queue's single
-            // owner — one task per put-callback is what left two
-            // completions that reported together to race for the outbox.
-            match delivery.spawn_on() {
-                Some(reactor) => state.write_notify_queue(writer, reactor).queue(pending),
-                None => {
-                    // The shipped blocking driver never gets here: it
-                    // answers WRITE/WRITE_NOTIFY in its own arm and
-                    // hands the completion to its event thread, which
-                    // is why WRITE_NOTIFY is absent from
-                    // `command_drives_without_spawn`. A HandOff caller
-                    // that does route it here has no completion owner
-                    // at all, so the put-callback could never be
-                    // answered — same class as that driver's own
-                    // "WRITE head not blockable" refusal.
-                    return Err(epics_base_rs::error::CaError::Protocol(
-                        "WRITE_NOTIFY went async on a hand-off driver, which has no \
-                         completion owner"
-                            .into(),
-                    ));
-                }
-            }
+            hand_off_write_completion(pending, state, writer, delivery);
+            Dispatched::Done
         }
     }
-    Ok(Dispatched::Done)
 }
 
-/// Serve the put callback a [`Blocked::PutNotify`] held, from where it was
-/// held ([`resume_write`]), as [`dispatch_message`] serves a fresh one.
-pub(crate) async fn resume_dispatch(
+/// Registration and the ECA_PUTCBINPROG rule both live in the head; all this
+/// owes the put callback is to hand it to its circuit's single completion
+/// owner — one task per put callback is what left two completions that
+/// reported together to race for the outbox. Out of line so that
+/// [`finish_write`] stays small.
+#[inline(never)]
+fn hand_off_write_completion(
+    pending: PendingWriteNotify,
+    state: &mut ClientState,
+    writer: &Outbox,
+    delivery: &SubscriptionDelivery<'_>,
+) {
+    // Only the async server's completion queue needs them.
+    #[cfg(not(tokio_backend))]
+    let _ = (state, writer);
+    match delivery {
+        #[cfg(tokio_backend)]
+        SubscriptionDelivery::AsyncSpawn(reactor) => {
+            state.write_notify_queue(writer, reactor).queue(pending)
+        }
+        // The event thread is gone only when the client is ending, and then
+        // nobody is left to answer.
+        SubscriptionDelivery::HandOff(events) => {
+            let _ = events.send(EventTaskControl::WriteComplete(Box::new(pending)));
+        }
+    }
+}
+
+/// The EVENT_ADD arm of [`dispatch_message`]; a driver may call it directly
+/// for that opcode. A subscription to a destroyed channel is answered by the
+/// sweep the destruction's wake-up runs.
+pub(crate) fn on_event_add(
+    hdr: &CaHeader,
+    payload: &[u8],
+    state: &mut ClientState,
+    writer: &Outbox,
+    peer: SocketAddr,
+    conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
+    delivery: &SubscriptionDelivery<'_>,
+) -> CaResult<()> {
+    if let Some(reactor) = delivery.spawn_on() {
+        state.start_circuit_monitors(writer, reactor);
+    }
+    if let SubscriptionOutcome::Installed { mask } =
+        register_subscription(hdr, payload, state, writer)?
+        && let Some(tx) = conn_events
+    {
+        let pv_name = state
+            .channels
+            .get(&hdr.cid)
+            .map(|e| e.pv_name.clone())
+            .unwrap_or_default();
+        let _ = tx.send(ServerConnectionEvent::SubscriptionOpened {
+            peer,
+            pv_name,
+            sub_id: hdr.available,
+            mask,
+        });
+    }
+    Ok(())
+}
+
+/// The EVENT_CANCEL arm of [`dispatch_message`]; a driver may call it directly
+/// for that opcode.
+pub(crate) fn on_event_cancel(
+    hdr: &CaHeader,
+    state: &mut ClientState,
+    writer: &Outbox,
+    peer: SocketAddr,
+    conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
+) -> CaResult<()> {
+    cancel_subscription_reply(hdr, state, writer)?;
+    if let Some(tx) = conn_events {
+        let pv_name = state
+            .channels
+            .get(&hdr.cid)
+            .map(|e| e.pv_name.clone())
+            .unwrap_or_default();
+        let _ = tx.send(ServerConnectionEvent::SubscriptionClosed {
+            peer,
+            pv_name,
+            sub_id: hdr.available,
+        });
+    }
+    Ok(())
+}
+
+/// The WRITE arm of [`dispatch_message`] for a held put callback's head, as its
+/// own future: awaited inline, it grows `handle_client`'s and every request
+/// pays for that.
+#[cfg(tokio_backend)]
+async fn resume_dispatch(
     hdr: &CaHeader,
     payload: &[u8],
     put: AdmittedPut,
     state: &mut ClientState,
     db: &Arc<PvDatabase>,
     writer: &Outbox,
-    delivery: SubscriptionDelivery,
+    delivery: SubscriptionDelivery<'_>,
 ) -> CaResult<Dispatched> {
     start_reply_owner(hdr, state, writer, &delivery);
     let outcome = resume_write(hdr, payload, put, state, db, writer).await?;
-    queue_write_outcome(outcome, state, writer, &delivery)
+    Ok(finish_write(outcome, state, writer, &delivery))
 }
 
 /// A WRITE_NOTIFY's Completion is staged by the circuit's event consumer
@@ -4253,11 +4283,11 @@ pub(crate) async fn resume_dispatch(
 /// can post one. The blocking driver's event thread always runs.
 ///
 /// [`EventUser::post_reply`]: epics_base_rs::server::event_queue::EventUser::post_reply
-fn start_reply_owner(
+pub(crate) fn start_reply_owner(
     hdr: &CaHeader,
     state: &mut ClientState,
     writer: &Outbox,
-    delivery: &SubscriptionDelivery,
+    delivery: &SubscriptionDelivery<'_>,
 ) {
     if hdr.cmmd == CA_PROTO_WRITE_NOTIFY {
         if let Some(reactor) = delivery.spawn_on() {
@@ -4429,7 +4459,7 @@ enum PutPlan {
 /// * [`WriteHeadOutcome::AsyncPending`] — a WRITE_NOTIFY whose record chain is
 ///   still running. The caller queues it with the ONE owner that awaits
 ///   [`PendingWriteNotify::rx`] and sends the deferred reply via
-///   [`finish_write_notify`] — [`run_write_notify_queue`] on the async server,
+///   [`finish_write_notify`] — `run_write_notify_queue` on the async server,
 ///   [`run_event_task`] on the blocking RTEMS driver. The message thread MUST
 ///   NOT block on `rx` — C `camsgtask` never waits for the put-callback it
 ///   just forked.
@@ -5357,6 +5387,7 @@ async fn write_admitted(
         rx,
         reply,
         completion,
+        #[cfg(tokio_backend)]
         sid,
         cancel: notify_record.map(|record| (db.clone(), record)),
     }))
@@ -5582,6 +5613,7 @@ pub(crate) struct PendingWriteNotify {
     pub rx: PutEnd,
     reply: DeferredReply,
     completion: Arc<PutNotifyCompletion>,
+    #[cfg(tokio_backend)]
     pub sid: u32,
     /// What the `Drop` below needs to cancel this notify: the database and the
     /// record it parked on. `None` for a simple PV, which has no `dbCommon`
@@ -5813,12 +5845,12 @@ impl PendingWriteNotify {
     }
 }
 
-/// Who delivers a circuit's monitors. The async TCP server starts the
-/// circuit's event task ([`run_circuit_monitors`]); the blocking (RTEMS)
-/// driver has no async runtime, so its one event thread drains the circuit's
-/// queue.
+/// Who delivers a circuit's monitors and answers its async put callbacks. The
+/// async TCP server starts the circuit's tasks ([`run_circuit_monitors`]); the
+/// blocking (RTEMS) driver has no async runtime, so its one event thread does
+/// both.
 #[derive(Clone)]
-pub(crate) enum SubscriptionDelivery {
+pub(crate) enum SubscriptionDelivery<'a> {
     /// C `event_add_action` async path: the circuit's event task, started on
     /// the carried executor, delivers. The capability rides in the variant so a driver
     /// with no reactor cannot ask for a spawn — the illegal pairing is
@@ -5834,11 +5866,12 @@ pub(crate) enum SubscriptionDelivery {
     /// an intra-doc link to it resolves in no embedded configuration.
     #[cfg(tokio_backend)]
     AsyncSpawn(epics_base_rs::runtime::task::Reactor),
-    /// Blocking driver: its own event thread delivers.
-    HandOff,
+    /// Blocking driver: its own event thread delivers, and is handed each
+    /// put callback that goes async through this sender.
+    HandOff(&'a tokio::sync::mpsc::UnboundedSender<EventTaskControl>),
 }
 
-impl SubscriptionDelivery {
+impl SubscriptionDelivery<'_> {
     /// The executor the circuit's tasks belong on, or `None` when the caller
     /// drives delivery itself. Always `None` on the embedded targets, which
     /// have no `AsyncSpawn` to ask with.
@@ -5846,9 +5879,16 @@ impl SubscriptionDelivery {
         match self {
             #[cfg(tokio_backend)]
             SubscriptionDelivery::AsyncSpawn(reactor) => Some(reactor),
-            SubscriptionDelivery::HandOff => None,
+            SubscriptionDelivery::HandOff(_) => None,
         }
     }
+}
+
+/// The sender of an event thread that has already ended, for tests that drive
+/// the shared core as the blocking driver does without running one.
+#[cfg(test)]
+pub(crate) fn ended_event_thread() -> tokio::sync::mpsc::UnboundedSender<EventTaskControl> {
+    tokio::sync::mpsc::unbounded_channel().0
 }
 
 /// The result of [`register_subscription`].
@@ -6102,7 +6142,7 @@ pub(crate) fn register_subscription(
 /// validates the addressed channel and monitor id, cancels the monitor and
 /// queues the cancel acknowledgement. Bad SID / bad mon-id already pushed the
 /// CA_PROTO_ERROR frame and return `Err` (C `RSRV_ERROR` → the circuit ends).
-pub(crate) fn cancel_subscription_reply(
+fn cancel_subscription_reply(
     hdr: &CaHeader,
     state: &mut ClientState,
     writer: &Outbox,
@@ -6227,7 +6267,7 @@ enum EventStep {
 /// they were requested — C's per-client `putNotifyQue` FIFO
 /// (`rsrv/camessage.c:1342` appends, `:1376` pops). Both owners route through
 /// here so neither can acquire an order of its own: [`run_event_task`] for the
-/// blocking driver, [`run_write_notify_queue`] for the async server.
+/// blocking driver, `run_write_notify_queue` for the async server.
 ///
 /// An empty queue never reports, so a caller can `select` this against its
 /// control channel without a special case.
@@ -7104,7 +7144,7 @@ fn log_request(state: &ClientState, hdr: &CaHeader, context: &str) {
 
 /// C `bad_tcp_cmd_action` for an opcode a driver does not route: the
 /// gate's frame and `log_header` lines; the caller ends the circuit.
-pub(crate) fn refuse_bad_tcp_command(
+fn refuse_bad_tcp_command(
     writer: &Outbox,
     hdr: &CaHeader,
     peer: SocketAddr,
@@ -8378,6 +8418,7 @@ fn answer_parked_reads(
 
 /// What the async server's connection loop tells its put-callback completion
 /// owner.
+#[cfg(tokio_backend)]
 enum WriteNotifyQueueMsg {
     /// A freshly forked put-callback joins the tail of the queue.
     Queue(Box<PendingWriteNotify>),
@@ -8395,11 +8436,13 @@ enum WriteNotifyQueueMsg {
 }
 
 /// The connection loop's handle on its [`run_write_notify_queue`] owner.
+#[cfg(tokio_backend)]
 struct WriteNotifyQueue {
     tx: tokio::sync::mpsc::UnboundedSender<WriteNotifyQueueMsg>,
     task: epics_base_rs::runtime::task::TaskAbortHandle,
 }
 
+#[cfg(tokio_backend)]
 impl WriteNotifyQueue {
     /// Hand a forked put-callback to the owner, at the tail.
     ///
@@ -8439,6 +8482,7 @@ impl WriteNotifyQueue {
 /// `handle_client`'s future being dropped — drops `ClientState`, and only
 /// this reaches the abort on all of them. The explicit call it replaces sat
 /// on one path.
+#[cfg(tokio_backend)]
 impl Drop for WriteNotifyQueue {
     fn drop(&mut self) {
         self.task.abort();
@@ -8534,6 +8578,7 @@ enum DeliverStep {
 /// [`next_event_step`] uses for the same reason: the `select` borrows the
 /// queue, so the decision has to leave the borrow before the queue is
 /// mutated.
+#[cfg(tokio_backend)]
 enum WriteNotifyStep {
     /// The connection loop spoke; `None` means it is gone.
     Control(Option<WriteNotifyQueueMsg>),
@@ -8541,6 +8586,7 @@ enum WriteNotifyStep {
     Settled(usize, WriteEnded),
 }
 
+#[cfg(tokio_backend)]
 async fn next_write_notify_step(
     pending: &mut [PendingWriteNotify],
     control: &mut tokio::sync::mpsc::UnboundedReceiver<WriteNotifyQueueMsg>,
@@ -8583,6 +8629,7 @@ async fn next_write_notify_step(
 /// Ends when the connection drops its sender. Whatever is still queued is
 /// dropped unanswered, firing each completion token's cancel AfterWrite — C
 /// `asTrapWriteAfter` on a put-callback that never got to reply.
+#[cfg(tokio_backend)]
 async fn run_write_notify_queue(
     mut control: tokio::sync::mpsc::UnboundedReceiver<WriteNotifyQueueMsg>,
     outbox: Outbox,
@@ -9450,8 +9497,11 @@ mod write_notify_queue_tests {
 
     use super::{
         CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE_NOTIFY, CaHeader, PendingWriteNotify,
-        PutNotifyCompletion, WriteNotifyQueueMsg, WriteNotifyReply, WriteNotifyStep,
-        next_settled_write_notify, next_write_notify_step, run_write_notify_queue,
+        PutNotifyCompletion, WriteNotifyReply, next_settled_write_notify,
+    };
+    #[cfg(tokio_backend)]
+    use super::{
+        WriteNotifyQueueMsg, WriteNotifyStep, next_write_notify_step, run_write_notify_queue,
     };
 
     fn ioid(p: &PendingWriteNotify) -> u32 {
@@ -9463,7 +9513,7 @@ mod write_notify_queue_tests {
 
     /// One in-flight put-callback plus the sender that ends it, as
     /// `serve_write_head` would have handed it over.
-    fn pending(sid: u32, ioid: u32) -> (PendingWriteNotify, tokio::sync::oneshot::Sender<()>) {
+    fn pending(ioid: u32) -> (PendingWriteNotify, tokio::sync::oneshot::Sender<()>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let p = PendingWriteNotify {
             rx: super::PutEnd::Chain(rx),
@@ -9479,10 +9529,19 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion: PutNotifyCompletion::new(None).0,
-            sid,
+            #[cfg(tokio_backend)]
+            sid: 1,
             // No record parks a notify here, so nothing to cancel.
             cancel: None,
         };
+        (p, tx)
+    }
+
+    /// [`pending`] on channel `sid` of the async server's queue.
+    #[cfg(tokio_backend)]
+    fn pending_on(sid: u32, ioid: u32) -> (PendingWriteNotify, tokio::sync::oneshot::Sender<()>) {
+        let (mut p, tx) = pending(ioid);
+        p.sid = sid;
         (p, tx)
     }
 
@@ -9512,6 +9571,7 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion,
+            #[cfg(tokio_backend)]
             sid: 1,
             cancel: None,
         };
@@ -9547,6 +9607,7 @@ mod write_notify_queue_tests {
     }
 
     /// The ioid of every WRITE_NOTIFY reply `events` owes, in wire order.
+    #[cfg(tokio_backend)]
     fn completions(events: &epics_base_rs::server::event_queue::EventUser) -> Vec<u32> {
         super::due_replies(events)
             .iter()
@@ -9566,8 +9627,8 @@ mod write_notify_queue_tests {
     // backend.
     #[tokio::test]
     async fn two_ready_completions_leave_in_queue_order() {
-        let (p_first, tx_first) = pending(1, 0x1111);
-        let (p_second, tx_second) = pending(1, 0x2222);
+        let (p_first, tx_first) = pending(0x1111);
+        let (p_second, tx_second) = pending(0x2222);
         tx_first.send(()).expect("first receiver alive");
         tx_second.send(()).expect("second receiver alive");
 
@@ -9589,8 +9650,8 @@ mod write_notify_queue_tests {
     // backend.
     #[tokio::test]
     async fn queue_order_is_what_decides_it_not_the_ioid() {
-        let (p_second, tx_second) = pending(1, 0x2222);
-        let (p_first, tx_first) = pending(1, 0x1111);
+        let (p_second, tx_second) = pending(0x2222);
+        let (p_first, tx_first) = pending(0x1111);
         tx_second.send(()).expect("second receiver alive");
         tx_first.send(()).expect("first receiver alive");
 
@@ -9601,8 +9662,7 @@ mod write_notify_queue_tests {
 
     /// An empty queue never reports, so its owner can wait on the control
     /// channel in the same `select` without a special case.
-    // RTEMS-EXEC-MODEL-ALLOW(1): async CA TCP server test; green on the exec
-    // backend.
+    #[cfg(tokio_backend)]
     #[tokio::test]
     async fn an_empty_queue_never_reports() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WriteNotifyQueueMsg>();
@@ -9622,8 +9682,7 @@ mod write_notify_queue_tests {
     /// put-callbacks and nothing else — C `rsrvFreePutNotify`
     /// (`rsrv/camessage.c:1889`). The dropped ones answer nothing, so a stuck
     /// record cannot later emit a completion carrying a freed channel's ioid.
-    // RTEMS-EXEC-MODEL-ALLOW(1): async CA TCP server test; green on the exec
-    // backend.
+    #[cfg(tokio_backend)]
     #[tokio::test]
     async fn clearing_a_channel_drops_only_that_channels_put_callbacks() {
         let (outbox, _drain) = crate::server::outbox::channel();
@@ -9645,9 +9704,9 @@ mod write_notify_queue_tests {
         // The cleared channel's two put-callbacks are still in flight — their
         // senders are held un-fired for the whole test, which is the case the
         // clear exists for: a record that has not reported and may never.
-        let (p_cleared, _stuck) = pending(10, 0xAAAA);
-        let (p_kept, tx_kept) = pending(20, 0xBBBB);
-        let (p_cleared_2, _stuck_2) = pending(10, 0xCCCC);
+        let (p_cleared, _stuck) = pending_on(10, 0xAAAA);
+        let (p_kept, tx_kept) = pending_on(20, 0xBBBB);
+        let (p_cleared_2, _stuck_2) = pending_on(10, 0xCCCC);
         send(WriteNotifyQueueMsg::Queue(Box::new(p_cleared)));
         send(WriteNotifyQueueMsg::Queue(Box::new(p_kept)));
         send(WriteNotifyQueueMsg::Queue(Box::new(p_cleared_2)));
@@ -9663,8 +9722,7 @@ mod write_notify_queue_tests {
 
     /// The owner ends with the circuit. A put-callback still queued when the
     /// client goes answers nothing.
-    // RTEMS-EXEC-MODEL-ALLOW(1): async CA TCP server test; green on the exec
-    // backend.
+    #[cfg(tokio_backend)]
     #[tokio::test]
     async fn the_owner_ends_when_the_connection_drops_its_sender() {
         let (outbox, _drain) = crate::server::outbox::channel();
@@ -9676,7 +9734,7 @@ mod write_notify_queue_tests {
             events.clone(),
             super::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
         ));
-        let (p, _tx_never_fires) = pending(1, 0xD00D);
+        let (p, _tx_never_fires) = pending(0xD00D);
         tx.send(WriteNotifyQueueMsg::Queue(Box::new(p)))
             .expect("owner alive");
         drop(tx);
@@ -9747,7 +9805,7 @@ mod write_notify_queue_tests {
     /// commit reports the peer gone, though the sink's sends still succeed.
     #[test]
     fn a_refused_completion_stage_ends_the_event_task() {
-        let (p, tx) = pending(1, 0x1111);
+        let (p, tx) = pending(0x1111);
         tx.send(()).unwrap();
         let sink = Staged {
             refuse: true,
@@ -9771,7 +9829,7 @@ mod write_notify_queue_tests {
     /// (`casStrmClient.cc:2171-2209`).
     #[test]
     fn a_write_handed_over_before_a_sweep_is_answered_ahead_of_the_retirement() {
-        let (p, _never_fires) = pending(1, 0x2222);
+        let (p, _never_fires) = pending(0x2222);
         let destroyed = super::DestroyedCids::default();
         destroyed.destroy(1);
         let sink = Staged::default();
@@ -9808,6 +9866,7 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion,
+            #[cfg(tokio_backend)]
             sid: 1,
             cancel: None,
         };
@@ -16377,7 +16436,7 @@ mod destroyed_channel_teardown_tests {
             &outbox,
             "127.0.0.1:55306".parse().unwrap(),
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await;
         assert!(
@@ -17058,7 +17117,7 @@ mod destroyed_channel_teardown_tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             )
             .await
             .expect("dispatch");
@@ -18451,7 +18510,7 @@ mod access_change_walk_tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             )
             .await
             .unwrap();
@@ -18513,7 +18572,7 @@ mod access_change_walk_tests {
             &outbox,
             "127.0.0.1:55991".parse().unwrap(),
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await
         .unwrap();
@@ -18562,7 +18621,7 @@ mod access_change_walk_tests {
                 &outbox,
                 "127.0.0.1:55991".parse().unwrap(),
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             )
             .await
             .unwrap();
@@ -18597,7 +18656,7 @@ mod access_change_walk_tests {
             &outbox,
             "127.0.0.1:55991".parse().unwrap(),
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await
         .unwrap();
@@ -18658,7 +18717,7 @@ mod unrouted_command_tests {
             &outbox,
             "127.0.0.1:55991".parse().unwrap(),
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await;
         assert!(res.is_err());
@@ -18674,6 +18733,45 @@ mod unrouted_command_tests {
                 13
             )]
         );
+    }
+
+    /// Both drivers route every opcode they have no shortcut for here, so a
+    /// legal one reaching the `_` arm would cost its peer the circuit.
+    // RTEMS-EXEC-MODEL-ALLOW(1): measured — passes under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn every_legal_tcp_command_has_an_arm() {
+        let db = Arc::new(PvDatabase::new());
+        let diag = crate::protocol::BAD_TCP_COMMAND_DIAGNOSTIC.as_bytes();
+        let mut refused = Vec::new();
+        for cmmd in (0..=u16::MAX).filter(|&c| c == 5 || crate::protocol::is_legal_tcp_command(c)) {
+            let mut state = ClientState::new(
+                epics_base_rs::server::access_security::new_acf_cell(None),
+                5064,
+                db.clone(),
+                None,
+            );
+            state.minor.set(13);
+            let (outbox, mut drain) = crate::server::outbox::channel();
+            let _ = dispatch_message(
+                &CaHeader::new(cmmd),
+                &[],
+                &mut state,
+                &db,
+                &outbox,
+                "127.0.0.1:55991".parse().unwrap(),
+                None,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
+            )
+            .await;
+            if std::iter::from_fn(|| drain.try_next().map(|f| f.to_vec()))
+                .any(|f| f.windows(diag.len()).any(|w| w == diag))
+            {
+                refused.push(cmmd);
+            }
+        }
+        // 5 is unrouted, the case that shows the check can see a refusal.
+        assert_eq!(refused, [5]);
     }
 }
 
@@ -18721,7 +18819,7 @@ mod access_change_tests {
             outbox,
             PEER.parse().unwrap(),
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await
         .unwrap();
@@ -19248,7 +19346,7 @@ mod clear_channel_revoke_tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
             )
             .await
             .unwrap();
@@ -19282,7 +19380,7 @@ mod clear_channel_revoke_tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff,
+            SubscriptionDelivery::HandOff(&ended_event_thread()),
         )
         .await
         .unwrap();

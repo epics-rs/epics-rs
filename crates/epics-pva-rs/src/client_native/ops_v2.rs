@@ -919,9 +919,9 @@ pub async fn op_put_empty(
         // Nothing is written, so no snapshot can inform the build.
         |_intro| false,
         // The empty bitset is the payload: `encode_pv_field_with_bitset`
-        // emits no bytes for an unset bit, so the prototype-shaped value
-        // only satisfies the builder signature and never reaches the wire.
-        |intro, _previous| Ok((default_value_for(intro), BitSet::new())),
+        // emits no bytes for an unset bit, so the member-less value only
+        // satisfies the builder signature and never reaches the wire.
+        |intro, _previous| Ok((delta_root(intro), BitSet::new())),
     )
     .await
 }
@@ -1348,19 +1348,57 @@ fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
     }
 }
 
-/// Assign `leaf` at a dotted path inside a value tree (the structure
-/// must already contain the path — it does, since the accumulator is
-/// built from the prototype default). No-op if the path is absent.
-fn assign_at_path(root: &mut PvField, parts: &[&str], leaf: PvField) {
+/// Assign `leaf` at a dotted path inside a value tree of shape `desc`,
+/// adding each member on the path that the tree lacks. No-op if `desc`
+/// has no such path.
+fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: PvField) {
+    let Some((head, tail)) = parts.split_first() else {
+        *root = leaf;
+        return;
+    };
+    let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc) else {
+        return;
+    };
+    let Some((_, child_desc)) = fields.iter().find(|(n, _)| n == head) else {
+        return;
+    };
+    if let Some(child) = s.get_field_mut(head) {
+        assign_at_path(child, child_desc, tail, leaf);
+        return;
+    }
+    let child = if tail.is_empty() {
+        leaf
+    } else {
+        let mut child = delta_root(child_desc);
+        assign_at_path(&mut child, child_desc, tail, leaf);
+        child
+    };
+    s.fields.push((head.to_string(), child));
+}
+
+/// Assign `leaf` at a dotted path through members `root` already has;
+/// no-op where one is missing.
+fn assign_existing(root: &mut PvField, parts: &[&str], leaf: PvField) {
     match parts.split_first() {
         None => *root = leaf,
         Some((head, tail)) => {
             if let PvField::Structure(s) = root {
                 if let Some(child) = s.get_field_mut(head) {
-                    assign_at_path(child, tail, leaf);
+                    assign_existing(child, tail, leaf);
                 }
             }
         }
+    }
+}
+
+/// The value a PUT delta's assignments go into: the prototype's structure
+/// with no members, or a leaf prototype's default. A member left out is
+/// never read, because the encoder looks a member up only once its bits
+/// test set (`encode_marked`).
+fn delta_root(desc: &FieldDesc) -> PvField {
+    match desc {
+        FieldDesc::Structure { struct_id, .. } => PvField::Structure(PvStructure::new(struct_id)),
+        _ => crate::pvdata::encode::default_value_for(desc),
     }
 }
 
@@ -1875,17 +1913,15 @@ impl PutOp {
     /// every leaf the readback marked goes back, plus each assigned leaf.
     /// pvxs's `build()` put hands the `GetOPut` readback to the builder as
     /// the prototype (`clientget.cpp:286-291`), so its marks ride the PUT.
-    /// With no readback the prototype default stands in, as for
-    /// [`Self::commit_fields_typed`].
+    /// With no readback it sends what [`Self::commit_fields_typed`] sends.
     pub async fn commit_fields_onto_present(
         mut self,
         assignments: &[(String, PutLeaf)],
     ) -> PvaResult<()> {
-        let (base, marked) = self
-            .present
-            .take()
-            .unwrap_or_else(|| (default_value_for(&self.intro), BitSet::new()));
-        let (value, changed) = assign_fields(&self.intro, base, marked, assignments)?;
+        let (value, changed) = match self.present.take() {
+            Some((base, marked)) => assign_fields(&self.intro, base, marked, assignments)?,
+            None => build_field_delta(&self.intro, assignments)?,
+        };
         self.commit(&value, &changed).await
     }
 }
@@ -4318,9 +4354,10 @@ fn resolve_enum_index(token: &str, choices: Option<&[String]>) -> PvaResult<i32>
 /// holds — marking the whole `.value` would clobber `choices` with an empty
 /// array.
 fn build_enum_value_delta(intro: &FieldDesc, index: i32) -> PvaResult<(PvField, BitSet)> {
-    let mut value = crate::pvdata::encode::default_value_for(intro);
+    let mut value = delta_root(intro);
     assign_at_path(
         &mut value,
+        intro,
         &["value", "index"],
         PvField::Scalar(ScalarValue::Int(index)),
     );
@@ -4382,8 +4419,8 @@ pub enum PutLeaf {
 }
 
 /// Build a `(value, changed-bits)` delta from explicit dotted-path
-/// assignments against the prototype: start from the prototype default,
-/// overwrite each assigned leaf, and mark exactly the assigned bits.
+/// assignments against the prototype: build each assigned leaf and the
+/// structures above it, and mark exactly the assigned bits.
 /// Single owner of "assignments → wire delta", shared by the text
 /// multi-field PUT ([`op_put_fields`]), the typed multi-field PUT
 /// ([`op_put_fields_typed`]), and the deferred CLI token classifier
@@ -4393,12 +4430,7 @@ fn build_field_delta(
     intro: &FieldDesc,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
-    assign_fields(
-        intro,
-        crate::pvdata::encode::default_value_for(intro),
-        BitSet::new(),
-        assignments,
-    )
+    assign_fields(intro, delta_root(intro), BitSet::new(), assignments)
 }
 
 /// Apply `assignments` onto `value`, adding each assigned leaf's bit to
@@ -4409,6 +4441,10 @@ fn assign_fields(
     mut changed: BitSet,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
+    // A structure an assignment placed keeps the members it was given: a
+    // later assignment below it lands only on one it has, as it did when
+    // the delta started from the full default tree.
+    let mut placed: Vec<Vec<&str>> = Vec::new();
     for (path, leaf) in assignments {
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         let missing =
@@ -4418,7 +4454,17 @@ fn assign_fields(
         let Some(pv) = leaf_into_field(desc, leaf)? else {
             continue;
         };
-        assign_at_path(&mut value, &parts, pv);
+        if placed
+            .iter()
+            .any(|q| q.len() < parts.len() && parts.starts_with(q))
+        {
+            assign_existing(&mut value, &parts, pv);
+        } else {
+            if let PvField::Structure(_) = pv {
+                placed.push(parts.clone());
+            }
+            assign_at_path(&mut value, intro, &parts, pv);
+        }
         changed.set(bit);
     }
     Ok((value, changed))
@@ -4739,7 +4785,7 @@ fn build_put_field_pairs(
     intro: &FieldDesc,
     pairs: &[(String, String)],
 ) -> PvaResult<(PvField, BitSet)> {
-    let mut value = crate::pvdata::encode::default_value_for(intro);
+    let mut value = delta_root(intro);
     let mut changed = BitSet::new();
     for (fname, raw) in pairs {
         let parts: Vec<&str> = fname.split('.').filter(|s| !s.is_empty()).collect();
@@ -4757,7 +4803,7 @@ fn build_put_field_pairs(
             // `parse_json_into_field` marks the assigned leaves (or the
             // array/leaf bit) — do not also blanket-mark the field bit.
             let fv = parse_json_into_field(field_desc, &json, bit, &mut changed)?;
-            assign_at_path(&mut value, &parts, fv);
+            assign_at_path(&mut value, intro, &parts, fv);
         } else if !matches!(
             field_desc_at_path(intro, &parts),
             Some(FieldDesc::Scalar(_))
@@ -6331,6 +6377,186 @@ mod tests {
                 matches!(err, PvaError::InvalidValue(ref m) if m.contains("not present in introspection")),
                 "got: {err:?}"
             );
+        }
+    }
+
+    /// A PUT delta holds only its assigned leaves and the structures above
+    /// them. Its wire bytes must equal those of the prototype default with
+    /// the same leaves written over it, because the encoder reads a member
+    /// only once its bits test set and substitutes the default for a
+    /// member a set bit finds absent.
+    mod put_delta_wire {
+        use super::*;
+        use crate::nt::{NTEnum, NTScalar};
+
+        fn nt() -> FieldDesc {
+            NTScalar::new(ScalarType::Double).with_display().build()
+        }
+
+        fn wire(value: &PvField, desc: &FieldDesc, bits: &BitSet) -> [Vec<u8>; 2] {
+            [ByteOrder::Little, ByteOrder::Big].map(|order| {
+                let mut out = Vec::new();
+                encode_pv_field_with_bitset(value, desc, bits, 0, order, &mut out);
+                out
+            })
+        }
+
+        /// `src` written over `dst` leaf by leaf; a member `src` lacks keeps
+        /// `dst`'s value.
+        fn overlay(dst: &mut PvField, src: &PvField) {
+            match (dst, src) {
+                (PvField::Structure(d), PvField::Structure(s)) => {
+                    for (name, v) in &s.fields {
+                        let slot = d
+                            .get_field_mut(name)
+                            .unwrap_or_else(|| panic!("{name} is not in the prototype"));
+                        overlay(slot, v);
+                    }
+                }
+                (dst, src) => *dst = src.clone(),
+            }
+        }
+
+        fn assert_wire_as_on_full_default(intro: &FieldDesc, (value, bits): &(PvField, BitSet)) {
+            let mut full = default_value_for(intro);
+            overlay(&mut full, value);
+            let sent = wire(value, intro, bits);
+            assert!(!sent[0].is_empty(), "the delta sends nothing");
+            assert_eq!(sent, wire(&full, intro, bits));
+        }
+
+        /// The delta as built from the full default tree: each leaf
+        /// written only through members the tree has.
+        fn full_tree_delta(
+            intro: &FieldDesc,
+            assignments: &[(String, PutLeaf)],
+        ) -> (PvField, BitSet) {
+            let mut value = default_value_for(intro);
+            let mut bits = BitSet::new();
+            for (path, leaf) in assignments {
+                let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+                let desc = field_desc_at_path(intro, &parts).unwrap();
+                if let Some(pv) = leaf_into_field(desc, leaf).unwrap() {
+                    assign_existing(&mut value, &parts, pv);
+                    bits.set(intro.bit_for_path(path).unwrap());
+                }
+            }
+            (value, bits)
+        }
+
+        fn typed(path: &str, pv: PvField) -> (String, PutLeaf) {
+            (path.to_string(), PutLeaf::Typed(pv))
+        }
+        fn text(path: &str, s: &str) -> (String, PutLeaf) {
+            (path.to_string(), PutLeaf::Str(s.to_string()))
+        }
+
+        #[test]
+        fn an_absent_member_under_clear_bits_sends_nothing_of_it() {
+            let intro = nt();
+            let mut alarm = PvStructure::new("alarm_t");
+            alarm
+                .fields
+                .push(("severity".into(), PvField::Scalar(ScalarValue::Int(2))));
+            let mut root = PvStructure::new("epics:nt/NTScalar:1.0");
+            root.fields
+                .push(("alarm".into(), PvField::Structure(alarm)));
+            let mut bits = BitSet::new();
+            bits.set(intro.bit_for_path("alarm.severity").unwrap());
+            assert_wire_as_on_full_default(&intro, &(PvField::Structure(root), bits));
+        }
+
+        #[test]
+        fn an_absent_member_under_a_set_bit_sends_its_default() {
+            let intro = nt();
+            let empty = PvField::Structure(PvStructure::new("epics:nt/NTScalar:1.0"));
+            for path in ["value", "alarm", "display.units"] {
+                let mut bits = BitSet::new();
+                bits.set(intro.bit_for_path(path).unwrap());
+                assert_wire_as_on_full_default(&intro, &(empty.clone(), bits));
+            }
+        }
+
+        #[test]
+        fn field_deltas_send_what_the_full_default_tree_sends() {
+            let intro = nt();
+            let mut alarm = PvStructure::new("alarm_t");
+            alarm
+                .fields
+                .push(("status".into(), PvField::Scalar(ScalarValue::Int(3))));
+            let mut root = PvStructure::new("epics:nt/NTScalar:1.0");
+            root.fields
+                .push(("value".into(), PvField::Scalar(ScalarValue::Double(4.0))));
+            let int = |i| PvField::Scalar(ScalarValue::Int(i));
+            let alarm = PvField::Structure(alarm);
+            let cases: Vec<Vec<(String, PutLeaf)>> = vec![
+                // A member the placed structure lacks is not written.
+                vec![
+                    typed("alarm", alarm.clone()),
+                    typed("alarm.severity", int(2)),
+                ],
+                vec![typed("alarm", alarm.clone()), typed("alarm.status", int(5))],
+                vec![
+                    typed("alarm.severity", int(2)),
+                    typed("alarm", alarm.clone()),
+                ],
+                vec![
+                    typed("", PvField::Structure(root)),
+                    typed("alarm.severity", int(2)),
+                    typed("value", PvField::Scalar(ScalarValue::Double(6.0))),
+                ],
+                vec![text("value", "1.5")],
+                vec![typed(
+                    "alarm.severity",
+                    PvField::Scalar(ScalarValue::Int(2)),
+                )],
+                // Assigned out of declaration order, so members sit at
+                // other indices than the prototype's.
+                vec![
+                    text("timeStamp.userTag", "7"),
+                    text("display.units", "mm"),
+                    text("value", "-3"),
+                    text("alarm.message", "hi"),
+                ],
+                vec![typed("alarm", alarm)],
+                vec![
+                    text("display.limitHigh", "9"),
+                    text("display.limitLow", "1"),
+                ],
+            ];
+            for assignments in &cases {
+                let (value, bits) = build_field_delta(&intro, assignments).unwrap();
+                let (full, full_bits) = full_tree_delta(&intro, assignments);
+                assert_eq!(bits, full_bits);
+                let sent = wire(&value, &intro, &bits);
+                assert!(!sent[0].is_empty(), "the delta sends nothing");
+                assert_eq!(sent, wire(&full, &intro, &bits));
+            }
+        }
+
+        #[test]
+        fn cli_pairs_send_what_the_full_default_tree_sends() {
+            let intro = nt();
+            for args in [
+                &["value=1.5"][..],
+                &["alarm.status=3", "value=2"],
+                &[
+                    "alarm={\"severity\":1,\"message\":\"m\"}",
+                    "timeStamp.nanoseconds=5",
+                ],
+            ] {
+                let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                assert_wire_as_on_full_default(
+                    &intro,
+                    &build_put_from_args(&intro, &args, None).unwrap(),
+                );
+            }
+        }
+
+        #[test]
+        fn an_enum_index_sends_what_the_full_default_tree_sends() {
+            let intro = NTEnum::new().build();
+            assert_wire_as_on_full_default(&intro, &build_enum_value_delta(&intro, 1).unwrap());
         }
     }
 

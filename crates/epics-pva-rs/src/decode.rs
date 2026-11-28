@@ -785,7 +785,9 @@ pub fn flatten_type_cache_markers(
             // ioid(4) + status + [type-desc] — no subcmd byte. There is no
             // DATA value follow-up to value-flatten, so no introspection
             // capture is needed.
-            rewrite_after_status(frame, order, cache, 4, 1);
+            if any_after(&frame.payload, 4, is_cache_marker) {
+                rewrite_after_status(frame, order, cache, 4, 1);
+            }
         }
         Command::Get | Command::Put | Command::Monitor => {
             let Some(subcmd) = peek_u8(&frame.payload, 4) else {
@@ -808,6 +810,11 @@ pub fn flatten_type_cache_markers(
                 // INIT: flatten the single introspection descriptor and
                 // capture it for the matching DATA frame(s) when it can
                 // hold a variant; no other value can carry a marker.
+                if !any_after(&frame.payload, 5, |b| {
+                    is_cache_marker(b) || is_variant_code(b)
+                }) {
+                    return;
+                }
                 if let Some(descs) = rewrite_after_status(frame, order, cache, 5, 1) {
                     if let Some(d) = descs.into_iter().next() {
                         if crate::pvdata::encode::desc_contains_variant(&d) {
@@ -837,6 +844,27 @@ pub fn flatten_type_cache_markers(
         }
         _ => {}
     }
+}
+
+/// Whether a byte of `payload` after its `prefix_len` fixed bytes is one
+/// `hit` accepts. A descriptor reads the type cache only through a
+/// `0xFD`/`0xFE` byte and holds a variant only through a `0x82`/`0x8A` type
+/// code, so a frame with none of them after the prefix needs no reader
+/// decode; its own decode is the op's. A status, name or id byte can match
+/// falsely, which costs only that decode.
+fn any_after(payload: &[u8], prefix_len: usize, hit: impl Fn(u8) -> bool) -> bool {
+    payload
+        .get(prefix_len..)
+        .is_some_and(|tail| tail.iter().any(|&b| hit(b)))
+}
+
+fn is_cache_marker(b: u8) -> bool {
+    matches!(b, 0xFD | 0xFE)
+}
+
+/// The variant (`any`) and variant-array type codes.
+fn is_variant_code(b: u8) -> bool {
+    matches!(b, 0x82 | 0x8A)
 }
 
 /// Rewrite a frame whose layout is `prefix_len` fixed bytes, then a
@@ -2048,6 +2076,57 @@ mod tests {
             frame.payload, payload,
             "marker-free frame must be unchanged"
         );
+    }
+
+    /// The reader skips a descriptor by its bytes, which a name can match
+    /// without being a marker or variant code: field names 130 and 253 bytes
+    /// long carry the size bytes `0x82` and `0xFD`. Such a frame still leaves
+    /// the reader as it came, with no capture and an untouched cache, and the
+    /// op decodes it.
+    #[test]
+    fn flatten_leaves_a_plain_frame_whose_names_match_the_codes_unchanged() {
+        use crate::pvdata::ScalarType;
+
+        let order = ByteOrder::Little;
+        let intro = FieldDesc::Structure {
+            struct_id: "s".into(),
+            fields: vec![
+                ("a".repeat(130), FieldDesc::Scalar(ScalarType::Double)),
+                ("b".repeat(253), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let mut desc = Vec::new();
+        crate::pvdata::encode::encode_type_desc(&intro, order, &mut desc);
+        assert!(desc.contains(&0x82) && desc.contains(&0xFD));
+
+        for (cmd, prefix) in [
+            (Command::Get, &[7, 0, 0, 0, 0x08][..]),
+            (Command::GetField, &[7, 0, 0, 0]),
+        ] {
+            let mut payload = prefix.to_vec();
+            Status::ok().write_into(order, &mut payload);
+            payload.extend_from_slice(&desc);
+            let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
+            let mut frame = Frame {
+                header,
+                payload: payload.clone(),
+            };
+            let mut reader_cache = crate::pvdata::encode::TypeCache::new();
+            let reader_intro = dashmap::DashMap::new();
+            flatten_type_cache_markers(&mut frame, &mut reader_cache, &reader_intro);
+            assert_eq!(frame.payload, payload, "{cmd:?}");
+            assert!(
+                reader_intro.is_empty() && reader_cache.is_empty(),
+                "{cmd:?}"
+            );
+            if cmd == Command::Get {
+                match decode_op_response(&frame, None).unwrap() {
+                    OpResponse::Init(init) => assert_eq!(init.introspection, intro),
+                    other => panic!("expected Init, got {other:?}"),
+                }
+            }
+        }
     }
 
     /// Build a GetField response frame whose type descriptor is encoded

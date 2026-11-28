@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 
+use super::link_set::EnumString;
 use crate::server::snapshot::{AlarmInfo, Snapshot};
-use crate::types::{EpicsValue, PvString, WallTime};
+use crate::types::{DbFieldType, EpicsValue, PvString, WallTime};
 
 /// The alarm and time of one event.
 #[derive(Clone, Copy)]
@@ -98,5 +99,64 @@ impl LinkEventStore {
 
     pub fn stamp(&self) -> Option<LinkStamp> {
         self.stamp.load().as_deref().copied()
+    }
+}
+
+/// A `caLink` as `dbCaGetLink` (`dbCa.c:419-506`) reads it: each half
+/// supplies its channel and its monitors.
+pub trait CaLinkGet {
+    /// `ca_field_type` and `ca_element_count`; `None` while unknown.
+    fn native(&self) -> Option<(DbFieldType, u32)>;
+
+    /// `pca->isConnected && pca->hasReadAccess`.
+    fn readable(&self) -> bool;
+
+    /// `f` over `pgetNative`, while it is servable: the network half drops
+    /// it once a reconnect changes the channel's type or element count
+    /// (`dbCa.c:835-859`).
+    fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R>;
+
+    /// `pvlOptInpNative` with its `CA_MONITOR_NATIVE`, once.
+    fn monitor_native(&self);
+
+    /// `pgetString` once `gotInString`. With no `DBR_STRING` monitor open
+    /// for `native` it adds one (`pvlOptInpString`, `CA_MONITOR_STRING`)
+    /// and answers as before it: C decides `!gotInString` before it queues
+    /// the monitor (`dbCa.c:439-449`).
+    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<PvString>>;
+
+    /// `pgetNative`'s value, without the bail or the mark; one closure, so
+    /// every caller shares one `cached` instance.
+    fn cached_value(&self) -> Option<EpicsValue> {
+        self.cached(|s| s.value.clone())
+    }
+
+    /// The native read, behind the `!isConnected || !hasReadAccess` bail
+    /// (`dbCa.c:430-435`): the cache as it was, then the mark
+    /// (`:455-458`). C queues `CA_MONITOR_NATIVE` only after the read's
+    /// unlock, so the read that asks for the monitor never sees its first
+    /// event.
+    fn read(&self) -> Option<EpicsValue> {
+        if !self.readable() {
+            return None;
+        }
+        let value = self.cached_value();
+        self.monitor_native();
+        value
+    }
+
+    /// The `DBR_ENUM` → `DBR_STRING` branch (`dbCa.c:436-454`), behind the
+    /// same bail.
+    fn enum_string(&self) -> EnumString {
+        let native = match self.native() {
+            Some(native @ (DbFieldType::Enum, _)) => native,
+            Some(_) => return EnumString::NotServed,
+            None => return EnumString::Pending,
+        };
+        if !self.readable() {
+            return EnumString::Pending;
+        }
+        self.string(native)
+            .map_or(EnumString::Pending, |s| EnumString::Got((*s).clone()))
     }
 }

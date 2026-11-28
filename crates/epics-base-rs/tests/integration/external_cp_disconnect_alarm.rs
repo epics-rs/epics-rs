@@ -45,7 +45,7 @@ fn process_holders(db: &PvDatabase) {
 
 /// An lset with a switchable circuit, modelling `CaLink`'s servability
 /// gate: while `up` is false every value-derived accessor reports `None`,
-/// exactly as `CaLink::with_servable` does once the connection watcher
+/// exactly as `CaLink::value` does once the connection watcher
 /// has cleared the flag. The cached snapshot is deliberately kept — the
 /// bug being pinned is that a *stale but present* cache must not be
 /// served once the circuit is down.

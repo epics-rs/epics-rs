@@ -27,7 +27,7 @@ use super::link_set::{
     LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission,
 };
 use super::{
-    CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
+    CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
     PvDatabaseInner,
 };
 use crate::runtime::sync::oneshot;
@@ -951,53 +951,11 @@ impl LocalLink {
 
     /// `testInitReady`: connected, and a `DBF_INLINK` has its first event.
     fn init_ready(&self) -> bool {
-        self.is_connected() && (!self.state.inlink || self.with_value(|_| ()).is_some())
-    }
-
-    fn with_value<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
-        self.state.store.with_native(|s, _| f(s))
+        self.is_connected() && (!self.state.inlink || self.cached(|_| ()).is_some())
     }
 
     fn stamp(&self) -> Option<LinkStamp> {
         self.state.store.stamp()
-    }
-
-    /// `dbCaGetLink` (`dbCa.c:419-506`), which marks a connected link a
-    /// native input before the empty-cache bail. The cache is read first:
-    /// C queues `CA_MONITOR_NATIVE` only after this read's unlock, so the
-    /// read that asks for the monitor never sees its first event.
-    fn read(&self) -> Option<EpicsValue> {
-        if !self.is_connected() {
-            return None;
-        }
-        let value = self.with_value(|s| s.value.clone());
-        if !self.state.input_native.swap(true, Ordering::Relaxed) {
-            self.actions.add(Action::MonitorNative, self.me.clone());
-        }
-        value
-    }
-
-    /// `dbCaGetLink`'s `DBR_ENUM` → `DBR_STRING` branch (`dbCa.c:436-454`):
-    /// the `DBR_STRING` monitor's last value, the monitor added by the first
-    /// read that asks.
-    fn enum_string(&self) -> EnumString {
-        if self.channel.native_type() != DbFieldType::Enum {
-            return EnumString::NotServed;
-        }
-        if !self.is_connected() {
-            return EnumString::Pending;
-        }
-        let got = self.state.string.load_full();
-        self.monitor_string();
-        got.map_or(EnumString::Pending, |s| EnumString::Got((*s).clone()))
-    }
-
-    /// C `pvlOptInpString` with its `CA_MONITOR_STRING`
-    /// (`dbCa.c:1301-1313`), added once.
-    fn monitor_string(&self) {
-        if !self.state.input_string.swap(true, Ordering::Relaxed) {
-            self.actions.add(Action::MonitorString, self.me.clone());
-        }
     }
 
     /// `dbCaPutLinkCallback` converts to the channel's native type and
@@ -1041,6 +999,42 @@ impl LocalLink {
             output_native: false,
             output_string: false,
         }
+    }
+}
+
+impl CaLinkGet for LocalLink {
+    /// `dbChannelIO::nativeType` and `nativeElementCount`, fixed at the
+    /// connect.
+    fn native(&self) -> Option<(DbFieldType, u32)> {
+        Some((self.channel.native_type(), self.channel.element_count()))
+    }
+
+    /// `dbChannelIO` keeps `cacChannel::accessRights`, read and write
+    /// (`cacChannel.cpp:57-62`).
+    fn readable(&self) -> bool {
+        self.is_connected()
+    }
+
+    /// Ungated: a local channel connects once, so every event is taken
+    /// under its type and count.
+    fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        self.state.store.with_native(|s, _| f(s))
+    }
+
+    fn monitor_native(&self) {
+        if !self.state.input_native.swap(true, Ordering::Relaxed) {
+            self.actions.add(Action::MonitorNative, self.me.clone());
+        }
+    }
+
+    /// The string is loaded before the mark, so the read that adds the
+    /// monitor never sees its first event.
+    fn string(&self, _: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+        let got = self.state.string.load_full();
+        if !self.state.input_string.swap(true, Ordering::Relaxed) {
+            self.actions.add(Action::MonitorString, self.me.clone());
+        }
+        got
     }
 }
 

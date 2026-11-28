@@ -33,7 +33,7 @@ pub use ca_client::{
     InProcessSubscription, IssuedGet, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
-pub use ca_link_core::{LinkEventStore, LinkStamp};
+pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
 pub use field_io::{
     HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget, UnheldLinkPut,
 };

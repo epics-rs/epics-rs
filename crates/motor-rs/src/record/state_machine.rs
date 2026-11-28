@@ -5,10 +5,12 @@ use super::*;
 enum BlockExit {
     /// `goto process_exit` (1379, 1453): do_work does not run.
     ProcessExit,
-    /// Into do_work, after maybeRetry dispatched a leg or re-armed the
-    /// RMOD_I settle watchdog.
-    Started,
-    /// Into do_work, after maybeRetry ran.
+    /// Into do_work, whose move block (2241) the block already ran: a
+    /// maybeRetry leg dispatched or refused, the RMOD_I settle watchdog
+    /// re-armed, or a write replayed (1384-1397). Its chain end is not
+    /// reached.
+    MoveBlock,
+    /// Into do_work, after a maybeRetry that left its move block unrun.
     Retried,
     /// Into do_work.
     DoWork,
@@ -33,19 +35,44 @@ impl MotorRecord {
             return effects;
         }
         self.recompute_lvio_during_motion();
+        // Collect runs all of do_work, its chain end included; the tail is
+        // inlined per arm so that this arm carries no chain-end test.
         if exit == BlockExit::Collect {
             self.callback_do_work(&mut effects);
+            self.finish_callback_pass(&mut effects, BlockExit::Collect);
+        } else {
+            self.finish_callback_pass(&mut effects, exit);
         }
+        effects
+    }
+
+    /// The callback pass past its do_work: the top block's stop, then the
+    /// chain end DoWork and Retried owe (MoveBlock ran the move block),
+    /// unless the move block enters (2241) or a held button defers the
+    /// sections, and the chain end behind them, to the forced poll's pass.
+    /// A put that rode the pass and the gate admits runs do_work instead.
+    #[inline(always)]
+    fn finish_callback_pass(&mut self, effects: &mut ProcessEffects, exit: BlockExit) {
         if !self.put_rides() {
-            self.take_latent_stop(&mut effects);
+            // A CALLBACK_DATA chain end has only its SYNC arm, so the
+            // rarely set latch is tested first.
+            if !self.take_latent_stop(effects) && self.internal.sync != 0 {
+                std::hint::cold_path();
+                if matches!(exit, BlockExit::DoWork | BlockExit::Retried)
+                    && !effects.request_poll
+                    && self.stat.dmov != 0
+                    && self.pos.dval == self.internal.ldvl
+                {
+                    self.chain_end(effects, ProcReason::CallbackData);
+                }
+            }
         } else if self.ctrl.stop != 0
             || matches!(self.ctrl.spmg, SpmgMode::Stop | SpmgMode::Pause)
             || self.stat.dmov != 0
             || self.stat.mip.contains(MipFlags::RETRY)
         {
-            self.callback_do_work(&mut effects);
+            self.callback_do_work(effects);
         }
-        effects
     }
 
     fn callback_pass(&mut self, effects: &mut ProcessEffects) -> BlockExit {
@@ -212,7 +239,7 @@ impl MotorRecord {
                 if std::mem::take(&mut self.internal.pp) != 0
                     && self.replay_overtaken_target(effects)
                 {
-                    return BlockExit::DoWork;
+                    return BlockExit::MoveBlock;
                 }
                 self.start_backlash_final(effects);
                 return BlockExit::DoWork;
@@ -222,7 +249,7 @@ impl MotorRecord {
                 if std::mem::take(&mut self.internal.pp) != 0
                     && self.replay_overtaken_target(effects)
                 {
-                    return BlockExit::DoWork;
+                    return BlockExit::MoveBlock;
                 }
                 return self.retry_test(effects);
             }
@@ -245,7 +272,7 @@ impl MotorRecord {
                 self.stat.mip = MipFlags::empty();
                 self.mark(m::MIP);
                 if self.replay_overtaken_target(effects) {
-                    return BlockExit::DoWork;
+                    return BlockExit::MoveBlock;
                 }
                 // C: with mip collapsed to MIP_DONE, postProcess matches
                 // none of its re-fire branches — the backlash correction
@@ -266,7 +293,7 @@ impl MotorRecord {
                 // C: MIP_JOG_BL2 passes the replay gate (1385) — a VAL
                 // written during the jog backlash re-fires here.
                 if self.replay_overtaken_target(effects) {
-                    return BlockExit::DoWork;
+                    return BlockExit::MoveBlock;
                 }
                 // BL2 complete: postProcess keeps the drive fields
                 // (826-829) and saves them as the lasts (1031-1033); mip is
@@ -301,7 +328,7 @@ impl MotorRecord {
                 // away. The button clear above doubles as C's VAL-HOMF-VAL
                 // infinite-home-loop guard (1389-1393).
                 if self.replay_overtaken_target(effects) {
-                    return BlockExit::DoWork;
+                    return BlockExit::MoveBlock;
                 }
                 // Sync positions after homing; postProcess drops the
                 // direction bit, leaving MIP_DONE (897-904).
@@ -335,7 +362,7 @@ impl MotorRecord {
             // C 1384-1399: a target written before the pp pass is
             // replayed, not synced away.
             if self.replay_overtaken_target(effects) {
-                return BlockExit::DoWork;
+                return BlockExit::MoveBlock;
             }
             self.postprocess_sync();
         }
@@ -345,7 +372,7 @@ impl MotorRecord {
         // then runs the move-block set test, which replays a second
         // redefinition written during the load.
         let exit = self.retry_test(effects);
-        if matches!(exit, BlockExit::ProcessExit | BlockExit::Started) {
+        if matches!(exit, BlockExit::ProcessExit | BlockExit::MoveBlock) {
             return exit;
         }
         if pp && exit == BlockExit::DoWork {
@@ -370,6 +397,8 @@ impl MotorRecord {
     }
 
     /// Finalize motion: set Idle, DMOV=true.
+    // Inlined into retry_test, it costs every callback pass a saved register.
+    #[inline(never)]
     pub(crate) fn finalize_motion(&mut self, effects: &mut ProcessEffects) {
         self.set_phase(MotionPhase::Idle);
         // C maybeRetry `mip &= MIP_JOG_REQ` (1055, 1088): a jog request
@@ -398,18 +427,10 @@ impl MotorRecord {
         // maybeRetry's close-enough branch (1096-1101) — see
         // restore_spmg_move_to_pause(). A completion that reached this
         // point through that branch has already restored.
-        //
-        // C 2540-2544: a SYNC latched during the motion consumes at the
-        // completion pass (do_work runs on dmov, 1485 gate; the move
-        // block no longer fires, so the chain end is reached). After a
-        // maybeRetry Move->Pause restore the gate refuses, like C's
-        // stop_or_pause return on that pass; completions that keep
-        // SPMG=Move reach the chain end and apply, like C.
-        self.apply_latent_sync();
 
-        // SYNC is already consumed above and queued_motion was cleared, but a
-        // jog/home/tweak button latched across this completion still resumes
-        // only on a later pass — request the forced poll that delivers it.
+        // queued_motion was cleared, but a jog/home/tweak button latched
+        // across this completion still resumes only on a later pass —
+        // request the forced poll that delivers it.
         self.request_poll_for_held_button(effects);
     }
 
@@ -543,7 +564,8 @@ impl MotorRecord {
     /// of a stopped callback's choice between DONE, maybeRetry and the DLY
     /// watchdog. Every stopped callback that dispatches no new leg calls it
     /// after its pp block, with MIP as postProcess leaves it. ProcessExit
-    /// or Started says it left the DLY watchdog or a leg in flight.
+    /// says it left the DLY watchdog in flight, MoveBlock that maybeRetry's
+    /// move block ran.
     fn retry_test(&mut self, effects: &mut ProcessEffects) -> BlockExit {
         // C 1349-1352 set DMOV TRUE and mark it only when it was FALSE;
         // that mark is the watchdog's arming edge (1441).
@@ -675,7 +697,7 @@ impl MotorRecord {
                 effects.schedule_delay = Some(epics_base_rs::runtime::time::duration_from_secs(
                     self.timing.dly,
                 ));
-                return BlockExit::Started;
+                return BlockExit::MoveBlock;
             }
 
             // C maybeRetry 1077-1082 only arms the retry (mip = MIP_RETRY,
@@ -729,12 +751,12 @@ impl MotorRecord {
     /// The do_work move block C runs after maybeRetry (1487-1492).
     fn retry_move_block(&mut self, effects: &mut ProcessEffects) -> BlockExit {
         self.plan_absolute_move(effects);
-        // plan_absolute_move sets MIP_MOVE only when it dispatches.
-        if self.stat.mip.contains(MipFlags::MOVE) {
-            BlockExit::Started
-        } else {
-            BlockExit::Retried
+        // plan_absolute_move sets MIP_MOVE only when it dispatches: a
+        // refused leg quiesces the axis, a quiescing site.
+        if !self.stat.mip.contains(MipFlags::MOVE) {
+            self.request_poll_for_held_button(effects);
         }
+        BlockExit::MoveBlock
     }
 
     /// Compute the backlash pre-target position.

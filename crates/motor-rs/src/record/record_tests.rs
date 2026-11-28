@@ -2631,6 +2631,44 @@ fn test_sync_put_riding_a_retry_pass_still_retries() {
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
 }
 
+/// SYNC latched during a move, then a VAL put riding its completion pass:
+/// C's move block (2241) takes the put ahead of the SYNC arm (2540-2544),
+/// so the axis moves to the new target and the latch waits for that move.
+#[test]
+fn test_val_put_riding_a_completion_pass_moves_before_latched_sync() {
+    let mut rec = moving_to_50(0);
+    rec.init_record(1).unwrap();
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.plan_motion(CommandSource::Sync);
+    rec.put_field("VAL", EpicsValue::Double(80.0)).unwrap();
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(5000.0, false)));
+    let e = rec.do_process();
+    assert!(moves_to(&e, 8000.0), "{:?}", e.commands);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(7990.0, false)));
+    rec.do_process();
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert_eq!(rec.pos.val, 79.9, "the move's completion applied the sync");
+}
+
+/// The SYNC arm (2540) needs mip == MIP_DONE; a SYNC put whose pass cannot
+/// apply it falls to the chain's next arm (2546-2558) and sends GET_INFO,
+/// the latch kept. The mip is synthetic: the arm order is under test.
+#[test]
+fn test_sync_put_that_cannot_apply_requests_get_info() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    let _state = live_axis(&mut rec);
+    rec.stat.mip = MipFlags::LOAD_P;
+    assert_eq!((rec.stat.dmov, rec.stat.stup), (1, 0));
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    let e = rec.do_process();
+    assert_eq!(e.commands, [MotorCommand::Poll]);
+    assert_eq!(rec.stat.stup, 2);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+}
+
 #[test]
 fn test_val_parked_during_backlash_leg_replays_at_its_end() {
     let (rec, effects) = parked_during_move(0, 1.0);
@@ -6596,6 +6634,7 @@ fn test_sync_rereads_rdbl_and_leaves_diff() {
     rec.conv.rres = 1.0;
     rec.conv.rdbl_value = Some(3.0);
     rec.pos.dval = 5.0;
+    rec.internal.ldvl = 5.0;
     rec.process_motor_info(&status_at(3.0, false));
     assert_eq!((rec.pos.diff, rec.pos.rdif), (2.0, 2));
 
@@ -9396,6 +9435,53 @@ fn test_sub_step_replay_quiesces_without_loop() {
     assert!(effects.commands.is_empty(), "no replay loop");
 }
 
+/// The SYNC arm (2540) is the else of the move block: a replay that takes
+/// the move block, even one too_small quiesces (2332-2348), leaves the
+/// latch for the next do_work pass.
+#[test]
+fn test_sync_waits_out_a_sub_step_replay() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    rec.ctrl.homf = 1;
+    rec.plan_motion(CommandSource::Homf);
+    rec.stat.msta = MstaFlags::MOVING;
+    rec.stat.movn = 1;
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    rec.put_field("VAL", EpicsValue::Double(5.4)).unwrap();
+    rec.do_process();
+
+    complete_stop_at(&mut rec, 5.0);
+    assert_eq!(rec.internal.lval, 5.4, "the replay took the move block");
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+
+    complete_stop_at(&mut rec, 5.0);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert_eq!(rec.pos.val, 5.0);
+}
+
+/// C 1874-1888: a stop during a retry returns from do_work before its
+/// chain end, so a latched SYNC is not applied on that pass.
+#[test]
+fn test_stop_during_retry_leaves_a_latched_sync() {
+    let mut rec = MotorRecord::new();
+    rec.stat.phase = MotionPhase::Idle;
+    rec.stat.mip = MipFlags::RETRY;
+    rec.stat.dmov = 0;
+    rec.pos.val = 50.0;
+    rec.pos.dval = 50.0;
+    rec.pos.rbv = 49.9;
+    rec.pos.drbv = 49.9;
+    rec.internal.sync = 1;
+
+    rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
+    rec.plan_motion(CommandSource::Stop);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+    assert_eq!(rec.pos.val, 50.0);
+}
+
 // --- LVIO re-evaluation during an active jog (C 1463-1484) ---
 
 /// Start a forward jog from rest with HLM=100/LLM=-100, JVEL=1, then
@@ -9727,6 +9813,9 @@ fn test_sync_while_idle_applies_immediately() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.pos.val = 50.0;
     rec.pos.dval = 50.0;
+    // Dispatched: an undispatched target would take the move block (2241).
+    rec.internal.lval = 50.0;
+    rec.internal.ldvl = 50.0;
     rec.pos.drbv = 20.0;
     rec.pos.rbv = 20.0;
 
@@ -11982,6 +12071,126 @@ fn test_lvio_refused_retry_collapses_to_done() {
     assert!(rec.stat.dmov != 0, "refused retry completes (C 2446-2451)");
     assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.retry.rcnt, 1, "the armed retry kept its count");
+}
+
+/// A move to -9.5 whose retry leg, after a stop at -9.7, LVIO refuses:
+/// its backlash pretarget -10.5 lies below DLLM -10.
+fn moving_to_a_refused_retry() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.001;
+    rec.limits.dhlm = 10.0;
+    rec.limits.dllm = -10.0;
+    rec.limits.hlm = 10.0;
+    rec.limits.llm = -10.0;
+    rec.put_field("VELO", EpicsValue::Double(10.0)).unwrap();
+    rec.put_field("ACCL", EpicsValue::Double(0.5)).unwrap();
+    rec.put_field("BVEL", EpicsValue::Double(5.0)).unwrap();
+    rec.put_field("BACC", EpicsValue::Double(0.5)).unwrap();
+    rec.retry.bdst = 1.0;
+    rec.retry.rdbd = 0.1;
+    rec.retry.rtry = 5;
+    rec.stat.msta = MstaFlags::DONE;
+    rec.pos.drbv = -12.0;
+    rec.pos.rbv = -12.0;
+    rec.internal.ldvl = -12.0;
+    rec.internal.lval = -12.0;
+    rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
+    rec.do_process();
+    rec
+}
+
+/// A stop at `at` (EGU, MRES 0.001) and its callback pass.
+fn stop_at(rec: &mut MotorRecord, at: f64) -> ProcessEffects {
+    rec.process_motor_info(&status_at(at / 0.001, false));
+    rec.check_completion()
+}
+
+/// C 2434-2452: a retry leg LVIO refuses returns from the move block, so
+/// a latched SYNC waits for the next pass's chain end (2540-2544).
+#[test]
+fn test_sync_waits_out_a_refused_retry() {
+    let mut rec = moving_to_a_refused_retry();
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+
+    stop_at(&mut rec, -10.5);
+    stop_at(&mut rec, -9.7);
+    assert!(rec.limits.lvio != 0, "the retry leg was refused");
+    assert!(rec.stat.dmov != 0);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+
+    stop_at(&mut rec, -9.7);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert!((rec.pos.val + 9.7).abs() < 1e-9, "{}", rec.pos.val);
+}
+
+/// A home held at a move's completion starts before the latched SYNC
+/// applies: the home section (2013-2076) precedes the SYNC arm (2540).
+#[test]
+fn test_sync_waits_for_a_home_held_across_completion() {
+    let mut rec = moving_to_50(0);
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    rec.ctrl.homf = 1;
+    rec.process_motor_info(&status_at(5000.0, false));
+    let e = rec.check_completion();
+    assert!(e.request_poll, "the held home needs the forced poll");
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+
+    rec.process_motor_info(&status_at(5000.0, false));
+    let e = rec.check_completion();
+    assert!(
+        e.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::Home { .. })),
+        "{:?}",
+        e.commands
+    );
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+}
+
+/// A stop's pp completion runs postProcess and then do_work (1384-1397,
+/// 1487-1492), whose chain end applies a SYNC latched during the stop.
+#[test]
+fn test_pp_completion_applies_a_latched_sync() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.01;
+    rec.limits.dhlm = 100.0;
+    rec.limits.dllm = -100.0;
+    let _state = live_axis(&mut rec);
+    rec.process_motor_info(&status_at(1000.0, true));
+    rec.check_completion();
+    rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    rec.do_process();
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+
+    rec.process_motor_info(&status_at(2000.0, false));
+    rec.check_completion();
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
+    assert_eq!(rec.pos.val, 20.0);
+}
+
+/// A retry leg LVIO refuses quiesces the axis with nothing dispatched; a
+/// home held across it needs the forced poll that starts it.
+#[test]
+fn test_refused_retry_leg_polls_for_a_held_home() {
+    let mut rec = moving_to_a_refused_retry();
+    stop_at(&mut rec, -10.5);
+    rec.ctrl.homf = 1;
+    let e = stop_at(&mut rec, -9.7);
+    assert!(rec.limits.lvio != 0, "the retry leg was refused");
+    assert!(e.request_poll, "the held home needs the forced poll");
+
+    let e = stop_at(&mut rec, -9.7);
+    assert!(
+        e.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::Home { .. })),
+        "{:?}",
+        e.commands
+    );
 }
 
 #[test]

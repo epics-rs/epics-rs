@@ -369,15 +369,9 @@ impl MotorRecord {
                 }
             }
             CommandSource::Sync => {
-                // C 2540-2544: the latched SYNC applies only when idle
-                // (`mip == MIP_DONE`); written during a motion it stays
-                // latched and finalize_motion consumes it at completion.
-                // An armed retry takes the move block ahead of it (2455).
-                if self.retry_armed() {
-                    self.dispatch_latent_collection(&mut effects, reason);
-                } else {
-                    self.apply_latent_sync();
-                }
+                // SYNC is no drive field (no special() blink): its pass is
+                // a latent one, whose chain end applies the latch.
+                self.dispatch_latent_collection(&mut effects, reason);
             }
             CommandSource::Set => {
                 // C: the SET-mode redefinition dispatches through the
@@ -970,6 +964,7 @@ impl MotorRecord {
         }
     }
 
+    #[inline(always)]
     fn dispatch_latent_buttons(&mut self, effects: &mut ProcessEffects) -> bool {
         // Home (C 2010-2013): pure button-state gate per direction,
         // skipping a direction already homing or blocked by its limit.
@@ -1097,14 +1092,20 @@ impl MotorRecord {
             self.plan_absolute_move(effects);
             return;
         }
-        // C SYNC arm (2540-2544): chain end, idle and done.
+        self.chain_end(effects, reason);
+    }
+
+    /// C do_work's chain end, on a pass its move block (2241) did not
+    /// take: the SYNC arm (2540-2544), the latch's only consumer, then the
+    /// implicit GET_INFO (2546-2557).
+    #[inline(always)]
+    pub(super) fn chain_end(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         if self.apply_latent_sync() {
             return;
         }
-        // C implicit GET_INFO (2546-2557): a put/scan pass that
-        // dispatched nothing refreshes the device status.
-        // determine_event's stup==2 clear + ack on the next fresh status
-        // closes the cycle.
+        // A put/scan pass that dispatched nothing refreshes the device
+        // status. determine_event's stup==2 clear + ack on the next fresh
+        // status closes the cycle.
         if reason == ProcReason::NothingDone && self.stat.stup == 0 && self.request_get_info() {
             effects.commands.push(MotorCommand::Poll);
         }
@@ -1187,10 +1188,15 @@ impl MotorRecord {
     /// bare TWF/TWR put overtaken in `last_write` still lands. The VAL
     /// change it makes is collect_drive_fields' (2204-2235). Returns true
     /// when the fold landed in VAL.
+    #[inline(always)]
     fn collect_tweak(&mut self) -> bool {
         if self.ctrl.twf == 0 && self.ctrl.twr == 0 {
             return false;
         }
+        self.fold_tweak()
+    }
+
+    fn fold_tweak(&mut self) -> bool {
         let forward = self.ctrl.twf != 0;
         self.ctrl.twf = 0;
         self.ctrl.twr = 0;
@@ -1676,34 +1682,41 @@ impl MotorRecord {
     /// offset, 2206-2227) or propagates to DVAL. Returns true when the
     /// redefinition ended the pass (C 2227 return), which C runs ahead of
     /// the stop_or_pause return (2237).
+    #[inline(always)]
     pub(super) fn collect_drive_fields(&mut self) -> bool {
         if !self.closed_loop_dol_collection() {
             if self.pos.rlv != self.internal.lrlv {
-                // #231: LOAD_POS blocked — refuse the Frozen-leg
-                // redefinition the fold would make; consume the RLV.
-                let refused = self.conv.set
-                    && self.conv.igset == 0
-                    && self.conv.foff == FreezeOffset::Frozen
-                    && self.conv.loadpos_blocked;
-                if !refused {
-                    self.pos.val += self.pos.rlv;
-                }
-                self.pos.rlv = 0.0;
-                self.mark(m::RLV);
-                self.internal.lrlv = self.pos.rlv;
+                self.fold_rlv();
             }
             if self.pos.rval != self.internal.lrvl {
                 self.pos.dval = coordinate::raw_to_dial(self.pos.rval, self.conv.mres);
             }
         }
-        if self.pos.val != self.internal.lval {
-            self.mark(m::VAL);
-            if self.conv.set && self.conv.igset == 0 && self.conv.foff == FreezeOffset::Variable {
-                self.set_mode_redefine_val(self.pos.val);
-                return true;
-            }
-            self.pos.dval = coordinate::user_to_dial(self.pos.val, self.conv.dir, self.pos.off);
+        self.pos.val != self.internal.lval && self.collect_val()
+    }
+
+    fn fold_rlv(&mut self) {
+        // #231: LOAD_POS blocked — refuse the Frozen-leg
+        // redefinition the fold would make; consume the RLV.
+        let refused = self.conv.set
+            && self.conv.igset == 0
+            && self.conv.foff == FreezeOffset::Frozen
+            && self.conv.loadpos_blocked;
+        if !refused {
+            self.pos.val += self.pos.rlv;
         }
+        self.pos.rlv = 0.0;
+        self.mark(m::RLV);
+        self.internal.lrlv = self.pos.rlv;
+    }
+
+    fn collect_val(&mut self) -> bool {
+        self.mark(m::VAL);
+        if self.conv.set && self.conv.igset == 0 && self.conv.foff == FreezeOffset::Variable {
+            self.set_mode_redefine_val(self.pos.val);
+            return true;
+        }
+        self.pos.dval = coordinate::user_to_dial(self.pos.val, self.conv.dir, self.pos.off);
         false
     }
 
@@ -1811,7 +1824,7 @@ impl MotorRecord {
     /// the record idle and done. SPMG Stop/Pause never reaches the chain
     /// end (the stop_or_pause return at 2237 precedes it), so the latch
     /// survives a pause and applies on Go. Returns true when it applied.
-    pub(super) fn apply_latent_sync(&mut self) -> bool {
+    fn apply_latent_sync(&mut self) -> bool {
         if self.internal.sync == 0 {
             return false;
         }

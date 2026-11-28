@@ -160,6 +160,63 @@ impl OpenExtraDims {
             positioned: s.pos_running,
         }
     }
+
+    /// The fixed leading extra-dimension axes, outermost-first, for the
+    /// standard (non-SWMR) write path; `None` when `HDF5_nExtraDims == 0`.
+    ///
+    /// `HDF5_nExtraDims = N` produces `N+1` leading axes: the `N` virtual scan
+    /// dimensions plus the innermost frames-per-point axis. C builds them in
+    /// reverse param order (NDFileHDF5.cpp:3182-3215, doc order
+    /// `{Nth virtual, …, Y, X, frames-per-point, frame Y, frame X}`): axis `i`
+    /// uses `extraDimSize[N - i]`, so outermost is `extraDimSize[N]` and the
+    /// innermost leading axis is `extraDimSize[0]` ("N", frames per point).
+    fn axes(&self) -> Option<Vec<usize>> {
+        (self.sizes.len() > 1).then(|| self.sizes.clone())
+    }
+
+    /// C `NDFileHDF5Dataset::extendDataSet(extradims, offsets)`
+    /// (NDFileHDF5Dataset.cpp:161-185): an offset past its extra dimension
+    /// fails the frame, with a line for each such axis.
+    fn check_positions(&self, offsets: &[usize], dataset: &str) -> ADResult<()> {
+        let lines: Vec<String> = offsets
+            .iter()
+            .zip(&self.sizes)
+            .filter(|&(o, v)| o >= v)
+            .map(|_| {
+                format!("NDFileHDF5Dataset::extendDataSet ERROR extending the dataset [{dataset}] failed\n")
+            })
+            .collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        Err(ADError::Reported {
+            lines,
+            message: format!("extending the dataset [{dataset}] failed"),
+        })
+    }
+}
+
+/// What C's `configureDims` fixes for the life of the file
+/// (NDFileHDF5.cpp:3110-3274), with the attribute chunking and codec it fixes
+/// beside it; built once per open by [`Hdf5Writer::shape_at_open`].
+struct OpenShape {
+    extra_dims: OpenExtraDims,
+    /// Rows per chunk of the attribute and `timestamp` datasets: C's
+    /// `calculateAttributeChunking` at open.
+    attr_chunk: usize,
+    /// The detector dataset's element type: a pre-compressed first frame's
+    /// original one.
+    data_type: NDDataType,
+    /// Bytes per element on disk: an nbit datatype HDF5 widened is larger
+    /// than `data_type` (see [`widen_le`]).
+    elem_size: usize,
+    /// Spatial (per-frame) dimensions, fastest-varying last.
+    frame_dims: Vec<usize>,
+    /// Chunk geometry of the detector dataset(s), leading axes first.
+    chunk: Vec<usize>,
+    /// C `NDFileHDF5Dataset::codec`: the codec of the file's scheme, which
+    /// `verifyChunking` requires of a frame to direct-chunk-write it.
+    codec: Option<Codec>,
 }
 
 /// State for a single open attribute time-series dataset (one per NDAttribute).
@@ -686,8 +743,9 @@ enum Hdf5Handle {
         detectors: std::collections::HashMap<String, DetectorDataset>,
         /// The fixed leading axes the datasets were created with, outermost
         /// first, or `None` when the one frame axis extends: C's
-        /// `virtualdims`, set with `detectors` and fixed until close.
+        /// `virtualdims`, fixed from open until close.
         leading: Option<Vec<usize>>,
+        shape: OpenShape,
     },
     Swmr {
         // Boxed: `SwmrFileWriter` is much larger than the `Standard` variant.
@@ -707,7 +765,16 @@ enum Hdf5Handle {
         /// The frame being written, staged as the dataset stores it; each
         /// frame clears it first, so it never holds more than one.
         frame: FrameBand,
+        shape: OpenShape,
     },
+}
+
+impl Hdf5Handle {
+    fn shape(&self) -> &OpenShape {
+        match self {
+            Self::Standard { shape, .. } | Self::Swmr { shape, .. } => shape,
+        }
+    }
 }
 
 /// Fixed multi-extra-dimension grid layout for the SWMR write path. The
@@ -716,7 +783,7 @@ enum Hdf5Handle {
 /// position with `SwmrFileWriter::write_chunk_at`, mirroring the standard
 /// path's [`Hdf5Writer::flush_band`].
 struct SwmrGridLayout {
-    /// Fixed leading axes, outermost-first (`extra_dim_axes`).
+    /// Fixed leading axes, outermost-first (`OpenExtraDims::axes`).
     leading: Vec<usize>,
     /// HDF5-order frame dims `[Y, X]` (fastest-varying last).
     frame_dims: Vec<usize>,
@@ -1199,22 +1266,6 @@ pub struct Hdf5Writer {
     /// leading-axis placement uses each [`DetectorDataset`]'s own `frame_count`.
     frame_count: usize,
     dataset_name: String,
-    /// Cached data type of the open primary dataset.
-    open_data_type: Option<NDDataType>,
-    /// Bytes per element on disk: an nbit datatype HDF5 widened is larger
-    /// than `open_data_type` (see [`widen_le`]).
-    stored_elem_size: usize,
-    /// Cached spatial (per-frame) dimensions, fastest-varying last.
-    open_frame_dims: Option<Vec<usize>>,
-    /// C `NDFileHDF5Dataset::codec`: the codec of the open file's scheme,
-    /// which `verifyChunking` requires of a frame to direct-chunk-write it.
-    dataset_codec: Option<Codec>,
-    /// Chunk geometry of the open detector dataset(s), leading axes first.
-    open_chunk: Vec<usize>,
-    /// Rows per chunk of the open file's attribute and `timestamp`
-    /// datasets: C's `calculateAttributeChunking` at open.
-    open_attr_chunk: usize,
-    open_extra_dims: OpenExtraDims,
     /// What `configure_compression` left for the port to post and print;
     /// shared so the port drains it without the writer's lock.
     open_posts: Arc<Mutex<OpenPosts>>,
@@ -1288,13 +1339,6 @@ impl Hdf5Writer {
             handle: None,
             frame_count: 0,
             dataset_name: "data".to_string(),
-            open_data_type: None,
-            stored_elem_size: 0,
-            open_frame_dims: None,
-            dataset_codec: None,
-            open_chunk: Vec::new(),
-            open_attr_chunk: 1,
-            open_extra_dims: OpenExtraDims::of(&Hdf5Settings::default(), false),
             open_posts: Arc::default(),
             cfg: WriterSettings::new(Hdf5Settings::default()),
             multi_frame: false,
@@ -1668,25 +1712,11 @@ impl Hdf5Writer {
             .collect()
     }
 
-    /// The fixed leading extra-dimension axes, outermost-first, for the
-    /// standard (non-SWMR) write path; `None` when `HDF5_nExtraDims == 0`.
-    ///
-    /// `HDF5_nExtraDims = N` produces `N+1` leading axes: the `N` virtual scan
-    /// dimensions plus the innermost frames-per-point axis. C builds them in
-    /// reverse param order (NDFileHDF5.cpp:3182-3215, doc order
-    /// `{Nth virtual, …, Y, X, frames-per-point, frame Y, frame X}`): axis `i`
-    /// uses `extraDimSize[N - i]`, so outermost is `extraDimSize[N]` and the
-    /// innermost leading axis is `extraDimSize[0]` ("N", frames per point).
-    fn extra_dim_axes(&self) -> Option<Vec<usize>> {
-        let sizes = &self.open_extra_dims.sizes;
-        (sizes.len() > 1).then(|| sizes.clone())
-    }
-
     /// C's chunk on each extra axis, outermost first: `extraDimChunk`
     /// clamped to `1..=size` (NDFileHDF5.cpp:3184-3200), the innermost then
     /// replaced by nFramesChunks (:3266-3274).
-    fn extra_dim_chunks(&self) -> Vec<usize> {
-        let OpenExtraDims { sizes, chunks, .. } = &self.open_extra_dims;
+    fn extra_dim_chunks(&self, extra: &OpenExtraDims) -> Vec<usize> {
+        let OpenExtraDims { sizes, chunks, .. } = extra;
         let innermost = sizes.len() - 1;
         sizes
             .iter()
@@ -1704,11 +1734,15 @@ impl Hdf5Writer {
     /// dimension, outermost first, read as Int32 from the NDAttribute its
     /// `HDF5_posNameDim*` names. A missing attribute or a negative value fails
     /// the frame.
-    fn frame_positions(&self, array: &NDArray) -> ADResult<Option<Vec<usize>>> {
-        if !self.open_extra_dims.positioned {
+    fn frame_positions(
+        &self,
+        extra: &OpenExtraDims,
+        array: &NDArray,
+    ) -> ADResult<Option<Vec<usize>>> {
+        if !extra.positioned {
             return Ok(None);
         }
-        let n = self.open_extra_dims.sizes.len() - 1;
+        let n = extra.sizes.len() - 1;
         let mut offsets = vec![0; n + 1];
         for index in 0..=n {
             let name = &self.cfg.pos_names[index];
@@ -1731,27 +1765,6 @@ impl Hdf5Writer {
         Ok(Some(offsets))
     }
 
-    /// C `NDFileHDF5Dataset::extendDataSet(extradims, offsets)`
-    /// (NDFileHDF5Dataset.cpp:161-185): an offset past its extra dimension
-    /// fails the frame, with a line for each such axis.
-    fn check_positions(&self, offsets: &[usize], dataset: &str) -> ADResult<()> {
-        let lines: Vec<String> = offsets
-            .iter()
-            .zip(&self.open_extra_dims.sizes)
-            .filter(|&(o, v)| o >= v)
-            .map(|_| {
-                format!("NDFileHDF5Dataset::extendDataSet ERROR extending the dataset [{dataset}] failed\n")
-            })
-            .collect();
-        if lines.is_empty() {
-            return Ok(());
-        }
-        Err(ADError::Reported {
-            lines,
-            message: format!("extending the dataset [{dataset}] failed"),
-        })
-    }
-
     /// Standard (non-SWMR) dataset shape and chunk geometry for the primary
     /// image dataset, faithful to C `NDFileHDF5::configureDims`.
     ///
@@ -1771,17 +1784,18 @@ impl Hdf5Writer {
     /// is extended per write.
     fn standard_layout(
         &self,
+        extra: &OpenExtraDims,
         frame_dims: &[usize],
     ) -> (Vec<usize>, Vec<usize>, Option<Vec<usize>>) {
         let frame_chunk = self.frame_chunk_dims(frame_dims);
         if !self.multi_frame {
             return (frame_dims.to_vec(), frame_chunk, Some(vec![]));
         }
-        match self.extra_dim_axes() {
+        match extra.axes() {
             Some(leading) => {
                 let mut shape = leading.clone();
                 shape.extend_from_slice(frame_dims);
-                let mut chunk = self.extra_dim_chunks();
+                let mut chunk = self.extra_dim_chunks(extra);
                 chunk.extend_from_slice(&frame_chunk);
                 (shape, chunk, Some(leading))
             }
@@ -1793,6 +1807,53 @@ impl Hdf5Writer {
                 (shape, chunk, None)
             }
         }
+    }
+
+    /// The file's [`OpenShape`] from its first frame, after
+    /// `configure_compression` has let the frame's codec override the scheme,
+    /// with the detector dataset's dims and fixed leading axes as
+    /// `standard_layout` gives them.
+    fn shape_at_open(
+        &mut self,
+        array: &NDArray,
+        extra_dims: OpenExtraDims,
+        attr_chunk: usize,
+    ) -> (OpenShape, Vec<usize>, Option<Vec<usize>>) {
+        // A pre-compressed first frame gives the dataset its ORIGINAL element
+        // type. The chunk is the user's as for any frame (NDFileHDF5.cpp:
+        // 3234-3271), so a compressed frame that is not exactly one chunk is
+        // refused in `write_frame` as `verifyChunking` refuses it. The filter is
+        // the scheme's, after the frame's codec has overridden it in the params.
+        self.configure_compression(array);
+        let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
+        let data_type = array
+            .codec
+            .as_ref()
+            .map_or(array.data().data_type(), |c| c.original_data_type);
+        let (dims, chunk, leading) = self.standard_layout(&extra_dims, &frame_dims);
+        let elem_size = self
+            .cfg
+            .nbit_datatype(data_type)
+            .map_or(data_type.element_size(), |dt| dt.element_size() as usize);
+        let codec = self.cfg.dataset_codec(data_type, array);
+        let shape = OpenShape {
+            extra_dims,
+            attr_chunk,
+            data_type,
+            elem_size,
+            frame_dims,
+            chunk,
+            codec,
+        };
+        (shape, dims, leading)
+    }
+
+    /// The open file's [`OpenShape`].
+    fn open_shape(&self) -> ADResult<&OpenShape> {
+        self.handle
+            .as_ref()
+            .map(Hdf5Handle::shape)
+            .ok_or_else(|| ADError::UnsupportedConversion("no HDF5 file open".into()))
     }
 
     /// C maxdims (NDFileHDF5.cpp:3196-3218) of the `standard_layout` shape:
@@ -2002,18 +2063,17 @@ impl Hdf5Writer {
     /// `detector_data_destination` routing sent it (C closes every
     /// `NDFileHDF5Dataset` it created, not just the default).
     fn finalize_standard_datasets(&mut self) -> ADResult<()> {
-        let Some(frame_dims) = self.open_frame_dims.clone() else {
-            return Ok(());
-        };
-        let chunk = self.open_chunk.clone();
-        let elem_size = self.stored_elem_size;
-        let fc = Self::frames_per_chunk(&chunk, chunk.len() - frame_dims.len());
         let Some(Hdf5Handle::Standard {
-            detectors, leading, ..
+            detectors,
+            leading,
+            shape,
+            ..
         }) = self.handle.as_mut()
         else {
             return Ok(());
         };
+        let (frame_dims, chunk, elem_size) = (&shape.frame_dims, &shape.chunk, shape.elem_size);
+        let fc = Self::frames_per_chunk(chunk, chunk.len() - frame_dims.len());
         for det in detectors.values_mut() {
             let total = det.frame_count;
             // A partial band only survives the extensible single-axis layout
@@ -2028,8 +2088,8 @@ impl Hdf5Writer {
                     &det.ds,
                     &leading_coords,
                     &det.frame_band,
-                    &frame_dims,
-                    &chunk,
+                    frame_dims,
+                    chunk,
                     elem_size,
                 )?;
                 det.frame_band.clear();
@@ -2038,7 +2098,7 @@ impl Hdf5Writer {
             // axis up to the chunk, and a fixed-maximum index does not grow at
             // all.
             let mut dims = det.extent.clone();
-            dims.extend_from_slice(&frame_dims);
+            dims.extend_from_slice(frame_dims);
             det.ds.set_extent(&dims).map_err(|e| {
                 ADError::UnsupportedConversion(format!("HDF5 set_extent error: {}", e))
             })?;
@@ -2064,8 +2124,15 @@ impl Hdf5Writer {
     /// property list has `H5Pset_create_intermediate_group` off). The parent
     /// group the path names is therefore also the dataset's single placement
     /// owner — nothing re-parents it afterwards.
-    fn open_swmr(&mut self, path: &Path, array: &NDArray) -> ADResult<()> {
-        self.configure_compression(array);
+    fn open_swmr(
+        &mut self,
+        path: &Path,
+        array: &NDArray,
+        extra_dims: OpenExtraDims,
+        attr_chunk: usize,
+    ) -> ADResult<()> {
+        let (shape, grid_shape_usize, mut grid_leading) =
+            self.shape_at_open(array, extra_dims, attr_chunk);
         let mut swmr = SwmrFileWriter::create(path).map_err(|e| Self::create_failed(path, e))?;
         self.build_swmr_layout_groups(&mut swmr)?;
         if let Some(layout) = self.layout.as_ref() {
@@ -2079,14 +2146,8 @@ impl Hdf5Writer {
                 .string("hostname", &self.hostname);
         }
 
-        let usize_frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        let frame_dims: Vec<u64> = usize_frame_dims.iter().map(|&d| d as u64).collect();
-        // A pre-compressed first frame gives the dataset its original type,
-        // as on the standard path.
-        let ds_data_type = array
-            .codec
-            .as_ref()
-            .map_or(array.data().data_type(), |c| c.original_data_type);
+        let frame_dims: Vec<u64> = shape.frame_dims.iter().map(|&d| d as u64).collect();
+        let ds_data_type = shape.data_type;
 
         // Full chunk geometry, `[fc, rc, cc]`: HDF5_nFramesChunks deep and
         // the row/column tile sizes. rust-hdf5 0.2.15
@@ -2100,8 +2161,6 @@ impl Hdf5Writer {
         // C defect, not copied: C's SWMR Single file closes with its frame
         // unwritten, so `data` reads all fill (C oracle: storage 0). The
         // frame is written here as in a standard Single file.
-        let (grid_shape_usize, grid_chunk_usize, mut grid_leading) =
-            self.standard_layout(&usize_frame_dims);
         let max_shape: Vec<Option<u64>> = self
             .detector_max_shape(&grid_shape_usize, grid_leading.is_none())
             .into_iter()
@@ -2109,20 +2168,20 @@ impl Hdf5Writer {
             .collect();
         // rust-hdf5 appends to a SWMR frame axis in order only; positioned
         // frames are placed in a grid over their positions.
-        if grid_leading.is_none() && self.open_extra_dims.positioned {
-            grid_leading = Some(self.open_extra_dims.sizes.clone());
+        if grid_leading.is_none() && shape.extra_dims.positioned {
+            grid_leading = Some(shape.extra_dims.sizes.clone());
         }
         let use_grid = grid_leading.is_some();
-        let grid_chunk: Vec<u64> = grid_chunk_usize.iter().map(|&v| v as u64).collect();
+        let grid_chunk: Vec<u64> = shape.chunk.iter().map(|&v| v as u64).collect();
         // C `dims_` starts at 1 on each leading axis.
-        let lead_rank = grid_shape_usize.len() - usize_frame_dims.len();
+        let lead_rank = grid_shape_usize.len() - shape.frame_dims.len();
         let grid_dims: Vec<u64> = std::iter::repeat_n(1, lead_rank)
             .chain(frame_dims.iter().copied())
             .collect();
         // The nbit filter travels with its datatype, as on the standard path.
         let (datatype, pipeline) = match self
             .cfg
-            .nbit_packing(ds_data_type, grid_chunk_usize.iter().product())
+            .nbit_packing(ds_data_type, shape.chunk.iter().product())
         {
             Some((dt, pl)) => (dt, Some(pl)),
             None => (
@@ -2130,7 +2189,6 @@ impl Hdf5Writer {
                 self.cfg.build_pipeline(ds_data_type.element_size(), array),
             ),
         };
-        let element_size = datatype.element_size() as usize;
 
         // The streaming dataset is created with its full nested layout path
         // as the dataset name (default flat `data` without a layout). The
@@ -2166,7 +2224,7 @@ impl Hdf5Writer {
         // (NDFileHDF5.cpp:3895).
         swmr.set_dataset_fill_value_bytes(
             ds_index,
-            &stored_fill(self.cfg.fill_value, ds_data_type, element_size),
+            &stored_fill(self.cfg.fill_value, ds_data_type, shape.elem_size),
         )
         .map_err(|e| ADError::UnsupportedConversion(format!("SWMR fill value error: {}", e)))?;
         // Materialise the image dataset's constant attributes and the layout
@@ -2175,7 +2233,7 @@ impl Hdf5Writer {
         // C `NDFileHDF5.cpp:319`-`325`: `createHardLinks` then `startSWMR`.
         self.write_swmr_layout_dataset_attrs(&mut swmr, ds_index)?;
         self.write_swmr_ndarray_default_attrs(&mut swmr, ds_index, array)?;
-        self.create_swmr_attribute_datasets(&mut swmr)?;
+        self.create_swmr_attribute_datasets(&mut swmr, &shape)?;
         write_attribute_datasets(
             &mut self.attr_datasets,
             &self.file_attributes,
@@ -2183,7 +2241,7 @@ impl Hdf5Writer {
             None,
             Some(&mut swmr),
         )?;
-        let perf = self.create_swmr_performance_dataset(&mut swmr);
+        let perf = self.create_swmr_performance_dataset(&mut swmr, shape.attr_chunk);
         self.build_swmr_layout_hardlinks(&mut swmr)?;
         self.write_swmr_ndattr_element_attrs(&mut swmr, false)?;
 
@@ -2209,9 +2267,9 @@ impl Hdf5Writer {
             grid_leading.map(|leading| SwmrGridLayout {
                 extent: vec![1; leading.len()],
                 leading,
-                frame_dims: usize_frame_dims.clone(),
-                chunk: grid_chunk_usize.clone(),
-                elem_size: element_size,
+                frame_dims: shape.frame_dims.clone(),
+                chunk: shape.chunk.clone(),
+                elem_size: shape.elem_size,
             })
         } else {
             None
@@ -2223,12 +2281,8 @@ impl Hdf5Writer {
             grid,
             perf,
             frame: FrameBand::default(),
+            shape,
         });
-        self.open_data_type = Some(ds_data_type);
-        self.stored_elem_size = element_size;
-        self.open_frame_dims = Some(usize_frame_dims);
-        self.dataset_codec = self.cfg.dataset_codec(ds_data_type, array);
-        self.open_chunk = grid_chunk_usize;
         Ok(())
     }
 
@@ -2581,23 +2635,21 @@ impl Hdf5Writer {
     /// (`createDatasetDetector`, NDFileHDF5.cpp:1324-1357) and routes frames
     /// among them; the common single-dataset layout produces exactly one. All
     /// datasets share the datatype/dataspace/frame shape of the open array.
-    fn create_detector_datasets(&mut self, array: &NDArray) -> ADResult<()> {
-        let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        // A pre-compressed first frame gives the dataset its ORIGINAL element
-        // type. The chunk is the user's as for any frame (NDFileHDF5.cpp:
-        // 3234-3271), so a compressed frame that is not exactly one chunk is
-        // refused in `write_frame` as `verifyChunking` refuses it. The filter is
-        // the scheme's, after the frame's codec has overridden it in the params.
-        self.configure_compression(array);
-        let ds_data_type = array
-            .codec
-            .as_ref()
-            .map_or(array.data().data_type(), |c| c.original_data_type);
-        let (shape, chunk, leading) = self.standard_layout(&frame_dims);
+    fn create_detector_datasets(&mut self, array: &NDArray, dims: &[usize]) -> ADResult<()> {
+        let Some(Hdf5Handle::Standard {
+            file: h5file,
+            leading,
+            shape,
+            ..
+        }) = &self.handle
+        else {
+            return Err(ADError::UnsupportedConversion("no HDF5 file open".into()));
+        };
+        let ds_data_type = shape.data_type;
         // N-bit packing couples a reduced-precision datatype override with the
         // nbit filter (C narrows `this->datatype` then `H5Pset_nbit`).
         // `d_nelmts` is the per-chunk element count.
-        let chunk_nelmts: usize = chunk.iter().product();
+        let chunk_nelmts: usize = shape.chunk.iter().product();
         let (nbit_dt, pipeline) = match self.cfg.nbit_packing(ds_data_type, chunk_nelmts) {
             Some((dt, pl)) => (Some(dt), Some(pl)),
             None => (
@@ -2605,18 +2657,13 @@ impl Hdf5Writer {
                 self.cfg.build_pipeline(ds_data_type.element_size(), array),
             ),
         };
-        let stored_elem_size = nbit_dt
-            .as_ref()
-            .map_or(ds_data_type.element_size(), |dt| dt.element_size() as usize);
-        let max_shape = self.detector_max_shape(&shape, leading.is_none());
+        let stored_elem_size = shape.elem_size;
+        let max_shape = self.detector_max_shape(dims, leading.is_none());
 
         // Build the layout group hierarchy (if a layout XML is loaded) before
         // placing the dataset. With no layout this is a no-op and the dataset
         // lands flat at the file root.
-        match self.handle {
-            Some(Hdf5Handle::Standard { ref file, .. }) => self.build_layout_groups(file)?,
-            _ => return Err(ADError::UnsupportedConversion("no HDF5 file open".into())),
-        }
+        self.build_layout_groups(h5file)?;
 
         // Enumerate every detector-source dataset (C `detDataMap`), each with
         // the `<attribute>` nodes the layout XML attaches to it (e.g. the
@@ -2639,8 +2686,8 @@ impl Hdf5Writer {
                     Some(g) => g.new_dataset::<$t>(),
                     None => $h5file.new_dataset::<$t>(),
                 }
-                .shape(&shape[..])
-                .chunk(&chunk[..])
+                .shape(dims)
+                .chunk(&shape.chunk[..])
                 .max_shape(&max_shape[..]);
                 // C parity: NDFileHDF5 sets HDF5_fillValue on the dataset
                 // creation property list (H5Pset_fill_value), so unwritten
@@ -2661,10 +2708,6 @@ impl Hdf5Writer {
             }};
         }
 
-        let h5file = match self.handle {
-            Some(Hdf5Handle::Standard { ref file, .. }) => file,
-            _ => return Err(ADError::UnsupportedConversion("no HDF5 file open".into())),
-        };
         if let Some(path) = self.hostname_group()
             && let Ok(group) = Self::open_write_group(h5file, path)
         {
@@ -2727,20 +2770,9 @@ impl Hdf5Writer {
             );
         }
 
-        if let Some(Hdf5Handle::Standard {
-            detectors: d,
-            leading: l,
-            ..
-        }) = self.handle.as_mut()
-        {
+        if let Some(Hdf5Handle::Standard { detectors: d, .. }) = self.handle.as_mut() {
             *d = detectors;
-            *l = leading;
         }
-        self.open_data_type = Some(ds_data_type);
-        self.stored_elem_size = stored_elem_size;
-        self.open_frame_dims = Some(frame_dims);
-        self.dataset_codec = self.cfg.dataset_codec(ds_data_type, array);
-        self.open_chunk = chunk;
         Ok(())
     }
 
@@ -2790,12 +2822,12 @@ impl Hdf5Writer {
     /// leading dimension. Each detector dataset keeps its own frame counter and
     /// band; the file-wide `frame_count` is the total across all of them.
     fn write_standard(&mut self, array: &NDArray) -> Result<(), FrameError> {
-        let frame_dims = self
-            .open_frame_dims
-            .clone()
-            .ok_or_else(|| ADError::UnsupportedConversion("dataset not initialised".into()))?;
+        let Some(Hdf5Handle::Standard { shape, .. }) = &self.handle else {
+            return Err(ADError::UnsupportedConversion("dataset not initialised".into()).into());
+        };
+        let frame_dims = &shape.frame_dims;
         let cur_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        if cur_dims != frame_dims {
+        if cur_dims != *frame_dims {
             return Err(ADError::UnsupportedConversion(format!(
                 "HDF5 frame shape changed mid-stream: {:?} != {:?}",
                 cur_dims, frame_dims
@@ -2809,22 +2841,27 @@ impl Hdf5Writer {
         let elsewhere = dest_key != format!("/{}", self.resolved_dataset_path);
         // Every frame needs its positions; only the default dataset's go
         // there (NDFileHDF5.cpp:1480-1517).
-        let offsets = self.frame_positions(array).map_err(FrameError::Dataset)?;
+        let offsets = self
+            .frame_positions(&shape.extra_dims, array)
+            .map_err(FrameError::Dataset)?;
         let positions = offsets.clone().filter(|_| self.multi_frame && !elsewhere);
         if let Some(offsets) = &positions {
             let leaf = dest_key.rsplit('/').next().unwrap_or_default();
-            self.check_positions(offsets, leaf)
+            shape
+                .extra_dims
+                .check_positions(offsets, leaf)
                 .map_err(FrameError::Dataset)?;
         }
-        let chunk = self.open_chunk.clone();
-        let chunk_bytes = self.direct_chunk(array, &frame_dims)?;
-        let fc = Self::frames_per_chunk(&chunk, chunk.len() - frame_dims.len());
+        let chunk_bytes = self.direct_chunk(shape, array, frame_dims)?;
 
-        let elem_size = self.stored_elem_size;
+        let elem_size = shape.elem_size;
 
         {
             let Some(Hdf5Handle::Standard {
-                detectors, leading, ..
+                detectors,
+                leading,
+                shape,
+                ..
             }) = self.handle.as_mut()
             else {
                 return Err(ADError::UnsupportedConversion(
@@ -2832,6 +2869,8 @@ impl Hdf5Writer {
                 )
                 .into());
             };
+            let (frame_dims, chunk) = (&shape.frame_dims, &shape.chunk);
+            let fc = Self::frames_per_chunk(chunk, chunk.len() - frame_dims.len());
             let det = detectors.get_mut(&dest_key).ok_or_else(|| {
                 ADError::UnsupportedConversion(format!(
                     "HDF5 destination dataset '{}' not found",
@@ -2886,7 +2925,7 @@ impl Hdf5Writer {
                 // The frame shares its chunk with frames that come in any
                 // order, so it is patched in, as C's hyperslab write does.
                 let mut dims = det.extent.clone();
-                dims.extend_from_slice(&frame_dims);
+                dims.extend_from_slice(frame_dims);
                 det.ds.set_extent(&dims).map_err(|e| {
                     FrameError::Dataset(ADError::UnsupportedConversion(format!(
                         "HDF5 set_extent error: {}",
@@ -2897,7 +2936,7 @@ impl Hdf5Writer {
                 let written = Self::write_frame_slice(
                     &det.ds,
                     &coords,
-                    &frame_dims,
+                    frame_dims,
                     det.frame_band.bytes(),
                     elem_size,
                 );
@@ -2918,8 +2957,8 @@ impl Hdf5Writer {
                         &det.ds,
                         &leading_coords,
                         &det.frame_band,
-                        &frame_dims,
-                        &chunk,
+                        frame_dims,
+                        chunk,
                         elem_size,
                     )
                     .map_err(FrameError::Dataset)?;
@@ -2945,16 +2984,15 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Create one attribute time-series dataset per NDAttribute, preserving
-    /// the NDAttrValue numeric type. Mirrors C++ `createAttributeDataset`.
-    fn create_attribute_datasets(&mut self) {
-        self.attr_datasets.clear();
+    /// One attribute time-series dataset per NDAttribute, preserving the
+    /// NDAttrValue numeric type. Mirrors C++ `createAttributeDataset`.
+    fn attribute_datasets(&self, open: &OpenShape) -> Vec<AttributeDataset> {
         if !self.cfg.store_attributes {
-            return;
+            return Vec::new();
         }
         let layout = self.layout.as_ref();
         let home = self.resolved_ndattr_group.as_deref();
-        let shape = self.attribute_shape();
+        let shape = self.attribute_shape(open);
         let mut declared = Vec::new();
         // A dimAttDatasets dataset takes the frame's offsets on its axes.
         let axes: Vec<usize> = match &shape {
@@ -2963,7 +3001,7 @@ impl Hdf5Writer {
             AttrShape::Grid { dims, .. } => (0..dims.len()).collect(),
             AttrShape::Scalar => Vec::new(),
         };
-        self.attr_datasets = self
+        let mut datasets: Vec<AttributeDataset> = self
             .file_attributes
             .iter()
             .filter_map(|attr| {
@@ -2985,10 +3023,10 @@ impl Hdf5Writer {
                 // C `createAttributeDataset`: in PositionMode an attribute a
                 // `HDF5_posIndexDim*` names is a plain series of that axis's
                 // values (NDFileHDF5.cpp:2803-2809).
-                let (shape, axes) = match self.attribute_index(&attr.name) {
-                    Some(i) if self.cfg.dim_att_datasets && self.open_extra_dims.positioned => (
+                let (shape, axes) = match self.attribute_index(&open.extra_dims, &attr.name) {
+                    Some(i) if self.cfg.dim_att_datasets && open.extra_dims.positioned => (
                         AttrShape::Series {
-                            chunk: self.open_attr_chunk,
+                            chunk: open.attr_chunk,
                         },
                         vec![i],
                     ),
@@ -3005,17 +3043,17 @@ impl Hdf5Writer {
         // (NDFileHDF5.cpp:355-390, :2955-2992), so a SWMR reader that sees a
         // frame's id sees the rest of it. Writes follow this list, and so does
         // rust-hdf5's flush, which publishes datasets in creation order.
-        self.attr_datasets
-            .sort_by_key(|ad| ad.name == "NDArrayUniqueId");
+        datasets.sort_by_key(|ad| ad.name == "NDArrayUniqueId");
+        datasets
     }
 
     /// C `isAttributeIndex` (NDFileHDF5.cpp:3956-3971): the extra dimension,
     /// outermost first, whose `HDF5_posIndexDim*` names `name`. The last match
     /// wins; one past `nExtraDims` is none, where C goes on to read
     /// `offsets[-k]`.
-    fn attribute_index(&self, name: &str) -> Option<usize> {
+    fn attribute_index(&self, extra: &OpenExtraDims, name: &str) -> Option<usize> {
         let i = self.cfg.pos_index_names.iter().rposition(|n| n == name)?;
-        (self.open_extra_dims.sizes.len() - 1).checked_sub(i)
+        (extra.sizes.len() - 1).checked_sub(i)
     }
 
     /// Effective chunk depth for the NDAttribute datasets and the performance
@@ -3041,10 +3079,10 @@ impl Hdf5Writer {
     /// `createDataset(chunking)`, or under `HDF5_dimAttDatasets` the frame's
     /// extra dimensions, chunked by `calculateAttributeChunking`'s
     /// per-dimension values (:2885-2915).
-    fn attribute_shape(&self) -> AttrShape {
+    fn attribute_shape(&self, open: &OpenShape) -> AttrShape {
         if !self.cfg.dim_att_datasets {
             return AttrShape::Series {
-                chunk: self.open_attr_chunk,
+                chunk: open.attr_chunk,
             };
         }
         if !self.multi_frame {
@@ -3056,10 +3094,10 @@ impl Hdf5Writer {
             (0, _) => size,
             (c, _) => c,
         };
-        match self.extra_dim_axes() {
+        match open.extra_dims.axes() {
             // C's rank-1 dataset grows as a series (NDFileHDF5AttributeDataset.cpp:385-389).
             None => AttrShape::Series {
-                chunk: chunk(self.open_extra_dims.sizes[0]),
+                chunk: chunk(open.extra_dims.sizes[0]),
             },
             Some(dims) => AttrShape::Grid {
                 chunk: dims.iter().map(|&d| chunk(d)).collect(),
@@ -3256,7 +3294,11 @@ impl Hdf5Writer {
     /// `SwmrFileWriter`, before `start_swmr()`. `None` where C only warns and
     /// keeps no performance dataset (NDFileHDF5.cpp:313-316), as when an
     /// NDAttribute holds `timestamp`.
-    fn create_swmr_performance_dataset(&self, swmr: &mut SwmrFileWriter) -> Option<usize> {
+    fn create_swmr_performance_dataset(
+        &self,
+        swmr: &mut SwmrFileWriter,
+        attr_chunk: usize,
+    ) -> Option<usize> {
         let group = self
             .resolved_perf_group
             .as_deref()
@@ -3266,7 +3308,7 @@ impl Hdf5Writer {
         } else {
             format!("{group}/timestamp")
         };
-        let chunk = self.open_attr_chunk as u64;
+        let chunk = attr_chunk as u64;
         swmr.create_grid_dataset_with_max(
             &path,
             f64::hdf5_type(),
@@ -3282,8 +3324,12 @@ impl Hdf5Writer {
     /// `SwmrFileWriter`, before `start_swmr()`: one dataset per NDAttribute
     /// with C's datatype, fill and chunk, its layout constants and
     /// descriptors. `write_swmr` writes the values.
-    fn create_swmr_attribute_datasets(&mut self, swmr: &mut SwmrFileWriter) -> ADResult<()> {
-        self.create_attribute_datasets();
+    fn create_swmr_attribute_datasets(
+        &mut self,
+        swmr: &mut SwmrFileWriter,
+        open: &OpenShape,
+    ) -> ADResult<()> {
+        self.attr_datasets = self.attribute_datasets(open);
         let err = |e: rust_hdf5::Hdf5Error| {
             ADError::UnsupportedConversion(format!("SWMR attribute dataset error: {e}"))
         };
@@ -3291,7 +3337,7 @@ impl Hdf5Writer {
             sizes: bounds,
             positioned,
             ..
-        } = &self.open_extra_dims;
+        } = &open.extra_dims;
         for ad in &mut self.attr_datasets {
             let path = ad.path();
             let fill = ad.fill();
@@ -3463,14 +3509,19 @@ impl Hdf5Writer {
             .resolved_perf_group
             .as_deref()
             .filter(|_| self.cfg.store_performance)?;
-        let Some(Hdf5Handle::Standard { ref file, .. }) = self.handle else {
+        let Some(Hdf5Handle::Standard {
+            ref file,
+            ref shape,
+            ..
+        }) = self.handle
+        else {
             return None;
         };
         Self::open_write_group(file, perf_group)
             .ok()?
             .new_dataset::<f64>()
             .shape([1, 5])
-            .chunk(&[self.open_attr_chunk, 5])
+            .chunk(&[shape.attr_chunk, 5])
             // C `maxdims = {H5S_UNLIMITED, H5S_UNLIMITED}` (NDFileHDF5.cpp:2600).
             .max_shape(&[None, None])
             .create("timestamp")
@@ -3489,7 +3540,8 @@ impl Hdf5Writer {
         let hdf5_err = |e: rust_hdf5::Hdf5Error| {
             ADError::UnsupportedConversion(format!("HDF5 chunk write error: {}", e))
         };
-        for (c, chunk) in self.performance_chunks().iter().enumerate() {
+        let attr_chunk = self.open_shape()?.attr_chunk;
+        for (c, chunk) in self.performance_chunks(attr_chunk).iter().enumerate() {
             ds.write_chunk_at(&[c, 0], chunk).map_err(hdf5_err)?;
         }
         ds.set_extent(&[n, 5]).map_err(hdf5_err)?;
@@ -3499,8 +3551,8 @@ impl Hdf5Writer {
     /// The `timestamp` rows as the `[chunking, 5]` little-endian chunks of
     /// C's two-unlimited-axis dataset (NDFileHDF5.cpp:2600, :2645-2647), a
     /// v2 B-tree written by grid coordinate; the last is zero-padded.
-    fn performance_chunks(&self) -> Vec<Vec<u8>> {
-        let band = self.open_attr_chunk * 5 * 8;
+    fn performance_chunks(&self, attr_chunk: usize) -> Vec<Vec<u8>> {
+        let band = attr_chunk * 5 * 8;
         let raw: Vec<u8> = self
             .perf_rows
             .iter()
@@ -3525,21 +3577,22 @@ impl Hdf5Writer {
     /// dataset's filter as C's H5Dwrite does.
     fn direct_chunk(
         &self,
+        shape: &OpenShape,
         array: &NDArray,
         frame_dims: &[usize],
     ) -> Result<Option<Vec<u8>>, FrameError> {
         let Some(codec) = array.codec.as_ref() else {
             return Ok(None);
         };
-        let chunk = &self.open_chunk;
+        let chunk = &shape.chunk;
         let lead_n = chunk.len() - frame_dims.len();
         let one_frame = chunk[..lead_n].iter().all(|&c| c == 1)
             && chunk[lead_n..]
                 .iter()
                 .zip(frame_dims)
                 .all(|(&c, &d)| c == d.max(1))
-            && !(self.multi_frame && self.open_extra_dims.chunks.iter().any(|&c| c > 1));
-        if !(one_frame && codecs_match(self.dataset_codec.as_ref(), Some(codec))) {
+            && !(self.multi_frame && shape.extra_dims.chunks.iter().any(|&c| c > 1));
+        if !(one_frame && codecs_match(shape.codec.as_ref(), Some(codec))) {
             return Err(FrameError::Dataset(ADError::Reported {
                 lines: vec![
                     "NDFileHDF5Dataset::writeFile ERROR Unable to write pre-compressed \
@@ -3561,20 +3614,29 @@ impl Hdf5Writer {
 
     /// Write a frame in SWMR mode.
     fn write_swmr(&mut self, array: &NDArray) -> Result<(), FrameError> {
+        let Some(Hdf5Handle::Swmr { shape, .. }) = &self.handle else {
+            return Err(FrameError::Before(ADError::UnsupportedConversion(
+                "no SWMR writer open".into(),
+            )));
+        };
         let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        let offsets = self.frame_positions(array).map_err(FrameError::Dataset)?;
+        let offsets = self
+            .frame_positions(&shape.extra_dims, array)
+            .map_err(FrameError::Dataset)?;
         let positions = offsets.clone().filter(|_| self.multi_frame);
         if let Some(offsets) = &positions {
             let leaf = self.resolved_dataset_path.rsplit('/').next();
-            self.check_positions(offsets, leaf.unwrap_or_default())
+            shape
+                .extra_dims
+                .check_positions(offsets, leaf.unwrap_or_default())
                 .map_err(FrameError::Dataset)?;
         }
-        let chunk_bytes = self.direct_chunk(array, &frame_dims)?;
+        let chunk_bytes = self.direct_chunk(shape, array, &frame_dims)?;
 
         // This frame's 0-based odometer index (`frame_count` increments only
         // after `write_swmr` returns); read before the mutable handle borrow.
         let frame_idx = self.frame_count;
-        let stored_elem_size = self.stored_elem_size;
+        let stored_elem_size = shape.elem_size;
 
         let (writer, ds_index, grid, frame) = match self.handle {
             Some(Hdf5Handle::Swmr {
@@ -4663,15 +4725,10 @@ impl NDFileWriter for Hdf5Writer {
         refused?;
         self.current_path = Some(path.to_path_buf());
         self.multi_frame = mode.contains(NDFileOpenMode::MULTIPLE);
-        self.open_extra_dims = OpenExtraDims::of(&self.cfg, self.multi_frame);
+        let extra_dims = OpenExtraDims::of(&self.cfg, self.multi_frame);
         self.frame_count = 0;
         self.total_runtime = 0.0;
         self.total_bytes = 0;
-        self.open_data_type = None;
-        self.stored_elem_size = 0;
-        self.open_frame_dims = None;
-        self.dataset_codec = None;
-        self.open_chunk.clear();
         self.perf_rows.clear();
         self.perf_prev = None;
         self.perf_first = None;
@@ -4685,7 +4742,7 @@ impl NDFileWriter for Hdf5Writer {
         set.copy_from(&self.plugin_attributes);
         self.file_attributes.open(&set, array);
         self.configure_chunking(array);
-        self.open_attr_chunk = self.attribute_chunking();
+        let attr_chunk = self.attribute_chunking();
         if let Err(e) = self.load_layout() {
             // C creates the file before it loads the layout (NDFileHDF5.cpp:
             // 271, :279), so a failed layout leaves the empty file behind.
@@ -4700,13 +4757,15 @@ impl NDFileWriter for Hdf5Writer {
         self.seed_ndattr_element_values();
 
         if self.cfg.swmr_mode {
-            self.open_swmr(path, array)
+            self.open_swmr(path, array, extra_dims, attr_chunk)
         } else {
             let h5file = H5File::create(path).map_err(|e| Self::create_failed(path, e))?;
+            let (shape, dims, leading) = self.shape_at_open(array, extra_dims, attr_chunk);
             self.handle = Some(Hdf5Handle::Standard {
                 file: h5file,
                 detectors: std::collections::HashMap::new(),
-                leading: None,
+                leading,
+                shape,
             });
             // A failed open closes the file it built, which stays on disk as
             // C's does; C holds it open until the next openFile (:221).
@@ -4715,8 +4774,8 @@ impl NDFileWriter for Hdf5Writer {
             // `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
             // (NDFileHDF5.cpp:278, :297-299).
             opening.run(|w| {
-                w.create_detector_datasets(array)?;
-                w.create_attribute_datasets();
+                w.create_detector_datasets(array, &dims)?;
+                w.attr_datasets = w.attribute_datasets(w.open_shape()?);
                 write_attribute_datasets(
                     &mut w.attr_datasets,
                     &w.file_attributes,
@@ -4867,6 +4926,7 @@ impl NDFileWriter for Hdf5Writer {
                         ds_index,
                         grid,
                         perf,
+                        shape,
                         ..
                     }) = w.handle.take()
                     {
@@ -4888,15 +4948,13 @@ impl NDFileWriter for Hdf5Writer {
                         // C's detector dataset starts at extent 1 too
                         // (NDFileHDF5Dataset.cpp:89).
                         if w.frame_count == 0 && grid.is_none() {
-                            let data_type = w.open_data_type.ok_or_else(|| {
-                                ADError::UnsupportedConversion("dataset not initialised".into())
-                            })?;
+                            let data_type = shape.data_type;
                             let fill = widen_le(
                                 ad_core_rs::convert::c_cast_f64_le(w.cfg.fill_value, data_type),
                                 data_type,
-                                w.stored_elem_size,
+                                shape.elem_size,
                             );
-                            let elements: usize = w.open_frame_dims.iter().flatten().product();
+                            let elements: usize = shape.frame_dims.iter().product();
                             writer
                                 .append_frame(ds_index, &fill.repeat(elements))
                                 .map_err(|e| {
@@ -4913,7 +4971,9 @@ impl NDFileWriter for Hdf5Writer {
                                     "SWMR performance write error: {e}"
                                 ))
                             };
-                            for (c, chunk) in w.performance_chunks().iter().enumerate() {
+                            for (c, chunk) in
+                                w.performance_chunks(shape.attr_chunk).iter().enumerate()
+                            {
                                 writer
                                     .write_chunk_at(index, &[c as u64, 0], chunk)
                                     .map_err(err)?;

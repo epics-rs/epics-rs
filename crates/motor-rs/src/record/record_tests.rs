@@ -12262,6 +12262,53 @@ fn test_lvio_refused_retry_collapses_to_done() {
     assert_eq!(rec.retry.rcnt, 1, "the armed retry kept its count");
 }
 
+/// C 1489: MIP_RETRY admits every callback of a retry leg to do_work, whose
+/// move block re-runs LVIO. An encoder retry picks its preferred direction
+/// from DIFF's sign (2391-2395), so overshooting the target turns it
+/// non-preferred, and a pretarget past DLLM ends the retry mid-leg
+/// (2433-2452).
+#[test]
+fn test_retry_leg_overshoot_is_refused_on_its_moving_callback() {
+    let at = |egu: f64, moving: bool| asyn_rs::interfaces::motor::MotorStatus {
+        has_encoder: true,
+        ..status_at(egu / 0.001, moving)
+    };
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.001;
+    rec.conv.eres = 0.001;
+    rec.conv.ueip = true;
+    rec.limits.dhlm = 10.0;
+    rec.limits.dllm = -10.0;
+    rec.limits.hlm = 10.0;
+    rec.limits.llm = -10.0;
+    rec.put_field("VELO", EpicsValue::Double(10.0)).unwrap();
+    rec.put_field("ACCL", EpicsValue::Double(0.5)).unwrap();
+    rec.put_field("BVEL", EpicsValue::Double(5.0)).unwrap();
+    rec.put_field("BACC", EpicsValue::Double(0.5)).unwrap();
+    rec.retry.bdst = 1.0;
+    rec.retry.rdbd = 0.1;
+    rec.retry.rtry = 5;
+    rec.process_motor_info(&at(-9.9, false));
+    rec.internal.ldvl = -9.9;
+    rec.internal.lval = -9.9;
+    rec.internal.lrvl = -9900;
+
+    rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
+    rec.plan_motion(CommandSource::Val);
+    rec.process_motor_info(&at(-9.7, false));
+    rec.check_completion();
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::MOVE);
+
+    rec.process_motor_info(&at(-9.35, true));
+    rec.check_completion();
+    assert!(rec.limits.lvio != 0, "pretarget -10.5 past DLLM");
+    assert!(
+        rec.stat.mip.is_empty(),
+        "RETRY collapses to DONE (2442-2446)"
+    );
+    assert!(rec.stat.dmov != 0, "2447-2451");
+}
+
 /// A move to -9.5 whose retry leg, after a stop at -9.7, LVIO refuses:
 /// its backlash pretarget -10.5 lies below DLLM -10.
 fn moving_to_a_refused_retry() -> MotorRecord {

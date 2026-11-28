@@ -14,8 +14,8 @@ enum BlockExit {
     Retried,
     /// Into do_work.
     DoWork,
-    /// Into do_work through its dmov arm (1489): a put that rode the
-    /// pass, or else the latched button/field state, is collected.
+    /// Into do_work through its dmov or MIP_RETRY arm (1489): a put that
+    /// rode the pass, or else the latched button/field state, is collected.
     Collect,
 }
 
@@ -118,10 +118,14 @@ impl MotorRecord {
                 self.mark(m::MIP);
                 self.internal.pp = 0;
                 effects.commands.push(MotorCommand::stop_axis());
-                return BlockExit::DoWork;
             }
-            // Still moving — poll loop is already active.
-            return BlockExit::DoWork;
+            // The gate's MIP_RETRY arm (1489) runs a retry leg's do_work on
+            // its moving callbacks too: the move block's LVIO can end it.
+            return if self.stat.mip.contains(MipFlags::RETRY) {
+                BlockExit::Collect
+            } else {
+                BlockExit::DoWork
+            };
         }
 
         // A record waiting out DLY ran its pp block before the delay

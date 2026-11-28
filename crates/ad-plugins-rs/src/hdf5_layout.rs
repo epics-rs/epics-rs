@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use ad_core_rs::xml::{self, Token};
+use ad_core_rs::xml::{self, Element, Token};
 
 /// Data source kind for a layout node (schema `dsetSourceEnum`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,7 +264,7 @@ impl Hdf5Layout {
 
     fn from_bytes(bytes: &[u8]) -> Result<Hdf5Layout, LayoutError> {
         let mut b = Builder::default();
-        for token in xml::parse(bytes)? {
+        for token in xml::parse(bytes)?.tokens() {
             b.token(token);
         }
         b.finish()
@@ -552,39 +552,35 @@ impl Builder {
         held.unwrap_or_else(|| self.root.as_mut().map_or(Cursor::None, Cursor::Root))
     }
 
-    fn token(&mut self, token: Token) {
-        let (name, attrs, empty) = match token {
-            Token::Open {
-                name,
-                attrs,
-                self_closing,
-            } => (name, attrs, self_closing),
+    fn token(&mut self, token: Token<'_>) {
+        let e = match token {
+            Token::Open(e) => e,
             Token::Close(name) => {
-                if matches!(name.as_str(), "group" | "dataset") {
+                if matches!(name, "group" | "dataset") {
                     self.close();
                 }
                 return;
             }
         };
-        match name.as_str() {
+        match e.name() {
             // parse_root: only "false" changes the default.
             "hdf5_layout" => {
-                if attr_get(&attrs, "auto_ndattr_default").as_deref() == Some("false") {
+                if e.attr("auto_ndattr_default") == Some("false") {
                     self.layout.auto_ndattr_default = false;
                 }
             }
-            "group" | "dataset" => {
+            name @ ("group" | "dataset") => {
                 if name == "group" {
-                    self.open_group(&attrs);
+                    self.open_group(e);
                 } else {
-                    self.open_dataset(&attrs);
+                    self.open_dataset(e);
                 }
-                if empty {
+                if e.self_closing() {
                     self.close();
                 }
             }
             "attribute" => {
-                let Some(a) = parse_attribute(&attrs) else {
+                let Some(a) = parse_attribute(e) else {
                     return;
                 };
                 match self.cursor() {
@@ -594,8 +590,7 @@ impl Builder {
                 }
             }
             "hardlink" => {
-                let (Some(name), Some(target)) =
-                    (attr_get(&attrs, "name"), attr_get(&attrs, "target"))
+                let (Some(name), Some(target)) = (attr_get(e, "name"), attr_get(e, "target"))
                 else {
                     return;
                 };
@@ -607,8 +602,8 @@ impl Builder {
                 }
             }
             "global" => {
-                if attr_get(&attrs, "name").as_deref() == Some("detector_data_destination")
-                    && let Some(v) = attr_get(&attrs, "ndattribute")
+                if e.attr("name") == Some("detector_data_destination")
+                    && let Some(v) = attr_get(e, "ndattribute")
                 {
                     self.layout.detector_data_destination = Some(v);
                 }
@@ -617,8 +612,8 @@ impl Builder {
         }
     }
 
-    fn open_group(&mut self, attrs: &[(String, String)]) {
-        let frame = match attr_get(attrs, "name") {
+    fn open_group(&mut self, e: Element<'_>) {
+        let frame = match attr_get(e, "name") {
             Some(name) => {
                 if self.open.iter().all(|f| matches!(f, Frame::Dropped)) {
                     self.root
@@ -626,7 +621,7 @@ impl Builder {
                 }
                 match self.cursor() {
                     Cursor::Root(p) | Cursor::Group(p) if !p.name_exist(&name) => {
-                        Frame::Group(LayoutGroup::new(name, attr_true(attrs, "ndattr_default")))
+                        Frame::Group(LayoutGroup::new(name, attr_true(e, "ndattr_default")))
                     }
                     _ => Frame::Dropped,
                 }
@@ -636,10 +631,10 @@ impl Builder {
         self.open.push(frame);
     }
 
-    fn open_dataset(&mut self, attrs: &[(String, String)]) {
-        let frame = match (attr_get(attrs, "name"), self.cursor()) {
+    fn open_dataset(&mut self, e: Element<'_>) {
+        let frame = match (attr_get(e, "name"), self.cursor()) {
             (Some(name), Cursor::Root(p) | Cursor::Group(p)) if !p.name_exist(&name) => {
-                Frame::Dataset(parse_dataset(name, attrs))
+                Frame::Dataset(parse_dataset(name, e))
             }
             _ => Frame::Dropped,
         };
@@ -680,30 +675,28 @@ fn add_attribute(attrs: &mut Vec<LayoutAttribute>, a: LayoutAttribute) {
 
 /// C `new_attribute`: no name, no attribute; a missing or unknown source
 /// still adds it, `notset` (process_attribute_xml_attribute).
-fn parse_attribute(attrs: &[(String, String)]) -> Option<LayoutAttribute> {
+fn parse_attribute(e: Element<'_>) -> Option<LayoutAttribute> {
     Some(LayoutAttribute {
-        name: attr_get(attrs, "name")?,
-        source: match attr_get(attrs, "source").as_deref() {
+        name: attr_get(e, "name")?,
+        source: match e.attr("source") {
             Some("constant") => LayoutSource::Constant,
             Some("ndattribute") => LayoutSource::NdAttribute,
             _ => LayoutSource::Unset,
         },
-        data_type: LayoutDataType::parse(
-            &attr_get(attrs, "type").unwrap_or_else(|| "string".into()),
-        ),
-        value: attr_get(attrs, "value").unwrap_or_default(),
-        ndattribute: attr_get(attrs, "ndattribute").unwrap_or_default(),
-        when: LayoutWhen::parse(&attr_get(attrs, "when").unwrap_or_default()),
+        data_type: LayoutDataType::parse(e.attr("type").unwrap_or("string")),
+        value: attr_get(e, "value").unwrap_or_default(),
+        ndattribute: attr_get(e, "ndattribute").unwrap_or_default(),
+        when: LayoutWhen::parse(e.attr("when").unwrap_or_default()),
     })
 }
 
 /// C `new_dataset`: a missing or unknown source is `notset`
 /// (process_dset_xml_attribute).
-fn parse_dataset(name: String, attrs: &[(String, String)]) -> LayoutDataset {
-    let data_type = attr_get(attrs, "type");
+fn parse_dataset(name: String, e: Element<'_>) -> LayoutDataset {
+    let data_type = e.attr("type");
     LayoutDataset {
         name,
-        source: match attr_get(attrs, "source").as_deref() {
+        source: match e.attr("source") {
             Some("detector") => LayoutSource::Detector,
             Some("constant") => LayoutSource::Constant,
             Some("ndattribute") => LayoutSource::NdAttribute,
@@ -712,24 +705,24 @@ fn parse_dataset(name: String, attrs: &[(String, String)]) -> LayoutDataset {
         // C keeps a dataset constant's value only alongside a `type`
         // (NDFileHDF5LayoutXML.cpp:583-592).
         value: match data_type {
-            Some(_) => attr_get(attrs, "value").unwrap_or_default(),
+            Some(_) => attr_get(e, "value").unwrap_or_default(),
             None => String::new(),
         },
-        data_type: LayoutDataType::parse(&data_type.unwrap_or_else(|| "string".into())),
-        ndattribute: attr_get(attrs, "ndattribute").unwrap_or_default(),
-        det_default: attr_true(attrs, "det_default"),
-        when: LayoutWhen::parse(&attr_get(attrs, "when").unwrap_or_default()),
+        data_type: LayoutDataType::parse(data_type.unwrap_or("string")),
+        ndattribute: attr_get(e, "ndattribute").unwrap_or_default(),
+        det_default: attr_true(e, "det_default"),
+        when: LayoutWhen::parse(e.attr("when").unwrap_or_default()),
         attributes: Vec::new(),
     }
 }
 
-fn attr_get(attrs: &[(String, String)], key: &str) -> Option<String> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+fn attr_get(e: Element<'_>, key: &str) -> Option<String> {
+    e.attr(key).map(str::to_owned)
 }
 
 /// C sets a flag only on the lower-case `"true"`.
-fn attr_true(attrs: &[(String, String)], key: &str) -> bool {
-    attr_get(attrs, key).as_deref() == Some("true")
+fn attr_true(e: Element<'_>, key: &str) -> bool {
+    e.attr(key) == Some("true")
 }
 
 #[cfg(test)]

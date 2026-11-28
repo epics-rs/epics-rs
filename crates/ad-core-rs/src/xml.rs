@@ -11,17 +11,153 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// An element boundary of the outer document, in document order.
-#[derive(Debug, Clone)]
-pub enum Token {
-    /// `<tag attr="val" ...>` — name, attributes, self-closing flag.
+/// The element boundaries of a document's outer content, in document
+/// order, over one buffer holding their names and attribute values.
+pub struct Document {
+    text: String,
+    tokens: Vec<Tok>,
+    attrs: Vec<(Span, Span)>,
+}
+
+/// An element boundary of the outer document.
+#[derive(Debug, Clone, Copy)]
+pub enum Token<'a> {
+    /// `<tag attr="val" ...>` or `<tag .../>`.
+    Open(Element<'a>),
+    /// `</tag>`.
+    Close(&'a str),
+}
+
+/// A start tag: its QName as written and its attributes in order.
+#[derive(Clone, Copy)]
+pub struct Element<'a> {
+    text: &'a str,
+    name: Span,
+    attrs: &'a [(Span, Span)],
+    self_closing: bool,
+}
+
+impl Document {
+    pub fn tokens(&self) -> impl ExactSizeIterator<Item = Token<'_>> {
+        self.tokens.iter().map(|t| match *t {
+            Tok::Open {
+                name,
+                attrs: (first, end),
+                self_closing,
+            } => Token::Open(Element {
+                text: &self.text,
+                name,
+                attrs: &self.attrs[first as usize..end as usize],
+                self_closing,
+            }),
+            Tok::Close(name) => Token::Close(name.of(&self.text)),
+        })
+    }
+}
+
+impl<'a> Element<'a> {
+    #[inline]
+    pub fn name(&self) -> &'a str {
+        self.name.of(self.text)
+    }
+
+    pub fn self_closing(&self) -> bool {
+        self.self_closing
+    }
+
+    /// The value of the first attribute named `key`.
+    #[inline]
+    pub fn attr(&self, key: &str) -> Option<&'a str> {
+        self.attrs().find(|&(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn attrs(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        let text = self.text;
+        self.attrs
+            .iter()
+            .map(move |&(k, v)| (k.of(text), v.of(text)))
+    }
+}
+
+impl std::fmt::Debug for Element<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Element")
+            .field("name", &self.name())
+            .field("attrs", &self.attrs().collect::<Vec<_>>())
+            .field("self_closing", &self.self_closing)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.tokens()).finish()
+    }
+}
+
+/// A byte range of `Parser::text`, which [`Span::tail`] keeps within
+/// `u32` offsets.
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    /// `text[start..]`.
+    fn tail(start: usize, text: &str) -> R<Span> {
+        match u32::try_from(text.len()) {
+            Ok(end) => Ok(Span {
+                start: start as u32,
+                end,
+            }),
+            Err(_) => fail("document too large"),
+        }
+    }
+
+    #[inline]
+    fn of(self, text: &str) -> &str {
+        &text[self.start as usize..self.end as usize]
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        (self.end - self.start) as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tok {
     Open {
-        name: String,
-        attrs: Vec<(String, String)>,
+        name: Span,
+        /// The element's range of `Document::attrs`, which has fewer
+        /// entries than `text` has bytes.
+        attrs: (u32, u32),
         self_closing: bool,
     },
-    /// `</tag>`.
-    Close(String),
+    Close(Span),
+}
+
+/// An `xmlParseQName` result in `Parser::text`: the QName as written and,
+/// when it has one, where its prefix ends.
+#[derive(Clone, Copy)]
+struct QName {
+    span: Span,
+    colon: Option<usize>,
+}
+
+impl QName {
+    /// (prefix, local part).
+    fn split(self, text: &str) -> (Option<&str>, &str) {
+        match self.colon {
+            Some(c) => (
+                Some(&text[self.span.start as usize..c]),
+                &text[c + 1..self.span.end as usize],
+            ),
+            None => (None, self.span.of(text)),
+        }
+    }
 }
 
 /// A document libxml would refuse, or one past this reader's bounds.
@@ -56,6 +192,11 @@ enum Ref {
     Predefined(char),
     Entity(usize, String),
     Undeclared,
+}
+
+#[cold]
+fn wide_char(s: &str) -> char {
+    s.chars().next().unwrap_or('\0')
 }
 
 /// libxml `IS_BYTE_CHAR`.
@@ -95,7 +236,8 @@ enum State {
 }
 
 struct Input {
-    buf: Rc<[char]>,
+    buf: Rc<str>,
+    /// Byte offset, always on a char boundary.
     pos: usize,
     /// `xmlNewBlanksWrapperInputStream`'s " %name; ".
     wrapper: bool,
@@ -103,8 +245,6 @@ struct Input {
     /// content shares it, as their `cur` pointers do in C.
     src: u32,
     id: u32,
-    /// Byte offsets equal char offsets.
-    ascii: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,11 +258,10 @@ enum Kind {
 
 struct Entity {
     kind: Kind,
-    content: Option<Rc<[char]>>,
+    content: Option<Rc<str>>,
     src: u32,
     checked: u64,
     children: bool,
-    ascii: bool,
 }
 
 struct Parser {
@@ -140,9 +279,17 @@ struct Parser {
     params: HashMap<String, usize>,
     /// attsSpecial: (element, attribute) QNames -> declared CDATA.
     special: HashMap<(String, String), bool>,
-    open: Vec<String>,
+    /// The open elements' QNames.
+    open: Vec<Span>,
+    /// `start_tag`'s per-tag lists, kept to reuse their allocations.
+    tag_plain: Vec<usize>,
+    tag_ns: Vec<Option<String>>,
     emit: bool,
-    tokens: Vec<Token>,
+    /// Every start tag's QNames and attribute values as libxml keeps them;
+    /// a balanced chunk drops what it added to this and `attrs`.
+    text: String,
+    attrs: Vec<(Span, Span)>,
+    tokens: Vec<Tok>,
     hooks: u32,
     conds: u32,
     pushes: u64,
@@ -156,21 +303,24 @@ struct Parser {
 }
 
 /// Check `bytes` and return its element tokens (outer document only).
-pub fn parse(bytes: &[u8]) -> Result<Vec<Token>, XmlError> {
+pub fn parse(bytes: &[u8]) -> Result<Document, XmlError> {
     let mut p = Parser::default();
     p.run(bytes).map_err(not_well_formed)?;
-    let mut tokens = std::mem::take(&mut p.tokens);
-    for t in &mut tokens {
-        if let Token::Open { attrs, .. } = t {
-            for (_, v) in attrs.iter_mut().filter(|(_, v)| v.contains('&')) {
-                let chars: Vec<char> = v.chars().collect();
-                let mut out = String::new();
-                p.expand(&chars, 0, &mut out)?;
-                *v = out;
-            }
+    let mut doc = Document {
+        text: std::mem::take(&mut p.text),
+        tokens: std::mem::take(&mut p.tokens),
+        attrs: std::mem::take(&mut p.attrs),
+    };
+    for k in 0..doc.attrs.len() {
+        let v = doc.attrs[k].1.of(&doc.text);
+        if v.contains('&') {
+            let v = v.to_string();
+            let start = doc.text.len();
+            p.expand(&v, 0, &mut doc.text, start)?;
+            doc.attrs[k].1 = Span::tail(start, &doc.text).map_err(not_well_formed)?;
         }
     }
-    Ok(tokens)
+    Ok(doc)
 }
 
 /// libxml well-formedness only.
@@ -199,7 +349,11 @@ impl Default for Parser {
             params: HashMap::new(),
             special: HashMap::new(),
             open: Vec::new(),
+            tag_plain: Vec::new(),
+            tag_ns: Vec::new(),
             emit: true,
+            text: String::new(),
+            attrs: Vec::new(),
             tokens: Vec::new(),
             hooks: 0,
             conds: 0,
@@ -213,11 +367,11 @@ impl Default for Parser {
 
 impl Parser {
     fn run(&mut self, bytes: &[u8]) -> R {
-        let doc = self.decode_input(bytes)?;
-        self.push_cap = 2 * doc.len() as u64 + 100_000;
+        let (doc, chars) = self.decode_input(bytes)?;
+        self.push_cap = 2 * chars as u64 + 100_000;
+        self.text.reserve(doc.len());
         let src = self.fresh();
-        let ascii = doc.iter().all(char::is_ascii);
-        self.push(doc.into(), false, src, ascii);
+        self.push(doc, false, src);
         self.document()
     }
 
@@ -227,7 +381,7 @@ impl Parser {
     }
 
     /// `xmlPushInput`: push, then GROW (an empty input pops at once).
-    fn push(&mut self, buf: Rc<[char]>, wrapper: bool, src: u32, ascii: bool) {
+    fn push(&mut self, buf: Rc<str>, wrapper: bool, src: u32) {
         let id = self.fresh();
         self.inputs.push(Input {
             buf,
@@ -235,15 +389,14 @@ impl Parser {
             wrapper,
             src,
             id,
-            ascii,
         });
         self.grow();
     }
 
     fn push_wrapper(&mut self, name: &str) {
-        let buf: Rc<[char]> = format!(" %{name}; ").chars().collect();
+        let buf: Rc<str> = Rc::from(format!(" %{name}; "));
         let src = self.fresh();
-        self.push(buf, true, src, name.is_ascii());
+        self.push(buf, true, src);
     }
 
     fn push_pe(&mut self, e: usize) -> R {
@@ -252,30 +405,46 @@ impl Parser {
             return fail("parameter entity loop");
         }
         let ent = &self.ents[e];
-        let buf = ent.content.clone().unwrap_or_else(|| Rc::from([]));
-        let (src, ascii) = (ent.src, ent.ascii);
-        self.push(buf, false, src, ascii);
+        let buf = ent.content.clone().unwrap_or_else(|| Rc::from(""));
+        let src = ent.src;
+        self.push(buf, false, src);
         Ok(())
     }
 
+    #[inline]
     fn top(&self) -> &Input {
         self.inputs.last().expect("input stack is never empty")
     }
 
+    /// CUR: the char at the read position, '\0' at the end.
+    #[inline]
     fn raw(&self) -> char {
-        self.nxt(0)
+        let i = self.top();
+        match i.buf.as_bytes().get(i.pos) {
+            Some(&b) if b < 0x80 => char::from(b),
+            Some(_) => wide_char(&i.buf[i.pos..]),
+            None => '\0',
+        }
     }
 
+    /// NXT(n): the byte n past the read position as a Latin-1 char, so
+    /// only comparisons with ASCII are meaningful.
+    #[inline]
     fn nxt(&self, n: usize) -> char {
         let i = self.top();
-        i.buf.get(i.pos + n).copied().unwrap_or('\0')
+        i.buf
+            .as_bytes()
+            .get(i.pos + n)
+            .map_or('\0', |&b| char::from(b))
     }
 
+    #[inline]
     fn at_end(&self) -> bool {
         let i = self.top();
         i.pos >= i.buf.len()
     }
 
+    #[inline]
     fn here(&self) -> (u32, usize) {
         let i = self.top();
         (i.src, i.pos)
@@ -285,13 +454,31 @@ impl Parser {
         self.top().id
     }
 
+    #[inline]
     fn looking_at(&self, s: &str) -> bool {
-        s.chars().enumerate().all(|(k, c)| self.nxt(k) == c)
+        let i = self.top();
+        i.buf.as_bytes()[i.pos..].starts_with(s.as_bytes())
     }
 
+    /// Move `n` bytes; callers step over ASCII only.
+    #[inline]
     fn advance(&mut self, n: usize) {
         let i = self.inputs.last_mut().expect("input stack is never empty");
         i.pos = (i.pos + n).min(i.buf.len());
+    }
+
+    /// Move over the char at the read position.
+    #[inline]
+    fn advance_char(&mut self) {
+        let i = self.inputs.last_mut().expect("input stack is never empty");
+        if let Some(&b) = i.buf.as_bytes().get(i.pos) {
+            i.pos += match b {
+                ..0x80 => 1,
+                0x80..0xE0 => 2,
+                0xE0..0xF0 => 3,
+                _ => 4,
+            };
+        }
     }
 
     /// `xmlPopInput`: pop, and keep popping inputs that are used up.
@@ -309,7 +496,7 @@ impl Parser {
         if self.at_end() && self.state != State::Comment {
             self.pop_input();
         } else {
-            self.advance(1);
+            self.advance_char();
         }
         self.after_move()
     }
@@ -332,7 +519,7 @@ impl Parser {
 
     /// NEXTL.
     fn nextl(&mut self) -> R {
-        self.advance(1);
+        self.advance_char();
         if self.raw() == '%' {
             self.hook()?;
         }
@@ -340,6 +527,7 @@ impl Parser {
     }
 
     /// GROW.
+    #[inline]
     fn grow(&mut self) {
         if self.at_end() {
             self.pop_input();
@@ -349,10 +537,7 @@ impl Parser {
     /// SHRINK: pops only an input used up past its first 500 bytes.
     fn shrink(&mut self) {
         let i = self.top();
-        if self.inputs.len() > 1
-            && self.at_end()
-            && (i.pos > 500 || i.buf[..i.pos].iter().map(|c| c.len_utf8()).sum::<usize>() > 500)
-        {
+        if self.inputs.len() > 1 && self.at_end() && i.pos > 500 {
             self.pop_input();
         }
     }
@@ -361,11 +546,13 @@ impl Parser {
     fn skip_blanks(&mut self) -> R<usize> {
         let mut res = 0;
         if self.inputs.len() == 1 && self.state != State::Dtd {
-            while blank(self.raw()) {
-                self.advance(1);
-                res += 1;
+            let i = self.inputs.last_mut().expect("input stack is never empty");
+            let start = i.pos;
+            let b = i.buf.as_bytes();
+            while matches!(b.get(i.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                i.pos += 1;
             }
-            return Ok(res);
+            return Ok(i.pos - start);
         }
         loop {
             let mut cur = self.raw();
@@ -432,8 +619,8 @@ impl Parser {
         self.grow();
         // xmlSwitchEncoding skips a UTF-8 BOM when 4 bytes are left.
         let i = self.top();
-        if i.buf.len() - i.pos >= 2 && self.raw() == '\u{FEFF}' {
-            self.advance(1);
+        if i.buf.len() - i.pos >= 4 && self.looking_at("\u{FEFF}") {
+            self.advance(3);
         }
         Ok(())
     }
@@ -452,8 +639,9 @@ impl Parser {
 impl Parser {
     /// `xmlDetectCharEncoding`, the declared encoding and end-of-line
     /// handling, up front: libxml fails on every byte it cannot decode and
-    /// on every non-`IS_CHAR` it reads.
-    fn decode_input(&mut self, bytes: &[u8]) -> R<Vec<char>> {
+    /// on every non-`IS_CHAR` it reads. Returns the text and its length
+    /// in chars.
+    fn decode_input(&mut self, bytes: &[u8]) -> R<(Rc<str>, usize)> {
         let mut b = bytes;
         if b.len() >= 4 {
             match b[..4] {
@@ -470,7 +658,7 @@ impl Parser {
                 _ => {}
             }
         }
-        let raw: Vec<char> = match self.utf16 {
+        let raw: String = match self.utf16 {
             Some(le) => {
                 let units = b.as_chunks::<2>().0.iter().map(|&p| {
                     if le {
@@ -483,24 +671,38 @@ impl Parser {
                     .collect::<Result<_, _>>()
                     .map_err(|_| Fatal("invalid UTF-16"))?
             }
-            None => decode_8bit(b)?,
+            None => {
+                let enc = encoding_8bit(b)?;
+                // Every supported 8-bit encoding maps ASCII to itself.
+                let bad = |x: u8| u8::from(x < b' ' && x != b'\t' && x != b'\n') | (x >> 7);
+                if b.iter().fold(0, |acc, &x| acc | bad(x)) == 0 {
+                    let ascii = std::str::from_utf8(b).expect("ASCII");
+                    return Ok((Rc::from(ascii), ascii.len()));
+                }
+                decode_8bit(b, enc)?
+            }
         };
-        let mut out = raw;
-        let (mut r, mut w) = (0, 0);
-        while let Some(&c) = out.get(r) {
-            r += 1;
-            out[w] = if c == '\r' {
-                r += usize::from(out.get(r) == Some(&'\n'));
+        if raw
+            .chars()
+            .fold(true, |ok, c| ok & (c != '\r' && is_char(c)))
+        {
+            let chars = raw.chars().count();
+            return Ok((Rc::from(raw), chars));
+        }
+        let mut out = String::with_capacity(raw.len());
+        let mut cs = raw.chars().peekable();
+        while let Some(c) = cs.next() {
+            out.push(if c == '\r' {
+                cs.next_if_eq(&'\n');
                 '\n'
             } else if is_char(c) {
                 c
             } else {
                 return fail("invalid character");
-            };
-            w += 1;
+            });
         }
-        out.truncate(w);
-        Ok(out)
+        let chars = out.chars().count();
+        Ok((Rc::from(out), chars))
     }
 
     /// `xmlParseDocument`.
@@ -743,14 +945,14 @@ impl Parser {
         let id = self.id();
         self.skip(4)?;
         let i = self.top();
-        let rest = &i.buf[i.pos..];
-        let Some(k) = rest.windows(2).position(|w| w == ['-', '-']) else {
+        let rest = &i.buf.as_bytes()[i.pos..];
+        let Some(k) = rest.windows(2).position(|w| w == b"--") else {
             return fail("Comment not terminated");
         };
         if self.id() != id {
             return fail("comment doesn't start and stop in the same entity");
         }
-        if rest.get(k + 2) != Some(&'>') {
+        if rest.get(k + 2) != Some(&b'>') {
             return fail("Double hyphen within comment");
         }
         self.skip(k + 3)?;
@@ -773,8 +975,8 @@ impl Parser {
                 return fail("Couldn't find end of Start Tag");
             }
             if self.emit {
-                self.tokens.push(Token::Open {
-                    name: name.clone(),
+                self.tokens.push(Tok::Open {
+                    name,
                     attrs,
                     self_closing: empty,
                 });
@@ -831,48 +1033,56 @@ impl Parser {
         }
     }
 
-    /// `xmlParseStartTag2`: the element QName as written and its attributes.
-    fn start_tag(&mut self) -> R<(String, Vec<(String, String)>)> {
+    /// `xmlParseStartTag2`: the element QName as written and its range of
+    /// `attrs`.
+    fn start_tag(&mut self) -> R<(Span, (u32, u32))> {
         self.advance(1);
         let Some(q) = self.qname()? else {
             return fail("StartTag: invalid element name");
         };
-        let elem = qname_text(&q);
+        let elem = q.span;
         self.skip_blanks()?;
         self.grow();
-        let mut attrs = Vec::new();
-        let mut plain: Vec<String> = Vec::new();
-        let mut ns: Vec<Option<String>> = Vec::new();
+        let first = self.attrs.len();
+        // Indices into `attrs` of the attributes that are not declarations.
+        let mut plain = std::mem::take(&mut self.tag_plain);
+        let mut ns = std::mem::take(&mut self.tag_ns);
+        plain.clear();
+        ns.clear();
         while self.raw() != '>' && !self.looking_at("/>") && byte_char(self.raw()) {
-            let (aq, value) = self.attribute(&elem)?;
-            let raw = qname_text(&aq);
+            let (aq, vspan) = self.attribute(elem)?;
             let special = |v: &str| v == XML_NS || v == XMLNS_NS;
-            match (aq.0.as_deref(), aq.1.as_str()) {
+            let value = vspan.of(&self.text);
+            let is_plain = match aq.split(&self.text) {
                 (None, "xmlns") => {
-                    if value.is_empty() || !special(&value) {
+                    if value.is_empty() || !special(value) {
                         if ns.contains(&None) {
                             return fail("Attribute xmlns redefined");
                         }
                         ns.push(None);
                     }
+                    false
                 }
                 (Some("xmlns"), p) => {
-                    if !(p == "xml" || p == "xmlns" || value.is_empty() || special(&value)) {
+                    if !(p == "xml" || p == "xmlns" || value.is_empty() || special(value)) {
                         let p = Some(p.to_string());
                         if ns.contains(&p) {
                             return fail("Attribute xmlns:prefix redefined");
                         }
                         ns.push(p);
                     }
+                    false
                 }
-                _ => {
-                    if plain.contains(&raw) {
-                        return fail("Attribute redefined");
-                    }
-                    plain.push(raw.clone());
+                _ => true,
+            };
+            if is_plain {
+                let raw = aq.span.of(&self.text);
+                if plain.iter().any(|&k| self.attrs[k].0.of(&self.text) == raw) {
+                    return fail("Attribute redefined");
                 }
+                plain.push(self.attrs.len());
             }
-            attrs.push((raw, value));
+            self.attrs.push((aq.span, vspan));
             self.grow();
             if self.raw() == '>' || self.looking_at("/>") {
                 break;
@@ -882,18 +1092,21 @@ impl Parser {
             }
             self.skip_blanks()?;
         }
-        Ok((elem, attrs))
+        (self.tag_plain, self.tag_ns) = (plain, ns);
+        Ok((elem, (first as u32, self.attrs.len() as u32)))
     }
 
     /// `xmlParseAttribute2`: the QName and the value as libxml keeps it.
-    fn attribute(&mut self, elem: &str) -> R<((Option<String>, String), String)> {
+    fn attribute(&mut self, elem: Span) -> R<(QName, Span)> {
         self.grow();
         let Some(q) = self.qname()? else {
             return fail("error parsing attribute name");
         };
-        let normalize = self
-            .special
-            .contains_key(&(elem.to_string(), qname_text(&q)));
+        let normalize = !self.special.is_empty()
+            && self.special.contains_key(&(
+                elem.of(&self.text).to_string(),
+                q.span.of(&self.text).to_string(),
+            ));
         self.skip_blanks()?;
         if self.raw() != '=' {
             return fail("Specification mandate value for attribute");
@@ -908,14 +1121,14 @@ impl Parser {
     /// `xmlParseAttValueComplex`, plus `xmlAttrNormalizeSpace2` when the
     /// attribute is declared non-CDATA. Entity references stay `&name;`;
     /// a `&` from a reference becomes `&#38;`.
-    fn att_value(&mut self, normalize: bool) -> R<String> {
+    fn att_value(&mut self, normalize: bool) -> R<Span> {
         let limit = self.raw();
         if limit != '"' && limit != '\'' {
             return fail("AttValue: \" or ' expected");
         }
         self.state = State::AttrValue;
         self.next()?;
-        let mut buf = String::new();
+        let start = self.text.len();
         let mut in_space = false;
         let mut c = self.raw();
         while c != limit && is_char(c) && c != '<' {
@@ -923,15 +1136,15 @@ impl Parser {
                 in_space = false;
                 if self.nxt(1) == '#' {
                     match self.char_ref()? {
-                        '&' => buf.push_str("&#38;"),
-                        ch => buf.push(ch),
+                        '&' => self.text.push_str("&#38;"),
+                        ch => self.text.push(ch),
                     }
                 } else {
                     let r = self.entity_ref()?;
                     self.nbentities += 1;
                     match r {
-                        Ref::Predefined('&') => buf.push_str("&#38;"),
-                        Ref::Predefined(ch) => buf.push(ch),
+                        Ref::Predefined('&') => self.text.push_str("&#38;"),
+                        Ref::Predefined(ch) => self.text.push(ch),
                         Ref::Entity(e, name) => {
                             if self.ents[e].children {
                                 self.nbentities += 1;
@@ -939,24 +1152,37 @@ impl Parser {
                             if self.ents[e].content.is_some() && self.ents[e].checked == 0 {
                                 self.check_content(e, false)?;
                             }
-                            buf.push('&');
-                            buf.push_str(&name);
-                            buf.push(';');
+                            self.text.push('&');
+                            self.text.push_str(&name);
+                            self.text.push(';');
                         }
                         Ref::Undeclared => {}
                     }
                 }
+            } else if !normalize {
+                // NEXTL over a run: in AttrValue the PE hook does nothing,
+                // and every char of an input is IS_CHAR.
+                let i = self.inputs.last().expect("input stack is never empty");
+                let (n, blanks) = att_run(&i.buf.as_bytes()[i.pos..], limit as u8);
+                if blanks {
+                    let run = &i.buf[i.pos..i.pos + n];
+                    self.text
+                        .extend(run.chars().map(|c| if blank(c) { ' ' } else { c }));
+                } else {
+                    push_run(&mut self.text, &i.buf[i.pos..], n);
+                }
+                self.advance(n);
             } else {
                 if blank(c) {
-                    if !buf.is_empty() || !normalize {
+                    if self.text.len() > start || !normalize {
                         if !normalize || !in_space {
-                            buf.push(' ');
+                            self.text.push(' ');
                         }
                         in_space = true;
                     }
                 } else {
                     in_space = false;
-                    buf.push(c);
+                    self.text.push(c);
                 }
                 self.nextl()?;
             }
@@ -971,13 +1197,15 @@ impl Parser {
         }
         self.next()?;
         if normalize {
-            buf = buf
+            let v = self.text[start..]
                 .split(' ')
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            self.text.truncate(start);
+            self.text.push_str(&v);
         }
-        Ok(buf)
+        Span::tail(start, &self.text)
     }
 
     /// `xmlParseCharRef`, including its digit counter: a hex letter is
@@ -1042,12 +1270,12 @@ impl Parser {
     /// `xmlParseCharData`.
     fn char_data(&mut self) -> R {
         let i = self.top();
-        let rest = &i.buf[i.pos..];
+        let rest = &i.buf.as_bytes()[i.pos..];
         let n = rest
             .iter()
-            .position(|&c| c == '<' || c == '&')
+            .position(|&c| c == b'<' || c == b'&')
             .unwrap_or(rest.len());
-        if rest[..n].windows(3).any(|w| w == [']', ']', '>']) {
+        if rest[..n].windows(3).any(|w| w == b"]]>") {
             return fail("Sequence ']]>' not allowed in content");
         }
         self.advance(n);
@@ -1058,17 +1286,17 @@ impl Parser {
     fn end_tag(&mut self) -> R {
         self.skip(2)?;
         let name = self.open.pop().expect("an element is open");
-        if !self.looking_at(&name) {
+        if !self.looking_at(name.of(&self.text)) {
             return fail("Opening and ending tag mismatch");
         }
-        self.advance(name.chars().count());
+        self.advance(name.len());
         self.skip_blanks()?;
         if self.raw() != '>' {
             return fail("expected '>'");
         }
         self.advance(1);
         if self.emit {
-            self.tokens.push(Token::Close(name));
+            self.tokens.push(Tok::Close(name));
         }
         Ok(())
     }
@@ -1097,23 +1325,99 @@ fn too_long(s: &str) -> R {
 }
 
 /// `xmlParseStringName` over `s[*at..]`.
-fn string_name(s: &[char], at: &mut usize) -> R<Option<String>> {
-    if !s.get(*at).is_some_and(|&c| name_start(c)) {
+fn string_name(s: &str, at: &mut usize) -> R<Option<String>> {
+    let rest = &s[*at..];
+    if !rest.chars().next().is_some_and(name_start) {
         return Ok(None);
     }
-    let n = s[*at..].iter().take_while(|&&c| name_char(c)).count();
-    let name: String = s[*at..*at + n].iter().collect();
+    let n = rest
+        .char_indices()
+        .find(|&(_, c)| !name_char(c))
+        .map_or(rest.len(), |(k, _)| k);
+    let name = rest[..n].to_string();
     too_long(&name)?;
     *at += n;
     Ok(Some(name))
 }
 
-/// A QName as written: `xmlParseQName`'s prefix and local part rejoined.
-fn qname_text(q: &(Option<String>, String)) -> String {
-    match &q.0 {
-        Some(p) => format!("{p}:{}", q.1),
-        None => q.1.clone(),
+/// ASCII name byte classes: [`START`] a name may begin with it (`:`
+/// aside), [`NC`] an NCName may hold it.
+static NAME: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0;
+    while b < 128 {
+        let c = b as u8;
+        if c.is_ascii_alphabetic() || c == b'_' {
+            t[b] = START | NC;
+        } else if c.is_ascii_digit() || c == b'-' || c == b'.' {
+            t[b] = NC;
+        }
+        b += 1;
     }
+    t
+};
+const START: u8 = 1;
+const NC: u8 = 2;
+
+/// Appends `rest[..n]` to `out`. A run that fits a 16-byte window is
+/// copied as the whole window and cut back, so the copy has no
+/// length-dependent branch: memmove's size dispatch mispredicts on short
+/// names and values.
+#[inline(always)]
+fn push_run(out: &mut String, rest: &str, n: usize) {
+    match rest.get(..16) {
+        Some(window) if n <= 16 => {
+            let len = out.len();
+            out.push_str(window);
+            out.truncate(len + n);
+        }
+        _ => out.push_str(&rest[..n]),
+    }
+}
+
+/// The length of the attribute-value run before the first `limit`, `<` or
+/// `&` in `rest`, and whether the run holds a `\t`, `\n` or `\r`. Scanned
+/// 16 bytes at a time, so a typical value takes one pass: a per-byte or
+/// per-word loop mispredicts its exit on every value.
+fn att_run(rest: &[u8], limit: u8) -> (usize, bool) {
+    const LO: u64 = u64::from_le_bytes([1; 8]);
+    // Flags the bytes of `w` equal to `b`; the lowest flag is exact.
+    let eq = |w: u64, b: u8| {
+        let v = w ^ (LO * u64::from(b));
+        v.wrapping_sub(LO) & !v & (LO << 7)
+    };
+    // Every input char is IS_CHAR, so its only bytes below 0x20 are the
+    // blanks `\t`, `\n` and `\r`. Each is flagged; a borrow may also flag
+    // the byte above one, which only sends the run down the mapping path.
+    let scan = |w: u64| {
+        let stops = eq(w, limit) | eq(w, b'<') | eq(w, b'&');
+        (stops, w.wrapping_sub(LO * 0x20) & !w & (LO << 7))
+    };
+    let (mut n, mut blanks) = (0, false);
+    while let Some(block) = rest.get(n..n + 16) {
+        let (lo, hi) = block.split_at(8);
+        let (s0, b0) = scan(u64::from_le_bytes(lo.try_into().expect("8 bytes")));
+        let (s1, b1) = scan(u64::from_le_bytes(hi.try_into().expect("8 bytes")));
+        let stops = u128::from(s0) | u128::from(s1) << 64;
+        let blank = u128::from(b0) | u128::from(b1) << 64;
+        if stops != 0 {
+            let below = stops.isolate_lowest_one() - 1;
+            return (
+                n + (stops.trailing_zeros() / 8) as usize,
+                blanks || blank & below != 0,
+            );
+        }
+        blanks |= blank != 0;
+        n += 16;
+    }
+    for &b in &rest[n..] {
+        if b == limit || b == b'<' || b == b'&' {
+            break;
+        }
+        blanks |= matches!(b, b'\t' | b'\n' | b'\r');
+        n += 1;
+    }
+    (n, blanks)
 }
 
 impl Parser {
@@ -1122,17 +1426,17 @@ impl Parser {
     fn name(&mut self) -> R<Option<String>> {
         self.grow();
         let i = self.top();
-        let rest = &i.buf[i.pos..];
+        let rest = &i.buf.as_bytes()[i.pos..];
         if rest
             .first()
-            .is_some_and(|&c| c.is_ascii_alphabetic() || c == '_' || c == ':')
+            .is_some_and(|&c| NAME[usize::from(c)] & START != 0 || c == b':')
         {
             let n = rest
                 .iter()
-                .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+                .take_while(|&&c| NAME[usize::from(c)] & NC != 0 || c == b':')
                 .count();
-            if rest.get(n).is_some_and(char::is_ascii) {
-                let s: String = rest[..n].iter().collect();
+            if rest.get(n).is_some_and(u8::is_ascii) {
+                let s = i.buf[i.pos..i.pos + n].to_string();
                 too_long(&s)?;
                 self.advance(n);
                 return Ok(Some(s));
@@ -1152,66 +1456,88 @@ impl Parser {
         too_long(&s)?;
         // C reads the name back from the current buffer.
         let i = self.top();
-        if self.id() != id && i.buf[..i.pos].iter().map(|c| c.len_utf8()).sum::<usize>() < s.len() {
+        if self.id() != id && i.pos < s.len() {
             return fail("unexpected change of input buffer");
         }
         Ok(Some(s))
     }
 
-    /// `xmlParseNCName`; only content parses QNames, where no hook runs.
-    fn ncname(&mut self) -> R<Option<String>> {
+    /// `xmlParseNCName`, appended to `text`; only content parses QNames,
+    /// where no hook runs.
+    fn ncname(&mut self) -> R<bool> {
         let i = self.top();
-        let rest = &i.buf[i.pos..];
+        let rest = &i.buf.as_bytes()[i.pos..];
         let mut n = rest
             .iter()
-            .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take_while(|&&c| NAME[usize::from(c)] & NC != 0)
             .count();
         let fast = rest
             .first()
-            .is_some_and(|&c| c.is_ascii_alphabetic() || c == '_');
-        if !(fast && rest.get(n).is_some_and(char::is_ascii)) {
+            .is_some_and(|&c| NAME[usize::from(c)] & START != 0);
+        if !(fast && rest.get(n).is_some_and(u8::is_ascii)) {
             self.grow();
             let i = self.top();
             let rest = &i.buf[i.pos..];
-            if !rest.first().is_some_and(|&c| name_start(c) && c != ':') {
-                return Ok(None);
+            if !rest
+                .chars()
+                .next()
+                .is_some_and(|c| name_start(c) && c != ':')
+            {
+                return Ok(false);
             }
             n = rest
-                .iter()
-                .take_while(|&&c| name_char(c) && c != ':')
-                .count();
+                .char_indices()
+                .find(|&(_, c)| !(name_char(c) && c != ':'))
+                .map_or(rest.len(), |(k, _)| k);
         }
-        let i = self.top();
-        let s: String = i.buf[i.pos..i.pos + n].iter().collect();
-        too_long(&s)?;
+        let i = self.inputs.last().expect("input stack is never empty");
+        too_long(&i.buf[i.pos..i.pos + n])?;
+        push_run(&mut self.text, &i.buf[i.pos..], n);
         self.advance(n);
-        Ok(Some(s))
+        Ok(true)
     }
 
-    /// `xmlParseQName`: (prefix, local). Malformed QNames only draw a
-    /// namespace error.
-    fn qname(&mut self) -> R<Option<(Option<String>, String)>> {
+    /// `xmlParseQName`, appended to `text` as written. Malformed QNames
+    /// only draw a namespace error.
+    fn qname(&mut self) -> R<Option<QName>> {
         self.grow();
-        let Some(l) = self.ncname()? else {
+        let start = self.text.len();
+        let q = |p: &Self, colon| {
+            Ok(Some(QName {
+                span: Span::tail(start, &p.text)?,
+                colon,
+            }))
+        };
+        if !self.ncname()? {
             if self.raw() == ':' {
-                return Ok(self.name()?.map(|n| (None, n)));
+                let Some(n) = self.name()? else {
+                    return Ok(None);
+                };
+                self.text.push_str(&n);
+                return q(self, None);
             }
             return Ok(None);
-        };
+        }
         if self.raw() != ':' {
-            return Ok(Some((None, l)));
+            return q(self, None);
         }
         self.next()?;
-        let Some(l2) = self.ncname()? else {
-            let t = self.nmtoken()?.unwrap_or_default();
-            return Ok(Some((None, format!("{l}:{t}"))));
-        };
+        let colon = self.text.len();
+        self.text.push(':');
+        if !self.ncname()? {
+            if let Some(t) = self.nmtoken()? {
+                self.text.push_str(&t);
+            }
+            return q(self, None);
+        }
         if self.raw() == ':' {
             self.next()?;
-            let tmp = self.name()?.unwrap_or_default();
-            return Ok(Some((Some(l), format!("{l2}:{tmp}"))));
+            self.text.push(':');
+            if let Some(tmp) = self.name()? {
+                self.text.push_str(&tmp);
+            }
         }
-        Ok(Some((Some(l), l2)))
+        q(self, Some(colon))
     }
 
     /// `xmlParseNmtoken`: a token may run on past the end of an input.
@@ -1294,9 +1620,12 @@ impl Parser {
             // within the current buffer only.
             self.grow();
             let i = self.top();
-            let rest = &i.buf[i.pos..];
-            let k = rest.iter().take_while(|&&c| blank(c)).count();
-            if k == 0 || !matches!(rest.get(k), Some('"' | '\'')) {
+            let rest = &i.buf.as_bytes()[i.pos..];
+            let k = rest
+                .iter()
+                .take_while(|&&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+                .count();
+            if k == 0 || !matches!(rest.get(k), Some(b'"' | b'\'')) {
                 return Ok((true, None));
             }
         }
@@ -1661,22 +1990,18 @@ impl Parser {
     }
 
     /// `xmlAddEntity`: a redeclaration is ignored.
-    fn declare(&mut self, name: String, kind: Kind, content: Option<Vec<char>>) {
+    fn declare(&mut self, name: String, kind: Kind, content: Option<String>) {
         let pe = matches!(kind, Kind::InternalPe | Kind::ExternalPe);
         if (if pe { &self.params } else { &self.general }).contains_key(&name) {
             return;
         }
         let src = self.fresh();
-        let ascii = content
-            .as_ref()
-            .is_none_or(|c| c.iter().all(char::is_ascii));
         self.ents.push(Entity {
             kind,
             content: content.map(Rc::from),
             src,
             checked: 0,
             children: false,
-            ascii,
         });
         let e = self.ents.len() - 1;
         if pe {
@@ -1687,13 +2012,13 @@ impl Parser {
     }
 
     /// `xmlParseEntityValue`: the literal with parameter entities replaced.
-    fn entity_value(&mut self) -> R<Vec<char>> {
+    fn entity_value(&mut self) -> R<String> {
         let stop = self.raw();
         self.state = State::EntityValue;
         let id = self.id();
         self.grow();
         self.next()?;
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         let mut c = self.raw();
         // A quote inside PE text does not close the literal.
         while is_char(c) && (c != stop || self.id() != id) {
@@ -1705,17 +2030,17 @@ impl Parser {
             self.grow();
             c = self.raw();
         }
-        let mut k = 0;
-        while k < buf.len() {
-            let ch = buf[k];
-            if ch == '%' || (ch == '&' && buf.get(k + 1) != Some(&'#')) {
+        let (mut k, bytes) = (0, buf.as_bytes());
+        while k < bytes.len() {
+            let ch = bytes[k];
+            if ch == b'%' || (ch == b'&' && bytes.get(k + 1) != Some(&b'#')) {
                 k += 1;
-                if string_name(&buf, &mut k)?.is_none() || buf.get(k) != Some(&';') {
+                if string_name(&buf, &mut k)?.is_none() || bytes.get(k) != Some(&b';') {
                     return fail(
                         "EntityValue: '%' or '&' forbidden except for entities references",
                     );
                 }
-                if ch == '%' && self.in_subset == 1 && self.inputs.len() == 1 {
+                if ch == b'%' && self.in_subset == 1 && self.inputs.len() == 1 {
                     return fail("PEReferences forbidden in internal subset");
                 }
             }
@@ -2098,12 +2423,13 @@ fn predefined(name: &str) -> Option<char> {
 }
 
 /// `xmlParseStringCharRef` over `s[*i..]`.
-fn string_char_ref(s: &[char], i: &mut usize) -> R<char> {
-    let hex = s.get(*i + 2) == Some(&'x');
+fn string_char_ref(s: &str, i: &mut usize) -> R<char> {
+    let s = s.as_bytes();
+    let hex = s.get(*i + 2) == Some(&b'x');
     *i += if hex { 3 } else { 2 };
     let (mut val, mut out) = (0u32, false);
-    while let Some(&c) = s.get(*i).filter(|&&c| c != ';') {
-        let d = match c.to_digit(if hex { 16 } else { 10 }) {
+    while let Some(&c) = s.get(*i).filter(|&&c| c != b';') {
+        let d = match char::from(c).to_digit(if hex { 16 } else { 10 }) {
             Some(d) => d,
             None => return fail("xmlParseStringCharRef: invalid value"),
         };
@@ -2124,7 +2450,7 @@ fn string_char_ref(s: &[char], i: &mut usize) -> R<char> {
 /// `xmlStringDecodeEntities`' output buffer: its byte count and allocated
 /// size decide when the amplification check runs.
 struct DecodeBuf {
-    out: Vec<char>,
+    out: String,
     nb: usize,
     size: usize,
 }
@@ -2150,13 +2476,7 @@ enum Chunk {
 impl Parser {
     /// Byte offset in the current input (`consumed` in libxml checks).
     fn consumed(&self) -> u64 {
-        let i = self.top();
-        let n = if i.ascii {
-            i.pos
-        } else {
-            i.buf[..i.pos].iter().map(|c| c.len_utf8()).sum()
-        };
-        n as u64
+        self.top().pos as u64
     }
 
     /// `xmlParseEntityRef`.
@@ -2192,7 +2512,7 @@ impl Parser {
                 return fail("Attribute references external entity");
             }
             if (ent.checked & 1 == 1 || ent.checked == 0)
-                && ent.content.as_ref().is_some_and(|c| c.contains(&'<'))
+                && ent.content.as_ref().is_some_and(|c| c.contains('<'))
             {
                 return fail("'<' in entity is not allowed in attributes values");
             }
@@ -2210,14 +2530,14 @@ impl Parser {
         };
         let was_checked = self.ents[e].checked;
         let internal = self.ents[e].kind == Kind::Internal;
-        let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from([]));
+        let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from(""));
         if was_checked == 0 && internal {
             let old = self.nbentities;
             self.depth += 1;
             let ret = self.balanced_chunk(&content);
             self.depth -= 1;
             self.ents[e].checked =
-                ((self.nbentities - old + 1) * 2) | u64::from(content.contains(&'<'));
+                ((self.nbentities - old + 1) * 2) | u64::from(content.contains('<'));
             if ret == Chunk::Loop {
                 return fail(LOOP);
             }
@@ -2244,7 +2564,7 @@ impl Parser {
 
     /// `xmlParseBalancedChunkMemoryInternal`: entity content parsed as
     /// content in a parser context of its own.
-    fn balanced_chunk(&mut self, content: &Rc<[char]>) -> Chunk {
+    fn balanced_chunk(&mut self, content: &Rc<str>) -> Chunk {
         if self.depth > 40 {
             return Chunk::Loop;
         }
@@ -2253,6 +2573,7 @@ impl Parser {
         }
         let inputs = std::mem::take(&mut self.inputs);
         let open = std::mem::take(&mut self.open);
+        let marks = (self.text.len(), self.attrs.len());
         let saved = (
             self.state,
             self.standalone,
@@ -2267,16 +2588,13 @@ impl Parser {
             (State::Content, false, false, false);
         (self.in_subset, self.nbentities, self.depth, self.emit) = (0, 0, saved.6 + 1, false);
         let src = self.fresh();
-        self.push(
-            content.clone(),
-            false,
-            src,
-            content.iter().all(char::is_ascii),
-        );
+        self.push(content.clone(), false, src);
         let r = self.chunk_body();
         let sub_nb = self.nbentities;
         self.inputs = inputs;
         self.open = open;
+        self.text.truncate(marks.0);
+        self.attrs.truncate(marks.1);
         (self.state, self.standalone, self.has_ext, self.has_perefs) =
             (saved.0, saved.1, saved.2, saved.3);
         (self.in_subset, self.nbentities, self.depth, self.emit) =
@@ -2301,7 +2619,7 @@ impl Parser {
 
     /// Decode an entity's content once to size it into `checked`.
     fn check_content(&mut self, e: usize, mark: bool) -> R {
-        let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from([]));
+        let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from(""));
         if mark {
             self.ents[e].checked = 1;
         }
@@ -2310,7 +2628,7 @@ impl Parser {
         let rep = self.decode(&content, false);
         self.depth -= 1;
         let rep = rep?;
-        self.ents[e].checked = ((self.nbentities - old + 1) * 2) | u64::from(rep.contains(&'<'));
+        self.ents[e].checked = ((self.nbentities - old + 1) * 2) | u64::from(rep.contains('<'));
         Ok(())
     }
 
@@ -2345,26 +2663,26 @@ impl Parser {
 
     /// `xmlStringDecodeEntities`: REF mode expands general entities, PE
     /// mode (entity values) parameter entities.
-    fn decode(&mut self, s: &[char], pe: bool) -> R<Vec<char>> {
+    fn decode(&mut self, s: &str, pe: bool) -> R<String> {
         if self.depth > 40 {
             return fail(LOOP);
         }
         let mut b = DecodeBuf {
-            out: Vec::new(),
+            out: String::new(),
             nb: 0,
             size: 300,
         };
-        let mut i = 0;
-        while let Some(&c) = s.get(i) {
-            let e = if c == '&' && s.get(i + 1) == Some(&'#') {
+        let (mut i, bytes) = (0, s.as_bytes());
+        while let Some(&c) = bytes.get(i) {
+            let e = if c == b'&' && bytes.get(i + 1) == Some(&b'#') {
                 b.push(string_char_ref(s, &mut i)?);
                 continue;
-            } else if c == '&' && !pe {
+            } else if c == b'&' && !pe {
                 i += 1;
                 let Some(name) = string_name(s, &mut i)? else {
                     return fail("xmlParseStringEntityRef: no name");
                 };
-                if s.get(i) != Some(&';') {
+                if bytes.get(i) != Some(&b';') {
                     return fail("EntityRef: expecting ';'");
                 }
                 i += 1;
@@ -2380,7 +2698,7 @@ impl Parser {
                         self.nbentities += self.ents[e].checked / 2;
                         if self.ents[e].content.is_none() {
                             b.out.push('&');
-                            b.out.extend(name.chars());
+                            b.out.push_str(&name);
                             b.out.push(';');
                             b.nb += 1;
                             if b.nb + name.len() + 100 > b.size {
@@ -2392,12 +2710,12 @@ impl Parser {
                         e
                     }
                 }
-            } else if c == '%' && pe {
+            } else if c == b'%' && pe {
                 i += 1;
                 let Some(name) = string_name(s, &mut i)? else {
                     return fail("xmlParseStringPEReference: no name");
                 };
-                if s.get(i) != Some(&';') {
+                if bytes.get(i) != Some(&b';') {
                     return fail("PEReference: expecting ';'");
                 }
                 i += 1;
@@ -2415,15 +2733,16 @@ impl Parser {
                 }
                 e
             } else {
+                let c = s[i..].chars().next().expect("i is on a char boundary");
                 b.push(c);
-                i += 1;
+                i += c.len_utf8();
                 continue;
             };
-            let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from([]));
+            let content = self.ents[e].content.clone().unwrap_or_else(|| Rc::from(""));
             self.depth += 1;
             let rep = self.decode(&content, pe);
             self.depth -= 1;
-            for c in rep? {
+            for c in rep?.chars() {
                 for _ in 0..c.len_utf8() {
                     b.nb += 1;
                     if b.nb + 100 > b.size {
@@ -2439,23 +2758,24 @@ impl Parser {
 
     /// Attribute text handed to the reader: `&#38;` and `&name;` that
     /// libxml left in a value, replaced.
-    fn expand(&self, s: &[char], depth: u32, out: &mut String) -> Result<(), XmlError> {
-        let mut i = 0;
-        while let Some(&c) = s.get(i) {
-            if out.len() > 10_000_000 {
+    /// `out` from `base` on is the value.
+    fn expand(&self, s: &str, depth: u32, out: &mut String, base: usize) -> Result<(), XmlError> {
+        let (mut i, bytes) = (0, s.as_bytes());
+        while let Some(&c) = bytes.get(i) {
+            if out.len() - base > 10_000_000 {
                 return Err(XmlError("attribute value expands past 10M bytes".into()));
             }
-            if c == '&' && s.get(i + 1) == Some(&'#') {
+            if c == b'&' && bytes.get(i + 1) == Some(&b'#') {
                 let mut j = i;
                 if let Ok(ch) = string_char_ref(s, &mut j) {
                     out.push(ch);
                     i = j;
                     continue;
                 }
-            } else if c == '&' {
+            } else if c == b'&' {
                 let mut j = i + 1;
                 if let Ok(Some(name)) = string_name(s, &mut j) {
-                    if s.get(j) == Some(&';') {
+                    if bytes.get(j) == Some(&b';') {
                         i = j + 1;
                         if let Some(ch) = predefined(&name) {
                             out.push(ch);
@@ -2465,29 +2785,57 @@ impl Parser {
                             .and_then(|&e| self.ents[e].content.as_ref())
                         {
                             if depth < 40 {
-                                self.expand(content, depth + 1, out)?;
+                                self.expand(content, depth + 1, out, base)?;
                             }
                         }
                         continue;
                     }
                 }
             }
+            let c = s[i..].chars().next().expect("i is on a char boundary");
             out.push(c);
-            i += 1;
+            i += c.len_utf8();
         }
         Ok(())
     }
 }
 
-/// Bytes of an 8-bit document in its declared encoding.
-fn decode_8bit(b: &[u8]) -> R<Vec<char>> {
+/// An 8-bit document's encoding.
+#[derive(Clone, Copy)]
+enum Enc8 {
+    Utf8,
+    Latin1,
+    Ascii,
+    /// An ISO-8859 table over 0xA0..=0xFF.
+    Iso(&'static [u16; 96]),
+}
+
+/// The encoding an 8-bit document declares, UTF-8 when it declares none.
+fn encoding_8bit(b: &[u8]) -> R<Enc8> {
     let name = decl_encoding(b).map(|e| e.to_ascii_uppercase());
-    match name.as_deref() {
-        None | Some("UTF-8" | "UTF8") => std::str::from_utf8(b)
-            .map(|s| s.chars().collect())
+    Ok(match name.as_deref() {
+        None | Some("UTF-8" | "UTF8") => Enc8::Utf8,
+        Some("ISO-8859-1" | "ISO-LATIN-1") => Enc8::Latin1,
+        Some("ASCII" | "US-ASCII") => Enc8::Ascii,
+        Some(name) => {
+            let Some((_, high)) = ISO8859_HIGH.iter().find(|(k, _)| {
+                name == format!("ISO-8859-{k}") || (*k == 2 && name == "ISO-LATIN-2")
+            }) else {
+                return fail("Unsupported encoding");
+            };
+            Enc8::Iso(high)
+        }
+    })
+}
+
+/// Bytes of an 8-bit document in its encoding.
+fn decode_8bit(b: &[u8], enc: Enc8) -> R<String> {
+    match enc {
+        Enc8::Utf8 => std::str::from_utf8(b)
+            .map(str::to_owned)
             .map_err(|_| Fatal("Input is not proper UTF-8")),
-        Some("ISO-8859-1" | "ISO-LATIN-1") => Ok(b.iter().map(|&x| char::from(x)).collect()),
-        Some("ASCII" | "US-ASCII") => b
+        Enc8::Latin1 => Ok(b.iter().map(|&x| char::from(x)).collect()),
+        Enc8::Ascii => b
             .iter()
             .map(|&x| {
                 if x < 0x80 {
@@ -2497,21 +2845,15 @@ fn decode_8bit(b: &[u8]) -> R<Vec<char>> {
                 }
             })
             .collect(),
-        Some(name) => {
-            let Some((_, high)) = ISO8859_HIGH.iter().find(|(k, _)| {
-                name == format!("ISO-8859-{k}") || (*k == 2 && name == "ISO-LATIN-2")
-            }) else {
-                return fail("Unsupported encoding");
-            };
-            b.iter()
-                .map(|&x| match x {
-                    ..0xA0 => Ok(char::from(x)),
-                    _ => char::from_u32(u32::from(high[usize::from(x - 0xA0)]))
-                        .filter(|&c| c != '\0')
-                        .ok_or(Fatal("byte undefined in encoding")),
-                })
-                .collect()
-        }
+        Enc8::Iso(high) => b
+            .iter()
+            .map(|&x| match x {
+                ..0xA0 => Ok(char::from(x)),
+                _ => char::from_u32(u32::from(high[usize::from(x - 0xA0)]))
+                    .filter(|&c| c != '\0')
+                    .ok_or(Fatal("byte undefined in encoding")),
+            })
+            .collect(),
     }
 }
 
@@ -2522,7 +2864,8 @@ fn decl_encoding(b: &[u8]) -> Option<&str> {
     }
     let end = b.windows(2).position(|w| w == b"?>")?;
     let decl = std::str::from_utf8(&b[..end]).ok()?;
-    let rest = decl[decl.find("encoding")? + 8..].trim_start_matches(blank);
+    let at = decl.as_bytes().windows(8).position(|w| w == b"encoding")?;
+    let rest = decl[at + 8..].trim_start_matches(blank);
     let rest = rest.strip_prefix('=')?.trim_start_matches(blank);
     let q = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
     let body = &rest[1..];

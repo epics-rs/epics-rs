@@ -18,3 +18,4 @@ mod nd_codec_settings_saves_c_set;
 mod nd_stats_settings_saves_reset_sseqs;
 mod ndarray_tests;
 mod reference_nd_array_base_template;
+mod xml_attr_value_runs;

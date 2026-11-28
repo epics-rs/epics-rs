@@ -5234,8 +5234,18 @@ impl PvDatabase {
                     Some((sel, MultiOut::Fanout, None))
                 }
                 "dfanout" => {
-                    let selm = Self::field_i16(&instance, "SELM");
-                    let seln = Self::field_u16(&instance, "SELN");
+                    use crate::server::records::dfanout::DfanoutRecord;
+                    // `prec->selm`, `prec->seln` (dfanoutRecord.c:307): the
+                    // members, not two name lookups per cycle. Another type
+                    // that names itself dfanout is still read by name.
+                    let any: &dyn std::any::Any = &*instance.record;
+                    let (selm, seln) = match any.downcast_ref::<DfanoutRecord>() {
+                        Some(dfanout) => (dfanout.selm, dfanout.seln),
+                        None => (
+                            Self::field_i16(&instance, "SELM"),
+                            Self::field_u16(&instance, "SELN"),
+                        ),
+                    };
                     // C `push_values` pushes `prec->val` — nothing else
                     // (`dfanoutRecord.c:311/323/332`: `dbPutLink(plink,
                     // DBR_DOUBLE, &prec->val, 1)`). IVOA is not re-decided

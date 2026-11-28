@@ -50,7 +50,7 @@ impl MotorRecord {
     /// chain end DoWork and Retried owe (MoveBlock ran the move block),
     /// unless the move block enters (2241) or a held button defers the
     /// sections, and the chain end behind them, to the forced poll's pass.
-    /// A put that rode the pass and the gate admits runs do_work instead.
+    /// A put that rode the pass goes to do_work's gate instead.
     #[inline(always)]
     fn finish_callback_pass(&mut self, effects: &mut ProcessEffects, exit: BlockExit) {
         if !self.put_rides() {
@@ -66,11 +66,7 @@ impl MotorRecord {
                     self.chain_end(effects, ProcReason::CallbackData);
                 }
             }
-        } else if self.ctrl.stop != 0
-            || matches!(self.ctrl.spmg, SpmgMode::Stop | SpmgMode::Pause)
-            || self.stat.dmov != 0
-            || self.stat.mip.contains(MipFlags::RETRY)
-        {
+        } else {
             self.callback_do_work(effects);
         }
     }

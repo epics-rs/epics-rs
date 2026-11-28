@@ -9563,6 +9563,98 @@ fn test_sync_riding_a_close_enough_pass_waits_for_the_next_pass() {
     sync_riding_a_sub_step_completion(rec);
 }
 
+/// A put pass during motion runs do_work (1487-1490), whose move block it
+/// enters through `!dmov` (2241): RDIF is recomputed and marked (2254-2255)
+/// before the dispatch gate (2455) refuses, so the SYNC latch waits (2540).
+#[test]
+fn test_sync_put_during_motion_enters_the_move_block() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    rec.init_record(1).unwrap();
+    rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
+    rec.do_process();
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(2.0, true)));
+    rec.do_process();
+    assert_eq!(rec.stat.dmov, 0);
+    rec.internal.mmap = 0;
+    rec.internal.nmap = 0;
+
+    rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
+    let e = rec.do_process();
+    assert!(e.commands.is_empty(), "{:?}", e.commands);
+    assert_ne!(
+        rec.internal.mmap & crate::fields::m::RDIF as u32,
+        0,
+        "RDIF marked"
+    );
+    assert_eq!(rec.pos.rdif, 3);
+    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
+}
+
+#[test]
+fn review_stup_ack_during_dly_wait_runs_no_do_work() {
+    // C 1345 skips the stopped branch on the STUP ack, and the do_work gate
+    // (1487-1489) admits only dmov or MIP_RETRY. In the DLY wait DMOV is
+    // FALSE (1451-1453) and MIP is MOVE|DELAY_REQ, so a home latched behind
+    // the switch does not start on the ack that reports the switch released.
+    use asyn_rs::interfaces::motor::MotorStatus;
+    let at = |position: f64, moving: bool, hls: bool| MotorStatus {
+        high_limit: hls,
+        ..status_at(position, moving)
+    };
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.timing.dly = 0.5;
+    rec.init_record(1).unwrap();
+    let state = crate::device_state::new_shared_state();
+    rec.set_device_state(state.clone());
+    state.lock().unwrap().latest_status = Some(crate::device_state::StampedStatus {
+        seq: 1,
+        status: at(10.0, false, true),
+    });
+    rec.process().unwrap();
+    state.lock().unwrap().pending_actions.take();
+    rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
+    let go = live_pass(&mut rec, &state, None).commands;
+    assert!(
+        go.iter()
+            .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
+        "{go:?}"
+    );
+    live_pass(&mut rec, &state, Some(at(9.0, true, true)));
+    rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
+    let blocked = live_pass(&mut rec, &state, None).commands;
+    assert!(
+        !blocked
+            .iter()
+            .any(|c| matches!(c, MotorCommand::Home { .. } | MotorCommand::Stop { .. })),
+        "{blocked:?}"
+    );
+    live_pass(&mut rec, &state, Some(at(5.0, false, true)));
+    assert!(
+        rec.stat.mip.contains(MipFlags::DELAY_REQ),
+        "{:?}",
+        rec.stat.mip
+    );
+    assert_eq!(rec.stat.dmov, 0);
+    rec.put_field("STUP", EpicsValue::Short(1)).unwrap();
+    live_pass(&mut rec, &state, None);
+    assert_eq!(rec.stat.stup, 2);
+    let ack = live_pass(&mut rec, &state, Some(at(5.0, false, false))).commands;
+    assert_eq!(rec.stat.stup, 0);
+    assert!(
+        !ack.iter().any(|c| matches!(c, MotorCommand::Home { .. })),
+        "C sends nothing on this ack: {ack:?}"
+    );
+    assert!(
+        rec.stat.mip.contains(MipFlags::DELAY_REQ),
+        "{:?}",
+        rec.stat.mip
+    );
+}
+
 /// C 1874-1888: a stop during a retry returns from do_work before its
 /// chain end, so a latched SYNC is not applied on that pass.
 #[test]

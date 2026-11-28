@@ -345,9 +345,8 @@ impl MotorRecord {
                 // The sections did not consume the pass (failed home or
                 // jog-start gate, a release, a same-value SPMG, CNEN's
                 // pp pass): C falls through to the chain end (implicit
-                // GET_INFO, 2546). A pass during motion is consumed by
-                // the move block instead (!dmov) — the collection's dmov
-                // gate reproduces that.
+                // GET_INFO, 2546). A pass during motion enters the
+                // collection's move block instead (!dmov).
                 self.dispatch_latent_collection(&mut effects, reason);
             }
             CommandSource::Twf | CommandSource::Twr => {
@@ -364,7 +363,7 @@ impl MotorRecord {
                     } else {
                         self.dispatch_latent_collection(&mut effects, reason);
                     }
-                } else if self.retry_armed() {
+                } else if self.stat.dmov == 0 {
                     self.dispatch_latent_collection(&mut effects, reason);
                 }
             }
@@ -1036,12 +1035,10 @@ impl MotorRecord {
     /// bypass (1994-2008) — fires once the gate clears.
     ///
     /// Gates, all C's: SPMG Go/Move (stop_or_pause returns at 2237
-    /// before the sections), the closed-loop bypass else (2008), and
-    /// dmov (1490). The dmov gate means a put pass during motion defers
-    /// the latched state to the completion/idle poll instead of queueing
-    /// through the movn branches — a deferral bounded by one poll
-    /// period, and it keeps the in-flight retarget invariants owned by
-    /// the explicit Val-arm path.
+    /// before the sections) and the closed-loop bypass else (2008). The
+    /// CALLBACK_DATA gate (1487-1490) is callback_do_work's: a put pass
+    /// during motion runs here in full, and its move block (`!dmov`, 2241)
+    /// recomputes DIFF/RDIF before the dispatch gate (2455) refuses.
     ///
     /// After the sections, the C else-if chain end runs: the move block
     /// (2241) whose set test replays a parked SET redefinition, the
@@ -1055,9 +1052,7 @@ impl MotorRecord {
         effects: &mut ProcessEffects,
         reason: ProcReason,
     ) {
-        // `!dmov` enters the move block (2241), whose dispatch gate (2455)
-        // passes only maybeRetry's armed retry among the `!dmov` states.
-        if (self.stat.dmov == 0 && !self.retry_armed()) || !self.can_accept_command() {
+        if !self.can_accept_command() {
             return;
         }
         // C closed-loop bypass (1994-2008): its else covers only the
@@ -1078,12 +1073,12 @@ impl MotorRecord {
         if self.collect_drive_fields() {
             return;
         }
-        // C move block entry (2241): `dval != ldvl || !dmov` — past the
-        // gate above `!dmov` is the armed retry, otherwise only a diverged
-        // DVAL enters: a drive field the collection just propagated, or a
-        // SET redefinition parked while a LOAD_POS was in flight (the set
-        // test, 2257-2263, routes it to load_pos, which skips while
-        // MIP_LOAD_P is set).
+        // C move block entry (2241): `dval != ldvl || !dmov` — `!dmov` is
+        // the armed retry or a put pass during motion, otherwise only a
+        // diverged DVAL enters: a drive field the collection just
+        // propagated, or a SET redefinition parked while a LOAD_POS was in
+        // flight (the set test, 2257-2263, routes it to load_pos, which
+        // skips while MIP_LOAD_P is set).
         if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
             self.plan_absolute_move(effects);
             return;
@@ -1933,10 +1928,6 @@ impl MotorRecord {
                     // button/tweak latched while the STUP was in flight
                     // dispatches here even though completion is skipped.
                     // CALLBACK_DATA pass — no implicit GET_INFO (C 2546).
-                    //
-                    // A put riding the ack pass runs do_work too: C's 1345
-                    // skip leaves the put's DMOV blink unrestored, so its
-                    // 1489 gate drops the move (C defect, not copied).
                     let mut effects = ProcessEffects::default();
                     self.recompute_lvio_during_motion();
                     if self.put_rides() || !self.take_latent_stop(&mut effects) {
@@ -1985,12 +1976,6 @@ impl MotorRecord {
         }
     }
 
-    /// C `mip == MIP_RETRY`: maybeRetry (1077-1082) armed a retry that this
-    /// pass's move block owes.
-    pub(super) fn retry_armed(&self) -> bool {
-        self.stat.mip == MipFlags::RETRY
-    }
-
     /// Whether a put left do_work to this pass: the src a field put
     /// wrote, or the resolution re-anchor a pp(TRUE) MRES-family put
     /// marked.
@@ -1998,10 +1983,20 @@ impl MotorRecord {
         self.last_write.is_some() || self.internal.res_reanchor
     }
 
-    /// do_work at a callback-block exit whose gate (C 1487-1492) holds: a
-    /// put that rode the pass owns it, otherwise the latent field state
-    /// does.
+    /// do_work at a callback-block exit, behind C's gate (1487-1492): a put
+    /// that rode the pass owns it, otherwise the latent field state does.
+    /// A put the gate holds back runs on the callback's own NOTHING_DONE
+    /// pass.
     pub(super) fn callback_do_work(&mut self, effects: &mut ProcessEffects) {
+        // C's terms reordered: they are pure, and dmov alone settles an
+        // idle callback.
+        if !(self.stat.dmov != 0
+            || self.ctrl.stop != 0
+            || matches!(self.ctrl.spmg, SpmgMode::Stop | SpmgMode::Pause)
+            || self.stat.mip.contains(MipFlags::RETRY))
+        {
+            return;
+        }
         if self.put_rides() {
             effects.absorb(self.do_work(ProcReason::CallbackData));
         } else {

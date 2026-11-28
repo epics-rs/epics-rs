@@ -983,6 +983,11 @@ struct ChannelEntry {
     /// `clear_channel_reply` drains (`camessage.c:1945-1958`). In install
     /// order: a sub_id may be installed twice and EVENT_CANCEL takes the first.
     subscriptions: Vec<ChannelMonitor>,
+    /// The deferred writes made on this channel, C `pciu->pPutNotify`: taking
+    /// one off frees it, as [`ChannelWrite`] says. After `subscriptions`, the
+    /// order C's teardown frees them in (`destroyAllChannels`,
+    /// `caservertask.c:1163-1180`).
+    writes: Vec<ChannelWrite>,
 }
 
 /// One subscription as its channel owns it, C's `event_ext`. Taking it off
@@ -2777,9 +2782,7 @@ where
                                 conn_events.as_ref(),
                                 &outbox,
                                 &conn_reactor,
-                            )
-                            .await
-                                > 0
+                            ) > 0
                             {
                                 if let Err(e) = writer.flushed(&outbox).await {
                                     if is_peer_disconnect(e.kind()) {
@@ -2824,8 +2827,7 @@ where
                         conn_events.as_ref(),
                         &outbox,
                         &conn_reactor,
-                    )
-                    .await;
+                    );
                     None
                 }
                 read = read_with_optional_timeout(&mut reader, &mut buf[..room], inactivity, &activity), if room > 0 => {
@@ -3069,7 +3071,7 @@ where
 /// The single owner of "this channel is gone".
 ///
 /// Index cleanup (channel table, access token, trap mask),
-/// pending put-callback drain (C `rsrvFreePutNotify`, `camessage.c:1889`)
+/// pending put-callback free (C `rsrvFreePutNotify`, `camessage.c:1943`)
 /// and subscription cancel all live here, so the two events that retire a
 /// channel — the client asking with `CA_PROTO_CLEAR_CHANNEL`, and the
 /// database destroying what the channel serves — cannot drift apart by one
@@ -3095,14 +3097,12 @@ fn destroy_channel(
         });
     }
 
-    // C parity: `clear_channel_reply` calls `rsrvFreePutNotify`
-    // (`rsrv/camessage.c:1889`) to drain this channel's pending
-    // put-callbacks. Without it a stuck async record could later emit a
-    // stale WRITE_NOTIFY response carrying the cleared channel's ioid —
-    // confusing the client's ioid demultiplex.
-    #[cfg(tokio_backend)]
-    if let Some(queue) = &state.write_notify_queue {
-        queue.free_channel(sid);
+    // C `clear_channel_reply` frees the put-callback first
+    // (`rsrvFreePutNotify`, `camessage.c:1943`): a busy record is cancelled
+    // and handed to the client queued on it, and the cleared ioid is never
+    // answered. The free is out of line, and a channel seldom has a write.
+    if !entry.writes.is_empty() {
+        entry.writes.clear();
     }
     #[cfg(tokio_backend)]
     state.parked_reads.free_channel(sid);
@@ -3129,62 +3129,105 @@ fn destroy_channel(
 /// below — name it in a code span: those items are compiled on every target and
 /// an intra-doc link to this one resolves in no embedded configuration.
 #[cfg(tokio_backend)]
-async fn sweep_destroyed_channels(
+fn sweep_destroyed_channels(
     state: &mut ClientState,
     peer: SocketAddr,
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
     writer: &Outbox,
     reactor: &epics_base_rs::runtime::task::Reactor,
 ) -> usize {
-    let cids = retire_destroyed_channels(state, peer, conn_events).await;
-    if !cids.is_empty() {
-        // Behind the completions the retired channels owed, which their
-        // owner posted to the same reply queue before this.
+    let retired = retire_destroyed_channels(state, peer, conn_events);
+    if !retired.is_empty() {
         state.start_circuit_monitors(writer, reactor);
     }
-    for &cid in &cids {
-        state.event_user.post_reply(server_disconn_frame(cid), None);
+    let minor = state.client_minor_version();
+    let count = retired.len();
+    for mut channel in retired {
+        channel.answer_owed(writer, &state.event_user, minor);
+        state
+            .event_user
+            .post_reply(server_disconn_frame(channel.cid), None);
     }
-    cids.len()
+    count
+}
+
+/// A channel the database destroyed, as its driver retires it: its client
+/// cid, owed a [`server_disconn_frame`], and the writes it still owed, in
+/// arrival order, each with how it ended or ends now.
+pub(crate) struct RetiredChannel {
+    cid: u32,
+    owed: Vec<(PendingWriteNotify, WriteEnded)>,
+}
+
+impl RetiredChannel {
+    /// Answer the writes the channel owed. C posts a dying vc's writes
+    /// (`~gateVcData`, gateVc.cc:426-433) onto the client's queue before
+    /// `~casPV` queues the channel's destroy, so each is answered ahead of
+    /// `CA_PROTO_SERVER_DISCONN` — after it, libca would give the
+    /// put-callback ECA_DISCONN instead. Both drivers retire through here.
+    fn answer_owed(
+        &mut self,
+        writer: &impl FrameSink,
+        events: &epics_base_rs::server::event_queue::EventUser,
+        client_minor: u16,
+    ) {
+        for (mut p, ended) in self.owed.drain(..) {
+            // An unshippable reply (16k-array boundary) is dropped, as the
+            // completion owner drops it.
+            let _ = p.settle(ended, writer, events, client_minor);
+        }
+    }
 }
 
 /// Both drivers' half of retiring the channels whose target the database has
-/// destroyed: the writes still owed on them are answered by the circuit's
-/// write-completion owner ([`take_owed_writes`]), then each channel is torn
-/// down and its sid kept for [`pcas_verify_request`]. Returns the client cids,
-/// each owed a [`server_disconn_frame`] by the driver that stages its frames.
+/// destroyed: each channel's owed writes are taken from it, then it is torn
+/// down and its sid kept for [`pcas_verify_request`]. The driver that stages
+/// the circuit's frames answers what each [`RetiredChannel`] owes.
 ///
 /// A postponed request runs again only after this, on either driver: pcas
 /// drains the `channelDestroyEvent`s queued with the canceled IO before the
 /// IO's wakeup fires, so the re-run finds the channel gone.
-pub(crate) async fn retire_destroyed_channels(
+pub(crate) fn retire_destroyed_channels(
     state: &mut ClientState,
     peer: SocketAddr,
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
-) -> Vec<u32> {
+) -> Vec<RetiredChannel> {
     let gone: Vec<u32> = state
         .channels
         .iter()
         .filter(|(_, entry)| entry.target.is_destroyed())
         .map(|(&sid, _)| sid)
         .collect();
-    // Before `destroy_channel`, whose `free_channel` drops them unanswered.
-    // The blocking driver has no queue here: this runs on its event thread,
-    // which holds the writes and answers them as it stages each retirement.
-    #[cfg(tokio_backend)]
-    if let Some(queue) = &state.write_notify_queue {
-        if !gone.is_empty() {
-            queue.retire(gone.clone()).await;
-        }
-    }
-    let mut cids = Vec::with_capacity(gone.len());
+    let mut retired = Vec::with_capacity(gone.len());
     for sid in gone {
+        // Before `destroy_channel`, which frees what is left unanswered.
+        let owed = state
+            .channels
+            .get_mut(&sid)
+            .map(|entry| owed_writes(std::mem::take(&mut entry.writes)))
+            .unwrap_or_default();
         if let Some(entry) = destroy_channel(state, sid, peer, conn_events) {
             state.retired.insert(sid, entry.final_element_count);
-            cids.push(entry.cid);
+            retired.push(RetiredChannel {
+                cid: entry.cid,
+                owed,
+            });
         }
     }
-    cids
+    retired
+}
+
+/// The writes in `writes` its completion owner has not answered, in arrival
+/// order, each with how it ended or ends now.
+fn owed_writes(writes: Vec<ChannelWrite>) -> Vec<(PendingWriteNotify, WriteEnded)> {
+    writes
+        .into_iter()
+        .filter_map(|w| w.take())
+        .map(|mut p| {
+            let ended = p.rx.end_now();
+            (p, ended)
+        })
+        .collect()
 }
 
 /// The wire bytes retiring one channel.
@@ -3885,6 +3928,7 @@ pub(crate) async fn dispatch_message(
                     final_element_count: element_count,
                     field_element_count,
                     subscriptions: Vec::new(),
+                    writes: Vec::new(),
                 },
             );
             state.advertised_access.insert(sid, access_level);
@@ -4257,18 +4301,24 @@ fn hand_off_write_completion(
     writer: &Outbox,
     delivery: &SubscriptionDelivery<'_>,
 ) {
-    // Only the async server's completion queue needs them.
+    // Only the async server's completion queue needs it.
     #[cfg(not(tokio_backend))]
-    let _ = (state, writer);
+    let _ = writer;
+    let Some(entry) = state.channels.get_mut(&pending.sid) else {
+        return;
+    };
+    let write = DeferredWrite::new(pending);
+    entry.writes.retain(ChannelWrite::is_owed);
+    entry.writes.push(ChannelWrite(write.clone()));
     match delivery {
         #[cfg(tokio_backend)]
         SubscriptionDelivery::AsyncSpawn(reactor) => {
-            state.write_notify_queue(writer, reactor).queue(pending)
+            state.write_notify_queue(writer, reactor).queue(write)
         }
         // The event thread is gone only when the client is ending, and then
-        // nobody is left to answer.
+        // the channel frees the write as it goes.
         SubscriptionDelivery::HandOff(events) => {
-            let _ = events.send(EventTaskControl::WriteComplete(Box::new(pending)));
+            let _ = events.send(EventTaskControl::WriteComplete(write));
         }
     }
 }
@@ -5459,7 +5509,6 @@ async fn write_admitted(
         rx,
         reply,
         completion,
-        #[cfg(tokio_backend)]
         sid,
         cancel: notify_record.map(|record| (db.clone(), record)),
     }))
@@ -5591,6 +5640,9 @@ pub(crate) enum WriteHeadOutcome {
 /// Cancel-safe.
 pub(crate) enum PutEnd {
     Chain(tokio::sync::oneshot::Receiver<()>),
+    /// A chain that has reported, kept so the end reads the same however
+    /// often it is asked: the receiver yields it once.
+    ChainEnded(WriteEnded),
     Posted(WriteEnd),
 }
 
@@ -5614,10 +5666,15 @@ impl std::future::Future for PutEnd {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<WriteEnded> {
         match &mut *self {
-            Self::Chain(rx) => std::pin::Pin::new(rx).poll(cx).map(|chain| match chain {
-                Ok(()) => WriteEnded::Done,
-                Err(_) => WriteEnded::Aborted,
-            }),
+            Self::Chain(rx) => {
+                let ended = match std::task::ready!(std::pin::Pin::new(rx).poll(cx)) {
+                    Ok(()) => WriteEnded::Done,
+                    Err(_) => WriteEnded::Aborted,
+                };
+                *self = Self::ChainEnded(ended);
+                std::task::Poll::Ready(ended)
+            }
+            Self::ChainEnded(ended) => std::task::Poll::Ready(*ended),
             Self::Posted(end) => std::pin::Pin::new(end).poll(cx).map(|status| match status {
                 Ok(()) => WriteEnded::Done,
                 Err(status) => WriteEnded::Failed(status),
@@ -5636,6 +5693,7 @@ impl PutEnd {
                 Ok(()) => WriteEnded::Done,
                 Err(_) => WriteEnded::Aborted,
             },
+            Self::ChainEnded(ended) => *ended,
             Self::Posted(end) => match end.try_end() {
                 Some(Ok(())) => WriteEnded::Done,
                 Some(Err(status)) => WriteEnded::Failed(status),
@@ -5678,14 +5736,12 @@ impl WriteTail {
 /// One in-flight async `CA_PROTO_WRITE_NOTIFY` handed back by
 /// [`serve_write_head`] for the caller to await. The channel registration is
 /// already done by the head, so all a receive loop owes this value is
-/// [`settle`](Self::settle) once `rx` reports. `sid` is the async server's
-/// connection-scoped task tracking (`CA_PROTO_CLEAR_CHANNEL` drains by it);
-/// the blocking driver ignores it and awaits `rx` on its event thread.
+/// [`settle`](Self::settle) once `rx` reports. `sid` is the channel
+/// [`hand_off_write_completion`] gives it to.
 pub(crate) struct PendingWriteNotify {
     pub rx: PutEnd,
     reply: DeferredReply,
     completion: Arc<PutNotifyCompletion>,
-    #[cfg(tokio_backend)]
     pub sid: u32,
     /// What the `Drop` below needs to cancel this notify: the database and the
     /// record it parked on. `None` for a simple PV, which has no `dbCommon`
@@ -5880,13 +5936,6 @@ impl Drop for PendingWriteNotify {
 }
 
 impl PendingWriteNotify {
-    /// The client's id for the channel this write is on.
-    fn cid(&self) -> u32 {
-        match self.reply {
-            DeferredReply::WriteNotify { cid, .. } | DeferredReply::WriteFailure { cid, .. } => cid,
-        }
-    }
-
     /// Answer this put-callback now that its record chain has reported — the
     /// ONE completion tail both receive loops run, so neither can decide on
     /// its own whether a reply is still owed.
@@ -5914,6 +5963,82 @@ impl PendingWriteNotify {
         };
         self.reply
             .send(ended, Some(owned), writer, events, client_minor)
+    }
+}
+
+/// A deferred write as its two holders share it: its channel, which frees it
+/// ([`ChannelWrite`]), and the circuit's completion owner, which answers it
+/// once it ends. Whichever takes it from the cell does its part, so it is
+/// answered or freed, once. The owner answers under the cell's lock, so a
+/// retiring channel that finds the cell empty queues its
+/// `CA_PROTO_SERVER_DISCONN` behind the answer.
+#[derive(Clone)]
+pub(crate) struct DeferredWrite(Arc<std::sync::Mutex<Option<PendingWriteNotify>>>);
+
+impl DeferredWrite {
+    fn new(pending: PendingWriteNotify) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(pending))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingWriteNotify>> {
+        self.0.lock().expect("deferred write poisoned")
+    }
+
+    /// Ready once the write has ended, or its channel has freed it.
+    fn poll_ended(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match self.lock().as_mut() {
+            Some(p) => std::pin::Pin::new(&mut p.rx).poll(cx).map(drop),
+            None => std::task::Poll::Ready(()),
+        }
+    }
+
+    /// Answer the write, unless its channel freed it first. `true` when an
+    /// answer was queued; an unshippable one (16k-array boundary) is dropped
+    /// and the circuit keeps serving.
+    fn settle(
+        &self,
+        writer: &impl FrameSink,
+        events: &epics_base_rs::server::event_queue::EventUser,
+        client_minor: u16,
+    ) -> bool {
+        let mut cell = self.lock();
+        let Some(mut p) = cell.take() else {
+            return false;
+        };
+        let ended = p.rx.end_now();
+        let _ = p.settle(ended, writer, events, client_minor);
+        drop(cell);
+        true
+    }
+}
+
+/// A deferred write as its channel owns it, C `pciu->pPutNotify`. Taking it
+/// off the channel frees the write, whatever takes it: C `rsrvFreePutNotify`
+/// (`camessage.c:1621-1660`) cancels a busy notify, takes it off the
+/// completion queue, then closes its put-log bracket.
+pub(crate) struct ChannelWrite(DeferredWrite);
+
+impl ChannelWrite {
+    /// Whether the completion owner has yet to answer it.
+    fn is_owed(&self) -> bool {
+        self.0.lock().is_some()
+    }
+
+    /// The write, if still owed, for its channel to answer instead.
+    fn take(&self) -> Option<PendingWriteNotify> {
+        self.0.lock().take()
+    }
+}
+
+impl Drop for ChannelWrite {
+    fn drop(&mut self) {
+        let Some(p) = self.take() else {
+            return;
+        };
+        // The bracket first, so dropping `p` (the cancel) runs ahead of it.
+        let bracket = p.completion.claim();
+        drop(p);
+        drop(bracket);
     }
 }
 
@@ -6303,7 +6428,7 @@ pub(crate) enum EventTaskControl {
     /// reply under the send lock — so the message thread never blocks on the
     /// put-callback (C `camsgtask`) and there is ONE owner of async socket
     /// writes (the event thread), never a third writer.
-    WriteComplete(Box<PendingWriteNotify>),
+    WriteComplete(DeferredWrite),
     /// Retire the circuit's destroyed channels now and answer once their
     /// frames are staged. A request a destruction postponed runs again only
     /// after this, so its reply follows the `CA_PROTO_SERVER_DISCONN`: pcas
@@ -6324,8 +6449,8 @@ enum EventStep {
     AccessChanged,
     /// A control message (`None` = the dispatch thread dropped the sender).
     Control(Option<EventTaskControl>),
-    /// Pending write-completion `idx` ended.
-    WriteDone(usize, WriteEnded),
+    /// Pending write-completion `idx` ended, or its channel freed it.
+    WriteDone(usize),
     /// A reply posted to the circuit is due, left in the slot.
     Reply,
 }
@@ -6342,39 +6467,19 @@ enum EventStep {
 /// blocking driver, `run_write_notify_queue` for the async server.
 ///
 /// An empty queue never reports, so a caller can `select` this against its
-/// control channel without a special case.
-async fn next_settled_write_notify(pending: &mut [PendingWriteNotify]) -> (WriteEnded, usize) {
-    use futures_util::future::{pending as never_ready, select_all};
-
+/// control channel without a special case. An entry its channel freed reports
+/// at the next poll, and [`DeferredWrite::settle`] then answers nothing.
+async fn next_settled_write_notify(pending: &[DeferredWrite]) -> usize {
     if pending.is_empty() {
-        return never_ready().await;
+        return std::future::pending().await;
     }
-    let rxs: Vec<_> = pending.iter_mut().map(|p| Box::pin(&mut p.rx)).collect();
-    let (res, idx, _rest) = select_all(rxs).await;
-    (res, idx)
-}
-
-/// Take every write `pending` owes a channel the database destroyed, in
-/// arrival order, each with how it ended or ends now.
-///
-/// The other half of the rule [`next_settled_write_notify`] keeps: C posts a
-/// dying vc's writes (`~gateVcData`, gateVc.cc:426-433) onto the client's
-/// queue before `~casPV` queues the channel's destroy, so each is answered
-/// ahead of `CA_PROTO_SERVER_DISCONN` — after it, libca would give the
-/// put-callback ECA_DISCONN instead. Both owners retire through here.
-fn take_owed_writes(
-    pending: &mut Vec<PendingWriteNotify>,
-    owed: impl Fn(&PendingWriteNotify) -> bool,
-) -> Vec<(PendingWriteNotify, WriteEnded)> {
-    let (taken, kept) = std::mem::take(pending).into_iter().partition(owed);
-    *pending = kept;
-    taken
-        .into_iter()
-        .map(|mut p: PendingWriteNotify| {
-            let ended = p.rx.end_now();
-            (p, ended)
-        })
-        .collect()
+    std::future::poll_fn(
+        |cx| match pending.iter().position(|w| w.poll_ended(cx).is_ready()) {
+            Some(idx) => std::task::Poll::Ready(idx),
+            None => std::task::Poll::Pending,
+        },
+    )
+    .await
 }
 
 /// Await the next entry on the circuit's queue, every pending write-completion,
@@ -6388,7 +6493,7 @@ fn take_owed_writes(
 /// shape stays uniform.
 async fn next_event_step(
     events: &epics_base_rs::server::event_queue::EventUser,
-    pending_writes: &mut [PendingWriteNotify],
+    pending_writes: &[DeferredWrite],
     table: &mut impl ChannelTable,
     control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
     slot: &mut Option<epics_base_rs::server::event_queue::CircuitEvent>,
@@ -6428,8 +6533,8 @@ async fn next_event_step(
             EventStep::AccessChanged
         }
         Either::Left((Either::Right((Either::Left((step, _writes)), _woke)), _ctrl)) => step,
-        Either::Left((Either::Right((Either::Right(((res, idx), _readers)), _woke)), _ctrl)) => {
-            EventStep::WriteDone(idx, res)
+        Either::Left((Either::Right((Either::Right((idx, _readers)), _woke)), _ctrl)) => {
+            EventStep::WriteDone(idx)
         }
         Either::Right((ctrl_msg, _)) => EventStep::Control(ctrl_msg),
     }
@@ -6456,9 +6561,9 @@ pub(crate) trait ChannelTable {
     /// Resolves with the next reason to take the table.
     async fn wake(&mut self) -> TableWake;
     /// With the table held, retire every channel whose target is destroyed
-    /// ([`retire_destroyed_channels`]) and hand their client cids to `stage`
-    /// before letting go. `false` reports the peer gone.
-    async fn retire(&mut self, stage: impl FnOnce(Vec<u32>) -> bool) -> bool;
+    /// ([`retire_destroyed_channels`]) and hand them to `stage` before
+    /// letting go. `false` reports the peer gone.
+    async fn retire(&mut self, stage: impl FnOnce(Vec<RetiredChannel>) -> bool) -> bool;
     /// With the table held, re-evaluate every channel's rights
     /// ([`reeval_access_rights`]) and send what moved. `false` reports the
     /// peer gone.
@@ -6516,14 +6621,14 @@ impl<C: LockedClient> ChannelTable for ClientTable<C> {
         }
     }
 
-    async fn retire(&mut self, stage: impl FnOnce(Vec<u32>) -> bool) -> bool {
+    async fn retire(&mut self, stage: impl FnOnce(Vec<RetiredChannel>) -> bool) -> bool {
         let mut client = self.client.lock().await;
-        let cids = retire_destroyed_channels(client.state(), self.peer, None).await;
+        let retired = retire_destroyed_channels(client.state(), self.peer, None);
         // The replies queued ahead of their `CA_PROTO_SERVER_DISCONN`s.
-        if !cids.is_empty() && !client.send_queued() {
+        if !retired.is_empty() && !client.send_queued() {
             return false;
         }
-        stage(cids)
+        stage(retired)
     }
 
     async fn reevaluate_access(&mut self) -> bool {
@@ -6532,23 +6637,32 @@ impl<C: LockedClient> ChannelTable for ClientTable<C> {
     }
 }
 
-/// The channels a test says were destroyed, by client cid; none by default.
+/// The channels a test says were destroyed, by client cid, each with the
+/// writes made on it; none by default.
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub(crate) struct DestroyedCids(Arc<std::sync::Mutex<Vec<u32>>>, Arc<tokio::sync::Notify>);
+pub(crate) struct DestroyedCids(
+    Arc<std::sync::Mutex<Vec<(u32, Vec<ChannelWrite>)>>>,
+    Arc<tokio::sync::Notify>,
+);
 
 #[cfg(test)]
 impl DestroyedCids {
     /// Destroy the channel `cid`, and wake the sweep as the database would.
     pub(crate) fn destroy(&self, cid: u32) {
-        self.destroy_unannounced(cid);
+        self.destroy_with(cid, Vec::new());
+    }
+
+    /// Destroy the channel `cid`, which `writes` were made on.
+    pub(crate) fn destroy_with(&self, cid: u32, writes: Vec<ChannelWrite>) {
+        self.0.lock().unwrap().push((cid, writes));
         self.1.notify_one();
     }
 
     /// Destroy the channel `cid` without the wake-up yet: the window between
     /// a PV's destroy and the database's signal.
     pub(crate) fn destroy_unannounced(&self, cid: u32) {
-        self.0.lock().unwrap().push(cid);
+        self.0.lock().unwrap().push((cid, Vec::new()));
     }
 }
 
@@ -6558,9 +6672,17 @@ impl ChannelTable for DestroyedCids {
         self.1.notified().await;
         TableWake::Destroyed
     }
-    async fn retire(&mut self, stage: impl FnOnce(Vec<u32>) -> bool) -> bool {
-        let cids = std::mem::take(&mut *self.0.lock().unwrap());
-        stage(cids)
+    async fn retire(&mut self, stage: impl FnOnce(Vec<RetiredChannel>) -> bool) -> bool {
+        let destroyed = std::mem::take(&mut *self.0.lock().unwrap());
+        stage(
+            destroyed
+                .into_iter()
+                .map(|(cid, writes)| RetiredChannel {
+                    cid,
+                    owed: owed_writes(writes),
+                })
+                .collect(),
+        )
     }
     async fn reevaluate_access(&mut self) -> bool {
         true
@@ -6571,36 +6693,35 @@ impl ChannelTable for DestroyedCids {
 /// [`EventTaskControl::Sweep`] is handed back, to be answered after the sweep.
 fn take_control(
     msg: EventTaskControl,
-    pending_writes: &mut Vec<PendingWriteNotify>,
+    pending_writes: &mut Vec<DeferredWrite>,
 ) -> Option<tokio::sync::oneshot::Sender<()>> {
     match msg {
-        EventTaskControl::WriteComplete(p) => pending_writes.push(*p),
+        EventTaskControl::WriteComplete(write) => pending_writes.push(write),
         EventTaskControl::Sweep(ack) => return Some(ack),
     }
     None
 }
 
 /// Retire every channel the database destroyed on this circuit. With the
-/// table held, what the dispatch thread handed over before letting go of it
-/// is taken first, so a write it accepted on a dying channel is answered
-/// ahead of that channel's `CA_PROTO_SERVER_DISCONN`. `false` reports the
-/// peer gone.
+/// table held, the control messages the dispatch thread sent before letting
+/// go of it are taken too, so a sweep it asked for is answered after this
+/// one. `false` reports the peer gone.
 async fn retire_destroyed(
     table: &mut impl ChannelTable,
     control: &mut tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
-    pending_writes: &mut Vec<PendingWriteNotify>,
+    pending_writes: &mut Vec<DeferredWrite>,
     sink: &mut impl EventSink,
     events: &epics_base_rs::server::event_queue::EventUser,
     client_minor: u16,
 ) -> bool {
     table
-        .retire(|cids| {
+        .retire(|retired| {
             let mut acks = Vec::new();
             while let Ok(msg) = control.try_recv() {
                 acks.extend(take_control(msg, pending_writes));
             }
-            for cid in cids {
-                if !retire_channel(cid, pending_writes, sink, events, client_minor) {
+            for channel in retired {
+                if !retire_channel(channel, sink, events, client_minor) {
                     return false;
                 }
             }
@@ -6612,26 +6733,21 @@ async fn retire_destroyed(
         .await
 }
 
-/// The blocking driver's retirement of channel `cid`: answer every write still
+/// The blocking driver's retirement of `channel`: answer every write still
 /// owed on it, then owe its `CA_PROTO_SERVER_DISCONN` behind those answers.
 /// `false` reports the peer gone.
 fn retire_channel(
-    cid: u32,
-    pending_writes: &mut Vec<PendingWriteNotify>,
+    mut channel: RetiredChannel,
     sink: &mut impl EventSink,
     events: &epics_base_rs::server::event_queue::EventUser,
     client_minor: u16,
 ) -> bool {
     let to = StageNow::new(sink);
-    for (mut p, ended) in take_owed_writes(pending_writes, |p| p.cid() == cid) {
-        // An unshippable reply (16k-array boundary) is dropped, as
-        // `WriteDone` drops it.
-        let _ = p.settle(ended, &to, events, client_minor);
-    }
+    channel.answer_owed(&to, events, client_minor);
     if to.gone.get() {
         return false;
     }
-    events.post_reply(server_disconn_frame(cid), None);
+    events.post_reply(server_disconn_frame(channel.cid), None);
     true
 }
 
@@ -6765,7 +6881,7 @@ pub(crate) async fn run_event_task(
     minor: CircuitMinor,
 ) {
     // WRITE_NOTIFYs whose record chain went async, awaiting completion.
-    let mut pending_writes: Vec<PendingWriteNotify> = Vec::new();
+    let mut pending_writes: Vec<DeferredWrite> = Vec::new();
     // The shared `send_event` / `send_put_notify_response` builders stage
     // through a [`StageNow`].
     let mut sink = FlushOnExit(sink);
@@ -6781,7 +6897,7 @@ pub(crate) async fn run_event_task(
         let step = {
             let next = next_event_step(
                 &events,
-                &mut pending_writes,
+                &pending_writes,
                 &mut table,
                 &mut control,
                 &mut slot,
@@ -6882,17 +6998,14 @@ pub(crate) async fn run_event_task(
                     Some(DeliverStep::PeerGone) => break,
                 }
             }
-            EventStep::WriteDone(idx, res) => {
+            EventStep::WriteDone(idx) => {
                 // A deferred WRITE_NOTIFY's record chain settled. Its reply
                 // takes the SAME shared tail the async server's completion
-                // task runs (`PendingWriteNotify::settle`), so the reply bytes
+                // task runs (`DeferredWrite::settle`), so the reply bytes
                 // and the decision about whether one is still owed are one
                 // copy, not two.
-                let mut p = pending_writes.remove(idx);
                 let to = StageNow::new(&mut sink.0);
-                // An unshippable inline reply (16k-array boundary) is dropped
-                // and the circuit keeps serving.
-                let _ = p.settle(res, &to, &events, minor.get());
+                pending_writes.remove(idx).settle(&to, &events, minor.get());
                 if to.gone.get() {
                     break;
                 }
@@ -8493,18 +8606,7 @@ fn answer_parked_reads(
 #[cfg(tokio_backend)]
 enum WriteNotifyQueueMsg {
     /// A freshly forked put-callback joins the tail of the queue.
-    Queue(Box<PendingWriteNotify>),
-    /// `CA_PROTO_CLEAR_CHANNEL` freed this channel, so drop its still-pending
-    /// put-callbacks unanswered — C `clear_channel_reply` calls
-    /// `rsrvFreePutNotify` for the same reason (`rsrv/camessage.c:1889`),
-    /// because a stuck async record must not later emit a completion carrying
-    /// a cleared channel's ioid into the client's ioid demultiplex.
-    FreeChannel(u32),
-    /// The database destroyed these channels' targets: answer every write
-    /// still owed on them ([`take_owed_writes`]), then report back, so the
-    /// connection loop sends `CA_PROTO_SERVER_DISCONN` after the answers.
-    #[cfg(tokio_backend)]
-    Retire(Vec<u32>, tokio::sync::oneshot::Sender<()>),
+    Queue(DeferredWrite),
 }
 
 /// The connection loop's handle on its [`run_write_notify_queue`] owner.
@@ -8516,31 +8618,10 @@ struct WriteNotifyQueue {
 
 #[cfg(tokio_backend)]
 impl WriteNotifyQueue {
-    /// Hand a forked put-callback to the owner, at the tail.
-    ///
-    /// A send that finds the owner gone drops the value here, which drops its
-    /// completion token with the put-log bracket still inside — the same
-    /// cancel AfterWrite dropping the queue produces.
-    fn queue(&self, pending: PendingWriteNotify) {
-        let _ = self.tx.send(WriteNotifyQueueMsg::Queue(Box::new(pending)));
-    }
-
-    /// C `rsrvFreePutNotify` (`rsrv/camessage.c:1889`).
-    fn free_channel(&self, sid: u32) {
-        let _ = self.tx.send(WriteNotifyQueueMsg::FreeChannel(sid));
-    }
-
-    /// Answer what `sids` are owed, returning once the answers are queued.
-    #[cfg(tokio_backend)]
-    async fn retire(&self, sids: Vec<u32>) {
-        let (done, answered) = tokio::sync::oneshot::channel();
-        if self
-            .tx
-            .send(WriteNotifyQueueMsg::Retire(sids, done))
-            .is_ok()
-        {
-            let _ = answered.await;
-        }
+    /// Hand a forked put-callback to the owner, at the tail. A send that
+    /// finds the owner gone leaves the write to its channel to free.
+    fn queue(&self, write: DeferredWrite) {
+        let _ = self.tx.send(WriteNotifyQueueMsg::Queue(write));
     }
 }
 
@@ -8654,13 +8735,13 @@ enum DeliverStep {
 enum WriteNotifyStep {
     /// The connection loop spoke; `None` means it is gone.
     Control(Option<WriteNotifyQueueMsg>),
-    /// The queue entry at this index reported, with what its receiver yielded.
-    Settled(usize, WriteEnded),
+    /// The queue entry at this index ended, or its channel freed it.
+    Settled(usize),
 }
 
 #[cfg(tokio_backend)]
 async fn next_write_notify_step(
-    pending: &mut [PendingWriteNotify],
+    pending: &[DeferredWrite],
     control: &mut tokio::sync::mpsc::UnboundedReceiver<WriteNotifyQueueMsg>,
 ) -> WriteNotifyStep {
     use futures_util::future::{Either, select};
@@ -8670,7 +8751,7 @@ async fn next_write_notify_step(
     tokio::pin!(settled, ctrl);
 
     match select(settled, ctrl).await {
-        Either::Left(((res, idx), _ctrl)) => WriteNotifyStep::Settled(idx, res),
+        Either::Left((idx, _ctrl)) => WriteNotifyStep::Settled(idx),
         Either::Right((msg, _settled)) => WriteNotifyStep::Control(msg),
     }
 }
@@ -8699,8 +8780,7 @@ async fn next_write_notify_step(
 /// put-callbacks on unrelated records are unordered in C too.
 ///
 /// Ends when the connection drops its sender. Whatever is still queued is
-/// dropped unanswered, firing each completion token's cancel AfterWrite — C
-/// `asTrapWriteAfter` on a put-callback that never got to reply.
+/// left to its channel, which frees it unanswered ([`ChannelWrite`]).
 #[cfg(tokio_backend)]
 async fn run_write_notify_queue(
     mut control: tokio::sync::mpsc::UnboundedReceiver<WriteNotifyQueueMsg>,
@@ -8708,32 +8788,19 @@ async fn run_write_notify_queue(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
     minor: CircuitMinor,
 ) {
-    let mut pending: Vec<PendingWriteNotify> = Vec::new();
+    let mut pending: Vec<DeferredWrite> = Vec::new();
     let mut owed = false;
     loop {
-        let next = next_write_notify_step(&mut pending, &mut control);
+        let next = next_write_notify_step(&pending, &mut control);
         match outbox.flush_before_waiting(&mut owed, next).await {
             WriteNotifyStep::Control(None) => break,
-            WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::Queue(p))) => pending.push(*p),
-            WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::FreeChannel(sid))) => {
-                pending.retain(|p| p.sid != sid)
+            WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::Queue(write))) => {
+                pending.push(write)
             }
-            #[cfg(tokio_backend)]
-            WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::Retire(sids, done))) => {
-                for (mut p, ended) in take_owed_writes(&mut pending, |p| sids.contains(&p.sid)) {
-                    let _ = p.settle(ended, &outbox, &events, minor.get());
-                    owed = true;
-                }
-                let _ = done.send(());
-            }
-            WriteNotifyStep::Settled(idx, res) => {
+            WriteNotifyStep::Settled(idx) => {
                 // Settling removes the entry, so the queue is bounded by what
                 // is genuinely in flight — no reaping pass to keep it so.
-                let mut p = pending.remove(idx);
-                // An unshippable reply (16k-array boundary) is dropped, as it
-                // is on the blocking driver's owner; the circuit keeps serving.
-                let _ = p.settle(res, &outbox, &events, minor.get());
-                owed = true;
+                owed |= pending.remove(idx).settle(&outbox, &events, minor.get());
             }
         }
     }
@@ -9568,19 +9635,25 @@ mod write_notify_queue_tests {
     //! out of it.
 
     use super::{
-        CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE_NOTIFY, CaHeader, PendingWriteNotify,
-        PutNotifyCompletion, WriteNotifyReply, next_settled_write_notify,
+        CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE_NOTIFY, CaHeader, ChannelWrite, DeferredWrite,
+        PendingWriteNotify, PutNotifyCompletion, WriteNotifyReply, next_settled_write_notify,
     };
     #[cfg(tokio_backend)]
     use super::{
         WriteNotifyQueueMsg, WriteNotifyStep, next_write_notify_step, run_write_notify_queue,
     };
 
-    fn ioid(p: &PendingWriteNotify) -> u32 {
-        match &p.reply {
+    fn ioid(write: &DeferredWrite) -> u32 {
+        match &write.lock().as_ref().expect("still owed").reply {
             super::DeferredReply::WriteNotify { reply, .. } => reply.ioid,
             super::DeferredReply::WriteFailure { .. } => panic!("a put callback"),
         }
+    }
+
+    /// [`pending`], as its channel and the completion owner share it.
+    fn deferred(ioid: u32) -> (DeferredWrite, tokio::sync::oneshot::Sender<()>) {
+        let (p, tx) = pending(ioid);
+        (DeferredWrite::new(p), tx)
     }
 
     /// One in-flight put-callback plus the sender that ends it, as
@@ -9601,19 +9674,10 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion: PutNotifyCompletion::new(None).0,
-            #[cfg(tokio_backend)]
             sid: 1,
             // No record parks a notify here, so nothing to cancel.
             cancel: None,
         };
-        (p, tx)
-    }
-
-    /// [`pending`] on channel `sid` of the async server's queue.
-    #[cfg(tokio_backend)]
-    fn pending_on(sid: u32, ioid: u32) -> (PendingWriteNotify, tokio::sync::oneshot::Sender<()>) {
-        let (mut p, tx) = pending(ioid);
-        p.sid = sid;
         (p, tx)
     }
 
@@ -9643,7 +9707,6 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion,
-            #[cfg(tokio_backend)]
             sid: 1,
             cancel: None,
         };
@@ -9699,15 +9762,15 @@ mod write_notify_queue_tests {
     // backend.
     #[tokio::test]
     async fn two_ready_completions_leave_in_queue_order() {
-        let (p_first, tx_first) = pending(0x1111);
-        let (p_second, tx_second) = pending(0x2222);
+        let (p_first, tx_first) = deferred(0x1111);
+        let (p_second, tx_second) = deferred(0x2222);
         tx_first.send(()).expect("first receiver alive");
         tx_second.send(()).expect("second receiver alive");
 
-        let mut queue = vec![p_first, p_second];
-        let (res, idx) = next_settled_write_notify(&mut queue).await;
+        let queue = vec![p_first, p_second];
+        let idx = next_settled_write_notify(&queue).await;
         assert_eq!(
-            res,
+            queue[idx].lock().as_mut().expect("still owed").rx.end_now(),
             super::WriteEnded::Done,
             "the receiver fired, so the chain reported"
         );
@@ -9722,13 +9785,13 @@ mod write_notify_queue_tests {
     // backend.
     #[tokio::test]
     async fn queue_order_is_what_decides_it_not_the_ioid() {
-        let (p_second, tx_second) = pending(0x2222);
-        let (p_first, tx_first) = pending(0x1111);
+        let (p_second, tx_second) = deferred(0x2222);
+        let (p_first, tx_first) = deferred(0x1111);
         tx_second.send(()).expect("second receiver alive");
         tx_first.send(()).expect("first receiver alive");
 
-        let mut queue = vec![p_second, p_first];
-        let (_res, idx) = next_settled_write_notify(&mut queue).await;
+        let queue = vec![p_second, p_first];
+        let idx = next_settled_write_notify(&queue).await;
         assert_eq!(ioid(&queue[idx]), 0x2222);
     }
 
@@ -9738,13 +9801,14 @@ mod write_notify_queue_tests {
     #[tokio::test]
     async fn an_empty_queue_never_reports() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WriteNotifyQueueMsg>();
-        tx.send(WriteNotifyQueueMsg::FreeChannel(7))
+        let (write, _tx_never_fires) = deferred(7);
+        tx.send(WriteNotifyQueueMsg::Queue(write))
             .expect("owner alive");
-        let step = next_write_notify_step(&mut [], &mut rx).await;
+        let step = next_write_notify_step(&[], &mut rx).await;
         assert!(
             matches!(
                 step,
-                WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::FreeChannel(7)))
+                WriteNotifyStep::Control(Some(WriteNotifyQueueMsg::Queue(_)))
             ),
             "an empty queue must not win the select"
         );
@@ -9752,7 +9816,7 @@ mod write_notify_queue_tests {
 
     /// `CA_PROTO_CLEAR_CHANNEL` takes out the cleared channel's pending
     /// put-callbacks and nothing else — C `rsrvFreePutNotify`
-    /// (`rsrv/camessage.c:1889`). The dropped ones answer nothing, so a stuck
+    /// (`rsrv/camessage.c:1943`). The freed ones answer nothing, so a stuck
     /// record cannot later emit a completion carrying a freed channel's ioid.
     #[cfg(tokio_backend)]
     #[tokio::test]
@@ -9776,15 +9840,18 @@ mod write_notify_queue_tests {
         // The cleared channel's two put-callbacks are still in flight — their
         // senders are held un-fired for the whole test, which is the case the
         // clear exists for: a record that has not reported and may never.
-        let (p_cleared, _stuck) = pending_on(10, 0xAAAA);
-        let (p_kept, tx_kept) = pending_on(20, 0xBBBB);
-        let (p_cleared_2, _stuck_2) = pending_on(10, 0xCCCC);
-        send(WriteNotifyQueueMsg::Queue(Box::new(p_cleared)));
-        send(WriteNotifyQueueMsg::Queue(Box::new(p_kept)));
-        send(WriteNotifyQueueMsg::Queue(Box::new(p_cleared_2)));
-        // Ordered behind the three queue messages on the same channel, so the
-        // owner has all three in hand when it runs.
-        send(WriteNotifyQueueMsg::FreeChannel(10));
+        let (p_cleared, _stuck) = deferred(0xAAAA);
+        let (p_kept, tx_kept) = deferred(0xBBBB);
+        let (p_cleared_2, _stuck_2) = deferred(0xCCCC);
+        let cleared = vec![
+            ChannelWrite(p_cleared.clone()),
+            ChannelWrite(p_cleared_2.clone()),
+        ];
+        send(WriteNotifyQueueMsg::Queue(p_cleared));
+        send(WriteNotifyQueueMsg::Queue(p_kept));
+        send(WriteNotifyQueueMsg::Queue(p_cleared_2));
+        // The clear, before the owner has run: the channel frees its writes.
+        drop(cleared);
         tx_kept.send(()).expect("receiver alive");
 
         drop(tx);
@@ -9806,8 +9873,8 @@ mod write_notify_queue_tests {
             events.clone(),
             super::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
         ));
-        let (p, _tx_never_fires) = pending(0xD00D);
-        tx.send(WriteNotifyQueueMsg::Queue(Box::new(p)))
+        let (write, _tx_never_fires) = deferred(0xD00D);
+        tx.send(WriteNotifyQueueMsg::Queue(write))
             .expect("owner alive");
         drop(tx);
         owner.await.expect("owner ends when its sender is dropped");
@@ -9845,17 +9912,17 @@ mod write_notify_queue_tests {
         }
     }
 
-    /// Hand `p` to the blocking driver's event task, with `destroyed` the
+    /// Hand `write` to the blocking driver's event task, with `destroyed` the
     /// channels a destroy left, and run the task until it waits.
     fn settle_on_event_task(
-        p: PendingWriteNotify,
+        write: DeferredWrite,
         sink: Staged,
         destroyed: super::DestroyedCids,
     ) -> bool {
         use std::future::Future;
         let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
         ctl_tx
-            .send(super::EventTaskControl::WriteComplete(Box::new(p)))
+            .send(super::EventTaskControl::WriteComplete(write))
             .unwrap();
         let user = std::sync::Arc::new(epics_base_rs::server::event_queue::EventUser::new());
         let mut task = std::pin::pin!(super::run_event_task(
@@ -9877,14 +9944,14 @@ mod write_notify_queue_tests {
     /// commit reports the peer gone, though the sink's sends still succeed.
     #[test]
     fn a_refused_completion_stage_ends_the_event_task() {
-        let (p, tx) = pending(0x1111);
+        let (write, tx) = deferred(0x1111);
         tx.send(()).unwrap();
         let sink = Staged {
             refuse: true,
             ..Staged::default()
         };
         assert!(
-            settle_on_event_task(p, sink.clone(), super::DestroyedCids::default()),
+            settle_on_event_task(write, sink.clone(), super::DestroyedCids::default()),
             "the control sender is still held, so only the refused stage can end it"
         );
         assert_eq!(
@@ -9893,19 +9960,19 @@ mod write_notify_queue_tests {
         );
     }
 
-    /// A put-callback handed over before a destroy's sweep takes the client
-    /// lock is answered ahead of its channel's `CA_PROTO_SERVER_DISCONN`,
-    /// though the wake-up is polled before the control queue: the sweep
-    /// takes what is queued first. pcas has one `out` buffer, and the reply
-    /// is in it before `channelDestroyEventNotify` commits the disconnect
+    /// A put-callback on a channel the database destroyed is answered ahead
+    /// of the channel's `CA_PROTO_SERVER_DISCONN`, though the wake-up is
+    /// polled before the control queue that hands the write over: the sweep
+    /// takes it from the channel. pcas has one `out` buffer, and the reply is
+    /// in it before `channelDestroyEventNotify` commits the disconnect
     /// (`casStrmClient.cc:2171-2209`).
     #[test]
     fn a_write_handed_over_before_a_sweep_is_answered_ahead_of_the_retirement() {
-        let (p, _never_fires) = pending(0x2222);
+        let (write, _never_fires) = deferred(0x2222);
         let destroyed = super::DestroyedCids::default();
-        destroyed.destroy(1);
+        destroyed.destroy_with(1, vec![ChannelWrite(write.clone())]);
         let sink = Staged::default();
-        assert!(!settle_on_event_task(p, sink.clone(), destroyed));
+        assert!(!settle_on_event_task(write, sink.clone(), destroyed));
         assert_eq!(
             *sink.log.lock().unwrap(),
             [
@@ -9938,7 +10005,6 @@ mod write_notify_queue_tests {
                 route: super::CompletionRoute::Events,
             },
             completion,
-            #[cfg(tokio_backend)]
             sid: 1,
             cancel: None,
         };
@@ -9947,7 +10013,7 @@ mod write_notify_queue_tests {
             ..Staged::default()
         };
         assert!(!settle_on_event_task(
-            p,
+            DeferredWrite::new(p),
             sink.clone(),
             super::DestroyedCids::default()
         ));

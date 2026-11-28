@@ -144,11 +144,7 @@ impl FieldDesc {
     /// it occupies in a monitor `BitSet`. Returns `None` if any path segment
     /// is missing or the root descriptor is not a structure.
     pub fn bit_for_path(&self, path: &str) -> Option<usize> {
-        if path.is_empty() {
-            return Some(0); // root
-        }
-        let parts: Vec<&str> = path.split('.').collect();
-        find_bit_for_path(self, 0, &parts).map(|(idx, _)| idx)
+        self.bit_span_for_path(path).map(|(idx, _)| idx)
     }
 
     /// Resolve a dotted field path to its `(start, end)` bit span —
@@ -157,35 +153,33 @@ impl FieldDesc {
     /// bit. Returns `None` for a missing segment; the empty path is the
     /// root's full span.
     pub(crate) fn bit_span_for_path(&self, path: &str) -> Option<(usize, usize)> {
-        if path.is_empty() {
-            return Some((0, self.total_bits()));
+        let mut desc = self;
+        let mut base = 0;
+        if !path.is_empty() {
+            for head in path.split('.') {
+                let FieldDesc::Structure { fields, .. } = desc else {
+                    return None;
+                };
+                let mut offset = base + 1;
+                let mut found = None;
+                for (name, child) in fields {
+                    if name == head {
+                        found = Some(child);
+                        break;
+                    }
+                    offset += child.total_bits();
+                }
+                desc = found?;
+                base = offset;
+            }
         }
-        let parts: Vec<&str> = path.split('.').collect();
-        find_bit_for_path(self, 0, &parts)
+        Some((base, base + desc.total_bits()))
     }
 
     /// True iff this descriptor names a string type (Scalar/String).
     pub fn is_string_like(&self) -> bool {
         matches!(self, FieldDesc::Scalar(ScalarType::String))
     }
-}
-
-fn find_bit_for_path(desc: &FieldDesc, base: usize, path: &[&str]) -> Option<(usize, usize)> {
-    if path.is_empty() {
-        return Some((base, base + desc.total_bits()));
-    }
-    let head = path[0];
-    let tail = &path[1..];
-    if let FieldDesc::Structure { fields, .. } = desc {
-        let mut offset = base + 1;
-        for (name, child) in fields {
-            if name == head {
-                return find_bit_for_path(child, offset, tail);
-            }
-            offset += child.total_bits();
-        }
-    }
-    None
 }
 
 impl fmt::Display for FieldDesc {

@@ -562,9 +562,9 @@ enum CoordRequest {
         server_addr: SocketAddr,
         anomaly: bool,
     },
-    /// Time since this channel's circuit last received any frame.
-    /// `None` if the channel isn't operational. Mirrors libca
-    /// `ca_receive_watchdog_delay`.
+    /// Time left before this channel's circuit's receive watchdog acts,
+    /// `None` if the channel isn't operational or the watchdog is cancelled.
+    /// Mirrors libca `ca_receive_watchdog_delay`.
     GetWatchdogDelay {
         cid: u32,
         reply: oneshot::Sender<Option<Duration>>,
@@ -3240,21 +3240,20 @@ impl CaChannel {
         self.user_data.lock().take()
     }
 
-    /// Time since the underlying TCP virtual circuit last received
-    /// any message from the server. Mirrors libca
-    /// `ca_receive_watchdog_delay(chid)` (oldChannelNotify.cpp:703) —
-    /// hung-server detection. Returns `Duration::ZERO` when the
-    /// channel isn't operational (the watchdog isn't running).
-    pub async fn receive_watchdog_delay(&self) -> Duration {
+    /// Time left before the receive watchdog of the channel's circuit acts
+    /// on a quiet server (probes it, then calls it unresponsive); zero once
+    /// due. Mirrors libca `ca_receive_watchdog_delay(chid)`
+    /// (oldChannelNotify.cpp:703), which reads the circuit's
+    /// `tcpRecvWatchdog` timer. `None` where C returns `-DBL_MAX`: the
+    /// channel is not connected, or its circuit is unresponsive and the
+    /// watchdog cancelled.
+    pub async fn receive_watchdog_delay(&self) -> Option<Duration> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::GetWatchdogDelay {
             cid: self.cid,
             reply: reply_tx,
         });
-        match reply_rx.await {
-            Ok(Some(d)) => d,
-            _ => Duration::ZERO,
-        }
+        reply_rx.await.ok().flatten()
     }
 }
 
@@ -3667,7 +3666,7 @@ async fn run_coordinator(
                         let delay = channels
                             .get(&cid)
                             .and_then(|ch| ch.link.circuit())
-                            .and_then(|circuit| circuit.since_last_rx());
+                            .and_then(|circuit| circuit.watchdog_delay());
                         let _ = reply.send(delay);
                     }
                     CoordRequest::GetHostMinorProtocol { cid, reply } => {
@@ -6300,6 +6299,106 @@ mod monitor_pause_tests {
             matches!(got, Err(CaError::ServerError(192))),
             "ECA_DISCONN must bypass pause"
         );
+    }
+}
+
+#[cfg(all(test, tokio_backend))]
+mod receive_watchdog_delay_tests {
+    //! `ca_receive_watchdog_delay` answers from the receive watchdog of the
+    //! channel's own circuit, and has no answer (C `-DBL_MAX`) off one.
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_delay_is_the_time_left_on_the_channels_circuit() {
+        let addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (found_tx, found_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (search_tx, _search_rx) = mpsc::unbounded_channel();
+        let (transport_tx, mut commands) = mpsc::unbounded_channel();
+        #[cfg(ca_beacon_monitor)]
+        let (beacon_ctrl_tx, _beacon_ctrl_rx) = mpsc::unbounded_channel();
+        let _coordinator = tokio::spawn(run_coordinator(
+            coord_rx,
+            found_rx,
+            event_rx,
+            search_tx,
+            transport_tx,
+            types::InFlightOps::new(),
+            types::CidAllocator::new(),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(CaDiagnostics::default()),
+            types::CaExceptionSlot::default(),
+            Arc::new(dashmap::DashMap::new()),
+            #[cfg(ca_beacon_monitor)]
+            beacon_ctrl_tx,
+        ));
+        let ch = CaChannel::for_test(coord_tx.clone());
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: ch.cid,
+                pv_name: "WD:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        assert_eq!(ch.receive_watchdog_delay().await, None, "not connected");
+
+        found_tx
+            .send(SearchResponse::Found {
+                cid: ch.cid,
+                server_addr: addr,
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(TransportCommand::CreateChannel { .. })
+        ));
+        let circuit = types::CircuitIo::new();
+        event_tx
+            .send(TransportEvent::ChannelCreated(Box::new(
+                types::ChannelCreated {
+                    cid: ch.cid,
+                    sid: 9,
+                    native_type: DbFieldType::Double,
+                    element_count: 1,
+                    access: AccessRights::from_u32(3),
+                    server_addr: addr,
+                    priority: 0,
+                    writer: DirectServerWriter {
+                        write_tx: mpsc::unbounded_channel().0,
+                        pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        io: circuit.clone(),
+                    },
+                },
+            )))
+            .unwrap();
+        while conn_rx.recv().await.expect("connection events") != ConnectionEvent::Connected {}
+
+        let left = Duration::from_secs(7);
+        circuit.show_watchdog(Some(epics_base_rs::runtime::task::deadline_from_now(left)));
+        let delay = ch
+            .receive_watchdog_delay()
+            .await
+            .expect("an armed watchdog");
+        assert!(
+            delay <= left && delay > left - Duration::from_secs(1),
+            "{delay:?}"
+        );
+        circuit.show_watchdog(None);
+        assert_eq!(ch.receive_watchdog_delay().await, None, "cancelled");
+
+        circuit.show_watchdog(Some(epics_base_rs::runtime::task::deadline_from_now(left)));
+        event_tx
+            .send(TransportEvent::TcpClosed {
+                server_addr: addr,
+                priority: 0,
+                circuit,
+            })
+            .unwrap();
+        while conn_rx.recv().await.expect("connection events") != ConnectionEvent::Disconnected {}
+        assert_eq!(ch.receive_watchdog_delay().await, None, "disconnected");
     }
 }
 

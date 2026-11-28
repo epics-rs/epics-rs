@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
 
 use dashmap::DashMap;
 use epics_base_rs::error::{CaError, CaResult};
@@ -907,10 +906,11 @@ impl InFlightOps {
 /// behind one lock rather than inside an actor.
 pub(crate) struct CircuitIo {
     table: parking_lot::Mutex<IoTable>,
-    /// When the circuit last received anything from its server, `None`
-    /// before the first frame: libca's per-circuit `tcpRecvWatchdog`,
-    /// read by `ca_receive_watchdog_delay`.
-    last_rx: parking_lot::Mutex<Option<Instant>>,
+    /// When the circuit's receive watchdog next acts, `None` while it is
+    /// cancelled: libca's per-circuit `tcpRecvWatchdog` timer, read by
+    /// `ca_receive_watchdog_delay`. Only the read loop that runs the
+    /// watchdog writes it.
+    watchdog_expiry: parking_lot::Mutex<Option<epics_base_rs::runtime::task::Instant>>,
     /// The minor version the server's `CA_PROTO_VERSION` declared (libca's
     /// `tcpiiu::minorProtocolVersion`), [`Self::UNDECLARED`] until that frame
     /// arrives.
@@ -1014,7 +1014,7 @@ impl CircuitIo {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
-            last_rx: parking_lot::Mutex::new(None),
+            watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU32::new(Self::UNDECLARED),
         })
     }
@@ -1037,15 +1037,19 @@ impl CircuitIo {
         self.declared_minor().unwrap_or(0)
     }
 
-    /// Stamp a receipt from the server, whatever it carried.
-    pub(crate) fn note_rx(&self) {
-        *self.last_rx.lock() = Some(Instant::now());
+    /// Show the deadline the read loop's watchdog is waiting on.
+    pub(crate) fn show_watchdog(&self, expiry: Option<epics_base_rs::runtime::task::Instant>) {
+        *self.watchdog_expiry.lock() = expiry;
     }
 
-    /// Time since the circuit last received anything, `None` before the
-    /// first frame.
-    pub(crate) fn since_last_rx(&self) -> Option<std::time::Duration> {
-        self.last_rx.lock().map(|at| at.elapsed())
+    /// Time left before the receive watchdog acts, zero once it is due,
+    /// `None` while it is cancelled — C `epicsTimer::getExpireDelay`
+    /// (`epicsTimer.h:117-128`), which returns `-DBL_MAX` for that.
+    pub(crate) fn watchdog_delay(&self) -> Option<std::time::Duration> {
+        let now = epics_base_rs::runtime::task::Instant::now();
+        self.watchdog_expiry
+            .lock()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     /// Register `waiter` under a fresh `ioid`, or `Disconnected` when the

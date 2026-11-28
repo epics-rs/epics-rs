@@ -4,7 +4,7 @@
 // the runtime seam and `start_paused` cannot advance the seam's clock.
 // Ratcheted DOWN, never up, without running the survivors on that backend.
 
-// RTEMS-EXEC-MODEL-ALLOW(16): the flavored tests drive the TCP transport
+// RTEMS-EXEC-MODEL-ALLOW(15): the flavored tests drive the TCP transport
 // over tokio::net, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
 //
@@ -22,9 +22,6 @@
 //
 // 14 -> 15 for `error_echoing_a_recovery_re_read_uninstalls_it`, run and
 // passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
-//
-// 15 -> 16 for `a_rejected_frame_still_stamps_its_circuit`, run and passing
-// under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -660,6 +657,12 @@ impl CircuitWatchdog {
 
     pub(super) fn is_armed(&self) -> bool {
         self.armed
+    }
+
+    /// The deadline while armed, `None` while cancelled — the timer state C
+    /// `tcpRecvWatchdog::delay` reads.
+    pub(super) fn expiry(&self) -> Option<epics_base_rs::runtime::task::Instant> {
+        self.armed.then_some(self.deadline)
     }
 
     /// Refresh the suspend-detection anchor at the top of a loop iteration.
@@ -2667,6 +2670,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // iteration. When the sleep branch wakes, the wall-clock skip since
         // this point reveals whether the host was suspended during the await.
         watchdog.note_iteration();
+        // What `ca_receive_watchdog_delay` reads is the deadline this
+        // iteration parks on.
+        io.show_watchdog(watchdog.expiry());
         // Not processing a message while parked in `select!` (blocked in
         // the socket read / watchdog / beacon wait). C `_receiveThreadIsBusy`
         // is false here; the send watchdog may mark the circuit unresponsive
@@ -2803,9 +2809,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         // Re-arm the watchdog (C `messageArrivalNotify` restarts the timer;
         // an unresponsive circuit's cancelled timer comes back here).
         watchdog.data_arrived();
-        // Stamped before any parsing, so an ECHO reply or a frame the
-        // parser later rejects still counts as proof of liveness.
-        io.note_rx();
         // Recovery: clear the shared unresponsive state and emit the sole
         // `CircuitResponsive`, whether the stall was first seen on the send
         // watchdog (`write_loop`) or on this read loop's echo watchdog.
@@ -3607,6 +3610,48 @@ mod read_loop_tests {
         (server_end, event_rx, write_rx, beacon_tx, task)
     }
 
+    /// Let the read loop handle what was handed to it and park again.
+    async fn settle() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// What `ca_receive_watchdog_delay` reads is the time left before the
+    /// receive watchdog acts (C `tcpRecvWatchdog::delay`), not the time since
+    /// the last receipt: data and healthy beacons restart it, the idle expiry
+    /// moves it to the echo window, and the echo timeout cancels it.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_delay_is_the_time_left_before_it_acts() {
+        let io = crate::client::types::CircuitIo::new();
+        let (mut server_end, _events, _writes, beacon_tx, task) = spawn_read_loop(io.clone());
+        settle().await;
+        let idle = Duration::from_secs(echo_idle_secs());
+        let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
+        let s = Duration::from_secs;
+        assert_eq!(io.watchdog_delay(), Some(idle), "armed at connect");
+
+        tokio::time::sleep(s(10)).await;
+        assert_eq!(io.watchdog_delay(), Some(idle - s(10)));
+        beacon_tx.send(false).expect("beacon channel alive");
+        settle().await;
+        assert_eq!(io.watchdog_delay(), Some(idle), "a healthy beacon");
+
+        tokio::time::sleep(s(10)).await;
+        server_end
+            .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+            .await
+            .expect("write echo");
+        settle().await;
+        assert_eq!(io.watchdog_delay(), Some(idle), "data");
+
+        tokio::time::sleep(idle + s(1)).await;
+        assert_eq!(io.watchdog_delay(), Some(echo - s(1)), "probing");
+        tokio::time::sleep(echo).await;
+        assert_eq!(io.watchdog_delay(), None, "cancelled as unresponsive");
+        task.abort();
+    }
+
     /// Healthy beacon arriving partway through the idle window
     /// pushes the deadline forward (libca `beaconArrivalNotify`).
     /// Without the refresh, the loop would echo at t=30 s; with
@@ -4265,52 +4310,6 @@ mod malformed_header_close_tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
         drop(client);
-    }
-
-    /// The circuit's receipt stamp, which `ca_receive_watchdog_delay`
-    /// reads, is taken before parsing: a frame the parser rejects still
-    /// shows the server alive. A circuit that has received nothing has no
-    /// stamp.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_rejected_frame_still_stamps_its_circuit() {
-        let (server_addr, mut event_rx, event_tx, write_tx, ba_rx, in_flight) = loop_inputs();
-        let (client_io, server_io) = tokio::io::duplex(256);
-        let io = crate::client::types::CircuitIo::new();
-        assert_eq!(io.since_last_rx(), None);
-
-        let loop_handle = tokio::spawn(read_loop(
-            server_io,
-            server_addr,
-            0,
-            event_tx,
-            DirectServerWriter {
-                write_tx,
-                pending_frames: Default::default(),
-                io: io.clone(),
-            },
-            ba_rx,
-            in_flight,
-            crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
-            drained_socket_probe(),
-            CircuitWatchdog::new(),
-        ));
-
-        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
-        hdr.postsize = 12;
-        let mut client = client_io;
-        client
-            .write_all(&hdr.to_bytes())
-            .await
-            .expect("write bad header");
-        client.flush().await.expect("flush");
-
-        let closed = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-            .await
-            .expect("read_loop closes on a misaligned payload");
-        assert!(matches!(closed, Some(TransportEvent::TcpClosed { .. })));
-        assert!(io.since_last_rx().is_some());
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
     }
 
     /// Control: a *partial* extended header (only 20 of 24 bytes) must

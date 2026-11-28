@@ -1,6 +1,5 @@
 use epics_macros_rs::EpicsRecord;
 
-use crate::server::record::MENU_YES_NO;
 use crate::types::PvString;
 
 /// `int64inRecord.c:225` `get_control_double` lists one field the shared
@@ -75,57 +74,40 @@ const INT64IN_STATUS: crate::server::record::ProcessStatusRule =
     spill(INP, HIHI, LOLO, HIGH, LOW, HHSV, LLSV, HSV, LSV, OLDSIMM, SSCN, SIMPVT)
 )]
 pub struct Int64inRecord {
-    #[field(type = "Int64")]
     pub val: i64,
-    #[field(type = "PvStr")]
     pub egu: PvString,
     // HOPR/LOPR/HYST/ADEL/MDEL are DBF_INT64 (int64inRecord.dbd.pod:140-268),
     // not DBF_DOUBLE. Modeling them as i64 keys the string→native put parse on
     // the integer row (`epicsParseInt64`), so a fractional or out-of-i64-range
     // caput is REFUSED, matching C; served over CA as DBR_DOUBLE via
     // `EpicsValue::Int64`'s wire mapping, the same as VAL.
-    #[field(type = "Int64")]
     pub hopr: i64,
-    #[field(type = "Int64")]
     pub lopr: i64,
-    #[field(type = "Int64")]
     pub hyst: i64,
     // LALM is DBF_INT64 too, but `special(SPC_NOMOD)` (dbd:233-236): read-only,
     // so no client put reaches the parse. It is the alarm ladder's own
     // `epicsInt64 lalm` (`int64inRecord.c:262`) — the value the hysteresis
     // arm compares a threshold against — so it holds that threshold exactly
     // rather than as a rounded double.
-    #[field(type = "Int64")]
     pub lalm: i64,
-    #[field(type = "Int64")]
     pub adel: i64,
-    #[field(type = "Int64")]
     pub mdel: i64,
     // Alarm-range time-constant filter (int64inRecord.c::checkAlarms:303-349).
     // AFTC > 0 low-pass-filters the integer alarmRange so transient
     // excursions don't immediately alarm; AFVL is the accumulator.
-    #[field(type = "Double")]
     pub aftc: f64,
-    #[field(type = "Double")]
     pub afvl: f64,
-    #[field(type = "Int64")]
     pub alst: i64,
-    #[field(type = "Int64")]
     pub mlst: i64,
     // SIMM is `DBF_MENU menu(menuYesNo)` (int64inRecord.dbd.pod:279-283):
     // the two-choice NO/YES simulation menu, served as DBR_ENUM.
-    #[field(type = "Short", menu_choices = MENU_YES_NO)]
     pub simm: i16,
-    #[field(type = "PvStr", link)]
     pub siml: PvString,
-    #[field(type = "PvStr", link)]
     pub siol: PvString,
     // SVAL is `DBF_INT64` (int64inRecord.dbd.pod:270-272) — the BUFFER C's
     // `readValue` reads SIOL into (`dbGetLink(&prec->siol, DBR_INT64,
     // &prec->sval)`, int64inRecord.c:409) before publishing `val = sval`.
-    #[field(type = "Int64")]
     pub sval: i64,
-    #[field(type = "Short")]
     pub sims: i16,
     // SDLY — "Sim. Mode Async Delay" (`DBF_DOUBLE`, `initial("-1.0")`,
     // int64inRecord.dbd.pod:301-307). A non-negative SDLY makes the simulated SIOL read asynchronous:
@@ -133,7 +115,6 @@ pub struct Int64inRecord {
     // and holds PACT across the delay (int64inRecord.c:398-405). The framework reads the delay
     // via `resolve_field("SDLY")`, which falls back to the dbd `initial`, so
     // this field is the record's own store for it rather than a requirement.
-    #[field(type = "Double")]
     pub sdly: f64,
 }
 

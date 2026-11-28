@@ -595,25 +595,24 @@ fn test_read_only_field() {
     #[derive(EpicsRecord)]
     #[record(type = "ai", crate_path = "epics_base_rs")]
     struct TestRecord {
-        #[field(type = "Double")]
         pub val: f64,
-        #[field(type = "String", read_only)]
-        pub name: String,
+        #[field(read_only)]
+        pub egu: String,
     }
 
     let mut rec = TestRecord {
         val: 1.0,
-        name: "fixed".into(),
+        egu: "fixed".into(),
     };
 
-    match rec.get_field("NAME") {
+    match rec.get_field("EGU") {
         Some(EpicsValue::String(s)) => assert_eq!(s, "fixed"),
         other => panic!("expected String, got {:?}", other),
     }
 
-    rec.put_field("NAME", EpicsValue::String("changed".into()))
+    rec.put_field("EGU", EpicsValue::String("changed".into()))
         .unwrap();
-    assert_eq!(rec.name, "changed");
+    assert_eq!(rec.egu, "changed");
 
     rec.put_field("VAL", EpicsValue::Double(2.0)).unwrap();
     match rec.get_field("VAL") {

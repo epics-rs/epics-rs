@@ -37,7 +37,9 @@
 //! table here, the one numbering a `FieldSlot` uses. Names are as
 //! declared; a name that is not a Rust identifier has each other
 //! character replaced by `_`, a leading digit prefixed by `_`, and a
-//! keyword suffixed by `_`.
+//! keyword suffixed by `_`. The same path names, as a type, the field's
+//! storage class (`server::record::store`), which `#[derive(EpicsRecord)]`
+//! stores a member of that name through.
 
 #![allow(clippy::all)]
 
@@ -2131,101 +2133,178 @@ pub static RECORD_TYPES: &[&str] = &["epid", "throttle", "timestamp"];
 // Module names are the record type names as declared (`aSub`).
 #[allow(non_snake_case)]
 pub mod slots {
-    use epics_base_rs::server::record::FieldSlot;
+    use epics_base_rs::server::record::{FieldSlot, store};
 
     pub mod epid {
-        use super::FieldSlot;
+        use super::{FieldSlot, store};
         pub const VAL: FieldSlot = FieldSlot(0);
+        pub type VAL = store::Double;
         pub const SMSL: FieldSlot = FieldSlot(1);
+        pub type SMSL = store::Menu;
         pub const STPL: FieldSlot = FieldSlot(2);
+        pub type STPL = store::Link;
         pub const INP: FieldSlot = FieldSlot(3);
+        pub type INP = store::Link;
         pub const OUTL: FieldSlot = FieldSlot(4);
+        pub type OUTL = store::Link;
         pub const TRIG: FieldSlot = FieldSlot(5);
+        pub type TRIG = store::Link;
         pub const TVAL: FieldSlot = FieldSlot(6);
+        pub type TVAL = store::Double;
         pub const CVAL: FieldSlot = FieldSlot(7);
+        pub type CVAL = store::Double;
         pub const CVLP: FieldSlot = FieldSlot(8);
+        pub type CVLP = store::Double;
         pub const OVAL: FieldSlot = FieldSlot(9);
+        pub type OVAL = store::Double;
         pub const OVLP: FieldSlot = FieldSlot(10);
+        pub type OVLP = store::Double;
         pub const PREC: FieldSlot = FieldSlot(11);
+        pub type PREC = store::Short;
         pub const MDT: FieldSlot = FieldSlot(12);
+        pub type MDT = store::Double;
         pub const FMOD: FieldSlot = FieldSlot(13);
+        pub type FMOD = store::Menu;
         pub const FBON: FieldSlot = FieldSlot(14);
+        pub type FBON = store::Menu;
         pub const FBOP: FieldSlot = FieldSlot(15);
+        pub type FBOP = store::Menu;
         pub const KP: FieldSlot = FieldSlot(16);
+        pub type KP = store::Double;
         pub const KI: FieldSlot = FieldSlot(17);
+        pub type KI = store::Double;
         pub const KD: FieldSlot = FieldSlot(18);
+        pub type KD = store::Double;
         pub const EGU: FieldSlot = FieldSlot(19);
+        pub type EGU = store::String;
         pub const HOPR: FieldSlot = FieldSlot(20);
+        pub type HOPR = store::Double;
         pub const LOPR: FieldSlot = FieldSlot(21);
+        pub type LOPR = store::Double;
         pub const DRVH: FieldSlot = FieldSlot(22);
+        pub type DRVH = store::Double;
         pub const DRVL: FieldSlot = FieldSlot(23);
+        pub type DRVL = store::Double;
         pub const HIHI: FieldSlot = FieldSlot(24);
+        pub type HIHI = store::Double;
         pub const LOLO: FieldSlot = FieldSlot(25);
+        pub type LOLO = store::Double;
         pub const HIGH: FieldSlot = FieldSlot(26);
+        pub type HIGH = store::Double;
         pub const LOW: FieldSlot = FieldSlot(27);
+        pub type LOW = store::Double;
         pub const HHSV: FieldSlot = FieldSlot(28);
+        pub type HHSV = store::Menu;
         pub const LLSV: FieldSlot = FieldSlot(29);
+        pub type LLSV = store::Menu;
         pub const HSV: FieldSlot = FieldSlot(30);
+        pub type HSV = store::Menu;
         pub const LSV: FieldSlot = FieldSlot(31);
+        pub type LSV = store::Menu;
         pub const HYST: FieldSlot = FieldSlot(32);
+        pub type HYST = store::Double;
         pub const ADEL: FieldSlot = FieldSlot(33);
+        pub type ADEL = store::Double;
         pub const MDEL: FieldSlot = FieldSlot(34);
+        pub type MDEL = store::Double;
         pub const ODEL: FieldSlot = FieldSlot(35);
+        pub type ODEL = store::Double;
         pub const P: FieldSlot = FieldSlot(36);
+        pub type P = store::Double;
         pub const PP: FieldSlot = FieldSlot(37);
+        pub type PP = store::Double;
         pub const I: FieldSlot = FieldSlot(38);
+        pub type I = store::Double;
         pub const IP: FieldSlot = FieldSlot(39);
+        pub type IP = store::Double;
         pub const D: FieldSlot = FieldSlot(40);
+        pub type D = store::Double;
         pub const DP: FieldSlot = FieldSlot(41);
+        pub type DP = store::Double;
         pub const CT: FieldSlot = FieldSlot(42);
+        pub type CT = store::NoAccess;
         pub const CTP: FieldSlot = FieldSlot(43);
+        pub type CTP = store::NoAccess;
         pub const DT: FieldSlot = FieldSlot(44);
+        pub type DT = store::Double;
         pub const DTP: FieldSlot = FieldSlot(45);
+        pub type DTP = store::Double;
         pub const ERR: FieldSlot = FieldSlot(46);
+        pub type ERR = store::Double;
         pub const ERRP: FieldSlot = FieldSlot(47);
+        pub type ERRP = store::Double;
         pub const LALM: FieldSlot = FieldSlot(48);
+        pub type LALM = store::Double;
         pub const ALST: FieldSlot = FieldSlot(49);
+        pub type ALST = store::Double;
         pub const MLST: FieldSlot = FieldSlot(50);
+        pub type MLST = store::Double;
         /// How many fields the type declares here: what
         /// `slot_map!`'s sections must cover.
         pub const COUNT: usize = 51;
     }
 
     pub mod throttle {
-        use super::FieldSlot;
+        use super::{FieldSlot, store};
         pub const VAL: FieldSlot = FieldSlot(0);
+        pub type VAL = store::Double;
         pub const OVAL: FieldSlot = FieldSlot(1);
+        pub type OVAL = store::Double;
         pub const SENT: FieldSlot = FieldSlot(2);
+        pub type SENT = store::Double;
         pub const OSENT: FieldSlot = FieldSlot(3);
+        pub type OSENT = store::Double;
         pub const WAIT: FieldSlot = FieldSlot(4);
+        pub type WAIT = store::Menu;
         pub const HOPR: FieldSlot = FieldSlot(5);
+        pub type HOPR = store::Double;
         pub const LOPR: FieldSlot = FieldSlot(6);
+        pub type LOPR = store::Double;
         pub const DRVLH: FieldSlot = FieldSlot(7);
+        pub type DRVLH = store::Double;
         pub const DRVLL: FieldSlot = FieldSlot(8);
+        pub type DRVLL = store::Double;
         pub const DRVLS: FieldSlot = FieldSlot(9);
+        pub type DRVLS = store::Menu;
         pub const DRVLC: FieldSlot = FieldSlot(10);
+        pub type DRVLC = store::Menu;
         pub const VER: FieldSlot = FieldSlot(11);
+        pub type VER = store::String;
         pub const RPVT: FieldSlot = FieldSlot(12);
+        pub type RPVT = store::NoAccess;
         pub const STS: FieldSlot = FieldSlot(13);
+        pub type STS = store::Menu;
         pub const PREC: FieldSlot = FieldSlot(14);
+        pub type PREC = store::Short;
         pub const DPREC: FieldSlot = FieldSlot(15);
+        pub type DPREC = store::Short;
         pub const DLY: FieldSlot = FieldSlot(16);
+        pub type DLY = store::Double;
         pub const OUT: FieldSlot = FieldSlot(17);
+        pub type OUT = store::Link;
         pub const OV: FieldSlot = FieldSlot(18);
+        pub type OV = store::Menu;
         pub const SINP: FieldSlot = FieldSlot(19);
+        pub type SINP = store::Link;
         pub const SIV: FieldSlot = FieldSlot(20);
+        pub type SIV = store::Menu;
         pub const SYNC: FieldSlot = FieldSlot(21);
+        pub type SYNC = store::Menu;
         /// How many fields the type declares here: what
         /// `slot_map!`'s sections must cover.
         pub const COUNT: usize = 22;
     }
 
     pub mod timestamp {
-        use super::FieldSlot;
+        use super::{FieldSlot, store};
         pub const VAL: FieldSlot = FieldSlot(0);
+        pub type VAL = store::String;
         pub const OVAL: FieldSlot = FieldSlot(1);
+        pub type OVAL = store::String;
         pub const RVAL: FieldSlot = FieldSlot(2);
+        pub type RVAL = store::ULong;
         pub const TST: FieldSlot = FieldSlot(3);
+        pub type TST = store::Menu;
         /// How many fields the type declares here: what
         /// `slot_map!`'s sections must cover.
         pub const COUNT: usize = 4;

@@ -43,8 +43,9 @@
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::parse::Parse;
+use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, ItemFn, Lit, parse_macro_input};
 
 /// Resolve the path to the `runtime` module `#[epics_test]` expands into.
@@ -309,6 +310,13 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Derive macro that implements the `Record` trait for a struct.
 ///
+/// Every member but a `#[state]` one is the field of the record type's `.dbd`
+/// named as the member in upper case, and the `.dbd` types it: the member is
+/// read and written through that field's storage class,
+/// `dbd_generated::slots::<type>::<FIELD>` (`server::record::store`). A member
+/// the `.dbd` does not declare, or whose Rust type its class cannot hold, does
+/// not compile.
+///
 /// # Attributes
 ///
 /// - `#[record(type = "ai")]` — sets the record type name
@@ -343,7 +351,6 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[derive(EpicsRecord)]
 /// #[record(type = "longin", crate_path = "epics_base_rs", soft_input_read_as = Lnog)]
 /// struct Bad {
-///     #[field(type = "Long")]
 ///     val: i32,
 /// }
 /// ```
@@ -356,30 +363,16 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `#[record(type = "longin", process_status = LONGIN_STATUS)]` —
 ///   `Record::process_status_rule` answers the named `ProcessStatusRule`
 /// - `#[record(type = "longin", spill(INP, HIHI))]` — the declared fields the
-///   record keeps no member for, which the framework stores; emits the
-///   sectioned `slot_map!`, so a declared field neither a `#[field]` nor named
+///   record keeps no member for, which the framework stores; emits
+///   `Record::declared_store`, so a declared field neither a member nor named
 ///   here does not compile. `spill()` when there are none.
-/// - `#[field(type = "Double")]` — sets the DBR type for a field
-/// - `#[field(type = "Double", read_only)]` — a `SPC_NOMOD` member:
-///   `put_field` stores it, it gets a `slot_ref` only, and the database's
-///   NOMOD gate refuses a client put
-/// - `#[field(type = "Short", menu_choices = SELM_CHOICES)]` — a
-///   `DBF_MENU` field served as `DBR_ENUM`; `SELM_CHOICES` resolves to a
-///   `&'static [&'static str]` choice table and is emitted through
-///   `Record::menu_field_choices` (the framework promotes the stored menu
-///   index to `EpicsValue::Enum` and attaches these labels).
-/// - `#[field(type = "PvStr", link)]` — a `DBF_INLINK`/`DBF_OUTLINK`/
-///   `DBF_FWDLINK` field, lent through `Record::link_text_ref`. The `type`
-///   cannot say this: link fields and `DBF_STRING` fields share `"PvStr"`
-///   storage, and the `.dbd` class is not visible to the derive.
+/// - `#[field(read_only)]` — a `SPC_NOMOD` member: `put_field` stores it, it
+///   gets a `slot_ref` only, and the database's NOMOD gate refuses a client
+///   put
 /// - `#[state]` — a member the record keeps that is no field of its `.dbd`
 ///   (a C `process()` local that `monitor()` reads); the derive skips it
 ///
-/// Field names are converted from snake_case to UPPER_CASE for EPICS field names.
-///
-/// A member named after a scan-cycle cell (`HYST`, `LALM`, `AFTC`, `AFVL`,
-/// and a numeric `VAL`/`OVAL`) is read by the cycle as a number, so any other
-/// storage type is refused:
+/// `longin`'s `HYST` is `DBF_LONG`, which no `String` holds:
 ///
 /// ```compile_fail
 /// use epics_macros_rs::EpicsRecord;
@@ -387,14 +380,11 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[derive(EpicsRecord)]
 /// #[record(type = "longin", crate_path = "epics_base_rs")]
 /// struct Bad {
-///     #[field(type = "String")]
 ///     hyst: String,
 /// }
 /// ```
 ///
-/// A numeric or `PvStr` member is the record's `Record::slot_mut` at
-/// `slots::<type>::<FIELD>`, so a member the type's `.dbd` does not declare
-/// does not compile:
+/// and `longin` declares no `NO_SUCH_FIELD`:
 ///
 /// ```compile_fail
 /// use epics_macros_rs::EpicsRecord;
@@ -402,7 +392,6 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[derive(EpicsRecord)]
 /// #[record(type = "longin", crate_path = "epics_base_rs")]
 /// struct Bad {
-///     #[field(type = "Long")]
 ///     no_such_field: i32,
 /// }
 /// ```
@@ -490,14 +479,8 @@ struct RecordAttrs {
 struct FieldInfo {
     ident: syn::Ident,
     epics_name: String,
-    dbf_type: String,
+    ty: syn::Type,
     read_only: bool,
-    /// Choice-table expression for a `DBF_MENU` field served as
-    /// `DBR_ENUM` (`#[field(menu_choices = SOME_CONST)]`), or `None` for a
-    /// non-menu field. `SOME_CONST` must resolve to a
-    /// `&'static [&'static str]` in the record's module.
-    menu_choices: Option<syn::Expr>,
-    link: bool,
 }
 
 fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -537,15 +520,13 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         .filter(|f| !f.attrs.iter().any(|a| a.path().is_ident("state")))
     {
         let ident = f.ident.as_ref().unwrap().clone();
-        let (dbf_type, read_only, menu_choices, link) = parse_field_attrs(f)?;
+        let read_only = parse_field_attrs(f)?;
         let epics_name = ident.to_string().to_uppercase();
         field_infos.push(FieldInfo {
             ident,
             epics_name,
-            dbf_type,
+            ty: f.ty.clone(),
             read_only,
-            menu_choices,
-            link,
         });
     }
 
@@ -558,129 +539,136 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     // a bare integer with no `menu()`. The member types the *storage*; only the
     // `.dbd` types the *field*.
 
-    // Generate get_field match arms
+    let record = quote!(#krate::server::record);
+    let rtype = proc_macro2::Ident::new(record_type_str, proc_macro2::Span::call_site());
+    let slots = quote!(#record::dbd_generated::slots::#rtype);
+    let konst = |fi: &FieldInfo| proc_macro2::Ident::new(&fi.epics_name, fi.ident.span());
+    // A call of the member's `FieldStore` impl, by its field's class: a field
+    // the `.dbd` does not declare has no class, and a member type the class
+    // does not hold has no impl, so either fails at the member.
+    let store = |fi: &FieldInfo, method: &str, args: proc_macro2::TokenStream| {
+        let (konst, ty, span) = (konst(fi), &fi.ty, fi.ty.span());
+        let method = proc_macro2::Ident::new(method, span);
+        // Every token of the path at the member's type, so rustc reports an
+        // unimplemented class there and not at the derive.
+        let path = respan(
+            quote!(<#slots::#konst as #record::store::FieldStore<#ty>>),
+            span,
+        );
+        quote_spanned! {span=> #path::#method(#args) }
+    };
+
     let get_arms: Vec<_> = field_infos
         .iter()
         .map(|fi| {
-            let epics_name = &fi.epics_name;
-            let ident = &fi.ident;
-            let conversion = value_to_epics(&krate, &fi.dbf_type, quote!(self.#ident));
-            quote! {
-                #epics_name => Some(#conversion),
-            }
+            let (epics_name, ident) = (&fi.epics_name, &fi.ident);
+            let get = store(fi, "get", quote!(&self.#ident));
+            quote! { #epics_name => Some(#get), }
         })
         .collect();
 
-    // Generate put_field match arms
+    // A `read_only` member is stored like any other: `SPC_NOMOD` is refused
+    // to a client by the database's `check_no_mod` alone.
     let put_arms: Vec<_> = field_infos
         .iter()
         .map(|fi| {
-            let epics_name = &fi.epics_name;
-            let ident = &fi.ident;
-            // A `read_only` member is stored like any other: `SPC_NOMOD` is
-            // refused to a client by the database's `check_no_mod` alone.
-            let extraction = value_from_epics(&krate, &fi.dbf_type, ident);
-            quote! {
-                #epics_name => { #extraction }
-            }
+            let (epics_name, ident) = (&fi.epics_name, &fi.ident);
+            let put = store(fi, "put", quote!(&mut self.#ident, value, #epics_name));
+            quote! { #epics_name => #put?, }
         })
         .collect();
 
-    // `slot_ref`/`slot_mut` over `slots::<record_type>`, through C3's
-    // `slot_map!`. Only a member whose emitted `put_field` arm is a plain
-    // store of the declared kind is mapped (`slot_mut` must store exactly what
-    // `put_field` stores); a read-only one gets a `slot_ref` only. A `menu()`
-    // member is stored `Short` but declared `DBF_MENU`, so it is not mapped
-    // ([`slot_kind`]). A link is `PvStr` too, but its text is never a slot
-    // value.
-    // A mapped name the `.dbd` does not declare has no `slots::` constant and
-    // does not compile.
-    let slotted =
-        |fi: &&FieldInfo| fi.menu_choices.is_none() && !fi.link && slot_kind(&fi.dbf_type);
-    let slot_arm = |fi: &FieldInfo| {
-        let field = proc_macro2::Ident::new(&fi.epics_name, fi.ident.span());
-        let ident = &fi.ident;
-        quote! { #field => #ident }
-    };
-    let rw_slots: Vec<_> = field_infos
-        .iter()
-        .filter(slotted)
-        .filter(|fi| !fi.read_only)
-        .map(slot_arm)
-        .collect();
-    let ro_slots: Vec<_> = field_infos
-        .iter()
-        .filter(slotted)
-        .filter(|fi| fi.read_only)
-        .map(slot_arm)
-        .collect();
-    let slot_methods = if let Some(spill) = &attrs.spill {
-        let rtype = proc_macro2::Ident::new(record_type_str, proc_macro2::Span::call_site());
-        let custom = field_infos
+    // `slot_ref`/`slot_mut` at `slots::<record_type>`, each member's class
+    // deciding whether it is a slot value. A read-only member gets a
+    // `slot_mut` only when the record answers `declared_store`, which the
+    // load path stores through.
+    let slot_arms = |method: &str, rw: bool| -> Vec<_> {
+        field_infos
             .iter()
-            .filter(|fi| !slotted(fi))
-            .map(|fi| proc_macro2::Ident::new(&fi.epics_name, fi.ident.span()));
-        quote! {
-            #krate::slot_map!(#krate::server::record::dbd_generated::slots::#rtype;
-                fields: #(#rw_slots,)* #(#ro_slots),*;
-                custom: #(#custom),*;
-                spill: #(#spill),*);
-        }
-    } else if rw_slots.is_empty() && ro_slots.is_empty() {
-        quote! {}
-    } else {
-        let rtype = proc_macro2::Ident::new(record_type_str, proc_macro2::Span::call_site());
-        quote! {
-            #krate::slot_map!(#krate::server::record::dbd_generated::slots::#rtype;
-                #(#rw_slots),*;
-                read_only: #(#ro_slots),*);
-        }
-    };
-
-    // Generate menu_field_choices for any `#[field(menu_choices = ...)]`
-    // fields, so a DBF_MENU field served as DBR_ENUM carries its menu()
-    // choice labels (see `Record::menu_field_choices`). Omitted entirely
-    // when no field declares a menu, so the trait default applies.
-    let menu_arms: Vec<_> = field_infos
-        .iter()
-        .filter_map(|fi| {
-            fi.menu_choices.as_ref().map(|expr| {
-                let epics_name = &fi.epics_name;
-                quote! { #epics_name => Some(#expr), }
+            .filter(|fi| !rw || !fi.read_only || attrs.spill.is_some())
+            .map(|fi| {
+                let (konst, ident) = (konst(fi), &fi.ident);
+                let member = if rw {
+                    quote!(&mut self.#ident)
+                } else {
+                    quote!(&self.#ident)
+                };
+                let slot = store(fi, method, member);
+                quote! { __slots::#konst => #slot, }
             })
-        })
-        .collect();
-    let menu_method = if menu_arms.is_empty() {
+            .collect()
+    };
+    let (ref_arms, mut_arms) = (slot_arms("slot_ref", false), slot_arms("slot_mut", true));
+    let slot_ref_method = if ref_arms.is_empty() {
         quote! {}
     } else {
         quote! {
-            fn menu_field_choices(&self, field: &str) -> Option<&'static [&'static str]> {
-                match field {
-                    #(#menu_arms)*
+            fn slot_ref(&self, slot: #record::FieldSlot) -> Option<#record::SlotRef<'_>> {
+                use #slots as __slots;
+                match slot {
+                    #(#ref_arms)*
                     _ => None,
                 }
             }
         }
     };
-
-    // `#[field(..., link)]` fields — emit `Record::link_text_ref`. Omitted
-    // when no field is a link, so the trait default (lend nothing) applies.
-    let link_arms: Vec<_> = field_infos
-        .iter()
-        .filter(|fi| fi.link)
-        .map(|fi| {
-            let epics_name = &fi.epics_name;
-            let ident = &fi.ident;
-            quote! { #epics_name => Some(self.#ident.as_bytes()), }
-        })
-        .collect();
-    let link_text_method = if link_arms.is_empty() {
+    let slot_mut_method = if mut_arms.is_empty() {
         quote! {}
     } else {
         quote! {
+            fn slot_mut(&mut self, slot: #record::FieldSlot) -> Option<#record::SlotMut<'_>> {
+                use #slots as __slots;
+                match slot {
+                    #(#mut_arms)*
+                    _ => None,
+                }
+            }
+        }
+    };
+    let declared_store_method = match &attrs.spill {
+        Some(spill) => {
+            let members: Vec<_> = field_infos.iter().map(konst).collect();
+            let stores = field_infos.iter().map(|fi| {
+                let (konst, ident) = (konst(fi), &fi.ident);
+                let declared = store(fi, "declared_store", quote!(&self.#ident));
+                quote! { __slots::#konst => #declared, }
+            });
+            quote! {
+                fn declared_store(
+                    &self,
+                    slot: #record::FieldSlot,
+                ) -> Option<#record::DeclaredStore> {
+                    use #slots as __slots;
+                    const _: () = assert!(
+                        #record::covers_every_slot::<{ __slots::COUNT }>(&[
+                            #(__slots::#members,)* #(__slots::#spill,)*
+                        ]),
+                        "the members and spill() do not name every declared field exactly once"
+                    );
+                    Some(match slot {
+                        #(#stores)*
+                        #(__slots::#spill => #record::DeclaredStore::Spill,)*
+                        _ => return None,
+                    })
+                }
+            }
+        }
+        None => quote! {},
+    };
+
+    // `Record::link_text_ref`: a member whose class is a link lends its text.
+    let link_text_method = if field_infos.is_empty() {
+        quote! {}
+    } else {
+        let arms = field_infos.iter().map(|fi| {
+            let (epics_name, ident) = (&fi.epics_name, &fi.ident);
+            let text = store(fi, "link_text", quote!(&self.#ident));
+            quote! { #epics_name => #text, }
+        });
+        quote! {
             fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
                 match link_field {
-                    #(#link_arms)*
+                    #(#arms)*
                     _ => None,
                 }
             }
@@ -909,9 +897,10 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
     // The scan cycle's cells — emit `Record::cycle_cell`/`put_cycle_cell`,
     // keyed on the member names so a struct that stores a cell cannot forget
-    // to opt in and leave the cycle reading it by name. A cell is read in the
-    // member's numeric carrier; a put in that carrier is the member's own
-    // `put_field` arm, and any other carrier goes to `put_field` itself.
+    // to opt in and leave the cycle reading it by name. A cell is read in its
+    // class's carrier, or by name for a class that is no number; a put in that
+    // carrier stores the member as its `put_field` arm does, and any other
+    // carrier goes to `put_field` itself.
     let cycle_cells: Vec<_> = [
         ("VAL", "Val"),
         ("OVAL", "Oval"),
@@ -923,61 +912,51 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     .into_iter()
     .map(|(epics_name, variant)| {
         let variant = proc_macro2::Ident::new(variant, proc_macro2::Span::call_site());
-        let member = field_infos.iter().find(|fi| fi.epics_name == epics_name);
-        (epics_name, variant, member)
+        (variant, cell(epics_name))
     })
     .collect();
-    let cycle_cell_methods = if cycle_cells.iter().all(|(_, _, m)| m.is_none()) {
+    let cycle_cell_methods = if cycle_cells.iter().all(|(_, m)| m.is_none()) {
         quote! {}
     } else {
-        let record = quote!(#krate::server::record);
         let mut get_arms = Vec::new();
         let mut put_arms = Vec::new();
-        for (epics_name, variant, member) in &cycle_cells {
-            let carrier = member.and_then(|fi| cycle_carrier(&fi.dbf_type));
-            get_arms.push(match (member, &carrier) {
-                (Some(fi), Some(carrier)) => {
+        for (variant, member) in &cycle_cells {
+            get_arms.push(match member {
+                Some(fi) => {
                     let ident = &fi.ident;
-                    quote! {
-                        #record::CycleCell::#variant =>
-                            #record::CycleRead::Value(#record::CycleValue::#carrier(self.#ident)),
-                    }
+                    let read = store(fi, "cycle_read", quote!(&self.#ident));
+                    quote! { #record::CycleCell::#variant => #read, }
                 }
-                // A string or array VAL is not a number; the cycle reads it
-                // through `get_field`.
-                (Some(_), None) if matches!(*epics_name, "VAL" | "OVAL") => {
-                    quote! { #record::CycleCell::#variant => #record::CycleRead::ByName, }
-                }
-                (Some(fi), None) => {
-                    return Err(syn::Error::new_spanned(
-                        &fi.ident,
-                        format!(
-                            "{epics_name} is a scan-cycle cell and must be stored as \
-                             a number (Double, Float, Long, Int64, Short, UShort, Char or Enum), not {}",
-                            fi.dbf_type
-                        ),
-                    ));
-                }
-                (None, _) => quote! { #record::CycleCell::#variant => #record::CycleRead::Absent, },
+                None => quote! { #record::CycleCell::#variant => #record::CycleRead::Absent, },
             });
-            put_arms.push(match (member, &carrier) {
-                (Some(fi), Some(carrier)) if !fi.read_only => {
-                    let ident = &fi.ident;
+            put_arms.push(match member {
+                Some(fi) if !fi.read_only => {
+                    let (epics_name, ident) = (&fi.epics_name, &fi.ident);
+                    let from = store(fi, "from_cycle", quote!(&value));
                     quote! {
-                        #record::CycleCell::#variant => match value {
-                            #record::CycleValue::#carrier(v) => {
-                                self.validate_put(#epics_name, &#record::CycleValue::#carrier(v).lend())?;
+                        #record::CycleCell::#variant => match #from {
+                            Some(v) => {
+                                self.validate_put(#epics_name, &value.lend())?;
                                 self.#ident = v;
                                 self.on_put(#epics_name);
                                 Ok(())
                             }
-                            other => self.put_field(#epics_name, other.into()),
+                            None => self.put_field(#epics_name, value.into()),
                         },
                     }
                 }
-                _ => quote! {
-                    #record::CycleCell::#variant => self.put_field(#epics_name, value.into()),
-                },
+                Some(fi) => {
+                    let epics_name = &fi.epics_name;
+                    quote! {
+                        #record::CycleCell::#variant => self.put_field(#epics_name, value.into()),
+                    }
+                }
+                None => {
+                    let epics_name = variant.to_string().to_uppercase();
+                    quote! {
+                        #record::CycleCell::#variant => self.put_field(#epics_name, value.into()),
+                    }
+                }
             });
         }
         quote! {
@@ -1000,34 +979,38 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         }
     };
 
-    // A soft reading at VAL's own carrier is the `put_field` arm the wrapped
-    // read reaches through `put_field_internal`, which converts nothing for a
-    // value already of the stored type.
-    let soft_input_entry_method = match cycle_cells
-        .iter()
-        .find(|(epics_name, _, _)| *epics_name == "VAL")
-        .and_then(|(_, _, member)| *member)
-        .filter(|fi| !fi.read_only)
-        .and_then(|fi| cycle_carrier(&fi.dbf_type))
-        .and_then(|carrier| {
-            SOFT_INPUT_ENTRIES
-                .iter()
-                .find(|(c, _, _)| carrier == c)
-                .map(|&(_, entry, ty)| (carrier, entry, ty))
-        }) {
-        Some((carrier, entry, ty)) => {
-            let record = quote!(#krate::server::record);
-            let entry = proc_macro2::Ident::new(entry, proc_macro2::Span::call_site());
-            let ty = proc_macro2::Ident::new(ty, proc_macro2::Span::call_site());
-            quote! {
-                fn #entry(
-                    &mut self,
-                    value: #ty,
-                    _dpvt: &mut #krate::server::device_support::Dpvt,
-                ) -> #krate::error::CaResult<()> {
-                    self.put_cycle_cell(#record::CycleCell::Val, #record::CycleValue::#carrier(value))
+    // A soft reading in VAL's own carrier is the store `put_cycle_cell`
+    // makes; one in any other is the trait's wrapped read.
+    let soft_input_entry_method = match cell("VAL").filter(|fi| !fi.read_only) {
+        Some(fi) => {
+            let from = store(fi, "from_cycle", quote!(&reading));
+            let entries = [
+                ("soft_input_read_f64", "f64", "Double"),
+                ("soft_input_read_i32", "i32", "Long"),
+                ("soft_input_read_i64", "i64", "Int64"),
+            ]
+            .map(|(entry, ty, carrier)| {
+                let entry = proc_macro2::Ident::new(entry, proc_macro2::Span::call_site());
+                let ty = proc_macro2::Ident::new(ty, proc_macro2::Span::call_site());
+                let carrier = proc_macro2::Ident::new(carrier, proc_macro2::Span::call_site());
+                quote! {
+                    fn #entry(
+                        &mut self,
+                        value: #ty,
+                        dpvt: &mut #krate::server::device_support::Dpvt,
+                    ) -> #krate::error::CaResult<()> {
+                        let reading = #record::CycleValue::#carrier(value);
+                        match #from {
+                            Some(_) => self.put_cycle_cell(#record::CycleCell::Val, reading),
+                            None => self.soft_input_read(
+                                Some(#krate::types::EpicsValue::#carrier(value)),
+                                dpvt,
+                            ),
+                        }
+                    }
                 }
-            }
+            });
+            quote! { #(#entries)* }
         }
         None => quote! {},
     };
@@ -1086,11 +1069,12 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
                 Ok(())
             }
 
-            #menu_method
             #link_text_method
             #simm_cells_method
             #seq_group_cells_method
-            #slot_methods
+            #slot_ref_method
+            #slot_mut_method
+            #declared_store_method
         }
     };
 
@@ -1226,182 +1210,37 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
     })
 }
 
-fn parse_field_attrs(field: &syn::Field) -> syn::Result<(String, bool, Option<syn::Expr>, bool)> {
-    let mut dbf_type = None;
+/// `tokens` with every span set to `span`.
+fn respan(tokens: proc_macro2::TokenStream, span: proc_macro2::Span) -> proc_macro2::TokenStream {
+    tokens
+        .into_iter()
+        .map(|mut tree| {
+            if let proc_macro2::TokenTree::Group(g) = &tree {
+                let mut group = proc_macro2::Group::new(g.delimiter(), respan(g.stream(), span));
+                group.set_span(span);
+                tree = group.into();
+            }
+            tree.set_span(span);
+            tree
+        })
+        .collect()
+}
+
+/// Whether the member is `#[field(read_only)]`. The `.dbd` gives the field
+/// its type, link and menu, so nothing else is said here.
+fn parse_field_attrs(field: &syn::Field) -> syn::Result<bool> {
     let mut read_only = false;
-    let mut menu_choices = None;
-    let mut link = false;
-
-    for attr in &field.attrs {
-        if attr.path().is_ident("field") {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("type") {
-                    let value = meta.value()?;
-                    let lit: Lit = value.parse()?;
-                    if let Lit::Str(s) = lit {
-                        dbf_type = Some(s.value());
-                    }
-                    Ok(())
-                } else if meta.path.is_ident("read_only") {
-                    read_only = true;
-                    Ok(())
-                } else if meta.path.is_ident("menu_choices") {
-                    // `menu_choices = SOME_CONST`: a path/expression that
-                    // resolves to a `&'static [&'static str]` choice table
-                    // for a DBF_MENU field served as DBR_ENUM.
-                    let value = meta.value()?;
-                    menu_choices = Some(value.parse::<syn::Expr>()?);
-                    Ok(())
-                } else if meta.path.is_ident("link") {
-                    link = true;
-                    Ok(())
-                } else {
-                    Err(meta.error("expected `type`, `read_only`, `menu_choices`, or `link`"))
-                }
-            })?;
-        }
-    }
-
-    let dbf_type = dbf_type
-        .ok_or_else(|| syn::Error::new_spanned(field, "missing #[field(type = \"...\")]"))?;
-    if link && dbf_type != "PvStr" {
-        return Err(syn::Error::new_spanned(
-            field,
-            "`link` lends the field's bytes, so it needs #[field(type = \"PvStr\")]",
-        ));
-    }
-
-    Ok((dbf_type, read_only, menu_choices, link))
-}
-
-/// A `#[field(type)]` whose member is a `SlotMut` variant agreeing with the
-/// `DBF_*` it is declared as, and whose `put_field` arm stores the matching
-/// `EpicsValue` as is. `Char` is a `u8` member for a signed `DBF_CHAR` and
-/// `String` a Rust `String`, neither a variant; `Short` is also how a
-/// `menu()` field is stored when it carries no `menu_choices` (`int64in.SIMS`),
-/// which the derive cannot tell from a `DBF_SHORT`.
-fn slot_kind(dbf_type: &str) -> bool {
-    matches!(
-        dbf_type,
-        "Double" | "Float" | "Long" | "Int64" | "Enum" | "UShort" | "PvStr"
-    )
-}
-
-/// The `CycleValue` variant a scan-cycle cell of `dbf_type` is read in, or
-/// `None` for a type that is not a number.
-/// The scan-cycle carriers that have a typed soft dset entry
-/// (`Record::soft_input_read_*`), with that entry and its argument type.
-const SOFT_INPUT_ENTRIES: &[(&str, &str, &str)] = &[
-    ("Double", "soft_input_read_f64", "f64"),
-    ("Long", "soft_input_read_i32", "i32"),
-    ("Int64", "soft_input_read_i64", "i64"),
-];
-
-fn cycle_carrier(dbf_type: &str) -> Option<proc_macro2::Ident> {
-    matches!(
-        dbf_type,
-        "Double" | "Float" | "Long" | "Int64" | "Short" | "UShort" | "Char" | "Enum"
-    )
-    .then(|| proc_macro2::Ident::new(dbf_type, proc_macro2::Span::call_site()))
-}
-
-fn value_to_epics(
-    krate: &proc_macro2::TokenStream,
-    dbf_type: &str,
-    field_expr: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    match dbf_type {
-        "Double" => quote! { #krate::types::EpicsValue::Double(#field_expr) },
-        "Float" => quote! { #krate::types::EpicsValue::Float(#field_expr) },
-        "Short" => quote! { #krate::types::EpicsValue::Short(#field_expr) },
-        "Long" => quote! { #krate::types::EpicsValue::Long(#field_expr) },
-        "Int64" => quote! { #krate::types::EpicsValue::Int64(#field_expr) },
-        "Char" => quote! { #krate::types::EpicsValue::Char(#field_expr) },
-        "Enum" => quote! { #krate::types::EpicsValue::Enum(#field_expr) },
-        "UShort" => quote! { #krate::types::EpicsValue::UShort(#field_expr) },
-        "String" => quote! { #krate::types::EpicsValue::String(#field_expr.clone().into()) },
-        // Byte-faithful DBF_STRING storage (`PvString`): serve the bytes
-        // verbatim with no lossy text conversion.
-        "PvStr" => quote! { #krate::types::EpicsValue::String(#field_expr.clone()) },
-        _ => quote! { compile_error!("unknown field type") },
-    }
-}
-
-fn value_from_epics(
-    krate: &proc_macro2::TokenStream,
-    dbf_type: &str,
-    field_ident: &syn::Ident,
-) -> proc_macro2::TokenStream {
-    // Enum fields accept Enum, Long, and Short values (common in asyn drivers)
-    if dbf_type == "Enum" {
-        return quote! {
-            match value {
-                #krate::types::EpicsValue::Enum(v) => { self.#field_ident = v; }
-                #krate::types::EpicsValue::Long(v) => { self.#field_ident = v as u16; }
-                #krate::types::EpicsValue::Short(v) => { self.#field_ident = v as u16; }
-                _ => {
-                    return Err(#krate::error::CaError::TypeMismatch(
-                        stringify!(#field_ident).to_uppercase().to_string()
-                    ));
-                }
+    for attr in field.attrs.iter().filter(|a| a.path().is_ident("field")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("read_only") {
+                read_only = true;
+                Ok(())
+            } else {
+                Err(meta.error("expected `read_only`: the record type's `.dbd` types the field"))
             }
-        };
+        })?;
     }
-
-    // DBF_USHORT fields accept UShort plus Short/Long: C `dbPut`
-    // converts any source DBR into the native unsigned 16-bit field,
-    // and internal link reads (e.g. SELL/NVL -> SELN) still pass Short.
-    if dbf_type == "UShort" {
-        return quote! {
-            match value {
-                #krate::types::EpicsValue::UShort(v) => { self.#field_ident = v; }
-                #krate::types::EpicsValue::Long(v) => { self.#field_ident = v as u16; }
-                #krate::types::EpicsValue::Short(v) => { self.#field_ident = v as u16; }
-                _ => {
-                    return Err(#krate::error::CaError::TypeMismatch(
-                        stringify!(#field_ident).to_uppercase().to_string()
-                    ));
-                }
-            }
-        };
-    }
-
-    let variant = match dbf_type {
-        "Double" => "Double",
-        "Float" => "Float",
-        "Short" => "Short",
-        "Long" => "Long",
-        "Int64" => "Int64",
-        "Char" => "Char",
-        "String" => "String",
-        // `PvStr` fields carry the DBF_STRING payload (`EpicsValue::String`)
-        // but store it byte-for-byte in a `PvString`.
-        "PvStr" => "String",
-        _ => return quote! { compile_error!("unknown field type"); },
-    };
-
-    let variant_ident = proc_macro2::Ident::new(variant, proc_macro2::Span::call_site());
-
-    // `String` fields are declared as Rust `String` but the
-    // `EpicsValue::String` variant wraps `PvString`, so convert on assign.
-    // `PvStr` fields already store a `PvString`, so the wire bytes move in
-    // verbatim — a non-UTF-8 value is preserved.
-    // A `PvStr` member keeps its buffer, so a reserve made at load holds.
-    let assign = match dbf_type {
-        "String" => quote! { self.#field_ident = v.as_str_lossy().into_owned(); },
-        "PvStr" => quote! { self.#field_ident.set_bytes(v.as_bytes()); },
-        _ => quote! { self.#field_ident = v; },
-    };
-
-    quote! {
-        if let #krate::types::EpicsValue::#variant_ident(v) = value {
-            #assign
-        } else {
-            return Err(#krate::error::CaError::TypeMismatch(
-                stringify!(#field_ident).to_uppercase().to_string()
-            ));
-        }
-    }
+    Ok(read_only)
 }
 
 // ── PVA Typed NT + service framework ─────────────────────────────────

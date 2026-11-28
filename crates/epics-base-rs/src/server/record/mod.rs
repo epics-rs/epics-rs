@@ -13,6 +13,7 @@ pub mod menu_scan;
 pub(crate) mod monitor;
 mod pini;
 mod prefetch;
+pub mod store;
 pub(crate) use prefetch::{Hint, prefetch_span, prefetch_val};
 #[cfg(test)]
 pub(crate) mod cycle_posts;

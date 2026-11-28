@@ -11312,9 +11312,7 @@ async fn test_put_time_post_is_the_only_post_for_that_put() {
     #[derive(Default, epics_macros_rs::EpicsRecord)]
     #[record(type = "ai", crate_path = "epics_base_rs")]
     struct WalkProbe {
-        #[field(type = "Double")]
         val: f64,
-        #[field(type = "Double")]
         sval: f64,
     }
 

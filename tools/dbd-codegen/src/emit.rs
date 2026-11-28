@@ -445,7 +445,9 @@ pub fn emit(input: &Input<'_>) -> Result<String, String> {
          //! table here, the one numbering a `FieldSlot` uses. Names are as\n\
          //! declared; a name that is not a Rust identifier has each other\n\
          //! character replaced by `_`, a leading digit prefixed by `_`, and a\n\
-         //! keyword suffixed by `_`.\n",
+         //! keyword suffixed by `_`. The same path names, as a type, the field's\n\
+         //! storage class (`server::record::store`), which `#[derive(EpicsRecord)]`\n\
+         //! stores a member of that name through.\n",
         input.dbd_dir,
         regen_note(input)
     )
@@ -606,7 +608,7 @@ pub fn emit(input: &Input<'_>) -> Result<String, String> {
     let mut decl_consts: Vec<(String, String)> = Vec::new();
     let mut dbaddr_consts: Vec<(String, String)> = Vec::new();
     let mut no_prompt: Vec<(String, usize)> = Vec::new();
-    let mut slot_mods: Vec<(String, Vec<String>)> = Vec::new();
+    let mut slot_mods: Vec<(String, Vec<(String, &'static str)>)> = Vec::new();
     for rec in input.records {
         let konst = fields_const(&rec.name);
         let own: Vec<&Field> = rec
@@ -645,7 +647,9 @@ pub fn emit(input: &Input<'_>) -> Result<String, String> {
         record_consts.push((rec.name.clone(), konst.clone()));
         slot_mods.push((
             rec.name.clone(),
-            own.iter().map(|f| f.name.clone()).collect(),
+            own.iter()
+                .map(|f| Ok((f.name.clone(), storage_class(f)?)))
+                .collect::<Result<_, String>>()?,
         ));
 
         // The dropped internals keep their NAMES: C's `dbNameToAddr`
@@ -932,9 +936,14 @@ pub fn emit(input: &Input<'_>) -> Result<String, String> {
 }
 
 /// `pub mod slots { pub mod <rtype> { pub const <FIELD>: FieldSlot = ...; } }`,
-/// each value the field's index in its type's field table. Nothing is emitted
+/// each value the field's index in its type's field table, and beside it
+/// `pub type <FIELD> = store::<Class>;`, its storage class. Nothing is emitted
 /// for a target with no record types.
-fn emit_slots(out: &mut String, base: &str, types: &[(String, Vec<String>)]) -> Result<(), String> {
+fn emit_slots(
+    out: &mut String,
+    base: &str,
+    types: &[(String, Vec<(String, &'static str)>)],
+) -> Result<(), String> {
     if types.is_empty() {
         return Ok(());
     }
@@ -945,7 +954,7 @@ fn emit_slots(out: &mut String, base: &str, types: &[(String, Vec<String>)]) -> 
          // Module names are the record type names as declared (`aSub`).\n\
          #[allow(non_snake_case)]\n\
          pub mod slots {{\n\
-         \x20   use {base}::server::record::FieldSlot;"
+         \x20   use {base}::server::record::{{FieldSlot, store}};"
     )
     .unwrap();
     let mut mods = BTreeSet::new();
@@ -956,11 +965,11 @@ fn emit_slots(out: &mut String, base: &str, types: &[(String, Vec<String>)]) -> 
         }
         writeln!(
             out,
-            "\n    pub mod {module} {{\n        use super::FieldSlot;"
+            "\n    pub mod {module} {{\n        use super::{{FieldSlot, store}};"
         )
         .unwrap();
         let mut consts = BTreeSet::new();
-        for (i, name) in fields.iter().enumerate() {
+        for (i, (name, class)) in fields.iter().enumerate() {
             let konst = rust_ident(name);
             if !consts.insert(konst.clone()) {
                 return Err(format!("slots::{module} collision: {name} -> {konst}"));
@@ -969,7 +978,8 @@ fn emit_slots(out: &mut String, base: &str, types: &[(String, Vec<String>)]) -> 
                 .map_err(|_| format!("{rtype}.{name}: index {i} exceeds FieldSlot"))?;
             writeln!(
                 out,
-                "        pub const {konst}: FieldSlot = FieldSlot({i});"
+                "        pub const {konst}: FieldSlot = FieldSlot({i});\n\
+                 \x20       pub type {konst} = store::{class};"
             )
             .unwrap();
         }
@@ -988,6 +998,21 @@ fn emit_slots(out: &mut String, base: &str, types: &[(String, Vec<String>)]) -> 
     }
     out.push_str("}\n");
     Ok(())
+}
+
+/// The `store` class of one own field: its declared `DBF_*`, the three links
+/// as one, and a kept internal or an `SPC_DBADDR` row as its own class.
+fn storage_class(f: &Field) -> Result<&'static str, String> {
+    if internal_width(f).is_some() {
+        return Ok("NoAccess");
+    }
+    if f.special == SPC_DBADDR {
+        return Ok("Dbaddr");
+    }
+    Ok(match dbf_to_code(&f.dbf)? {
+        "Inlink" | "Outlink" | "Fwdlink" => "Link",
+        code => code,
+    })
 }
 
 /// `name` as a Rust identifier, by the escape the module header documents.

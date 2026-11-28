@@ -10,11 +10,8 @@ use epics_macros_rs::EpicsRecord;
 #[derive(Default, EpicsRecord)]
 #[record(type = "calc", crate_path = "epics_base_rs")]
 struct Untracked {
-    #[field(type = "Double")]
     pub val: f64,
-    #[field(type = "Double")]
     pub mlst: f64,
-    #[field(type = "Double")]
     pub alst: f64,
 }
 

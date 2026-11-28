@@ -23,39 +23,28 @@ use epics_macros_rs::EpicsRecord;
 #[derive(EpicsRecord)]
 #[record(type = "ai", crate_path = "epics_base_rs")]
 struct AiRecord {
-    #[field(type = "Double")]
     val: f64,
-    #[field(type = "Double")]
     hopr: f64,
-    #[field(type = "Double")]
     lopr: f64,
-    #[field(type = "Short")]
     prec: i16,
-    #[field(type = "String")]
-    engineering_units: String,
+    egu: String,
 }
 
 #[derive(EpicsRecord)]
 #[record(type = "stringin", crate_path = "epics_base_rs")]
 struct TestStringinRecord {
-    #[field(type = "String")]
     val: String,
-    #[field(type = "Short")]
     simm: i16,
-    #[field(type = "Short")]
     sims: i16,
-    #[field(type = "Double")]
     sdly: f64,
 }
 
 #[derive(EpicsRecord)]
 #[record(type = "ao", crate_path = "epics_base_rs")]
 struct AoRecord {
-    #[field(type = "Double")]
     val: f64,
-    #[field(type = "Long")]
     rval: i32,
-    #[field(type = "Short", read_only)]
+    #[field(read_only)]
     init: i16,
 }
 
@@ -64,22 +53,17 @@ struct AoRecord {
 #[derive(EpicsRecord)]
 #[record(type = "swait", crate_path = "epics_base_rs")]
 struct SwaitRecord {
-    #[field(type = "Float")]
     odly: f32,
 }
 
 #[derive(EpicsRecord)]
 #[record(type = "calc", crate_path = "epics_base_rs")]
 struct CalcRecord {
-    #[field(type = "Double")]
     val: f64,
-    #[field(type = "Double")]
     a: f64,
-    #[field(type = "Double")]
     b: f64,
-    #[field(type = "String")]
-    calc_expr: String,
-    #[field(type = "Double", read_only)]
+    calc: String,
+    #[field(read_only)]
     la: f64,
 }
 
@@ -94,7 +78,7 @@ fn record_type_returns_correct_string() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert_eq!(ai.record_type(), "ai");
 
@@ -117,7 +101,7 @@ fn record_type_returns_correct_string() {
         val: 0.0,
         a: 0.0,
         b: 0.0,
-        calc_expr: String::new(),
+        calc: String::new(),
         la: 0.0,
     };
     assert_eq!(calc.record_type(), "calc");
@@ -131,7 +115,8 @@ fn record_type_returns_correct_string() {
 ///
 /// It used to emit a `field_list()` built from the Rust struct members, which
 /// named each field after its member (`ENGINEERING_UNITS` — a name
-/// no `.dbd` has) and typed it from the member's Rust type. That is how
+/// no `.dbd` has, and no member may now take) and typed it from the member's
+/// Rust type. That is how
 /// `longin.ADEL`, whose member is an `f64`, was declared `DBF_DOUBLE` where
 /// `longinRecord.dbd` declares it `DBF_LONG`: the member types the *storage*,
 /// only the `.dbd` types the *field*. A record type has exactly one
@@ -143,7 +128,7 @@ fn the_derive_declares_no_fields() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert!(
         Record::declared_fields(&ai).is_empty(),
@@ -170,7 +155,7 @@ fn a_derived_record_is_declared_by_its_dbd() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     let names: Vec<&str> = ai.field_list().iter().map(|f| f.name).collect();
 
@@ -182,18 +167,10 @@ fn a_derived_record_is_declared_by_its_dbd() {
             "ai.{declared} is in aiRecord.dbd but not in the served declaration"
         );
     }
-    // The struct-member-derived name is gone.
-    assert!(
-        !names.contains(&"ENGINEERING_UNITS"),
-        "ENGINEERING_UNITS is a Rust member name, not an aiRecord.dbd field"
-    );
-
-    // And the served type is the `.dbd`'s. `PREC` is `DBF_SHORT` there; the
-    // struct types its `prec` member `i16`, which happens to agree — so
-    // pin a field where the two would NOT agree if the members were consulted:
-    // `EGU` is a `DBF_STRING` the struct has no member for at all.
-    let egu = ai.field_list().iter().find(|f| f.name == "EGU").unwrap();
-    assert_eq!(egu.dbf_type, DbFieldType::String);
+    // And the served type is the `.dbd`'s, member or not: `RVAL` is a
+    // `DBF_LONG` the struct has no member for at all.
+    let rval = ai.field_list().iter().find(|f| f.name == "RVAL").unwrap();
+    assert_eq!(rval.dbf_type, DbFieldType::Long);
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +184,7 @@ fn get_field_double() {
         hopr: 100.0,
         lopr: -100.0,
         prec: 3,
-        engineering_units: "volts".into(),
+        egu: "volts".into(),
     };
     assert_eq!(ai.get_field("VAL"), Some(EpicsValue::Double(3.15)));
     assert_eq!(ai.get_field("HOPR"), Some(EpicsValue::Double(100.0)));
@@ -221,7 +198,7 @@ fn get_field_short() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 5,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert_eq!(ai.get_field("PREC"), Some(EpicsValue::Short(5)));
 }
@@ -233,10 +210,10 @@ fn get_field_string() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: "degrees".into(),
+        egu: "degrees".into(),
     };
     assert_eq!(
-        ai.get_field("ENGINEERING_UNITS"),
+        ai.get_field("EGU"),
         Some(EpicsValue::String("degrees".into()))
     );
 }
@@ -264,7 +241,7 @@ fn get_field_unknown_returns_none() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert_eq!(ai.get_field("NONEXISTENT"), None);
     assert_eq!(ai.get_field(""), None);
@@ -281,7 +258,7 @@ fn put_field_double() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     ai.put_field("VAL", EpicsValue::Double(42.0)).unwrap();
     assert_eq!(ai.val, 42.0);
@@ -295,7 +272,7 @@ fn put_field_short() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     ai.put_field("PREC", EpicsValue::Short(7)).unwrap();
     assert_eq!(ai.prec, 7);
@@ -308,11 +285,11 @@ fn put_field_string() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
-    ai.put_field("ENGINEERING_UNITS", EpicsValue::String("mA".into()))
+    ai.put_field("EGU", EpicsValue::String("mA".into()))
         .unwrap();
-    assert_eq!(ai.engineering_units, "mA");
+    assert_eq!(ai.egu, "mA");
 }
 
 #[test]
@@ -365,7 +342,7 @@ fn put_field_read_only_in_calc_stores() {
         val: 0.0,
         a: 0.0,
         b: 0.0,
-        calc_expr: String::new(),
+        calc: String::new(),
         la: 0.0,
     };
     calc.put_field("LA", EpicsValue::Double(5.0)).unwrap();
@@ -383,19 +360,16 @@ fn snake_case_to_upper_case_conversion() {
         hopr: 10.0,
         lopr: -10.0,
         prec: 0,
-        engineering_units: "mm".into(),
+        egu: "mm".into(),
     };
 
     // snake_case field names should be accessible as UPPER_CASE
     assert_eq!(ai.get_field("HOPR"), Some(EpicsValue::Double(10.0)));
-    assert_eq!(
-        ai.get_field("ENGINEERING_UNITS"),
-        Some(EpicsValue::String("mm".into()))
-    );
+    assert_eq!(ai.get_field("EGU"), Some(EpicsValue::String("mm".into())));
 
     // The original snake_case name should NOT work
     assert_eq!(ai.get_field("hopr"), None);
-    assert_eq!(ai.get_field("engineering_units"), None);
+    assert_eq!(ai.get_field("egu"), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +383,7 @@ fn put_field_type_mismatch_double_gets_string() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     let result = ai.put_field("VAL", EpicsValue::String("not a number".into()));
     assert!(result.is_err());
@@ -426,7 +400,7 @@ fn put_field_type_mismatch_short_gets_double() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     let result = ai.put_field("PREC", EpicsValue::Double(3.15));
     assert!(result.is_err());
@@ -443,12 +417,12 @@ fn put_field_type_mismatch_string_gets_long() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
-    let result = ai.put_field("ENGINEERING_UNITS", EpicsValue::Long(42));
+    let result = ai.put_field("EGU", EpicsValue::Long(42));
     assert!(result.is_err());
     match result.unwrap_err() {
-        CaError::TypeMismatch(field) => assert_eq!(field, "ENGINEERING_UNITS"),
+        CaError::TypeMismatch(field) => assert_eq!(field, "EGU"),
         other => panic!("expected TypeMismatch, got: {other:?}"),
     }
 }
@@ -479,7 +453,7 @@ fn put_field_unknown_field_error() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     let result = ai.put_field("NONEXISTENT", EpicsValue::Double(1.0));
     assert!(result.is_err());
@@ -496,7 +470,7 @@ fn put_field_empty_name_error() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     let result = ai.put_field("", EpicsValue::Double(1.0));
     assert!(result.is_err());
@@ -516,21 +490,21 @@ fn put_get_roundtrip_multiple_fields() {
         val: 0.0,
         a: 0.0,
         b: 0.0,
-        calc_expr: String::new(),
+        calc: String::new(),
         la: 0.0,
     };
 
     calc.put_field("A", EpicsValue::Double(1.0)).unwrap();
     calc.put_field("B", EpicsValue::Double(2.0)).unwrap();
     calc.put_field("VAL", EpicsValue::Double(3.0)).unwrap();
-    calc.put_field("CALC_EXPR", EpicsValue::String("A+B".into()))
+    calc.put_field("CALC", EpicsValue::String("A+B".into()))
         .unwrap();
 
     assert_eq!(calc.get_field("A"), Some(EpicsValue::Double(1.0)));
     assert_eq!(calc.get_field("B"), Some(EpicsValue::Double(2.0)));
     assert_eq!(calc.get_field("VAL"), Some(EpicsValue::Double(3.0)));
     assert_eq!(
-        calc.get_field("CALC_EXPR"),
+        calc.get_field("CALC"),
         Some(EpicsValue::String("A+B".into()))
     );
     // read-only field still readable
@@ -544,9 +518,7 @@ fn put_get_roundtrip_multiple_fields() {
 #[derive(EpicsRecord)]
 #[record(type = "longin", crate_path = "epics_base_rs")]
 struct LinkFieldRecord {
-    #[field(type = "PvStr", link)]
     siol: PvString,
-    #[field(type = "String")]
     egu: String,
 }
 
@@ -596,7 +568,7 @@ fn simulation_cells_are_lent_and_a_type_without_them_lends_nothing() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert_eq!(ai.simm_cells(), None);
 }
@@ -604,13 +576,10 @@ fn simulation_cells_are_lent_and_a_type_without_them_lends_nothing() {
 #[derive(EpicsRecord)]
 #[record(type = "longin", crate_path = "epics_base_rs")]
 struct CycleCellRecord {
-    #[field(type = "Long")]
     val: i32,
-    #[field(type = "Long")]
     mdel: i32,
-    #[field(type = "Double")]
-    mlst: f64,
-    #[field(type = "Long", read_only)]
+    mlst: i32,
+    #[field(read_only)]
     lalm: i32,
 }
 
@@ -624,7 +593,7 @@ fn cycle_cells_answer_as_their_fields_do() {
     let rec = || CycleCellRecord {
         val: 3,
         mdel: 5,
-        mlst: 7.0,
+        mlst: 7,
         lalm: 9,
     };
     let (mut fast, mut slow) = (rec(), rec());
@@ -647,7 +616,6 @@ fn cycle_cells_answer_as_their_fields_do() {
 #[derive(EpicsRecord)]
 #[record(type = "longin", crate_path = "epics_base_rs", soft_input_read_as = Long)]
 struct SoftLonginRecord {
-    #[field(type = "Long")]
     val: i32,
 }
 
@@ -670,7 +638,7 @@ fn soft_input_read_as_names_every_soft_dsets_request() {
         hopr: 0.0,
         lopr: 0.0,
         prec: 0,
-        engineering_units: String::new(),
+        egu: String::new(),
     };
     assert_eq!(
         plain.soft_input_request(SoftDtyp::Plain),
@@ -686,7 +654,6 @@ fn soft_input_read_as_names_every_soft_dsets_request() {
 )]
 struct MarkingRecord {
     /// The marks, as bits: a derive member is a field.
-    #[field(type = "Long")]
     val: i32,
 }
 
@@ -729,29 +696,21 @@ fn post_attribute_forwards_the_marks() {
 // slot_ref / slot_mut
 // ---------------------------------------------------------------------------
 
-const OOPT_CHOICES: &[&str] = &["Every Time", "On Change"];
-
 #[derive(EpicsRecord)]
 #[record(type = "swait", crate_path = "epics_base_rs")]
 struct SlotSwaitRecord {
-    #[field(type = "Double")]
     a: f64,
-    #[field(type = "Long")]
     clcv: i32,
-    #[field(type = "UShort")]
     oevt: u16,
-    #[field(type = "Float", read_only)]
+    #[field(read_only)]
     vers: f32,
-    #[field(type = "Short", menu_choices = OOPT_CHOICES)]
     oopt: i16,
-    #[field(type = "String")]
     inan: String,
 }
 
 #[derive(EpicsRecord)]
 #[record(type = "stringin", crate_path = "epics_base_rs")]
 struct SlotStringinRecord {
-    #[field(type = "PvStr")]
     val: epics_base_rs::types::PvString,
 }
 
@@ -794,7 +753,8 @@ fn derive_maps_plain_fields_to_slots() {
         assert_eq!(rec.field_slot(name), None, "{name}");
     }
 
-    // A `PvStr` member is a `Str` slot, and `put_field` keeps its buffer.
+    // A `PvString` member of a `DBF_STRING` field is a `Str` slot, and
+    // `put_field` keeps its buffer.
     let mut s = SlotStringinRecord {
         val: epics_base_rs::types::PvString::new(),
     };

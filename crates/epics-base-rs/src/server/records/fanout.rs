@@ -1,11 +1,6 @@
 use crate::types::PvString;
 use epics_macros_rs::EpicsRecord;
 
-/// Choice labels for the `fanout` select-mechanism menu, in index order.
-/// C `menu(fanoutSELM)` (`fanoutRecord.dbd.pod:30-33`): 0=All,
-/// 1=Specified, 2=Mask.
-const FANOUT_SELM_CHOICES: &[&str] = &["All", "Specified", "Mask"];
-
 /// `fanout` record — forward-link fan-out.
 ///
 /// C parity (`fanoutRecord.c:39` `#define NLINKS 16`,
@@ -36,53 +31,31 @@ pub struct FanoutRecord {
     // `DBF_LONG` (i32) is what routes a `DBR_STRING` put through the numeric
     // `c_parse::put_string` Long row; the previous `Enum`/u16 declaration sent it
     // to the enum choice-matcher, which refused a bare "1" as S_db_badChoice.
-    #[field(type = "Long")]
     pub val: i32,
     // SELM is DBF_MENU menu(fanoutSELM) (fanoutRecord.dbd.pod:111): served
-    // as DBR_ENUM with the menu's choice labels (FANOUT_SELM_CHOICES). The
-    // index is stored as a short; the framework promotes it to Enum.
-    #[field(type = "Short", menu_choices = FANOUT_SELM_CHOICES)]
+    // as DBR_ENUM with the menu's choice labels. The index is stored as a
+    // short; the framework promotes it to Enum.
     pub selm: i16,
     // SELN is `DBF_USHORT` (fanoutRecord.dbd.pod:117): unsigned 0..65535.
-    #[field(type = "UShort")]
     pub seln: u16,
-    #[field(type = "PvStr", link)]
     pub lnk0: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk1: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk2: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk3: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk4: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk5: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk6: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk7: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk8: PvString,
-    #[field(type = "PvStr", link)]
     pub lnk9: PvString,
-    #[field(type = "PvStr", link)]
     pub lnka: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkb: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkc: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkd: PvString,
-    #[field(type = "PvStr", link)]
     pub lnke: PvString,
-    #[field(type = "PvStr", link)]
     pub lnkf: PvString,
-    #[field(type = "PvStr", link)]
     pub sell: PvString,
-    #[field(type = "Short")]
     pub offs: i16,
-    #[field(type = "Short")]
     pub shft: i16,
     /// `seln != oldn` (`fanoutRecord.c:98`, `:151`): the SELL read moved SELN
     /// off its process-entry value this cycle.

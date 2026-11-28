@@ -390,9 +390,7 @@ fn gated_circuit_monitored_pvs(
             let monitor = Arc::new(crate::server::tcp::CircuitMonitor {
                 gate: crate::server::outbox::MonitorGate::open(),
                 rights: Arc::new(crate::server::tcp::ChannelRights::new(
-                    Arc::new(crate::server::tcp::CircuitRights::new(
-                        epics_base_rs::server::access_security::new_acf_cell(None),
-                    )),
+                    Arc::new(crate::server::tcp::CircuitRights::new(&db)),
                     target.clone(),
                 )),
                 ended: AtomicBool::new(false),

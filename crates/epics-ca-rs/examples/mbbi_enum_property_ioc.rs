@@ -132,7 +132,7 @@ record(mbbi, "RIG:MBBI") {
         )
         .build_ioc()
         .await?;
-    let server = CaServerBuilder::serving(ioc.database().clone(), ioc.acf().clone(), None, None)
+    let server = CaServerBuilder::serving(ioc.database().clone(), None, None)
         .port(port)
         .tcp_port(port)
         .bound_at_init(ioc.servers());

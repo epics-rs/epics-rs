@@ -38,8 +38,6 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         db.add_pv(name, val).await.unwrap();
     }
 
-    let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-
     // Bind TCP on port 0 — the listener is accepting from here on, and
     // the chosen port is known without a start-up handshake.
     let bound_tcp = epics_ca_rs::server::tcp::bind_tcp_listeners(0)
@@ -47,14 +45,12 @@ async fn setup(pvs: Vec<(&str, EpicsValue)>) -> CaResult<epics_ca_rs::client::Ca
         .expect("TCP listener bound");
     let tcp_port = bound_tcp.port();
     let db_tcp = db.clone();
-    let acf_clone = acf.clone();
     tokio::spawn(async move {
         let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (acf_reload_tx, _) = tokio::sync::broadcast::channel::<()>(16);
         let _ = epics_ca_rs::server::tcp::run_tcp_listener(
             db_tcp,
             bound_tcp,
-            acf_clone,
             acf_reload_tx,
             None, // conn_events: not subscribed in this test
             None, // audit

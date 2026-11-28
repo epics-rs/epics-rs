@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::sleep;
-use epics_base_rs::server::access_security::AcfCell;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::Record;
@@ -37,9 +36,9 @@ fn sub_thread_sleep(rec: &mut dyn Record) -> epics_base_rs::error::CaResult<i64>
     Ok(0)
 }
 
-/// seqMain's `-d <stem>.db` and `iocInit`: the database and the policy cell
-/// its servers enforce.
-async fn ioc_init(stem: &str) -> (Arc<PvDatabase>, AcfCell) {
+/// seqMain's `-d <stem>.db` and `iocInit`: the database, which carries the
+/// policy cell its servers enforce.
+async fn ioc_init(stem: &str) -> Arc<PvDatabase> {
     let ioc = IocBuilder::new()
         .register_subroutine("subThreadSleep", sub_thread_sleep)
         .db_file(&db_path(stem), &HashMap::new())
@@ -47,9 +46,9 @@ async fn ioc_init(stem: &str) -> (Arc<PvDatabase>, AcfCell) {
         .build_ioc()
         .await
         .expect("iocBuild");
-    let (db, acf) = (Arc::clone(ioc.database()), ioc.acf().clone());
+    let db = Arc::clone(ioc.database());
     assert!(ioc.run().await, "iocRun");
-    (db, acf)
+    db
 }
 
 /// A TAP stream's plan, `ok` / `not ok` lines and `# ` diagnostics.
@@ -126,7 +125,7 @@ async fn validate<V: ProgramVars>(
     timeout: Duration,
 ) {
     let db = if std::path::Path::new(&db_path(stem)).exists() {
-        let (db, _) = ioc_init(stem).await;
+        let db = ioc_init(stem).await;
         sleep(Duration::from_millis(200)).await;
         db
     } else {
@@ -394,8 +393,8 @@ mod ioc {
         golden: &str,
         timeout: Duration,
     ) {
-        let (ioc_db, acf) = ioc_init(stem).await;
-        let server = CaServerBuilder::serving(ioc_db, acf, None, None)
+        let ioc_db = ioc_init(stem).await;
+        let server = CaServerBuilder::serving(ioc_db, None, None)
             .port(0)
             .build()
             .await

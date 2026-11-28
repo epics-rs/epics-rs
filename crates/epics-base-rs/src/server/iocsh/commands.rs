@@ -5924,7 +5924,6 @@ fn cmd_ioc_init() -> CommandDef {
                 crate::server::ioc_app::ShellTransition::NotOurs => {
                     if !ctx.block_on(crate::server::ioc_app::build_without_application(
                         ctx.db(),
-                        ctx.acf(),
                         |line| ctx.println(line),
                     )) {
                         return Ok(CommandOutcome::Failed);
@@ -14387,8 +14386,7 @@ record(mbboDirect, "MBD0") {{ }}
     }
 
     /// The knob is a process global, so a case that sets it takes this
-    /// lock for its whole body and puts it back — the same discipline
-    /// `access_commands::as_state_test_guard` keeps for `as_state`.
+    /// lock for its whole body and puts it back.
     fn once_only_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())

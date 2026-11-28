@@ -235,14 +235,7 @@ fn with_blocking_responder<T>(f: impl FnOnce(SocketAddr) -> T) -> T {
     epics_base_rs::runtime::task::block_on_sync(db.add_pv("LO", EpicsValue::Long(0)))
         .expect("no runtime on this thread")
         .expect("add_pv");
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind"),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind"));
     let resp = bind_udp_search(std::net::SocketAddrV4::new(
         std::net::Ipv4Addr::LOCALHOST,
         0,

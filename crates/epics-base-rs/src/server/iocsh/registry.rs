@@ -314,13 +314,6 @@ impl CommandDef {
 pub struct CommandContext {
     db: Arc<PvDatabase>,
     bridge: crate::runtime::task::BlockingBridge,
-    /// The IOC's live Access Security policy cell. `asInit` stores the
-    /// parsed ACF here and the `as*` inspection commands read it — the
-    /// same cell the IOC's protocol servers gate on when the shell was
-    /// built by a server-owning root ([`CommandContext::new_with_acf`]).
-    /// [`CommandContext::new`] creates a fresh unobserved cell for
-    /// standalone shells that administer no server.
-    acf: crate::server::access_security::AcfCell,
     /// C's raw `stdout`/`stderr`: what a C file that does not include
     /// `epicsStdio.h` writes — `dbAccess.c`, `dbLexRoutines.c`,
     /// `dbLoadTemplate.y` among them. No iocsh redirect swaps these
@@ -352,25 +345,9 @@ pub struct CommandContext {
 
 impl CommandContext {
     pub fn new(db: Arc<PvDatabase>, bridge: crate::runtime::task::BlockingBridge) -> Self {
-        Self::new_with_acf(
-            db,
-            bridge,
-            crate::server::access_security::new_acf_cell(None),
-        )
-    }
-
-    /// Build a context that administers `acf` — the policy cell the
-    /// owning IOC's servers enforce, so `asInit` from this shell is a
-    /// live (re)load rather than a dead-end copy.
-    pub fn new_with_acf(
-        db: Arc<PvDatabase>,
-        bridge: crate::runtime::task::BlockingBridge,
-        acf: crate::server::access_security::AcfCell,
-    ) -> Self {
         Self {
             db,
             bridge,
-            acf,
             console_out: std::cell::RefCell::new(Box::new(std::io::stdout())),
             console_err: std::cell::RefCell::new(Box::new(crate::runtime::log::StagedStderr)),
             commands: std::cell::RefCell::new(std::sync::Weak::new()),
@@ -407,9 +384,11 @@ impl CommandContext {
         &self.db
     }
 
-    /// The IOC's live Access Security policy cell.
+    /// The IOC's live Access Security policy cell, [`PvDatabase::acf`]:
+    /// what `asInit` loads and the `as*` inspection commands read, the cell
+    /// every server of this database enforces.
     pub fn acf(&self) -> &crate::server::access_security::AcfCell {
-        &self.acf
+        self.db.acf()
     }
 
     /// The captured runtime access — for spawning tasks or blocking on async

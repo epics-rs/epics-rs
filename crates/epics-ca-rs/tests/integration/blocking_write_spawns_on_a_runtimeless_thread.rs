@@ -210,14 +210,8 @@ const DBR_DOUBLE: u16 = 6;
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn start_server(db: Arc<PvDatabase>) -> (Arc<BlockingCaServer>, SocketAddr) {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral loopback port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral loopback port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     std::thread::spawn(move || srv.serve());

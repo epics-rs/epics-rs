@@ -153,14 +153,7 @@ fn run(rec: &str, cases: &[&str]) -> (Vec<Outcome>, Vec<String>) {
     .unwrap()
     .unwrap();
     errlog.take();
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .unwrap(),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
     let addr = server.local_addr().unwrap();
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

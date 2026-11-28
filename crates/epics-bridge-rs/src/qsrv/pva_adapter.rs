@@ -849,9 +849,6 @@ pub struct QsrvMount {
     /// `server_native/source.rs:2361` supplies object safety, so there is no
     /// adapter and no boxing here).
     pub store: Arc<QsrvPvStore>,
-    /// The IOC's live ACF cell, so `qsrvSingle` gates on the same policy
-    /// the bridge's `AcfAccessControl` adopts for groups.
-    pub acf: epics_base_rs::server::access_security::AcfCell,
 }
 
 /// Build the served QSRV mount: apply the QSRV2 enable decision, construct
@@ -875,11 +872,13 @@ pub struct QsrvMount {
 /// are built. What the caller still owns is the other half — bind and start
 /// accepting only after `add_source`.
 ///
-/// `acf` is the IOC's live access-security policy cell — the SAME cell the
-/// CA/PVA servers and the iocsh `asInit` command use (`IocRunConfig.acf`),
-/// which is what keeps every protocol on one policy and lets a runtime
-/// `asInit`/ACF reload re-gate QSRV operations. A cell holding `None`
-/// behaves as `AllowAllAccess` until a policy is stored.
+/// The mount gates on `db`'s policy cell ([`PvDatabase::acf`]), the one the
+/// IOC's CA/PVA servers and its shells' `asInit` use, which is what keeps
+/// every protocol on one policy and lets a runtime `asInit`/ACF reload
+/// re-gate QSRV operations. A cell holding no policy behaves as
+/// `AllowAllAccess` until one is stored.
+///
+/// [`PvDatabase::acf`]: epics_base_rs::server::database::PvDatabase::acf
 ///
 /// `group_files` carries `dbLoadGroup` requests the caller obtained by some
 /// route other than the iocsh command — which on the RTEMS target is the
@@ -896,22 +895,18 @@ pub struct QsrvMount {
 /// store already existed.
 pub async fn build_qsrv_mount(
     db: &Arc<epics_base_rs::server::database::PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
     group_files: &[epics_base_rs::server::ioc_app::GroupLoadRequest],
 ) -> QsrvMount {
     let provider = Arc::new(BridgeProvider::new(db.clone()));
 
-    // Install the IOC-wide ACF cell on the QSRV bridge so PVA
-    // single-record / group operations enforce the same policy the CA
-    // server does. Installed unconditionally — a cell holding `None`
-    // grants like `AllowAllAccess`, and installing it even then is what
-    // lets a post-boot `asInit` (which stores into this same cell) turn
-    // access security ON for QSRV without a restart.
-    provider.set_access_control(Arc::new(super::provider::AcfAccessControl::adopting(
-        db.clone(),
-        acf.clone(),
-    )));
-    if acf.load().is_some() {
+    // Gate the QSRV bridge on `db`'s cell so PVA single-record / group
+    // operations enforce the same policy the CA server does. Installed
+    // unconditionally — a cell holding no policy grants like
+    // `AllowAllAccess`, and installing it even then is what lets a
+    // post-boot `asInit` (which stores into this same cell) turn access
+    // security ON for QSRV without a restart.
+    provider.set_access_control(Arc::new(super::provider::AcfAccessControl::new(db.clone())));
+    if db.acf().load_full().is_some() {
         tracing::info!("qsrv: ACF installed on BridgeProvider");
     }
 
@@ -934,7 +929,6 @@ pub async fn build_qsrv_mount(
                 .expect("build_qsrv_mount is awaited on the IOC's reactor"),
             provider,
         )),
-        acf,
     }
 }
 
@@ -957,10 +951,7 @@ impl QsrvMount {
     ) -> Result<(), String> {
         composite.add_source(
             "qsrvSingle",
-            Arc::new(epics_pva_rs::server::PvDatabaseSource::new_with_acf(
-                db.clone(),
-                self.acf.clone(),
-            )),
+            Arc::new(epics_pva_rs::server::PvDatabaseSource::new(db.clone())),
             0,
         )?;
         composite.add_source("qsrvGroup", self.store.clone(), 1)
@@ -1069,8 +1060,8 @@ where
     let app = epics_pva_rs::pvalink::register_pva_link_app(app);
     let slot = Arc::new(parking_lot::Mutex::new(None::<QsrvMount>));
     let built = slot.clone();
-    let app = app.register_after_init_database(move |db, acf| async move {
-        *built.lock() = Some(build_qsrv_mount(&db, acf, &group_files).await);
+    let app = app.register_after_init_database(move |db| async move {
+        *built.lock() = Some(build_qsrv_mount(&db, &group_files).await);
     });
     app.run(move |config| async move {
         let mount = slot
@@ -1139,7 +1130,6 @@ async fn serve_ca_pva_qsrv(
         db.clone(),
         ca_port,
         config.tcp_port,
-        config.acf.clone(),
         // Autosave is the PVA server's below: C has one save task per IOC.
         None,
         None,
@@ -1151,7 +1141,6 @@ async fn serve_ca_pva_qsrv(
     let pva_server = epics_pva_rs::server::PvaServer::from_parts(
         db,
         None,
-        config.acf,
         config.autosave_config,
         config.autosave_manager,
     )
@@ -1255,7 +1244,6 @@ mod tests {
         let provider = Arc::new(BridgeProvider::new(db.clone()));
         let mount = QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         };
         (db, mount)
     }
@@ -1269,7 +1257,6 @@ mod tests {
         let composite = epics_pva_rs::server_native::composite::CompositeSource::new();
         QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         }
         .install_channel_sources(&db, &composite)
         .unwrap();
@@ -1690,7 +1677,6 @@ mod tests {
         let composite = epics_pva_rs::server_native::CompositeSource::new();
         QsrvMount {
             store: Arc::new(QsrvPvStore::new(crate::test_reactor(), provider)),
-            acf: epics_base_rs::server::access_security::new_acf_cell(None),
         }
         .install_channel_sources(&db, &composite)
         .expect("qsrv sources mount");

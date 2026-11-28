@@ -19,6 +19,7 @@ mod a_put_to_an_unopened_remote_link_is_refused;
 mod a_ready_put_callback_reply_is_not_held_behind_a_slow_put;
 mod a_reconnected_ca_link_serves_no_old_attributes;
 mod a_remote_link_put_that_does_not_convert_alarms;
+mod a_second_shell_s_as_init_reaches_the_ca_server;
 mod a_string_put_to_an_enum_link_goes_as_dbr_string;
 mod absence_barrier;
 mod access_rights_spc_nomod;

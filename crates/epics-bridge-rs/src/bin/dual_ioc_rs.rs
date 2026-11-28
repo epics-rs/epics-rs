@@ -226,11 +226,9 @@ async fn run() -> ExitCode {
     // subset of the two servers is enabled; `ScanControl::try_claim` keeps
     // any redundant start parked, so the shared database never
     // double-scans.
+    // Both protocol servers gate on `db`'s policy cell, so an ACF (re)load
+    // gates CA and PVA together.
     let db = ioc.database().clone();
-
-    // The build's policy cell for both protocol servers, so an ACF
-    // (re)load gates CA and PVA together.
-    let acf = ioc.acf().clone();
     // RSRV's sockets, bound at init, served once `iocRun` has run.
     let mut servers = std::mem::take(ioc.servers());
     ioc.run().await;
@@ -239,17 +237,7 @@ async fn run() -> ExitCode {
         None
     } else {
         tracing::info!(port = ca_port, "CA listener starting");
-        match RsrvServing::start(
-            db.clone(),
-            ca_port,
-            None,
-            acf.clone(),
-            None,
-            None,
-            &mut servers,
-        )
-        .await
-        {
+        match RsrvServing::start(db.clone(), ca_port, None, None, None, &mut servers).await {
             Ok(s) => Some(s),
             Err(e) => {
                 epics_base_rs::stderr_println!("error binding CA server on port {ca_port}: {e}");
@@ -262,7 +250,7 @@ async fn run() -> ExitCode {
         None
     } else {
         tracing::info!(port = ?pva_port, "PVA listener starting");
-        Some(PvaServer::from_parts(db.clone(), pva_port, acf, None, None))
+        Some(PvaServer::from_parts(db.clone(), pva_port, None, None))
     };
 
     let result = match (ca, pva) {

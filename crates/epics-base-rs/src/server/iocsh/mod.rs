@@ -4,7 +4,7 @@ mod access_commands;
 /// is its other caller (`iocInit.c:187`).
 #[cfg(test)]
 pub(crate) use access_commands::AsInitOutcome;
-pub(crate) use access_commands::{as_init, as_set_filename, as_set_substitutions, as_shutdown};
+pub(crate) use access_commands::{as_init, as_shutdown, warn_of_a_relative_acf_path};
 mod breakpoint_commands;
 mod commands;
 pub use commands::{DbLoadRecordsHook, db_load_records_hook, set_db_load_records_hook};
@@ -440,23 +440,11 @@ impl IocShell {
     /// `bridge` carries the runtime access the shell's blocking thread needs;
     /// capture it where the runtime is known (`BlockingBridge::capture()` on
     /// the async setup path).
+    ///
+    /// Its `as*` commands administer `db`'s policy cell
+    /// ([`PvDatabase::acf`]), the one every server of `db` enforces, so a
+    /// script or interactive `asInit` reaches the gates.
     pub fn new(db: Arc<PvDatabase>, bridge: crate::runtime::task::BlockingBridge) -> Self {
-        Self::new_with_acf(
-            db,
-            bridge,
-            crate::server::access_security::new_acf_cell(None),
-        )
-    }
-
-    /// Create a shell whose `as*` commands administer `acf` — the live
-    /// policy cell of the IOC's servers. Server-owning roots
-    /// (`IocApplication::run`, a server's `run_with_shell`) must use
-    /// this so a script or interactive `asInit` reaches the gates.
-    pub fn new_with_acf(
-        db: Arc<PvDatabase>,
-        bridge: crate::runtime::task::BlockingBridge,
-        acf: crate::server::access_security::AcfCell,
-    ) -> Self {
         // The process's table, not one of this shell's own — see
         // [`COMMAND_REGISTRY`].
         let registry = command_registry().clone();
@@ -464,7 +452,7 @@ impl IocShell {
         // environment variables at the same point it registers the commands, so
         // the first `dbLoadRecords` can already expand `$(EPICS_VERSION_FULL)`.
         crate::runtime::env::register_iocsh_env_vars();
-        let ctx = CommandContext::new_with_acf(db, bridge, acf);
+        let ctx = CommandContext::new(db, bridge);
         // C's command table is reachable from any `registryFind`; here the
         // context is told where it is before any command can ask.
         ctx.set_command_registry(&registry);
@@ -3931,21 +3919,8 @@ mod tests {
     /// filename is a success no-op (C `asInitCommon`, asDbLib.c:127-128:
     /// returns 0 with no ACF file, leaving access security disabled), so
     /// a startup script under `on error break` is not aborted.
-    ///
-    /// `asInit` reads the process-global `as_state()` in
-    /// `access_commands.rs`, which `access_commands::tests` also mutates
-    /// (tempfile paths that get deleted, deliberately malformed ACFs). Take
-    /// the same test lock those tests use, and reset the state itself
-    /// rather than assume it starts fresh — the lock alone only stops a
-    /// *concurrent* sibling from racing in; it does nothing about a
-    /// filename a sibling left behind from running earlier in the same
-    /// process, which is what turned this test's expected `Ok(Continue)`
-    /// into a stale file-read `Err` under `cargo test`'s default
-    /// concurrency.
     #[test]
     fn test_as_commands_registered() {
-        let _guard = super::access_commands::as_state_test_guard();
-        super::access_commands::reset_as_state_for_test();
         let shell = make_shell();
         // asInit without asSetFilename leaves AS disabled and continues.
         assert!(matches!(

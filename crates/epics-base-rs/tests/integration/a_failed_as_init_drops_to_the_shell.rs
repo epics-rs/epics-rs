@@ -41,7 +41,7 @@ async fn a_failed_as_init_reaches_the_shell_and_serves_nothing() {
         // `iocBuild_2`'s `asInit()` is what fails on it.
         .startup_line(r#"asSetFilename("/no/such/directory/nope.acf")"#)
         .before_ioc_init(|| IocInitDecision::run(true))
-        .register_after_init_database(move |_db, _acf| async move {
+        .register_after_init_database(move |_db| async move {
             built_flag.store(true, Ordering::SeqCst);
         })
         .run(move |_config| async move {
@@ -103,7 +103,7 @@ async fn a_script_s_failed_ioc_init_reaches_the_shell() {
         .port(0)
         .startup_script(script.to_str().unwrap())
         .before_ioc_init(|| IocInitDecision::skip(true))
-        .register_after_init_database(move |_db, _acf| async move {
+        .register_after_init_database(move |_db| async move {
             flag.store(true, Ordering::SeqCst);
         })
         .run_outcome(|_config| async { Ok(()) })

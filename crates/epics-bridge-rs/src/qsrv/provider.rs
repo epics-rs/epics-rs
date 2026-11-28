@@ -150,13 +150,11 @@ impl AccessControl for AllowAllAccess {}
 /// the `DEFAULT` ASG, matching the CA server's behaviour
 /// (tcp.rs:300).
 pub struct AcfAccessControl {
+    /// Gated on `db`'s policy cell, the one its CA/PVA servers and its
+    /// shells' `asInit` use, so a runtime ACF (re)load reaches the QSRV path
+    /// too. A cell holding no policy grants every check, matching
+    /// [`AllowAllAccess`].
     db: Arc<epics_base_rs::server::database::PvDatabase>,
-    /// The live policy cell. When the IOC runner built this control
-    /// ([`AcfAccessControl::adopting`]) it is the same cell the CA/PVA
-    /// servers and the iocsh `asInit` command use, so a runtime ACF
-    /// (re)load reaches the QSRV path too. A cell holding `None` means
-    /// "no policy" and every check grants, matching [`AllowAllAccess`].
-    acf: epics_base_rs::server::access_security::AcfCell,
     /// C `asAddClient` keeps one computed ASGCLIENT per channel and every
     /// put is a bit test; pvxs caches the client's computed access on the
     /// channel at the first PUT (pvxs 3c0154b, issue #176). The Rust QSRV
@@ -219,27 +217,11 @@ struct CachedAccess {
 const GRANT_CACHE_CAP: usize = 4096;
 
 impl AcfAccessControl {
-    /// Build from a fixed config (tests, standalone use): the config is
-    /// wrapped in a fresh cell this control alone observes.
-    pub fn new(
-        db: Arc<epics_base_rs::server::database::PvDatabase>,
-        cfg: epics_base_rs::server::access_security::AccessSecurityConfig,
-    ) -> Self {
-        Self::adopting(
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(Some(cfg)),
-        )
-    }
-
-    /// Adopt the IOC's live policy cell — the runner path, so a later
-    /// `asInit`/ACF reload through that cell re-gates QSRV operations.
-    pub fn adopting(
-        db: Arc<epics_base_rs::server::database::PvDatabase>,
-        acf: epics_base_rs::server::access_security::AcfCell,
-    ) -> Self {
+    /// Gate on `db`'s policy cell, so a later `asInit`/ACF reload through
+    /// it re-gates QSRV operations.
+    pub fn new(db: Arc<epics_base_rs::server::database::PvDatabase>) -> Self {
         Self {
             db,
-            acf,
             grant_cache: parking_lot::RwLock::new(HashMap::new()),
         }
     }
@@ -322,7 +304,7 @@ impl AcfAccessControl {
         // grant everything, matching [`AllowAllAccess`]. Not cached — a
         // later `asInit` store moves the generation, but skipping the
         // cache keeps "no policy" trivially always-current.
-        let Some(cfg) = self.acf.load_full() else {
+        let Some(cfg) = self.db.acf().load_full() else {
             return CachedAccess {
                 asg_generation: generation,
                 level: AccessLevelLite::ReadWrite,
@@ -2129,7 +2111,8 @@ ASG(SECURE) {
         let rec = db.get_record("AI:SEC").unwrap();
         rec.write().common.text.asg = "SECURE".to_string();
 
-        let acl = AcfAccessControl::new(db.clone(), cfg);
+        db.acf().store(Some(Arc::new(cfg)));
+        let acl = AcfAccessControl::new(db.clone());
         // Anyone can read.
         assert!(acl.can_read(b"AI:SEC", b"guest", "anywhere").await);
         assert!(acl.can_read(b"AI:SEC", b"admin", "anywhere").await);
@@ -2161,7 +2144,8 @@ ASG(SECURE) {
         assert_eq!(ch.channel_name(), name);
 
         let cfg = parse_acf("ASG(DEFAULT) {\n RULE(1, WRITE)\n}\nASG(LOCKED)\n").unwrap();
-        let acl = AcfAccessControl::new(db, cfg);
+        db.acf().store(Some(Arc::new(cfg)));
+        let acl = AcfAccessControl::new(db);
         // LOCKED is reached only through the record's own bytes; the UTF-8
         // spelling names no record and falls back to DEFAULT.
         assert!(!acl.can_write(name, b"guest", "h").await);
@@ -2194,7 +2178,8 @@ ASG(LOCKED)
         let rec = db.get_record("AI:MOVE").unwrap();
         rec.write().common.text.asg = "OPEN".to_string();
 
-        let acl = AcfAccessControl::new(db.clone(), cfg);
+        db.acf().store(Some(Arc::new(cfg)));
+        let acl = AcfAccessControl::new(db.clone());
         // Twice: the second call is the cache-hit path.
         assert!(acl.can_write(b"AI:MOVE", b"guest", "anywhere").await);
         assert!(acl.can_write(b"AI:MOVE", b"guest", "anywhere").await);
@@ -2278,7 +2263,8 @@ ASG(ROLE_GATED) {
             rec.write().common.text.asg = "ROLE_GATED".to_string();
         }
 
-        let acl = AcfAccessControl::new(db.clone(), cfg);
+        db.acf().store(Some(Arc::new(cfg)));
+        let acl = AcfAccessControl::new(db.clone());
 
         // ── Axis 4: field ASL ────────────────────────────────────────────
         // ASL=0 record: RULE(0, WRITE) applies.
@@ -2558,7 +2544,8 @@ ASG(ANON_GATED) {
             let rec = db.get_record("AI:ANON").unwrap();
             rec.write().common.text.asg = "ANON_GATED".to_string();
         }
-        let acl = AcfAccessControl::new(db.clone(), cfg);
+        db.acf().store(Some(Arc::new(cfg)));
+        let acl = AcfAccessControl::new(db.clone());
 
         // Legacy 3-arg path (create_channel / create_channel_for
         // funnel through these). Empty method on the branch.

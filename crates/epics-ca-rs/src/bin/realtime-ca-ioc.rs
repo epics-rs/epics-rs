@@ -966,8 +966,6 @@ mod ioc {
             }
         };
         let db = ioc.database().clone();
-        // The build's policy cell, taken before `run` consumes the IOC.
-        let acf = ioc.acf().clone();
 
         // (2d) Periodic scan + PINI. C `iocInit` owns `scanInit`/
         //      `initialProcess` (`dbScan.c`, `iocInit.c:653`) independent
@@ -1042,7 +1040,7 @@ mod ioc {
         let mut names = db_for_names.all_record_names();
         names.sort();
 
-        let serving = match BlockingCaServing::start(port, port, db, acf, stats.clone()) {
+        let serving = match BlockingCaServing::start(port, port, db, stats.clone()) {
             Ok(s) => s,
             Err(e) => {
                 epics_libcom_rs::stderr_println!("realtime-ca-ioc: {e}");

@@ -80,9 +80,9 @@ async fn main() -> CaResult<()> {
     let db = Arc::clone(ioc.database());
 
     // ── Build both servers from the same database ──
-    // The policy cell the build's `asInit` loaded, for both protocols and the
-    // shell, so a shell `asInit` reloads what CA and PVA enforce together.
-    let acf = ioc.acf().clone();
+    // Both protocols and the shell gate on `db`'s policy cell, the one the
+    // build's `asInit` loaded, so a shell `asInit` reloads what CA and PVA
+    // enforce together.
     // Group PVs (PVA-only) from the records' info(Q:group) tags and then the
     // group file, as every QSRV IOC builds them.
     let group_files: Vec<GroupLoadRequest> = group_file
@@ -95,7 +95,7 @@ async fn main() -> CaResult<()> {
     // Singles on `qsrvSingle`, groups on `qsrvGroup`, as every QSRV IOC
     // mounts them.
     let composite = CompositeSource::new();
-    build_qsrv_mount(&db, acf.clone(), &group_files)
+    build_qsrv_mount(&db, &group_files)
         .await
         .install_channel_sources(&db, &composite)
         .map_err(epics_base_rs::error::CaError::InvalidValue)?;
@@ -120,9 +120,8 @@ async fn main() -> CaResult<()> {
     // of main so periodic SCAN fields stay live while the IOC serves.
     let _scan_owner = ioc.run().await;
 
-    let ca_server =
-        CaServer::from_parts(db.clone(), ca_port, None, acf.clone(), None, None).await?;
-    let pva_server = PvaServer::from_parts(db, None, acf, None, None);
+    let ca_server = CaServer::from_parts(db.clone(), ca_port, None, None, None).await?;
+    let pva_server = PvaServer::from_parts(db, None, None, None);
 
     // CA runs in background, PVA runs with iocsh (shell exit stops everything)
     let ca_handle = reactor.clone().spawn(async move { ca_server.run().await });

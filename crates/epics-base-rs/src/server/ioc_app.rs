@@ -459,6 +459,8 @@ pub fn ioc_shutdown() -> i32 {
     // drains its queue and is joined.
     crate::runtime::task::background_scan_once_stop();
     let db = lifecycle().db.take();
+    // `asShutdown` below is for this IOC's cell, which outlives the database.
+    let acf = db.as_ref().map(|db| db.acf().clone());
     // A parked owner — the database was claimed by another start — trips
     // nothing on drop, so the published database's facility stops here.
     if let Some(db) = &db {
@@ -486,7 +488,9 @@ pub fn ioc_shutdown() -> i32 {
         // `scanStop`'s join above, and the periodic and I/O Intr lists are
         // the database's, freed when it drops.
         crate::runtime::task::background_callback_cleanup();
-        crate::server::iocsh::as_shutdown();
+        if let Some(acf) = &acf {
+            crate::server::iocsh::as_shutdown(acf);
+        }
         crate::server::iocsh::iocsh_free();
     }
 
@@ -639,12 +643,12 @@ pub type DynamicDeviceSupportFactory =
 /// — is what makes a Passive holder of an external CP/CPP link warm at
 /// iocInit: `setup_cp_links`'s `resolve_external_pv` open path is a no-op
 /// unless the matching link set is already installed.
-/// An async consumer of `initHookAfterInitDatabase`, handed the database and
-/// the IOC's one ACF cell. See [`IocApplication::register_after_init_database`].
+/// An async consumer of `initHookAfterInitDatabase`, handed the database,
+/// whose [`PvDatabase::acf`] is the IOC's one ACF cell. See
+/// [`IocApplication::register_after_init_database`].
 pub type AfterInitDatabaseHook = Box<
     dyn FnOnce(
             Arc<PvDatabase>,
-            access_security::AcfCell,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
         + Send
         + 'static,
@@ -865,13 +869,6 @@ pub struct IocRunConfig {
     /// (epics-base PR #69, `EPICS_CAS_SERVER_PORT`) while keeping the
     /// canonical UDP discovery port.
     pub tcp_port: Option<u16>,
-    /// The IOC's single live Access Security policy cell, seeded from
-    /// [`IocApplication::acf`] and shared with the startup/interactive
-    /// iocsh shells (whose `asInit` stores into it). A protocol runner
-    /// must hand this cell to every server it builds — never re-wrap
-    /// the config in a fresh cell — so a later `asInit`/ACF reload
-    /// reaches all of them at once.
-    pub acf: access_security::AcfCell,
     pub autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     pub autosave_manager: Option<Arc<autosave::AutosaveManager>>,
     pub shell_commands: Vec<CommandDef>,
@@ -907,9 +904,9 @@ impl IocRunConfig {
         };
 
         let bridge = crate::runtime::task::BlockingBridge::capture();
-        let (db, acf, shell_commands) = (self.db, self.acf, self.shell_commands);
+        let (db, shell_commands) = (self.db, self.shell_commands);
         let started = crate::runtime::task::run_on_main_thread(move || {
-            let shell = iocsh::IocShell::new_with_acf(db, bridge, acf);
+            let shell = iocsh::IocShell::new(db, bridge);
             for cmd in server_commands.into_iter().chain(shell_commands) {
                 shell.register(cmd);
             }
@@ -1161,7 +1158,6 @@ enum SoftMainEnd {
 fn soft_main_to_ioc_init(
     db: Arc<PvDatabase>,
     bridge: crate::runtime::task::BlockingBridge,
-    acf: access_security::AcfCell,
     startup_lines: &[String],
     startup_script: Option<&str>,
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
@@ -1172,7 +1168,7 @@ fn soft_main_to_ioc_init(
     // must be visible to the script exactly as it is to a later script line.
     let has_script = startup_script.is_some();
     if has_script || !startup_lines.is_empty() {
-        let shell = iocsh::IocShell::new_with_acf(db, bridge.clone(), acf);
+        let shell = iocsh::IocShell::new(db, bridge.clone());
         if let Err(e) = run_startup_phase(&shell, startup_lines, startup_script) {
             return SoftMainEnd::Failed(e);
         }
@@ -1300,7 +1296,6 @@ fn soft_main_to_ioc_init(
 async fn run_uninitialized_tail(
     db: Arc<PvDatabase>,
     bridge: crate::runtime::task::BlockingBridge,
-    acf: access_security::AcfCell,
     interactive: bool,
     mut cannot_proceed_rx: crate::runtime::sync::oneshot::Receiver<()>,
 ) -> Result<(), IocRunFailure> {
@@ -1315,7 +1310,7 @@ async fn run_uninitialized_tail(
     // This IS the process on this arm, so a `_main_` that will not start is a
     // boot failure and not something to carry on without.
     let rx = crate::runtime::task::run_on_main_thread(move || {
-        iocsh::IocShell::new_with_acf(db, bridge, acf).run_main_prompt()
+        iocsh::IocShell::new(db, bridge).run_main_prompt()
     })
     .map_err(|e| CaError::InvalidValue(format!("could not start the _main_ thread: {e}")))?;
 
@@ -1383,7 +1378,6 @@ struct ProtocolStart {
     bridge: crate::runtime::task::BlockingBridge,
     port: u16,
     tcp_port: Option<u16>,
-    acf: access_security::AcfCell,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     runner: ProtocolRunner,
 }
@@ -1499,7 +1493,6 @@ impl Drop for ArmedLifecycle {
 
 struct IocBuild {
     db: Arc<PvDatabase>,
-    acf: access_security::AcfCell,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     autosave_startup: Option<Arc<Mutex<AutosaveStartupConfig>>>,
     link_set_installers: Vec<LinkSetInstaller>,
@@ -1996,19 +1989,15 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
 }
 
 /// C `iocBuild_2`'s `asInit()` (`iocInit.c:187-191`), after [`ioc_build`]'s
-/// `scanInit`, on the policy cell the IOC's servers enforce. `out` and `err`
+/// `scanInit`, on `db`'s policy cell, which the IOC's servers enforce. `out` and `err`
 /// are the building thread's stdout and stderr. False when it failed, with
 /// C's two lines already on the errlog: the build ends there, in
 /// `iocBuilding`. Nothing here re-words the REASON: C `asInitFile` reports
 /// an unreadable or unparseable ACF itself and hands back only a status
 /// (`asLibRoutines.c:174-190`).
 #[must_use]
-pub(crate) fn build_as_init(
-    acf: &access_security::AcfCell,
-    out: &dyn Fn(&str),
-    err: &dyn Fn(&str),
-) -> bool {
-    let as_init = crate::server::iocsh::as_init(acf, err);
+pub(crate) fn build_as_init(db: &PvDatabase, out: &dyn Fn(&str), err: &dyn Fn(&str)) -> bool {
+    let as_init = crate::server::iocsh::as_init(db.acf(), err);
     if let Some(message) = as_init.message() {
         out(message);
     }
@@ -2170,13 +2159,9 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
 
 /// C `iocBuild` for the bare shell's `iocBuild`/`iocInit`: the record-load
 /// close, then [`initial_process`], inside [`BuildSequence`]. False when
-/// `iocBuild_1` refused or `asInit` failed. `acf` is the shell's policy cell;
-/// `out` is the building thread's stdout.
-pub(crate) async fn build_without_application(
-    db: &Arc<PvDatabase>,
-    acf: &access_security::AcfCell,
-    out: impl Fn(&str),
-) -> bool {
+/// `iocBuild_1` refused or `asInit` failed. `out` is the building thread's
+/// stdout.
+pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn(&str)) -> bool {
     let Some(mut build) = BuildSequence::begin(&out) else {
         return false;
     };
@@ -2191,7 +2176,7 @@ pub(crate) async fn build_without_application(
     )
     .await;
     // With no hook and no server init, only `asInit` can stop the build.
-    build_as_init(acf, &out, &err) && build.finish(db, Vec::new()).await.is_ok()
+    build_as_init(db, &out, &err) && build.finish(db, Vec::new()).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -2213,7 +2198,7 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
     if ioc_run() != 0 {
         return false;
     }
-    run_after_ioc_running(ctx.db(), ctx.bridge(), ctx.acf(), Some(ctx));
+    run_after_ioc_running(ctx.db(), ctx.bridge(), Some(ctx));
     true
 }
 
@@ -2230,9 +2215,8 @@ fn run_and_drain(
     caller: Option<&crate::server::iocsh::registry::CommandContext>,
 ) {
     let db = built.db.clone();
-    let acf = built.protocol.acf.clone();
     put_lifecycle(IocLifecycle::Running(bridge.block_on(built.run())));
-    run_after_ioc_running(&db, bridge, &acf, caller);
+    run_after_ioc_running(&db, bridge, caller);
 }
 
 /// C `afterIocRunningHook` (`afterIocRunning.c:43-55`): each queued line
@@ -2246,7 +2230,6 @@ fn run_and_drain(
 fn run_after_ioc_running(
     db: &Arc<PvDatabase>,
     bridge: &crate::runtime::task::BlockingBridge,
-    acf: &access_security::AcfCell,
     caller: Option<&crate::server::iocsh::registry::CommandContext>,
 ) {
     use crate::runtime::log::{ANSI_ESC_GREEN, ANSI_ESC_RESET, ERL_ERROR};
@@ -2256,9 +2239,7 @@ fn run_after_ioc_running(
     };
     let mut shell = None;
     db.drain_after_ioc_running(|line| {
-        let shell = shell.get_or_insert_with(|| {
-            iocsh::IocShell::new_with_acf(db.clone(), bridge.clone(), acf.clone())
-        });
+        let shell = shell.get_or_insert_with(|| iocsh::IocShell::new(db.clone(), bridge.clone()));
         out(&[
             format!("{ANSI_ESC_GREEN}afterIocRunning:{ANSI_ESC_RESET} ").as_bytes(),
             &line,
@@ -2303,7 +2284,6 @@ impl IocBuild {
     async fn perform_build(self, out: impl Fn(&str), err: impl Fn(&str)) -> CaResult<BuildOutcome> {
         let Self {
             db,
-            acf,
             autosave_config,
             autosave_startup,
             link_set_installers,
@@ -2359,10 +2339,8 @@ impl IocBuild {
 
         // C registers these with `initHookRegister`, after autosave's.
         for hook in after_init_database_hooks {
-            let (db, acf) = (db.clone(), acf.clone());
-            hooks
-                .after_init_database
-                .push(Box::new(move || hook(db, acf)));
+            let db = db.clone();
+            hooks.after_init_database.push(Box::new(move || hook(db)));
         }
 
         // C `iocBuild_1`. `IocLifecycle::Armed` is only ever the IOC's first
@@ -2377,9 +2355,9 @@ impl IocBuild {
         // moving `background_init` alone changed nothing: the cell used to be
         // created watching, and that spawn built the pool before the script
         // ran.
-        access_security::start_acf_watchers(&db, &acf);
+        access_security::start_acf_watchers(&db);
         ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
-        if !build_as_init(&acf, &out, &err) {
+        if !build_as_init(&db, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
             // does — and a non-zero `iocInit()` is REPORTED, not fatal:
             // C `softMain.cpp:239-243` prints one line and falls through to
@@ -2482,7 +2460,6 @@ impl BuiltIoc {
             bridge,
             port,
             tcp_port,
-            acf,
             autosave_config,
             runner,
         } = protocol;
@@ -2490,7 +2467,6 @@ impl BuiltIoc {
             db,
             port,
             tcp_port,
-            acf,
             autosave_config,
             autosave_manager,
             // Retained for the runners that build an `IocRunConfig` by hand
@@ -2778,11 +2754,11 @@ impl IocApplication {
     /// aborts before any scan or PINI.
     pub fn register_after_init_database<F, Fut>(mut self, hook: F) -> Self
     where
-        F: FnOnce(Arc<PvDatabase>, access_security::AcfCell) -> Fut + Send + 'static,
+        F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         self.after_init_database_hooks
-            .push(Box::new(move |db, acf| Box::pin(hook(db, acf))));
+            .push(Box::new(move |db| Box::pin(hook(db))));
         self
     }
 
@@ -3042,19 +3018,19 @@ impl IocApplication {
             server_inits,
         } = self;
 
-        // The IOC's single live policy cell, created BEFORE the startup
-        // script runs so the script's `asInit` and the servers built
-        // afterwards observe the same store (upstream issue #667
-        // adjacent: a config that only lands in a shell-local copy is
-        // access security silently OFF).
-        // The cell only. Its two watcher tasks — the ASG `INP*` monitor and
-        // the HAG DNS refresher — run on the callback pool, so starting them
-        // here would build that pool before the script's first line and take
-        // `callbackSetQueueSize` away from it; `perform_build` starts them at
-        // C's `callbackInit` point instead. Nothing serves this database
-        // until Phase 3, so the unwatched window is not one in which a
-        // client can hold a stale grant.
-        let acf = access_security::new_acf_cell(acf);
+        // The configured ACF goes into the IOC's own cell BEFORE the startup
+        // script runs, as C's `asActive` set before `iocInit`: the build's
+        // `asInit` finds it active, and the script's `asInit` and the servers
+        // reach the same cell through the database. Its two watcher tasks run
+        // on the callback pool, so `perform_build` starts them at C's
+        // `callbackInit` point and not here, where they would build that pool
+        // before the script's first line and take `callbackSetQueueSize` away
+        // from it. Nothing serves this database until Phase 3, so the
+        // unwatched window is not one in which a client can hold a stale
+        // grant.
+        if let Some(config) = acf {
+            db.acf().store(Some(Arc::new(config)));
+        }
 
         // Register autosave startup commands if configured
         if let Some(ref config) = autosave_startup {
@@ -3118,7 +3094,6 @@ impl IocApplication {
         arm_build(
             IocBuild {
                 db: db.clone(),
-                acf: acf.clone(),
                 autosave_config: autosave_config.clone(),
                 autosave_startup,
                 link_set_installers,
@@ -3137,7 +3112,6 @@ impl IocApplication {
                     bridge: bridge.clone(),
                     port,
                     tcp_port,
-                    acf: acf.clone(),
                     autosave_config,
                     runner: Box::new(move |config| Box::pin(protocol_runner(config))),
                 },
@@ -3162,12 +3136,11 @@ impl IocApplication {
         // `iocInit` runs have all returned. On a thread, not this task,
         // because iocsh commands `block_on`, which panics inside the runtime.
         let soft_main = {
-            let (db, bridge, acf) = (db.clone(), bridge.clone(), acf.clone());
+            let (db, bridge) = (db.clone(), bridge.clone());
             crate::runtime::task::run_on_main_thread(move || {
                 soft_main_to_ioc_init(
                     db,
                     bridge,
-                    acf,
                     &startup_lines,
                     startup_script.as_deref(),
                     ioc_init_gate,
@@ -3193,7 +3166,7 @@ impl IocApplication {
             SoftMainEnd::Running(running) => running.server,
             SoftMainEnd::NotRunning { interactive } => {
                 let ended =
-                    run_uninitialized_tail(db, bridge, acf, interactive, cannot_proceed_rx).await;
+                    run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx).await;
                 // An `iocInit` typed at the prompt started a runner, which
                 // queues a prompt of its own; stopped and joined here, it can
                 // queue none after `_prompt` closes.
@@ -5133,8 +5106,7 @@ mod lifecycle_tests {
 
     /// [`build_and_run`] over a database the test already loaded.
     async fn build_and_run_on(db: &Arc<PvDatabase>) {
-        let acf = crate::server::access_security::new_acf_cell(None);
-        assert!(build_without_application(db, &acf, |line| println!("{line}")).await);
+        assert!(build_without_application(db, |line| println!("{line}")).await);
         assert_eq!(get_ioc_state(), IocState::Built);
         assert_eq!(ioc_run(), 0);
     }
@@ -5268,23 +5240,28 @@ mod lifecycle_tests {
 
     /// A bare build in `mode`, run, then shut down.
     async fn build_run_and_shut_down(mode: BuildMode) {
+        build_run_and_shut_down_on(&Arc::new(PvDatabase::new()), mode).await;
+    }
+
+    /// [`build_run_and_shut_down`] of the IOC whose database is `db`.
+    async fn build_run_and_shut_down_on(db: &Arc<PvDatabase>, mode: BuildMode) {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
-        let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
-        build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, Vec::new()).await.unwrap();
+        build.ca_link_init(db, Vec::new()).await;
+        build.finish(db, Vec::new()).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }
 
-    /// `asInit`'s `firstTime` across a shutdown, for `mode`.
+    /// `asInit`'s `firstTime` on an IOC's cell across that IOC's shutdown, for
+    /// `mode`.
     async fn as_init_after_a_shutdown(mode: BuildMode) -> crate::server::iocsh::AsInitOutcome {
         use crate::server::iocsh::{AsInitOutcome, as_init};
-        let acf = crate::server::access_security::new_acf_cell(None);
-        assert_eq!(as_init(&acf, &|_| {}), AsInitOutcome::NeverEnabled);
-        assert_eq!(as_init(&acf, &|_| {}), AsInitOutcome::NotActive);
-        build_run_and_shut_down(mode).await;
-        as_init(&acf, &|_| {})
+        let db = Arc::new(PvDatabase::new());
+        assert_eq!(as_init(db.acf(), &|_| {}), AsInitOutcome::NeverEnabled);
+        assert_eq!(as_init(db.acf(), &|_| {}), AsInitOutcome::NotActive);
+        build_run_and_shut_down_on(&db, mode).await;
+        as_init(db.acf(), &|_| {})
     }
 
     /// C `asShutdown` (`iocInit.c:754`, `asDbLib.c:157-164`): an isolated

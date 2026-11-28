@@ -50,7 +50,6 @@ fn blocking_server_beacons_with_period(period: &str) {
         0,
         0,
         Arc::new(PvDatabase::new()),
-        epics_base_rs::server::access_security::new_acf_cell(None),
         Arc::new(ServerStats::default()),
     )
     .expect("bind an ephemeral server");

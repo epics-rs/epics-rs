@@ -31,7 +31,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use epics_base_rs::server::access_security::AcfCell;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::InitializedServers;
 #[cfg(tokio_backend)]
@@ -201,14 +200,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // initialProcess and scanRun, so the Rust IOC runs its `iocRun` itself,
     // before serving either protocol.
     let db = Arc::clone(ioc.database());
-    let acf = ioc.acf().clone();
     let mut servers = std::mem::take(ioc.servers());
     ioc.run().await;
 
     if args.pva {
-        return serve_pva(db, acf, args.port).await;
+        return serve_pva(db, args.port).await;
     }
-    serve_ca(db, acf, args.port, &mut servers).await
+    serve_ca(db, args.port, &mut servers).await
 }
 
 /// Serve `db` over CA on the sockets `iocInit` bound, reporting the port the
@@ -219,11 +217,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(tokio_backend)]
 async fn serve_ca(
     db: Arc<PvDatabase>,
-    acf: AcfCell,
     port: u16,
     servers: &mut InitializedServers,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = CaServerBuilder::serving(db, acf, None, None)
+    let server = CaServerBuilder::serving(db, None, None)
         .port(port)
         .bound_at_init(servers)
         .build()
@@ -239,7 +236,6 @@ async fn serve_ca(
 #[cfg(exec_backend)]
 async fn serve_ca(
     db: Arc<PvDatabase>,
-    acf: AcfCell,
     port: u16,
     servers: &mut InitializedServers,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -249,7 +245,7 @@ async fn serve_ca(
     let sockets = servers
         .take::<RsrvSockets>(RSRV_SERVER)
         .ok_or_else(|| format!("rsrv_init bound no CA sockets on port {port}"))?;
-    let serving = BlockingCaServing::serve(sockets, db, acf, Arc::new(ServerStats::default()))?;
+    let serving = BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default()))?;
     epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
     announce("ORACLE_IOC_PORT", serving.udp_port())?;
     epics_base_rs::runtime::task::spawn_blocking(move || serving.join()).await??;
@@ -270,12 +266,8 @@ async fn serve_ca(
 /// least prints `cas WARNING: two or more servers share the same UDP port` —
 /// would here produce a silently misattributed reading, which is the one
 /// outcome this harness exists to never produce.
-async fn serve_pva(
-    db: Arc<PvDatabase>,
-    acf: AcfCell,
-    port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let server = PvaServer::from_parts(db, Some(port), acf, None, None);
+async fn serve_pva(db: Arc<PvDatabase>, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let server = PvaServer::from_parts(db, Some(port), None, None);
 
     // Announce from a side task rather than by racing the server future: a
     // healthy `run_reporting` never returns, and selecting on it would drop

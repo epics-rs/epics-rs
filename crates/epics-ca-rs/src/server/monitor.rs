@@ -394,23 +394,23 @@ mod tests {
         ) {
             let user = Arc::new(epics_base_rs::server::event_queue::EventUser::new());
             let target = crate::server::tcp::ChannelTarget::SimplePv(pv.clone());
+            let db = Arc::new(epics_base_rs::server::database::PvDatabase::new());
+            if denied {
+                db.acf().store(Some(Arc::new(
+                    epics_base_rs::server::access_security::parse_acf(
+                        "ASG(DEFAULT) {\n    RULE(1, NONE)\n}\n",
+                    )
+                    .unwrap(),
+                )));
+            }
             let context: epics_base_rs::server::event_queue::DeliveryContext =
                 Arc::new(crate::server::tcp::CircuitMonitor {
                     rights: Arc::new(crate::server::tcp::ChannelRights::new(
-                        Arc::new(crate::server::tcp::CircuitRights::new(
-                            epics_base_rs::server::access_security::new_acf_cell(denied.then(
-                                || {
-                                    epics_base_rs::server::access_security::parse_acf(
-                                        "ASG(DEFAULT) {\n    RULE(1, NONE)\n}\n",
-                                    )
-                                    .unwrap()
-                                },
-                            )),
-                        )),
+                        Arc::new(crate::server::tcp::CircuitRights::new(&db)),
                         target.clone(),
                     )),
                     target,
-                    db: Arc::new(epics_base_rs::server::database::PvDatabase::new()),
+                    db,
                     cid: 0,
                     sub_id: 1,
                     data_type: DBR_DOUBLE,

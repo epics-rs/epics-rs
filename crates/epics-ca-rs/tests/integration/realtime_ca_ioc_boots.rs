@@ -870,12 +870,8 @@ mod exec_model {
         .expect("no async runtime entered on this test thread")
         .expect("build the upstream");
         let server = Arc::new(
-            BlockingCaServer::bind(
-                "127.0.0.1:0",
-                Arc::clone(&upstream),
-                epics_base_rs::server::access_security::new_acf_cell(None),
-            )
-            .expect("bind the upstream CA server"),
+            BlockingCaServer::bind("127.0.0.1:0", Arc::clone(&upstream))
+                .expect("bind the upstream CA server"),
         );
         let upstream_port = server.local_addr().expect("local_addr").port();
         let srv = Arc::clone(&server);

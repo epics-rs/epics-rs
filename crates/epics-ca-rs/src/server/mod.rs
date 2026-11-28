@@ -70,7 +70,6 @@ fn serve_blocking(
     port: u16,
     tcp_port: Option<u16>,
     db: std::sync::Arc<epics_base_rs::server::database::PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
 ) -> epics_base_rs::error::CaResult<blocking_serving::BlockingCaServing> {
     let invalid = |e: blocking_serving::ServeError| {
         epics_base_rs::error::CaError::InvalidValue(e.to_string())
@@ -82,7 +81,6 @@ fn serve_blocking(
     blocking_serving::BlockingCaServing::serve(
         sockets,
         db,
-        acf,
         std::sync::Arc::new(ServerStats::default()),
     )
     .map_err(invalid)
@@ -158,14 +156,10 @@ pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
     // the startup script, which has already run by the time this runner is
     // dispatched; `run_ca_ioc_app` is the entry point that is early enough.
     iocsh::declare_rsrv_registrar();
-    let mut builder = CaServerBuilder::serving(
-        config.db,
-        config.acf,
-        config.autosave_config,
-        config.autosave_manager,
-    )
-    .port(config.port)
-    .bound_at_init(&mut config.servers);
+    let mut builder =
+        CaServerBuilder::serving(config.db, config.autosave_config, config.autosave_manager)
+            .port(config.port)
+            .bound_at_init(&mut config.servers);
     if let Some(tcp_port) = config.tcp_port {
         builder = builder.tcp_port(tcp_port);
     }
@@ -196,7 +190,6 @@ pub async fn run_ca_ioc(mut config: IocRunConfig) -> CaResult<()> {
         config.port,
         config.tcp_port,
         config.db.clone(),
-        config.acf.clone(),
     )?;
     iocsh::register_ca_db_server();
     epics_base_rs::server::db_server::db_run_servers();
@@ -227,7 +220,6 @@ impl RsrvServing {
         db: std::sync::Arc<epics_base_rs::server::database::PvDatabase>,
         port: u16,
         tcp_port: Option<u16>,
-        acf: epics_base_rs::server::access_security::AcfCell,
         autosave_config: Option<(
             epics_base_rs::server::autosave::SaveSetConfig,
             epics_base_rs::server::autosave::SaveStrategy,
@@ -238,7 +230,7 @@ impl RsrvServing {
         #[cfg(tokio_backend)]
         {
             let mut builder =
-                CaServerBuilder::serving(db, acf, autosave_config, autosave_manager).port(port);
+                CaServerBuilder::serving(db, autosave_config, autosave_manager).port(port);
             if let Some(tcp_port) = tcp_port {
                 builder = builder.tcp_port(tcp_port);
             }
@@ -261,7 +253,7 @@ impl RsrvServing {
             // The blocking server has no autosave tail; the PVA server or the
             // IOC head runs it.
             let _ = (autosave_config, autosave_manager);
-            let serving = serve_blocking(servers, port, tcp_port, db, acf)?;
+            let serving = serve_blocking(servers, port, tcp_port, db)?;
             iocsh::register_ca_db_server();
             epics_base_rs::server::db_server::db_run_servers();
             epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);

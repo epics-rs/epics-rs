@@ -19,15 +19,8 @@ async fn a_held_udp_search_port_fails_from_parts_instead_of_hanging() {
     unsafe {
         std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
     }
-    let started = CaServer::from_parts(
-        Arc::new(PvDatabase::new()),
-        port,
-        Some(0),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .await;
+    let started =
+        CaServer::from_parts(Arc::new(PvDatabase::new()), port, Some(0), None, None).await;
     assert!(started.is_err(), "the server started on a held UDP port");
 }
 

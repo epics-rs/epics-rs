@@ -72,7 +72,6 @@ fn cmd_ioc_build() -> CommandDef {
                 ShellTransition::NotOurs => {
                     if ctx.block_on(crate::server::ioc_app::build_without_application(
                         ctx.db(),
-                        ctx.acf(),
                         |line| ctx.println(line),
                     )) {
                         Ok(CommandOutcome::Continue)
@@ -380,11 +379,9 @@ mod tests {
         assert!(run(&ctx, "iocRun", &[]).1, "iocRun from iocVoid fails");
         assert!(run(&ctx, "iocPause", &[]).1, "iocPause from iocVoid fails");
 
-        assert!(
-            ctx.block_on(build_without_application(ctx.db(), ctx.acf(), |line| {
-                ctx.println(line)
-            }))
-        );
+        assert!(ctx.block_on(build_without_application(ctx.db(), |line| {
+            ctx.println(line)
+        })));
         assert_eq!(ioc_run(), 0);
         assert!(!run(&ctx, "iocPause", &[]).1, "a running IOC pauses");
         assert_eq!(get_ioc_state(), IocState::Paused);

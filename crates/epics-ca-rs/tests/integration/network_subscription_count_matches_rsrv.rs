@@ -49,12 +49,8 @@ async fn connect(db: &PvDatabase, name: &str) -> Arc<dyn ClientChannel> {
 async fn first_value(count: u32) -> EpicsValue {
     let upstream = build_db(UPSTREAM_DB).await;
     let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            upstream,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind on an ephemeral loopback port"),
+        BlockingCaServer::bind("127.0.0.1:0", upstream)
+            .expect("bind on an ephemeral loopback port"),
     );
     let port = server.local_addr().expect("local_addr").port();
     let srv = server.clone();

@@ -218,14 +218,8 @@ fn the_blocking_loop_keeps_a_monitor_only_client_past_the_cap() {
     block_on_sync(db.add_pv(PV, EpicsValue::Double(0.0)))
         .expect("no async runtime on this thread")
         .expect("add_pv");
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

@@ -962,6 +962,9 @@ struct PvDatabaseInner {
     ///
     /// Whole-value replace, as [`Self::search_resolver`] (§3 row L8h).
     existence_gate: ArcSwapOption<ExistenceGate>,
+    /// This IOC's access-security policy and its `asInit` state. See
+    /// [`PvDatabase::acf`].
+    acf: crate::server::access_security::AcfCell,
     /// The database debugger, installed by the first `dbb` and removed when
     /// its last breakpoint goes — C's `lset_stack_count`, which `dbProcess`
     /// tests before it calls either breakpoint hook (`dbAccess.c:504`,
@@ -1623,6 +1626,7 @@ impl PvDatabase {
                     debugging: std::sync::atomic::AtomicBool::new(false),
                     search_resolver: ArcSwapOption::empty(),
                     existence_gate: ArcSwapOption::empty(),
+                    acf: crate::server::access_security::new_acf_cell(None),
                     link_sets: SnapshotCell::new(link_sets),
                     ca_links,
                     link_puts: Arc::new(link_put_queue::LinkPutQueue::default()),
@@ -1977,6 +1981,14 @@ impl PvDatabase {
     /// Remove the previously installed existence gate, if any.
     pub async fn clear_existence_gate(&self) {
         self.inner.existence_gate.store(None);
+    }
+
+    /// The access-security policy cell of the IOC this database is: what its
+    /// `asInit` loads, every server serving it enforces and every shell over
+    /// it administers. One per database, so two IOCs in one process keep
+    /// apart and no server or shell of one IOC can hold a cell of its own.
+    pub fn acf(&self) -> &crate::server::access_security::AcfCell {
+        &self.inner.acf
     }
 
     /// True when a cached simple PV named `name` must be treated as

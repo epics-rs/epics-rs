@@ -92,11 +92,10 @@ impl PvaServerBuilder {
 
     pub async fn build(self) -> CaResult<PvaServer> {
         let (db, autosave_config) = self.ioc.build_served().await?;
-        let acf = epics_base_rs::server::access_security::new_acf_cell_watching(self.acf, &db);
+        epics_base_rs::server::access_security::serve_acf(&db, self.acf);
         Ok(PvaServer {
             db,
             port: self.port,
-            acf,
             acl_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             autosave_config,
             autosave_manager: None,
@@ -112,17 +111,6 @@ pub struct PvaServer {
     /// `None` = the EPICS environment decides the bind port; see
     /// [`PvaServerBuilder::port`].
     port: Option<u16>,
-    /// Access Security configuration. Forwarded to the default
-    /// `PvDatabaseSource` in `run()` so PVA PUTs are gated through
-    /// `check_access_method`. Callers that supply their own
-    /// ChannelSource via `run_with_source` must install ACF
-    /// themselves.
-    ///
-    /// A lock-free snapshot cell, so [`Self::reload_acf_from`] can
-    /// swap the policy at runtime (mirrors `CaServer::reload_acf`).
-    /// All `PvDatabaseSource` ACF check sites pick the latest
-    /// policy on their next read.
-    acf: crate::server::native_source::AcfCell,
     /// Monotonic ACL generation. Bumped by
     /// `reload_acf_from` / `clear_acf`. The default
     /// `PvDatabaseSource` constructed in `run()` shares this `Arc`
@@ -142,11 +130,8 @@ impl PvaServer {
         PvaServerBuilder::new()
     }
 
-    /// `acf` is the IOC's live policy cell, ADOPTED rather than
-    /// re-created: a protocol runner passes `IocRunConfig.acf` so this
-    /// server, the sibling CA/QSRV servers, and the iocsh `asInit`
-    /// command all gate on one cell. A standalone caller creates its
-    /// own with [`epics_base_rs::server::access_security::new_acf_cell`].
+    /// Serve `db` under `db`'s policy cell ([`PvDatabase::acf`]), the one
+    /// its IOC's other servers and its shells' `asInit` share.
     ///
     /// `port` is [`PvaServerBuilder::port`]'s: `None` leaves both ports to
     /// the environment, so a caller never resolves `EPICS_PVAS_SERVER_PORT`
@@ -154,14 +139,12 @@ impl PvaServer {
     pub fn from_parts(
         db: Arc<PvDatabase>,
         port: Option<u16>,
-        acf: epics_base_rs::server::access_security::AcfCell,
         autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         autosave_manager: Option<Arc<autosave::AutosaveManager>>,
     ) -> Self {
         Self {
             db,
             port,
-            acf,
             acl_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             autosave_config,
             autosave_manager,
@@ -185,13 +168,13 @@ impl PvaServer {
     /// Reload the Access Security policy from a `.acf` file. Mirrors
     /// `CaServer::reload_acf_from`. Parses the file off the async
     /// runtime (blocking IO; small file) and then publishes the new
-    /// policy into the AcfCell. An in-flight ACF check finishes under the
+    /// policy into the database's AcfCell. An in-flight ACF check finishes under the
     /// policy it started with — it holds that `Arc` for its whole body — and
     /// subsequent checks see the new one. Unlike the `RwLock` this replaced,
     /// the reload does not wait for in-flight checks to finish.
     pub async fn reload_acf_from(&self, path: &std::path::Path) -> CaResult<()> {
         let cfg = access_security::read_acf(path).await?;
-        self.acf.install_async(cfg).await;
+        self.db.acf().install_async(cfg).await;
         // Bump the shared ACL generation so monitor tasks
         // spawned on the default `PvDatabaseSource` (which captured
         // this counter at spawn time) detect the change on their
@@ -208,7 +191,7 @@ impl PvaServer {
     /// server to unrestricted PUT/GET/MONITOR mode). Mirrors the
     /// negative form of `reload_acf_from`.
     pub async fn clear_acf(&self) {
-        self.acf.store(None);
+        self.db.acf().store(None);
         self.acl_version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -266,9 +249,8 @@ impl PvaServer {
     }
 
     fn db_source(&self) -> Arc<PvDatabaseSource> {
-        Arc::new(PvDatabaseSource::new_with_acf_and_version(
+        Arc::new(PvDatabaseSource::new_with_version(
             self.db.clone(),
-            self.acf.clone(),
             self.acl_version.clone(),
         ))
     }
@@ -403,7 +385,6 @@ impl PvaServer {
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
         let db = self.db.clone();
-        let acf = self.acf.clone();
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
 
         let server = Arc::new(self);
@@ -423,9 +404,9 @@ impl PvaServer {
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
         let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // Administer this server's live policy cell so an interactive
-            // `asInit` is a real ACF (re)load, not a dead-end.
-            let shell = iocsh::IocShell::new_with_acf(db, bridge, acf);
+            // The shell administers the policy cell this server enforces,
+            // `db`'s, so an interactive `asInit` is a real ACF (re)load.
+            let shell = iocsh::IocShell::new(db, bridge);
             register_fn(&shell);
             shell.register(super::iocsh::pvxsr_command());
             shell.run_main_prompt()
@@ -462,7 +443,6 @@ impl PvaServer {
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
         let db = self.db.clone();
-        let acf = self.acf.clone();
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
 
         let server = Arc::new(self);
@@ -478,9 +458,8 @@ impl PvaServer {
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
         let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // Same as `run_with_shell`: the shell administers this
-            // server's live policy cell.
-            let shell = iocsh::IocShell::new_with_acf(db, bridge, acf);
+            // Same as `run_with_shell`: the shell administers `db`'s cell.
+            let shell = iocsh::IocShell::new(db, bridge);
             register_fn(&shell);
             shell.register(super::iocsh::pvxsr_command());
             shell.run_main_prompt()
@@ -529,13 +508,7 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_port_zero_reports_both_bound_ports() {
         let db = Arc::new(PvDatabase::new());
-        let server = PvaServer::from_parts(
-            db,
-            Some(0),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            None,
-            None,
-        );
+        let server = PvaServer::from_parts(db, Some(0), None, None);
 
         let (tx, mut rx) = watch::channel(None);
         let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
@@ -591,13 +564,7 @@ mod tests {
             let udp = named_port::free_for_tcp_and_udp();
             // SAFETY: `serial(epics_env)` holds every env-touching test off.
             unsafe { std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string()) };
-            let server = PvaServer::from_parts(
-                Arc::new(PvDatabase::new()),
-                Some(tcp),
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            );
+            let server = PvaServer::from_parts(Arc::new(PvDatabase::new()), Some(tcp), None, None);
             let (tx, mut rx) = watch::channel(None);
             let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
             let report = loop {
@@ -640,13 +607,7 @@ mod tests {
             std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
             std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
         }
-        let server = PvaServer::from_parts(
-            Arc::new(PvDatabase::new()),
-            None,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            None,
-            None,
-        );
+        let server = PvaServer::from_parts(Arc::new(PvDatabase::new()), None, None, None);
         let (tx, mut rx) = watch::channel(None);
         let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
         let report = loop {
@@ -684,15 +645,8 @@ mod tests {
             let _ = run.await;
             port
         }
-        let from_parts = |port| {
-            PvaServer::from_parts(
-                Arc::new(PvDatabase::new()),
-                Some(port),
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-        };
+        let from_parts =
+            |port| PvaServer::from_parts(Arc::new(PvDatabase::new()), Some(port), None, None);
         let udp_held = named_port::HeldPort::udp();
         let udp = udp_held.port;
         // SAFETY: `serial(epics_env)` holds every env-touching test off.
@@ -742,8 +696,8 @@ mod tests {
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-        let server = PvaServer::from_parts(db.clone(), Some(0), acf.clone(), None, None);
+        let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
+        let server = PvaServer::from_parts(db.clone(), Some(0), None, None);
         // Hold `rv`'s lock across the reload: the first reading is in place at
         // the assert only if the reload waited for the watcher to take it.
         let (locked, held) = std::sync::mpsc::channel();

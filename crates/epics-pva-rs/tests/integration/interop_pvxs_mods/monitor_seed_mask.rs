@@ -133,13 +133,7 @@ async fn start(ioc_bin: &Path) -> Servers {
     db.add_record("R", Box::new(AiRecord::new(1.5)))
         .await
         .unwrap();
-    let server = PvaServer::from_parts(
-        db,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, None, None, None);
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move {
         let _ = server.run_reporting(Some(tx)).await;

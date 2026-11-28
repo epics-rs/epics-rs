@@ -274,14 +274,7 @@ fn the_blocking_loop_answers_a_ready_put_callback_behind_a_slow_one() {
             .expect("no async runtime on this thread")
             .expect("add_record");
     }
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = std::thread::spawn(move || srv.serve());

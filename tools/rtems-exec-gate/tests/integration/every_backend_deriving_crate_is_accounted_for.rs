@@ -299,6 +299,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_second_shell_s_as_init_reaches_the_ca_server.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/access_rights_spc_nomod.rs",
     ),
     ("epics-ca-rs", "tests/integration/acf_host_identity.rs"),

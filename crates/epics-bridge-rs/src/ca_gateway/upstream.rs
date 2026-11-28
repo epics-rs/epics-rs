@@ -3382,16 +3382,9 @@ ASG(NewGroup) {
         .expect("ensure_subscribed connects to the hosted upstream");
 
         let downstream = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("downstream CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
         );
         mgr.install_access_notifier(downstream.access_rights_notifier());
         // The upstream client already holds its address list; this one is
@@ -3488,16 +3481,9 @@ ASG(NewGroup) {
             }
         }
         let downstream = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("downstream CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("downstream CA server"),
         );
         pin_env(downstream.udp_port());
         tasks.push(tokio::spawn(async move {

@@ -892,16 +892,9 @@ mod tests {
         let db = Arc::new(PvDatabase::new());
         Stats::new("gw:".into()).publish_initial(&db).await;
         let server = Arc::new(
-            CaServer::from_parts(
-                db.clone(),
-                0,
-                None,
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                None,
-                None,
-            )
-            .await
-            .expect("CA server"),
+            CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("CA server"),
         );
         // SAFETY: serialized on `epics_env`; no other thread reads or writes
         // these vars meanwhile.

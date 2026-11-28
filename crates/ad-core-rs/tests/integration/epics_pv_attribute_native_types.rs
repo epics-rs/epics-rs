@@ -16,7 +16,6 @@ use ad_core_rs::attributes::{NDAttrValue, NDAttributeSource};
 use ad_core_rs::driver::ndarray_driver::NDArrayDriverBase;
 use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::bo::BoRecord;
@@ -78,14 +77,8 @@ async fn native_enum_and_char_pvs_publish_int16_attributes() {
         .build_served()
         .await
         .expect("build the database");
-    let server = BlockingCaServing::start(
-        0,
-        0,
-        db,
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve CA");
+    let server =
+        BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
     let port = server.udp_port();
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own

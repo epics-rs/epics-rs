@@ -5,18 +5,14 @@
 //! `asIocRegister.c`. The Rust port previously registered none of
 //! them, so an ACF could not be loaded or inspected from the shell.
 //!
-//! The deferred filename + substitutions strings set by
-//! `asSetFilename` / `asSetSubstitutions` live in a process-global
-//! holder ([`as_state`]) mirroring the C `asDbLib.c` globals. The
-//! parsed [`AccessSecurityConfig`] that `asInit` activates does NOT —
-//! it is stored into the shell context's live
-//! [`AcfCell`](crate::server::access_security::AcfCell), the same
-//! cell the IOC's protocol servers gate on, so a script-driven
-//! `asInit` enforces exactly as C's does. The C flow is otherwise
-//! identical: `asSetFilename` has "no immediate effect", `asInit`
-//! does the (re)load.
-
-use std::sync::Mutex;
+//! Every `asDbLib.c` static these commands touch — the deferred filename
+//! and substitutions, `firstTime`, `asActive` and the parsed
+//! [`AccessSecurityConfig`] — lives in the shell context's
+//! [`AcfCell`](crate::server::access_security::AcfCell), its database's,
+//! the same cell the IOC's protocol servers gate on. So a script-driven
+//! `asInit` enforces exactly as C's does, and two IOCs in one process keep
+//! their own. The C flow is otherwise identical: `asSetFilename` has "no
+//! immediate effect", `asInit` does the (re)load.
 
 use super::registry::*;
 use super::vars::{VarAccess, VarDef};
@@ -25,87 +21,18 @@ use crate::server::access_security::{
     AccessLevel, AccessSecurityConfig, as_check_client_ip, set_as_check_client_ip,
 };
 
-/// Process-global access-security shell state. Mirrors the
-/// `asDbLib.c` file-scope globals (`acf`, `substitutions`) — the
-/// *deferred load parameters* only. The active parsed configuration
-/// lives in the shell context's
-/// [`AcfCell`](crate::server::access_security::AcfCell)
-/// ([`CommandContext::acf`]), the same cell the IOC's servers gate
-/// on, so `asInit` here is a live (re)load exactly as C's
-/// `asInitCommon` swaps the process `asBase`.
-#[derive(Default)]
-struct AsState {
-    /// Path to the ACF file, set by `asSetFilename`. `None` until set.
-    filename: Option<Vec<u8>>,
-    /// Macro substitutions applied when reading the ACF, set by
-    /// `asSetSubstitutions`.
-    substitutions: Option<Vec<u8>>,
-    /// C's `firstTime` and `asActive`, both process-wide.
-    activity: AsActivity,
-}
-
-/// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
-/// as one state. Both belong to the process, not to the policy cell an
-/// `asInit` is handed, so whether a later `asInit` is refused cannot depend
-/// on which cell its shell holds.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum AsActivity {
-    /// `firstTime` is TRUE: no `asInit` has run.
-    #[default]
-    FirstTime,
-    /// An `asInit` ran and access security is not on, so every later one is
-    /// refused (`asDbLib.c:130-134`).
-    Off,
-    /// A policy is active (`asLibRoutines.c:169`).
-    On,
-}
-
-fn as_state() -> &'static Mutex<AsState> {
-    static STATE: std::sync::OnceLock<Mutex<AsState>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(AsState::default()))
-}
-
-/// `as_state()` is process-global, shared by every test in the crate that
-/// exercises the `as*` iocsh family — this module's own tests, and
-/// `iocsh::tests::test_as_commands_registered`. Locking [`as_state`] only
-/// protects one field access at a time, not a whole `asSetFilename` +
-/// `asInit` scenario, so under Rust's default concurrent test runner one
-/// test's `asSetFilename` (to a tempfile that is later deleted, or to a
-/// deliberately malformed ACF) can land in `as_state` while a sibling test
-/// that never touches `as*` itself runs `asInit` and reads that stale
-/// filename — turning its expected `Ok(Continue)` into a file-read or
-/// parse `Err`. Every test that touches `as_state`, directly or through
-/// an `as*` iocsh command, takes this lock for its whole body.
-#[cfg(test)]
-pub(crate) fn as_state_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Reset `as_state` to its startup default. A test that assumes "no
-/// filename set" (or any other default-state precondition) must call this
-/// itself rather than rely on process start order — the lock above only
-/// stops *concurrent* corruption, not a stale value left behind by
-/// whichever test happened to run earlier in the same process.
-#[cfg(test)]
-pub(crate) fn reset_as_state_for_test() {
-    *as_state().lock().unwrap() = AsState::default();
-}
-
-/// C `asShutdown` (`asDbLib.c:157-164`), from an isolated `iocShutdown`:
-/// `firstTime` back to TRUE, so the next IOC's first bare `asInit` is again
-/// the silent "never turned on" one. C's other half, freeing `pasbase`, has
-/// nothing to free here: the live policy is the IOC's own
-/// [`AcfCell`](crate::server::access_security::AcfCell), which no later IOC
-/// is handed. `asActive` goes back too, since that next cell starts empty;
-/// C leaves it set over the freed `pasbase`.
+/// C `asShutdown` (`asDbLib.c:157-164`), from an isolated `iocShutdown`, on
+/// the IOC's cell: the policy freed and `firstTime` back to TRUE, so the next
+/// first bare `asInit` on it is again the silent "never turned on" one.
+/// `asActive` goes back too, since the policy it stood for is gone; C leaves
+/// it set over the freed `pasbase`.
 ///
 /// Deviation, a C bug not copied: C's `firstTime` is cleared only by the
 /// `epicsThreadOnce` at `asDbLib.c:126`, which never runs again, so after
 /// `asShutdown` sets it (`:160`) every later `asInit` takes the first-time
 /// branch and skips `asCaStop`. Here the next `asInit` alone sees it.
-pub(crate) fn as_shutdown() {
-    as_state().lock().unwrap().activity = AsActivity::FirstTime;
+pub(crate) fn as_shutdown(acf: &crate::server::access_security::AcfCell) {
+    acf.shut_down();
 }
 
 /// Register the `as*` command family on `registry`.
@@ -162,35 +89,37 @@ fn cmd_as_set_filename() -> CommandDef {
                 ArgValue::String(path) => Some(path.as_bytes()),
                 _ => None,
             };
-            as_set_filename(path, &|line| ctx.println(line));
+            as_set_filename(ctx.acf(), path, &|line| ctx.println(line));
             Ok(CommandOutcome::Continue)
         },
     )
 }
 
-/// C `asSetFilename` (`asDbLib.c:70-89`), for the iocsh command and
-/// [`IocBuilder::as_set_filename`](crate::server::ioc_builder::IocBuilder::as_set_filename).
-/// `out` is the caller's stdout.
-pub(crate) fn as_set_filename(path: Option<&[u8]>, out: &dyn Fn(&str)) {
+/// C `asSetFilename` (`asDbLib.c:70-89`) on `acf`. `out` is the caller's
+/// stdout.
+fn as_set_filename(
+    acf: &crate::server::access_security::AcfCell,
+    path: Option<&[u8]>,
+    out: &dyn Fn(&str),
+) {
     // C frees `pacf` unconditionally and only re-allocates when `acf` is
     // non-NULL, so a NULL CLEARS the deferred path — no warning.
-    let Some(path) = path else {
-        as_state().lock().unwrap().filename = None;
-        return;
-    };
-    // C `asDbLib.c:79-83`: the ONLY thing it prints, and only for a path
-    // that will be resolved against the IOC's working directory at `asInit`
-    // time rather than against the startup script. `strchr(pacf, ':')` is
-    // C's, and it spares a Windows drive letter as much as a `host:path`.
+    if let Some(path) = path {
+        warn_of_a_relative_acf_path(path, out);
+    }
+    acf.set_as_filename(path.map(<[u8]>::to_vec));
+}
+
+/// C `asDbLib.c:79-83`, for the iocsh command and
+/// [`IocBuilder::as_set_filename`](crate::server::ioc_builder::IocBuilder::as_set_filename):
+/// the ONLY thing `asSetFilename` prints, and only for a path that will be
+/// resolved against the IOC's working directory at `asInit` time rather than
+/// against the startup script. `strchr(pacf, ':')` is C's, and it spares a
+/// Windows drive letter as much as a `host:path`.
+pub(crate) fn warn_of_a_relative_acf_path(path: &[u8], out: &dyn Fn(&str)) {
     if !path.starts_with(b"/") && !path.contains(&b':') {
         out("asSetFilename: Warning - relative paths won't usually work");
     }
-    as_state().lock().unwrap().filename = Some(path.to_vec());
-}
-
-/// C `asSetSubstitutions` (`asDbLib.c:91-105`); `None` clears them.
-pub(crate) fn as_set_substitutions(substitutions: Option<&[u8]>) {
-    as_state().lock().unwrap().substitutions = substitutions.map(<[u8]>::to_vec);
 }
 
 /// `asSetSubstitutions <substitutions>` — record macro substitutions
@@ -203,11 +132,12 @@ fn cmd_as_set_substitutions() -> CommandDef {
             arg_type: ArgType::String,
         }],
         "asSetSubstitutions <subs> — Set substitutions used when reading the ACF file.",
-        |args: &[ArgValue], _ctx: &CommandContext| {
-            // An argument-less call is C's NULL, which clears any
-            // substitutions a previous call left behind.
-            as_set_substitutions(match &args[0] {
-                ArgValue::String(subs) => Some(subs.as_bytes()),
+        |args: &[ArgValue], ctx: &CommandContext| {
+            // C `asSetSubstitutions` (`asDbLib.c:91-105`). An argument-less
+            // call is C's NULL, which clears any substitutions a previous
+            // call left behind.
+            ctx.acf().set_as_substitutions(match &args[0] {
+                ArgValue::String(subs) => Some(subs.as_bytes().to_vec()),
                 _ => None,
             });
             Ok(CommandOutcome::Continue)
@@ -282,37 +212,23 @@ pub(crate) fn as_init(
     acf: &crate::server::access_security::AcfCell,
     report: &dyn Fn(&str),
 ) -> AsInitOutcome {
-    // Snapshot the deferred config under the lock, release it before file
-    // I/O so the lock is not held across syscalls. The `firstTime` flip goes
-    // with that snapshot, as C's `epicsThreadOnce` does.
-    let (was_first_time, filename, substitutions) = {
-        let mut st = as_state().lock().unwrap();
-        let was_first_time = st.activity == AsActivity::FirstTime;
-        if was_first_time {
-            // The first call is handed the IOC's cell; one its builder
-            // already loaded is C's `asActive` set before `iocInit`.
-            st.activity = if acf.load().is_some() {
-                AsActivity::On
-            } else {
-                AsActivity::Off
-            };
-        } else if st.activity == AsActivity::Off {
+    // A snapshot, so no lock is held across the file I/O.
+    let (start, source) = acf.begin_as_init();
+    let was_first_time = match start {
+        crate::server::access_security::AsInitStart::First => true,
+        crate::server::access_security::AsInitStart::Again => false,
+        crate::server::access_security::AsInitStart::NotActive => {
             return AsInitOutcome::NotActive;
         }
-        (
-            was_first_time,
-            st.filename.clone(),
-            st.substitutions.clone(),
-        )
     };
-    let Some(filename) = filename else {
+    let Some(filename) = source.filename else {
         return if was_first_time {
             AsInitOutcome::NeverEnabled
         } else {
             AsInitOutcome::BadConfig
         };
     };
-    let Some(config) = as_init_file(&filename, substitutions.as_deref(), report) else {
+    let Some(config) = as_init_file(&filename, source.substitutions.as_deref(), report) else {
         return AsInitOutcome::LoadFailed;
     };
     // Publish into the IOC's live policy cell — the store fires the
@@ -320,7 +236,6 @@ pub(crate) fn as_init(
     // ACCESS_RIGHTS and policy caches drop (C: `asInitialize` swaps `pasbase`
     // and re-computes every ASGCLIENT, asLibRoutines.c `asInitCommon`).
     acf.install(config);
-    as_state().lock().unwrap().activity = AsActivity::On;
     AsInitOutcome::Loaded
 }
 
@@ -440,9 +355,9 @@ fn cmd_as_init() -> CommandDef {
 /// policy the servers enforce — so the `as*` inspection commands can
 /// never show a config the gates are not actually using.
 fn with_config<F: FnOnce(&AccessSecurityConfig)>(ctx: &CommandContext, f: F) -> CommandResult {
-    match &*ctx.acf().load() {
+    match ctx.acf().load_full() {
         Some(cfg) => {
-            f(cfg);
+            f(&cfg);
             Ok(CommandOutcome::Continue)
         }
         None => {
@@ -792,7 +707,7 @@ fn cmd_as_dump_hash() -> CommandDef {
         vec![],
         "asDumpHash — Show the contents of the hash table used to locate UAGs and HAGs.",
         |_args: &[ArgValue], ctx: &CommandContext| {
-            let Some(cfg) = ctx.acf().load().as_ref().cloned() else {
+            let Some(cfg) = ctx.acf().load_full() else {
                 // C `asDumpHashFP`: `if(!asActive) return(0);` — no output.
                 return Ok(CommandOutcome::Continue);
             };
@@ -896,8 +811,6 @@ mod tests {
     /// not install any config.
     #[test]
     fn as_init_without_filename_is_noop_success() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -909,7 +822,7 @@ mod tests {
             "asInit with no filename must be a Continue no-op, not an error"
         );
         assert!(
-            ctx.acf().load().is_none(),
+            ctx.acf().load_full().is_none(),
             "no filename must leave access security disabled (no config)"
         );
     }
@@ -917,8 +830,6 @@ mod tests {
     /// asSetFilename + asInit loads an ACF; asprules then dumps it.
     #[test]
     fn as_set_filename_then_init_loads_acf() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -940,7 +851,7 @@ mod tests {
 
         // Config is now active in the context's live cell — the one
         // the IOC's servers gate on.
-        assert!(ctx.acf().load().is_some());
+        assert!(ctx.acf().load_full().is_some());
     }
 
     #[test]
@@ -980,8 +891,6 @@ mod tests {
     /// line C has anywhere.
     #[test]
     fn as_set_filename_prints_c_s_relative_path_warning_and_nothing_else() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         const WARNING: &str = "asSetFilename: Warning - relative paths won't usually work\n";
 
@@ -1005,8 +914,6 @@ mod tests {
     /// turned on", the second is its refusal.
     #[test]
     fn a_second_bare_as_init_is_c_s_refusal_and_the_first_is_silent() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
 
         let (out, printed) = run_as(&ctx, "asInit", &[]);
@@ -1029,8 +936,6 @@ mod tests {
     /// this used to write was ours alone.
     #[test]
     fn a_successful_as_init_prints_nothing() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let tmp = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
         writeln!(
@@ -1050,7 +955,7 @@ mod tests {
         let (out, printed) = run_as(&ctx, "asInit", &[]);
         assert!(matches!(out, Ok(CommandOutcome::Continue)));
         assert_eq!(printed, "");
-        assert!(ctx.acf().load().is_some());
+        assert!(ctx.acf().load_full().is_some());
     }
 
     /// C `asInit` returns only once `asCaStart` has the inputs' first
@@ -1059,16 +964,12 @@ mod tests {
     fn as_init_returns_with_the_first_readings_in_place() {
         use crate::server::records::ai::AiRecord;
         use crate::types::EpicsValue;
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let tmp = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
         std::fs::write(
             tmp.path(),
             r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
         )
         .unwrap();
-        as_state().lock().unwrap().filename =
-            Some(tmp.path().as_os_str().as_encoded_bytes().to_vec());
         crate::runtime::task::test_block_on(async move {
             let db = Arc::new(PvDatabase::new());
             db.add_record("rv", Box::new(AiRecord::new(5.0)))
@@ -1077,7 +978,8 @@ mod tests {
             db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(5.0))
                 .await
                 .unwrap();
-            let acf = crate::server::access_security::new_acf_cell_watching(None, &db);
+            let acf = crate::server::access_security::serve_acf(&db, None);
+            acf.set_as_filename(Some(tmp.path().as_os_str().as_encoded_bytes().to_vec()));
             // Hold `rv`'s lock across `asInit`: the first reading is in place
             // at the assert only if `asInit` waited for the watcher to take it.
             let (locked, held) = std::sync::mpsc::channel();
@@ -1166,8 +1068,6 @@ mod tests {
     /// gpHashLib.c:232): a non-UTF-8 byte reaches the console unreplaced.
     #[test]
     fn as_display_commands_print_non_utf8_names_as_bytes() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let _tmp = load_acf(
             &ctx,
@@ -1205,8 +1105,6 @@ mod tests {
     /// softIoc's `aspuag`, `aspuag e` and `asphag` on the same file.
     #[test]
     fn aspuag_and_asphag_print_as_as_dump_uag_and_hag_fp() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let _tmp = load_acf(
             &ctx,
@@ -1223,7 +1121,6 @@ mod tests {
             b"HAG(h\xff) {\"x\\xfd\",\"y\\\\\\\"q\"}\n"
         );
 
-        reset_as_state_for_test();
         let (_db, bare) = make_ctx();
         let _tmp2 = load_acf(&bare, b"ASG(DEFAULT) { RULE(1,READ) }\n");
         assert_eq!(run_bytes(&bare, "aspuag"), b"No UAGs\n");
@@ -1236,8 +1133,6 @@ mod tests {
     /// line every other AS dump command prints.
     #[test]
     fn as_dump_hash_prints_nothing_when_access_security_is_inactive() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         assert_eq!(
             run_as_dump_hash(&ctx),
@@ -1251,8 +1146,6 @@ mod tests {
     /// UAG member users and HAG member hosts, each against its owning group.
     #[test]
     fn as_dump_hash_lists_every_uag_user_and_hag_host_against_its_group() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let _tmp = load_acf(
             &ctx,
@@ -1304,8 +1197,6 @@ mod tests {
     /// may share a bucket in either implementation.
     #[test]
     fn a_name_used_as_both_a_user_and_a_host_is_two_entries() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let _tmp = load_acf(
             &ctx,
@@ -1355,8 +1246,6 @@ mod tests {
         }
         let names = collide.expect("four names must collide within 20000 candidates");
 
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let _tmp = load_acf(
             &ctx,
@@ -1390,8 +1279,6 @@ mod tests {
     /// comment must not suppress `$(...)` on the lines after it.
     #[test]
     fn as_init_expands_substitutions_after_a_comment_apostrophe() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -1418,7 +1305,7 @@ mod tests {
             init.handler.call(&a, &ctx).is_ok(),
             "the comment's apostrophe must not leave $(G) unexpanded"
         );
-        let config = ctx.acf().load();
+        let config = ctx.acf().load_full();
         let config = config.as_ref().expect("config must be active");
         assert!(
             config.uag.contains_key(b"ops".as_slice()),
@@ -1432,8 +1319,6 @@ mod tests {
     /// its own on top of the parser's.
     #[test]
     fn as_init_bad_acf_errors() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -1486,8 +1371,6 @@ mod tests {
     /// returned `S_asLib_badConfig`, and both callers see only the status.
     #[test]
     fn an_unreadable_acf_fails_as_init_without_a_message() {
-        let _guard = as_state_test_guard();
-        reset_as_state_for_test();
         let (_db, ctx) = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -1501,7 +1384,7 @@ mod tests {
         assert!(outcome.failed());
         assert_eq!(outcome.message(), None);
         assert!(
-            ctx.acf().load().is_none(),
+            ctx.acf().load_full().is_none(),
             "a refused file must not activate access security"
         );
     }
@@ -1513,7 +1396,6 @@ mod tests {
     /// `f`, and `iocInit 2> f` does the same for the one `iocBuild` reaches.
     #[test]
     fn as_init_reports_on_the_redirected_stderr() {
-        let _guard = as_state_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let syntax = "ASG(DEFAULT) { RULE(1,READ) \n";
         let missing = dir.path().join("nosuch.acf");
@@ -1541,7 +1423,6 @@ mod tests {
             ),
         ];
         for (body, path, want) in cases {
-            reset_as_state_for_test();
             if let Some(body) = body {
                 std::fs::write(&path, body).unwrap();
             }

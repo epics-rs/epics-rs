@@ -49,6 +49,10 @@ pub struct IocBuilder {
     server_inits: Vec<(&'static str, BoundServerInit)>,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
+    /// [`Self::as_set_filename`], for the database's cell.
+    as_filename: Option<Vec<u8>>,
+    /// [`Self::as_set_substitutions`], for the database's cell.
+    as_substitutions: Option<Vec<u8>>,
 }
 
 /// Whether the build runs the link passes of C `initDatabase`.
@@ -120,6 +124,8 @@ impl IocBuilder {
             database: None,
             server_inits: Vec::new(),
             build_mode: crate::server::ioc_app::BuildMode::Servers,
+            as_filename: None,
+            as_substitutions: None,
         }
     }
 
@@ -407,9 +413,10 @@ impl IocBuilder {
     /// Once per process: a second call is refused as C's `iocBuild` is.
     ///
     /// C `iocBuild_2` runs `asInit` after `scanInit` (`iocInit.c:186-191`)
-    /// on the file [`Self::as_set_filename`] named, into the policy cell
-    /// [`BareIoc::acf`] hands the IOC's servers. A failed `asInit` fails the
-    /// build, with C's two lines already printed.
+    /// on the file [`Self::as_set_filename`] named, into the database's
+    /// policy cell ([`PvDatabase::acf`]), which every server and shell of
+    /// the IOC is handed. A failed `asInit` fails the build, with C's two
+    /// lines already printed.
     pub async fn build_ioc(mut self) -> CaResult<BareIoc> {
         let server_inits = std::mem::take(&mut self.server_inits);
         let mode = self.build_mode;
@@ -420,41 +427,39 @@ impl IocBuilder {
                 LinkInit::Build,
             )
             .await?;
-        let acf = super::access_security::new_acf_cell(None);
         // On the pool `begin_mode`'s `callbackInit` built, where C's
         // `asCaStart` runs from inside `asInit` (`asDbLib.c:147`).
-        super::access_security::start_acf_watchers(&db, &acf);
+        super::access_security::start_acf_watchers(&db);
         let err = |line: &str| crate::stderr_println!("{line}");
-        if !crate::server::ioc_app::build_as_init(&acf, &out, &err) {
+        if !crate::server::ioc_app::build_as_init(&db, &out, &err) {
             return Err(crate::server::ioc_app::as_init_failed());
         }
         let servers = build.finish(&db, server_inits).await?;
         Ok(BareIoc {
             db,
             autosave_config,
-            acf,
             servers,
         })
     }
 
     /// C `asSetFilename` (`asDbLib.c:70-89`): the access-security file
-    /// [`Self::build_ioc`]'s `asInit` loads. As in C it names the file for
-    /// the process, not this builder, and warns of a relative path on
-    /// stdout. Once the IOC is built a file named by the shell's
-    /// `asSetFilename` is refused by `asInit` as C's is
-    /// (`asDbLib.c:130-134`); one named here is reloaded by it.
-    pub fn as_set_filename(self, path: &str) -> Self {
-        crate::server::iocsh::as_set_filename(Some(path.as_bytes()), &|line| {
+    /// [`Self::build_ioc`]'s `asInit` loads. It names the file for the
+    /// database this builder fills, whose cell every later `asInit` on it
+    /// reloads, and warns of a relative path on stdout now, as C does.
+    pub fn as_set_filename(mut self, path: &str) -> Self {
+        crate::server::iocsh::warn_of_a_relative_acf_path(path.as_bytes(), &|line| {
             crate::epics_println!("{line}")
         });
+        self.as_filename = Some(path.as_bytes().to_vec());
         self
     }
 
     /// C `asSetSubstitutions` (`asDbLib.c:91-105`): the macro
     /// substitutions [`Self::build_ioc`]'s `asInit` expands the
-    /// [`Self::as_set_filename`] file with.
-    pub fn as_set_substitutions(self, substitutions: &str) -> Self {
-        crate::server::iocsh::as_set_substitutions(Some(substitutions.as_bytes()));
+    /// [`Self::as_set_filename`] file with, for the database this builder
+    /// fills.
+    pub fn as_set_substitutions(mut self, substitutions: &str) -> Self {
+        self.as_substitutions = Some(substitutions.as_bytes().to_vec());
         self
     }
 
@@ -466,6 +471,12 @@ impl IocBuilder {
             .database
             .clone()
             .unwrap_or_else(|| Arc::new(PvDatabase::new()));
+        if let Some(filename) = self.as_filename.take() {
+            db.acf().set_as_filename(Some(filename));
+        }
+        if let Some(substitutions) = self.as_substitutions.take() {
+            db.acf().set_as_substitutions(Some(substitutions));
+        }
 
         // A build is a load plus C's `iocInit`: records are created here, and
         // the link-status classifications they issue are queued until
@@ -624,20 +635,12 @@ fn begin_unsequenced() -> Option<BuildWalk> {
 pub struct BareIoc {
     db: Arc<PvDatabase>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
-    acf: super::access_security::AcfCell,
     servers: crate::server::ioc_app::InitializedServers,
 }
 
 impl BareIoc {
     pub fn database(&self) -> &Arc<PvDatabase> {
         &self.db
-    }
-
-    /// The access-security policy cell the build's `asInit` loaded, for
-    /// every server and shell of this IOC to enforce and administer. Take
-    /// it before [`Self::run`].
-    pub fn acf(&self) -> &super::access_security::AcfCell {
-        &self.acf
     }
 
     pub fn autosave_config(&self) -> Option<&autosave::SaveSetConfig> {

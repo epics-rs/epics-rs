@@ -13,7 +13,6 @@ use std::thread;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::task::StackSizeClass;
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
-use epics_base_rs::server::access_security::AcfCell as SharedAcf;
 use epics_base_rs::server::database::PvDatabase;
 
 use crate::server::blocking::{BlockingCaServer, RunControl};
@@ -158,15 +157,9 @@ impl BlockingCaServing {
         udp_port: u16,
         tcp_port: u16,
         db: Arc<PvDatabase>,
-        acf: SharedAcf,
         stats: Arc<ServerStats>,
     ) -> Result<Self, ServeError> {
-        Self::serve(
-            BlockingRsrvSockets::bind(udp_port, tcp_port)?,
-            db,
-            acf,
-            stats,
-        )
+        Self::serve(BlockingRsrvSockets::bind(udp_port, tcp_port)?, db, stats)
     }
 
     /// Serve `db` on `sockets`. Every listener counts into `stats`, so a
@@ -182,10 +175,9 @@ impl BlockingCaServing {
     pub fn serve(
         sockets: BlockingRsrvSockets,
         db: Arc<PvDatabase>,
-        acf: SharedAcf,
         stats: Arc<ServerStats>,
     ) -> Result<Self, ServeError> {
-        Self::serve_with(sockets, db, acf, stats, &mut |_| Ok(()))
+        Self::serve_with(sockets, db, stats, &mut |_| Ok(()))
     }
 
     /// [`Self::serve`], asking `admit` before each thread is created, where a
@@ -193,7 +185,6 @@ impl BlockingCaServing {
     fn serve_with(
         sockets: BlockingRsrvSockets,
         db: Arc<PvDatabase>,
-        acf: SharedAcf,
         stats: Arc<ServerStats>,
         admit: &mut dyn FnMut(&'static str) -> io::Result<()>,
     ) -> Result<Self, ServeError> {
@@ -213,14 +204,9 @@ impl BlockingCaServing {
         let mut servers = Vec::with_capacity(listeners.len());
         let mut sockets = Vec::with_capacity(listeners.len());
         for (listener, responder) in listeners.into_iter().zip(responders) {
-            let server = BlockingCaServer::with_run(
-                listener,
-                db.clone(),
-                acf.clone(),
-                stats.clone(),
-                run.clone(),
-            )
-            .map_err(tcp_err)?;
+            let server =
+                BlockingCaServer::with_run(listener, db.clone(), stats.clone(), run.clone())
+                    .map_err(tcp_err)?;
             servers.push(Arc::new(server));
             sockets.push(responder);
         }
@@ -395,7 +381,6 @@ mod tests {
             0,
             0,
             Arc::new(PvDatabase::new()),
-            epics_base_rs::server::access_security::new_acf_cell(None),
             Arc::new(ServerStats::default()),
         )
         .expect("bind an ephemeral server");
@@ -435,7 +420,6 @@ mod tests {
             0,
             0,
             Arc::new(PvDatabase::new()),
-            epics_base_rs::server::access_security::new_acf_cell(None),
             Arc::new(ServerStats::default()),
         )
         .expect("bind an ephemeral server");
@@ -475,7 +459,6 @@ mod tests {
             std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
         }
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
 
         let mut refused = Vec::new();
         let (serving, threads) = loop {
@@ -500,7 +483,6 @@ mod tests {
             let started = BlockingCaServing::serve_with(
                 sockets,
                 db.clone(),
-                acf.clone(),
                 Arc::new(ServerStats::default()),
                 &mut |_| {
                     if created == refuse_at {
@@ -612,7 +594,6 @@ mod tests {
         epics_base_rs::runtime::task::block_on_sync(db.add_pv(PV, EpicsValue::Double(1.0)))
             .expect("no runtime on the test thread")
             .expect("add_pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
 
         // The client comes as the beacon thread is about to be created, every
         // other thread started; `refuse` decides whether it is.
@@ -625,7 +606,6 @@ mod tests {
             let started = BlockingCaServing::serve_with(
                 sockets,
                 db.clone(),
-                acf.clone(),
                 Arc::new(ServerStats::default()),
                 &mut |name| {
                     if name != at {
@@ -716,7 +696,6 @@ mod tests {
         let serving = BlockingCaServing::serve_with(
             sockets,
             Arc::new(PvDatabase::new()),
-            epics_base_rs::server::access_security::new_acf_cell(None),
             Arc::new(ServerStats::default()),
             &mut |_| Ok(()),
         )
@@ -781,7 +760,6 @@ mod tests {
             let started = BlockingCaServing::serve_with(
                 sockets,
                 Arc::new(PvDatabase::new()),
-                epics_base_rs::server::access_security::new_acf_cell(None),
                 Arc::new(ServerStats::default()),
                 &mut |name| match name {
                     "CAS-beacon" => Err(io::ErrorKind::OutOfMemory.into()),
@@ -817,13 +795,11 @@ mod tests {
             std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
         }
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let stats = Arc::new(ServerStats::default());
 
         let refused = BlockingCaServing::serve_with(
             BlockingRsrvSockets::bind(0, 0).expect("bind"),
             db.clone(),
-            acf.clone(),
             stats.clone(),
             &mut |name| match name {
                 "CAS-beacon" => Err(io::ErrorKind::OutOfMemory.into()),
@@ -841,7 +817,6 @@ mod tests {
         let serving = BlockingCaServing::serve(
             BlockingRsrvSockets::bind(0, 0).expect("bind"),
             db,
-            acf,
             stats.clone(),
         )
         .expect("the second start runs");

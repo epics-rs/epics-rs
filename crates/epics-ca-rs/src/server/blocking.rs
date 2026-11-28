@@ -44,7 +44,8 @@
 //! the analogue of C's `CAS-UDP` thread (`cast_server`, `cast_server.c:113`):
 //! a blocking `std::net::UdpSocket` `recv_from` loop that drives the shared
 //! `crate::server::udp::parse_search_datagram` decode on the thread (again
-//! via [`block_on_sync`] / `park_on`) and `sendto`s the reply, so a SEARCH
+//! via [`ParkToken::block_on`], taken once when it starts) and `sendto`s the
+//! reply, so a SEARCH
 //! reply is byte-identical to the async responder. The socket is bound with
 //! raw `libc` ([`bind_udp_search`]) so its `SO_REUSEADDR`/`SO_REUSEPORT`
 //! shared-port setup needs no `socket2`. The broadcast companion, the
@@ -1185,6 +1186,11 @@ fn handle_udp_search_blocking(
     tcp_port: u16,
     run: &RunControl,
 ) -> CaResult<()> {
+    // Every datagram parks this thread on the shared decode, and nothing here
+    // enters a runtime, so whether it may park is asked once, here.
+    let park = ParkToken::here().ok_or_else(|| {
+        CaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
+    })?;
     // C `cast_server` reaches the watchdog through `casAttachThreadToClient`
     // (`cast_server.c:151`), the same call its TCP siblings make — the UDP
     // name-search thread is a registered task there too. One entry per call
@@ -1252,26 +1258,18 @@ fn handle_udp_search_blocking(
 
             // Drive the shared UDP decode on this thread into the held batch. Its
             // only suspension point is the DB name lookup, Ready on the first poll
-            // for a local record, so `block_on_sync` selects `park_on` and needs
-            // no runtime. Over-threshold sub-batches come back in `ready` and go
-            // out immediately to this datagram's source (C `cas_send_dg_msg`
-            // flushes each full batch as it fills).
+            // for a local record. Over-threshold sub-batches come back in `ready`
+            // and go out immediately to this datagram's source (C
+            // `cas_send_dg_msg` flushes each full batch as it fills).
             let mut ready: Vec<Vec<u8>> = Vec::new();
-            if block_on_sync(udp::parse_search_datagram(
+            park.block_on(udp::parse_search_datagram(
                 &buf[..len],
                 &db,
                 tcp_port,
                 src,
                 &mut batch,
                 &mut ready,
-            ))
-            .is_err()
-            {
-                return Err(CaError::Protocol(
-                    "blocking UDP responder: decode future not blockable in this thread context"
-                        .into(),
-                ));
-            }
+            ));
             for dg in &ready {
                 send_udp_reply(reply, src, dg);
             }
@@ -4045,6 +4043,23 @@ mod tests {
 
         run.stop();
         udp_thread.join().unwrap().unwrap();
+    }
+
+    /// No `ParkToken` is taken under a runtime, so a responder started inside
+    /// one returns before it reads a datagram.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_responder_inside_a_runtime_returns_before_its_first_datagram() {
+        let resp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let run = RunControl::running();
+        let res =
+            handle_udp_search_blocking(&resp, &resp, "CAS-UDP", &[], seed_db(&[]), 5064, &run);
+        assert!(matches!(res, Err(CaError::Protocol(_))), "{res:?}");
     }
 
     /// A search from an `EPICS_CAS_IGNORE_ADDR_LIST` source draws no reply,

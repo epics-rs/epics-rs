@@ -7714,3 +7714,223 @@ mod reply_fence_tests {
         assert!(result.is_ok(), "the read succeeded");
     }
 }
+
+#[cfg(all(test, tokio_backend))]
+mod reply_circuit_isolation_tests {
+    //! A reply answers only an IO of the circuit that read it, as each libca
+    //! tcpiiu looks its replies up in its own tables. Cases from the
+    //! cross-review of the per-circuit tables, one per IO kind.
+    use super::*;
+    use crate::client::types::{Answer, ReadReply, ReadReplyMode, ReadWaiter};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
+
+    struct Loop {
+        peer: tokio::io::DuplexStream,
+        events: mpsc::UnboundedReceiver<TransportEvent>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn spawn_loop(io: Arc<CircuitIo>) -> Loop {
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let (write_tx, _write_rx) = mpsc::unbounded_channel();
+        let (_beacon_tx, beacon_rx) = mpsc::unbounded_channel::<bool>();
+        let (peer, client_end) = tokio::io::duplex(4096);
+        let task = tokio::spawn(read_loop(
+            client_end,
+            "127.0.0.1:5064".parse().unwrap(),
+            0,
+            event_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io,
+            },
+            beacon_rx,
+            crate::client::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+            drained_socket_probe(),
+            CircuitWatchdog::new(),
+        ));
+        Loop { peer, events, task }
+    }
+
+    impl Loop {
+        /// Write `frame`, then return once the loop has dispatched it.
+        async fn feed(&mut self, frame: &[u8]) {
+            self.peer.write_all(frame).await.unwrap();
+            self.peer
+                .write_all(&super::read_barrier::frame())
+                .await
+                .unwrap();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                    .await
+                    .expect("the loop answers the barrier")
+                    .expect("the loop is open");
+                if super::read_barrier::is_answer(&ev) {
+                    return;
+                }
+                assert!(
+                    !matches!(ev, TransportEvent::TcpClosed { .. }),
+                    "loop closed"
+                );
+            }
+        }
+
+        async fn stop(self) {
+            drop(self.peer);
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        }
+    }
+
+    fn read_reply(ioid: u32) -> Vec<u8> {
+        let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        hdr.data_type = 6;
+        hdr.count = 1;
+        hdr.postsize = 8;
+        hdr.cid = crate::protocol::ECA_NORMAL;
+        hdr.available = ioid;
+        let mut f = hdr.to_bytes().to_vec();
+        f.extend_from_slice(&3.5f64.to_be_bytes());
+        f
+    }
+
+    fn write_reply(ioid: u32) -> Vec<u8> {
+        let mut hdr = CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+        hdr.data_type = 6;
+        hdr.count = 1;
+        hdr.cid = crate::protocol::ECA_NORMAL;
+        hdr.available = ioid;
+        hdr.to_bytes().to_vec()
+    }
+
+    /// A `CA_PROTO_ERROR` echoing a request of `echo_cmd` under `ioid`.
+    fn error_echo(echo_cmd: u16, ioid: u32) -> Vec<u8> {
+        let mut echoed = CaHeader::new(echo_cmd);
+        echoed.data_type = 6;
+        echoed.count = 1;
+        echoed.cid = 0x2A;
+        echoed.available = ioid;
+        let echoed = echoed.to_bytes();
+        let mut err = CaHeader::new(CA_PROTO_ERROR);
+        err.postsize = echoed.len() as u16;
+        err.cid = 0x2A;
+        err.available = 0xC8;
+        let mut f = err.to_bytes().to_vec();
+        f.extend_from_slice(&echoed);
+        f
+    }
+
+    enum Pending {
+        Read(oneshot::Receiver<Answer<ReadReply>>),
+        Write(oneshot::Receiver<Answer<()>>),
+    }
+
+    impl Pending {
+        fn answered(&mut self) -> bool {
+            match self {
+                Pending::Read(rx) => {
+                    !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                }
+                Pending::Write(rx) => {
+                    !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+                }
+            }
+        }
+
+        async fn settled_disconnected(self) -> bool {
+            let settled = match self {
+                Pending::Read(rx) => rx.await.expect("answered").settle().await.map(drop),
+                Pending::Write(rx) => rx.await.expect("answered").settle().await,
+            };
+            matches!(settled, Err(epics_base_rs::error::CaError::Disconnected))
+        }
+    }
+
+    const KINDS: [&str; 5] = ["get", "get-err", "warm", "put", "put-err"];
+
+    /// Park on `io` under `ioid` the IO `kind` names; the frame is its reply.
+    fn install(io: &CircuitIo, kind: &str, ioid: u32) -> (Pending, Vec<u8>) {
+        match kind {
+            "get" | "get-err" | "warm" => {
+                let (tx, rx) = oneshot::channel();
+                let waiter = if kind == "warm" {
+                    ReadWaiter::Warm {
+                        cid: 0x2A,
+                        mode: ReadReplyMode::Plain,
+                        reply_tx: Some(tx),
+                    }
+                } else {
+                    ReadWaiter::OneShot {
+                        cid: 0x2A,
+                        mode: ReadReplyMode::Plain,
+                        reply_tx: tx,
+                    }
+                };
+                io.insert_read(ioid, waiter);
+                let frame = if kind == "get-err" {
+                    error_echo(CA_PROTO_READ_NOTIFY, ioid)
+                } else {
+                    read_reply(ioid)
+                };
+                (Pending::Read(rx), frame)
+            }
+            _ => {
+                let (tx, rx) = oneshot::channel();
+                io.insert_write(ioid, 0x2A, tx);
+                let frame = if kind == "put-err" {
+                    error_echo(CA_PROTO_WRITE_NOTIFY, ioid)
+                } else {
+                    write_reply(ioid)
+                };
+                (Pending::Write(rx), frame)
+            }
+        }
+    }
+
+    /// A reply read on A whose id names an IO pending on B leaves it
+    /// pending; the same frame on B's own loop answers it, so the frame is
+    /// a valid reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_on_another_circuit_answers_nothing() {
+        for kind in KINDS {
+            let b = CircuitIo::new();
+            let (mut pending, frame) = install(&b, kind, 77);
+            let mut on_a = spawn_loop(CircuitIo::new());
+            on_a.feed(&frame).await;
+            assert!(!pending.answered(), "{kind}: A's reply answered B's IO");
+
+            let mut on_b = spawn_loop(b);
+            on_b.feed(&frame).await;
+            assert!(pending.answered(), "{kind}: B's own reply answers it");
+            on_a.stop().await;
+            on_b.stop().await;
+        }
+    }
+
+    /// A's close fails its IO; a reply for it that A reads afterwards
+    /// reaches neither B's IO under the same id nor A's closed table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_read_after_its_circuits_close_is_dropped() {
+        for kind in KINDS {
+            let a = CircuitIo::new();
+            let (on_a, frame) = install(&a, kind, 91);
+            a.close();
+            assert!(
+                on_a.settled_disconnected().await,
+                "{kind}: the close fails A's IO"
+            );
+            let b = CircuitIo::new();
+            let (mut on_b, _) = install(&b, kind, 91);
+            let mut circuit_a = spawn_loop(a.clone());
+            circuit_a.feed(&frame).await;
+            assert!(!on_b.answered(), "{kind}: A's late reply answered B's IO");
+            assert!(a.pending_reads().is_empty() && a.pending_writes().is_empty());
+            circuit_a.stop().await;
+        }
+    }
+}

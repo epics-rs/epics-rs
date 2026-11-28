@@ -41,7 +41,8 @@ use crate::pvdata::{
 
 use super::channel::Channel;
 use super::decode::{
-    Frame, GetFieldResponse, OpResponse, decode_get_field_response, decode_op_response,
+    Frame, GetFieldResponse, OpDataResponse, OpResponse, decode_get_field_response,
+    decode_op_response,
 };
 use super::monitor_queue::DeliveryTask;
 use super::server_conn::{Reply, ServerConn};
@@ -1052,7 +1053,40 @@ where
     let init_req = codec.build_put_init(sid, ioid, pv_req.as_ref());
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
+    let intro = put_init_reply(&server, &init_frame)?;
+    ioid_guard.arm_destroy(sid);
+
+    // A transport failure (send / timeout / malformed reply) fails the op:
+    // a late snapshot reply on this op's frame stream would desync the
+    // exec done-frame await.
+    let present = if (put.fetch_present)(&intro) {
+        let get_oput = codec.build_put_get(sid, ioid);
+        server.send_for_channel(sid, get_oput).await?;
+        let snap_frame = await_frame(&mut stream, op_timeout).await?;
+        put_readback_reply(&server, &snap_frame, &intro)?.map(|d| d.value)
+    } else {
+        None
+    };
+
+    let (value, changed) = (put.delta)(&intro, present.as_ref())?;
+    let frame = put_data_frame(sid, ioid, order, &intro, &value, &changed);
+    server.send_for_channel(sid, frame).await?;
+
+    let done_frame = await_frame(&mut stream, op_timeout).await?;
+    let result = put_done_reply(&server, &done_frame, &intro)?;
+
+    ioid_guard.disarm();
+    let destroy = codec.build_destroy_request(sid, ioid);
+    let _ = server.send_for_channel(sid, destroy).await;
+    // Free the router slot before this attempt's frames: freed after them,
+    // glibc's free lists cost a multi-field PUT 0.4% more instructions.
+    drop(ioid_guard);
+    result
+}
+
+/// A PUT's INIT reply: the prototype, or why the op cannot go on.
+fn put_init_reply(server: &ServerConn, frame: &Frame) -> PvaResult<FieldDesc> {
+    let init = match decode_op_or_reset(server, frame, None)? {
         OpResponse::Init(i) => i,
         other => {
             // Wrong response kind for this op step == impossible op state.
@@ -1066,32 +1100,35 @@ where
     if !init.status.is_success() {
         return Err(PvaError::RemoteError(init.status));
     }
-    ioid_guard.arm_destroy(sid);
-    let intro = init.introspection;
+    Ok(init.introspection)
+}
 
-    // pvxs reads the present value via `GPROp::GetOPut` — a CMD_PUT
-    // data-phase frame with `subcmd=0x40` and no value body, on THIS put's
-    // own `ioid`, so the server returns it through the put's own pvRequest
-    // mask before the exec (clientget.cpp:258,299-300,536). An error STATUS
-    // reply stays best-effort (`None`): the delta falls back to its
-    // no-snapshot path. A transport failure (send / timeout / malformed
-    // reply) fails the op instead: a late snapshot reply on this op's frame
-    // stream would desync the exec done-frame await. A malformed reply also
-    // resets the circuit (pvxs `M.fault()`), via `decode_op_or_reset`.
-    let present = if (put.fetch_present)(&intro) {
-        let get_oput = codec.build_put_get(sid, ioid);
-        server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_frame(&mut stream, op_timeout).await?;
-        match decode_op_or_reset(&server, &snap_frame, Some(&intro))? {
-            OpResponse::Data(d) => Some(d.value),
-            _ => None,
-        }
-    } else {
-        None
-    };
+/// A PUT's `GetOPut` readback reply. pvxs reads the present value with a
+/// CMD_PUT data-phase frame (`subcmd=0x40`, no value body) on the put's own
+/// `ioid`, so the server returns it through the put's own pvRequest mask
+/// before the exec (clientget.cpp:258,299-300,536). An error status decodes
+/// to `OpResponse::Status` and stays best-effort: `None`. A malformed reply
+/// resets the circuit (pvxs `M.fault()`), via `decode_op_or_reset`.
+fn put_readback_reply(
+    server: &ServerConn,
+    frame: &Frame,
+    intro: &FieldDesc,
+) -> PvaResult<Option<OpDataResponse>> {
+    match decode_op_or_reset(server, frame, Some(intro))? {
+        OpResponse::Data(d) => Ok(Some(d)),
+        _ => Ok(None),
+    }
+}
 
-    let (value, changed) = (put.delta)(&intro, present.as_ref())?;
-
+/// A PUT's DATA frame: `value` as the delta `changed` selects against `intro`.
+fn put_data_frame(
+    sid: u32,
+    ioid: u32,
+    order: ByteOrder,
+    intro: &FieldDesc,
+    value: &PvField,
+    changed: &BitSet,
+) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.put_u32(sid, order);
     payload.put_u32(ioid, order);
@@ -1100,15 +1137,23 @@ where
     // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
     // only the fields whose bit is set. Encode consistently so a desync
     // does not corrupt the server-side decode.
-    encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut payload);
+    encode_pv_field_with_bitset(value, intro, changed, 0, order, &mut payload);
     let header = PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
     let mut frame = Vec::new();
     header.write_into(&mut frame);
     frame.extend_from_slice(&payload);
-    server.send_for_channel(sid, frame).await?;
+    frame
+}
 
-    let done_frame = await_frame(&mut stream, op_timeout).await?;
-    let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
+/// A PUT's completion reply. The outer error is a reply that did not
+/// decode, which has already reset the circuit; the inner result is the
+/// put's own outcome, after which the op is destroyed.
+fn put_done_reply(
+    server: &ServerConn,
+    frame: &Frame,
+    intro: &FieldDesc,
+) -> PvaResult<PvaResult<()>> {
+    Ok(match decode_op_or_reset(server, frame, Some(intro))? {
         OpResponse::Status(s) => {
             if s.status.is_success() {
                 Ok(())
@@ -1124,15 +1169,7 @@ where
                 "expected PUT done, got {other:?}"
             )))
         }
-    };
-
-    ioid_guard.disarm();
-    let destroy = codec.build_destroy_request(sid, ioid);
-    let _ = server.send_for_channel(sid, destroy).await;
-    // Free the router slot before this attempt's frames: freed after them,
-    // glibc's free lists cost a multi-field PUT 0.4% more instructions.
-    drop(ioid_guard);
-    result
+    })
 }
 
 /// PUT a single dotted-path field of the channel's structure (e.g.
@@ -1616,31 +1653,14 @@ async fn op_put_begin_attempt(
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
-    let init = match decode_op_or_reset(&server, &init_frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            return Err(PvaError::Protocol(format!(
-                "expected PUT INIT, got {other:?}"
-            )));
-        }
-    };
-    if !init.status.is_success() {
-        return Err(PvaError::RemoteError(init.status));
-    }
+    let intro = Arc::new(put_init_reply(&server, &init_frame)?);
     ioid_guard.arm_destroy(sid);
-    let intro = Arc::new(init.introspection);
 
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
         let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
-        match decode_op_or_reset(&server, &snap_frame, Some(&intro))? {
-            OpResponse::Data(d) if d.status.is_success() => Some((d.value, d.changed)),
-            _ => None,
-        }
+        put_readback_reply(&server, &snap_frame, &intro)?.map(|d| (d.value, d.changed))
     } else {
         None
     };
@@ -1697,19 +1717,7 @@ impl PutOp {
             ..
         } = self;
 
-        let mut payload = Vec::new();
-        payload.put_u32(sid, order);
-        payload.put_u32(ioid, order);
-        payload.put_u8(0x00);
-        changed.write_into(order, &mut payload);
-        // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
-        // only the fields whose bit is set. Encode consistently.
-        encode_pv_field_with_bitset(value, &intro, changed, 0, order, &mut payload);
-        let header =
-            PvaHeader::application(false, order, Command::Put.code(), payload.len() as u32);
-        let mut frame = Vec::new();
-        header.write_into(&mut frame);
-        frame.extend_from_slice(&payload);
+        let frame = put_data_frame(sid, ioid, order, &intro, value, changed);
         // A `?` here drops `ioid_guard`, which sends DESTROY and releases
         // the ioid — the same finalizer every abandoned op reaches.
         server.send_for_channel(sid, frame).await?;
@@ -1796,28 +1804,12 @@ impl PutSent {
         } = self;
 
         let done_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let result = match decode_op_or_reset(&server, &done_frame, Some(&intro))? {
-            OpResponse::Status(s) => {
-                if s.status.is_success() {
-                    Ok(())
-                } else {
-                    Err(PvaError::RemoteError(s.status))
-                }
-            }
-            other => {
-                // Wrong response kind for the PUT completion step == impossible
-                // op state → connection-fatal (pvxs clientget.cpp:456-493).
-                server.close();
-                Err(PvaError::Protocol(format!(
-                    "expected PUT done, got {other:?}"
-                )))
-            }
-        };
+        let result = put_done_reply(&server, &done_frame, &intro)?;
 
         ioid_guard.disarm();
         let destroy = codec.build_destroy_request(sid, ioid);
         let _ = server.send_for_channel(sid, destroy).await;
-        server.unregister_ioid(ioid);
+        drop(ioid_guard);
         result
     }
 }

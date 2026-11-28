@@ -117,131 +117,77 @@ pub const C_PLUGIN_ASYN_FLAGS: [(&str, &str, &str); 27] = [
 
 /// Register all standard areaDetector plugin configure commands.
 pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -> IocApplication {
-    // --- NDStdArraysConfigure ---
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDStdArraysConfigure",
-            plugin_arg_defs(),
-            "NDStdArraysConfigure portName [queueSize] ...",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let (handle, _data, _jh) = crate::std_arrays::create_std_arrays_runtime(
-                    &claim,
-                    max_memory_arg(args, 6),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    threads_arg(args, 8).with_max_threads(max_threads_arg(args, 9)),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDStdArraysConfigure: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
-
-    // --- NDStatsConfigure ---
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDStatsConfigure",
-            plugin_arg_defs(),
-            "NDStatsConfigure portName [queueSize] ...",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let (handle, _stats, _stats_params, _jh) = crate::stats::create_stats_runtime(
-                    &claim,
-                    max_memory_arg(args, 6),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    threads_arg(args, 8).with_max_threads(max_threads_arg(args, 9)),
-                );
-
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDStatsConfigure: wiring failed: {e}");
-                }
-
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
-
-    // --- Generic plugins using create_plugin_runtime ---
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDROIConfigure",
-            plugin_arg_defs(),
-            "NDROIConfigure portName [queueSize] ...",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let (handle, _roi_params, _jh) = crate::roi::create_roi_runtime(
-                    &claim,
-                    max_memory_arg(args, 6),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    threads_arg(args, 8).with_max_threads(max_threads_arg(args, 9)),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDROIConfigure: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
     app = register_generic_plugin(
-        &mut app,
+        app,
+        mgr,
+        "NDStdArraysConfigure",
+        PLUGIN_USAGE,
+        plugin_arg_defs(),
+        Some(6),
+        Some(9),
+        PluginThreadArgs::Arg(8),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, _args| {
+            let (handle, _, jh) = crate::std_arrays::create_std_arrays_runtime(
+                claim,
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                threads,
+            );
+            (handle, jh)
+        },
+    );
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDStatsConfigure",
+        PLUGIN_USAGE,
+        plugin_arg_defs(),
+        Some(6),
+        Some(9),
+        PluginThreadArgs::Arg(8),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, _args| {
+            let (handle, _, _, jh) = crate::stats::create_stats_runtime(
+                claim,
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                threads,
+            );
+            (handle, jh)
+        },
+    );
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDROIConfigure",
+        PLUGIN_USAGE,
+        plugin_arg_defs(),
+        Some(6),
+        Some(9),
+        PluginThreadArgs::Arg(8),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, _args| {
+            let (handle, _, jh) = crate::roi::create_roi_runtime(
+                claim,
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                threads,
+            );
+            (handle, jh)
+        },
+    );
+    app = register_generic_plugin(
+        app,
         mgr,
         "NDProcessConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs_to(9),
         Some(6),
         None,
@@ -263,9 +209,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
     // NDPosPluginConfigure (NDPosPlugin.cpp:438-492): nine arguments, no
     // maxThreads; Mode starts at Discard, the unset param's 0.
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDPosPluginConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs_to(9),
         Some(6),
         None,
@@ -285,9 +232,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDTransformConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs(),
         Some(6),
         Some(9),
@@ -307,9 +255,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDColorConvertConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs(),
         Some(6),
         Some(9),
@@ -337,51 +286,33 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
     // NDOverlayConfigure: maxOverlays is the port's address count
     // (NDPluginOverlay.cpp:403), one overlay per address as
     // NDOverlayN.template addresses them.
-    {
-        let m = mgr.clone();
-        let taken = std::mem::replace(&mut app, IocApplication::new());
-        app = taken.register_startup_command(CommandDef::new(
-            "NDOverlayConfigure",
-            plugin_arg_defs_with_count("maxOverlays"),
-            "NDOverlayConfigure portName [queueSize] ...".to_string(),
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let max_overlays = count_arg(args, 5);
-                let (handle, _jh) = create_plugin_runtime(
-                    &claim,
-                    crate::overlay::OverlayProcessor::new(max_overlays, vec![]),
-                    max_memory_arg(args, 7),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    threads_arg(args, 9).with_max_threads(max_threads_arg(args, 10)),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDOverlayConfigure: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
     app = register_generic_plugin(
-        &mut app,
+        app,
+        mgr,
+        "NDOverlayConfigure",
+        PLUGIN_USAGE,
+        plugin_arg_defs_with_count("maxOverlays"),
+        Some(7),
+        Some(10),
+        PluginThreadArgs::Arg(9),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, args| {
+            create_plugin_runtime(
+                claim,
+                crate::overlay::OverlayProcessor::new(count_arg(args, 5), vec![]),
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                threads,
+            )
+        },
+    );
+    app = register_generic_plugin(
+        app,
         mgr,
         "NDFFTConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs(),
         Some(6),
         Some(9),
@@ -401,9 +332,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDCircularBuffConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs_to(7),
         Some(6),
         None,
@@ -429,9 +361,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDCodecConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs(),
         Some(6),
         Some(9),
@@ -455,9 +388,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDScatterConfigure",
+        PLUGIN_USAGE,
         plugin_arg_defs_to(9),
         Some(6),
         None,
@@ -482,44 +416,28 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
     // sources are the NDArrayPort/NDArrayAddr pairs NDGatherN.template
     // writes at addresses 0..maxPorts, and the runtime wires one input per
     // pair (`GatherProcessor::num_array_sources`).
-    {
-        let m = mgr.clone();
-        let taken = std::mem::replace(&mut app, IocApplication::new());
-        app = taken.register_startup_command(CommandDef::new(
-            "NDGatherConfigure",
-            gather_arg_defs(),
-            "NDGatherConfigure portName [queueSize] [blockingCallbacks] [maxPorts]".to_string(),
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    ..
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let max_ports = count_arg(args, 3);
-                let (handle, _jh) = create_plugin_runtime(
-                    &claim,
-                    crate::gather::GatherProcessor::new(max_ports),
-                    max_memory_arg(args, 5),
-                    queue_size,
-                    blocking_callbacks,
-                    "",
-                    m.wiring().clone(),
-                    threads_arg(args, 7),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDGatherConfigure",
+        "portName [queueSize] [blockingCallbacks] [maxPorts]",
+        gather_arg_defs(),
+        Some(5),
+        None,
+        PluginThreadArgs::Arg(7),
+        |claim, queue_size, blocking_callbacks, _source, max_memory, wiring, threads, args| {
+            create_plugin_runtime(
+                claim,
+                crate::gather::GatherProcessor::new(count_arg(args, 3)),
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                "",
+                wiring,
+                threads,
+            )
+        },
+    );
     // NDAttrPlotConfig: portName nAttributes cacheSize nDataBlocks NDArrayPort
     //                   [NDArrayAddr] [queueSize] [blockingCallbacks] [priority] [stackSize]
     // C arg order (NDPluginAttrPlot.cpp:308): port, n_attributes, cache_size,
@@ -589,22 +507,15 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
                     m.wiring().clone(),
                     threads_arg(args, 9),
                 );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDAttrPlotConfig: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
+                Ok(start_plugin(&m, ctx, "NDAttrPlotConfig", claim, &handle))
             },
         ));
     }
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileTIFFConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -624,9 +535,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileJPEGConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -646,9 +558,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileHDF5Configure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -668,9 +581,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileNetCDFConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -690,9 +604,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileMagickConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -712,101 +627,64 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
 
-    // --- NDAttrConfigure ---
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDAttrConfigure",
-            attr_arg_defs(),
-            "NDAttrConfigure portName [queueSize] ...",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                // C arg index 5 is maxAttributes (NDPluginAttribute.cpp:245); a
-                // missing iocsh int arg defaults to 0, which C floors to 1.
-                let max_attributes = match args.get(5) {
-                    Some(ArgValue::Int(n)) => *n as i32,
-                    _ => 0,
-                };
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-
-                let (handle, _jh) = crate::attribute::create_attribute_runtime(
-                    &claim,
-                    max_memory_arg(args, 7),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    max_attributes,
-                    threads_arg(args, 9),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDAttrConfigure: wiring failed: {e}");
-                }
-
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
-
-    // --- NDROIStatConfigure ---
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDROIStatConfigure",
-            plugin_arg_defs_with_count("maxROIs"),
-            "NDROIStatConfigure portName [queueSize] ...",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let (handle, _roi_stat_params, _jh) = crate::roi_stat::create_roi_stat_runtime(
-                    &claim,
-                    max_memory_arg(args, 7),
-                    queue_size,
-                    blocking_callbacks,
-                    &source,
-                    m.wiring().clone(),
-                    count_arg(args, 5),
-                    threads_arg(args, 9).with_max_threads(max_threads_arg(args, 10)),
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDROIStatConfigure: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDAttrConfigure",
+        PLUGIN_USAGE,
+        attr_arg_defs(),
+        Some(7),
+        None,
+        PluginThreadArgs::Arg(9),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, args| {
+            // C arg index 5 is maxAttributes (NDPluginAttribute.cpp:245); a
+            // missing iocsh int arg defaults to 0, which C floors to 1.
+            let max_attributes = match args.get(5) {
+                Some(ArgValue::Int(n)) => *n as i32,
+                _ => 0,
+            };
+            crate::attribute::create_attribute_runtime(
+                claim,
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                max_attributes,
+                threads,
+            )
+        },
+    );
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDROIStatConfigure",
+        PLUGIN_USAGE,
+        plugin_arg_defs_with_count("maxROIs"),
+        Some(7),
+        Some(10),
+        PluginThreadArgs::Arg(9),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, args| {
+            let (handle, _, jh) = crate::roi_stat::create_roi_stat_runtime(
+                claim,
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                count_arg(args, 5),
+                threads,
+            );
+            (handle, jh)
+        },
+    );
 
     // --- Stub plugins (not yet fully implemented, use PassthroughProcessor) ---
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDBadPixelConfigure",
+        PLUGIN_USAGE,
         // C declares maxThreads but registers nargs 9 (NDPluginBadPixel.cpp:402),
         // so its args[9] is left over from an earlier line of the script
         // (iocsh.cpp:1035, :1269), or 0. Kept at 10.
@@ -830,9 +708,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
     );
 
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileNexusConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -852,9 +731,10 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
         },
     );
     app = register_generic_plugin(
-        &mut app,
+        app,
         mgr,
         "NDFileNullConfigure",
+        PLUGIN_USAGE,
         file_arg_defs(),
         None,
         None,
@@ -878,50 +758,32 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
     // C NDTimeSeriesConfigure(portName, queueSize, blockingCallbacks,
     //   NDArrayPort, NDArrayAddr, maxSignals, ...): an NDPluginTimeSeries port.
     // Stats/Attribute feed it at their address 1; NDArrayAddress selects it.
-    {
-        let m = mgr.clone();
-        app = app.register_startup_command(CommandDef::new(
-            "NDTimeSeriesConfigure",
-            plugin_arg_defs(),
-            "NDTimeSeriesConfigure portName [queueSize] [blockingCallbacks] NDArrayPort",
-            move |args: &[ArgValue], ctx: &CommandContext| {
-                let PluginArgs {
-                    port_name,
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                } = extract_plugin_args(args)?;
-                let claim = match claim_port_driver(&port_name) {
-                    Ok(claim) => claim,
-                    Err(e) => return Ok(ctx.cxx_error(e)),
-                };
-                let threads = threads_arg(args, 9);
-                let max_signals = match args.get(5) {
-                    Some(ArgValue::Int(n)) if *n >= 1 => *n as usize,
-                    _ => 1,
-                };
-                let (handle, _jh) = create_plugin_runtime(
-                    &claim,
-                    crate::time_series_plugin::TimeSeriesProcessor::new(max_signals),
-                    max_memory_arg(args, 7),
-                    queue_size,
-                    blocking_callbacks,
-                    source,
-                    m.wiring().clone(),
-                    threads,
-                );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("NDTimeSeriesConfigure: wiring failed: {e}");
-                }
-                Ok(CommandOutcome::Continue)
-            },
-        ));
-    }
+    app = register_generic_plugin(
+        app,
+        mgr,
+        "NDTimeSeriesConfigure",
+        "portName [queueSize] [blockingCallbacks] NDArrayPort",
+        plugin_arg_defs(),
+        Some(7),
+        None,
+        PluginThreadArgs::Arg(9),
+        |claim, queue_size, blocking_callbacks, source, max_memory, wiring, threads, args| {
+            let max_signals = match args.get(5) {
+                Some(ArgValue::Int(n)) if *n >= 1 => *n as usize,
+                _ => 1,
+            };
+            create_plugin_runtime(
+                claim,
+                crate::time_series_plugin::TimeSeriesProcessor::new(max_signals),
+                max_memory,
+                queue_size,
+                blocking_callbacks,
+                source,
+                wiring,
+                threads,
+            )
+        },
+    );
 
     // --- NDPvaConfigure, NDPvxsConfigure ---
     // C++ signature: NDPvaConfigure(portName, queueSize, blockingCallbacks,
@@ -1002,17 +864,12 @@ pub fn register_all_plugins(mut app: IocApplication, mgr: &Arc<PluginManager>) -
                     m.wiring().clone(),
                     threads_arg(args, 9),
                 );
-                if let Err(e) =
-                    m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate())
-                {
-                    return Ok(ctx.cxx_error(e));
-                }
-                if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                    epics_base_rs::stderr_println!("{name}: wiring failed: {e}");
-                }
+                let outcome = start_plugin(&m, ctx, name, claim, &handle);
                 #[cfg(not(feature = "pva"))]
-                println!("{name}: port={port_name} (stub — enable 'pva' feature)");
-                Ok(CommandOutcome::Continue)
+                if let CommandOutcome::Continue = outcome {
+                    println!("{name}: port={port_name} (stub — enable 'pva' feature)");
+                }
+                Ok(outcome)
             },
         ));
     }
@@ -1045,8 +902,13 @@ enum PluginThreadArgs {
     Fixed(i64),
 }
 
-/// Register one plugin `*Configure` command whose only arguments this crate
-/// reads are `portName`, `queueSize` and `NDArrayPort`.
+/// The usage text after the command name of most plugin `*Configure`
+/// commands.
+const PLUGIN_USAGE: &str = "portName [queueSize] ...";
+
+/// Register one plugin `*Configure` command whose `portName`, `queueSize`,
+/// `blockingCallbacks`, `NDArrayPort` and `NDArrayAddr` are its first five
+/// arguments; `factory` reads any other argument from the line.
 ///
 /// `arg_defs` and `max_threads_idx` describe one C signature between them and
 /// have to be given together: the index is only reachable if `arg_defs` is
@@ -1055,9 +917,10 @@ enum PluginThreadArgs {
 /// at 10. `None` is for a C signature with no `maxThreads` at all — argument 9
 /// is `stackSize` there, and [`max_threads_arg`] must not be pointed at it.
 fn register_generic_plugin<F>(
-    app: &mut IocApplication,
+    app: IocApplication,
     mgr: &Arc<PluginManager>,
     cmd_name: &'static str,
+    usage: &str,
     arg_defs: Vec<ArgDesc>,
     max_memory_idx: Option<usize>,
     max_threads_idx: Option<usize>,
@@ -1082,12 +945,10 @@ where
         + 'static,
 {
     let m = mgr.clone();
-    // Take ownership of app temporarily via a dummy
-    let taken = std::mem::replace(app, IocApplication::new());
-    taken.register_startup_command(CommandDef::new(
+    app.register_startup_command(CommandDef::new(
         cmd_name,
         arg_defs,
-        format!("{cmd_name} portName [queueSize] ..."),
+        format!("{cmd_name} {usage}"),
         move |args: &[ArgValue], ctx: &CommandContext| {
             let PluginArgs {
                 port_name,
@@ -1121,15 +982,27 @@ where
                 threads,
                 args,
             );
-            if let Err(e) = m.add_plugin(claim, &handle, ctx.db().scan_control().interrupt_gate()) {
-                return Ok(ctx.cxx_error(e));
-            }
-            if let Err(e) = handle.connect_to_array_port(m.wiring()) {
-                epics_base_rs::stderr_println!("{cmd_name}: wiring failed: {e}");
-            }
-            Ok(CommandOutcome::Continue)
+            Ok(start_plugin(&m, ctx, cmd_name, claim, &handle))
         },
     ))
+}
+
+/// What every plugin `*Configure` line does once its runtime is built: hand
+/// the port to the manager, then subscribe it to its `NDArrayPort`.
+fn start_plugin(
+    m: &PluginManager,
+    ctx: &CommandContext,
+    cmd_name: &str,
+    claim: PortClaim,
+    handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle,
+) -> CommandOutcome {
+    if let Err(e) = m.add_plugin(claim, handle, ctx.db().scan_control().interrupt_gate()) {
+        return ctx.cxx_error(e);
+    }
+    if let Err(e) = handle.connect_to_array_port(m.wiring()) {
+        epics_base_rs::stderr_println!("{cmd_name}: wiring failed: {e}");
+    }
+    CommandOutcome::Continue
 }
 
 // ============================================================================

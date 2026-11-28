@@ -721,17 +721,21 @@ impl MotorRecord {
                 }
                 self.restore_spmg_move_to_pause();
             }
-            // maybeRetry leaves the lasts alone and the same pass enters
-            // do_work (1489), whose move block dispatches a target parked
-            // during the motion; under Pause it stays parked for Go.
-            if self.pos.dval != self.internal.ldvl && self.can_accept_command() {
-                self.stat.mip = MipFlags::empty();
-                return self.retry_move_block(effects);
-            }
-            // C 1088: a jog request parked under Pause outlives the
-            // completion.
+            // C 1055/1088: a jog request parked under Pause or the
+            // closed-loop collection bypass outlives the completion.
             self.stat.mip &= MipFlags::JOG_REQ;
             self.mark(m::MIP);
+            // maybeRetry leaves the lasts alone and the same pass enters
+            // do_work (1489), whose move block takes a target parked during
+            // the motion; under Pause it stays parked for Go, and its
+            // dispatch gate (2455) refuses it beside a jog request.
+            if self.pos.dval != self.internal.ldvl && self.can_accept_command() {
+                self.plan_absolute_move(effects);
+                if !self.stat.mip.contains(MipFlags::MOVE) {
+                    self.finalize_motion(effects);
+                }
+                return BlockExit::MoveBlock;
+            }
             self.finalize_motion(effects);
         }
         BlockExit::Retried

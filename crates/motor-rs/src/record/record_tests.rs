@@ -6461,6 +6461,91 @@ fn test_parked_jog_request_retries_on_an_idle_status_pass() {
     );
 }
 
+/// An idle record with RTRY 0 and a jog request parked beside a parked
+/// target: a status pass's maybeRetry keeps the request (1055).
+fn jog_request_beside_parked_target(
+    closed_loop: bool,
+) -> (MotorRecord, crate::device_state::SharedDeviceState) {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap();
+    rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
+    rec.put_field("RTRY", EpicsValue::Short(0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    if closed_loop {
+        rec.links.omsl = 1;
+        rec.links.dol = "setpoint_src.VAL".into();
+        rec.set_link_type("DOL", LinkType::Db);
+    }
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    if !closed_loop {
+        rec.put_field("SPMG", EpicsValue::Short(SpmgMode::Pause as i16))
+            .unwrap();
+        live_pass(&mut rec, &state, None);
+        live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    }
+    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
+    live_pass(&mut rec, &state, None);
+    // Closed loop, the DOL read's VAL put.
+    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+    assert_eq!(live_pass(&mut rec, &state, None).commands, []);
+    if closed_loop {
+        // The reply to the JOGF pass's GET_INFO (2546) skips the stopped
+        // block (1345).
+        assert_eq!(rec.stat.stup, 2);
+        live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    }
+    assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
+    assert_ne!(rec.pos.dval, rec.internal.ldvl);
+    (rec, state)
+}
+
+#[test]
+fn test_closed_loop_jog_request_keeps_the_parked_target_parked() {
+    // The DOL collection is bypassed (1994) and maybeRetry keeps the
+    // request (1055) and posts MIP (1103), so the move block's dispatch
+    // gate (2455) refuses the target.
+    let (mut rec, state) = jog_request_beside_parked_target(true);
+    rec.internal.mmap = 0;
+    let a = live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    assert!(
+        !a.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
+        "{:?}",
+        a.commands
+    );
+    assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
+    assert_ne!(rec.internal.mmap & crate::fields::m::MIP as u32, 0);
+    assert!(rec.stat.dmov != 0);
+    assert_eq!(rec.pos.dval, 10.0);
+}
+
+#[test]
+fn test_go_riding_a_status_pass_starts_the_parked_jog() {
+    // do_work's Go (1914-1918) re-arms the request and its jog section
+    // (2081) takes the pass ahead of the parked target's move block.
+    let (mut rec, state) = jog_request_beside_parked_target(false);
+    rec.put_field("SPMG", EpicsValue::Short(SpmgMode::Go as i16))
+        .unwrap();
+    let go = live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    assert!(
+        go.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::MoveVelocity { .. }))
+            && !go
+                .commands
+                .iter()
+                .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
+        "{:?}",
+        go.commands
+    );
+    assert!(rec.stat.mip.contains(MipFlags::JOGF), "{:?}", rec.stat.mip);
+    assert_eq!(rec.pos.dval, 10.0);
+}
+
 #[test]
 fn test_idle_pause_under_dly_keeps_mip_stop_until_go() {
     // C 1410-1456: an idle Pause's stop callback finds DMOV already TRUE,

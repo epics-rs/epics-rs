@@ -5,12 +5,13 @@ use super::link_status::{
 };
 use crate::error::{CaError, CaResult};
 use crate::server::database::{AsyncDbHandle, PostRule};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::CycleValue;
 use crate::server::record::{
     CycleMarks, CyclePostMask, LinkReadAs, OutTarget, ParsedLink, PostStage, ProcessAction,
     ProcessActions, ProcessOutcome, Record, RecordProcessResult, parse_link_v2,
     parse_output_link_v2,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{DbFieldType, EpicsValue, PvString};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,34 +412,48 @@ impl Default for SseqStep {
 /// its `DLYn` delay, reads `DOLn`, writes `LNKn`, and — when `WAITn`
 /// requests it — blocks the sequence until the downstream put completes.
 /// `BUSY` is held across the whole sequence and cleared at the final step.
+#[derive(RecordFields)]
+#[record(type = "sseq", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct SseqRecord {
+    #[field(put = Self::put_val)]
     pub val: i32,
+    #[field(accept(Enum), get = Self::get_selm)]
     pub selm: i16, // 0=All, 1=Specified, 2=Mask
+    #[field(put = Self::put_seln)]
     pub seln: u16,
     pub sell: PvString,
     pub prec: i16,
     pub abort: i16,
+    #[field(put = Self::put_busy)]
     pub busy: i16,
+    #[field(put = Self::put_aborting)]
     aborting: i16,
     /// Set when `start_sequence` rejected the selection (C `process`
     /// `SELM=Specified` with `SELN>10`, or an invalid `SELM` option):
     /// the next `check_alarms` raises `SOFT_ALARM/INVALID`, mirroring C
     /// `recGblSetSevr(pR,SOFT_ALARM,INVALID_ALARM)` before `asyncFinish`.
+    #[state]
     selm_invalid: bool,
+    #[state]
     phase: SeqPhase,
+    #[state]
     active: Vec<usize>,
+    #[state]
     cursor: usize,
     /// No further step fires; the sequence finishes once `in_flight` drains
     /// (C `processCallback`'s abort gate, sseqRecord.c:621-627). Set by an
     /// `ABORT` put while busy, whatever it wrote, and by a refused
     /// put-callback; cleared by `finish`.
+    #[state]
     stopping: bool,
+    #[state]
     steps: [SseqStep; NUM_STEPS],
     /// The `WAITn` put-callbacks currently outstanding (C the still-`waiting`
     /// entries of `pcb->plinkGroups`). A step is dispatched without awaiting
     /// its completion, so several overlap in flight; the barrier scan
     /// ([`SseqRecord::barrier_blocks`]) reads this set to decide when the
     /// next step may fire. Pruned (and `WTGn` cleared) as completions land.
+    #[state]
     in_flight: Vec<InFlight>,
     /// The per-sequence wake bridge: a completion-waiter task notifies it
     /// when its put-callback finishes, and [`SseqRecord::arm_wake`] re-enters
@@ -446,26 +461,31 @@ pub struct SseqRecord {
     /// in `start_sequence`, cleared in `finish`) means a waiter abandoned by
     /// a double `ABORT` notifies a bridge nobody listens on — it cannot
     /// disturb the next sequence. `None` while `Idle`.
+    #[state]
     seq_wake: Option<Arc<Notify>>,
     /// Canonical record name + cycle-free database handle, stashed at
     /// `add_record` via [`Record::set_async_context`]. Drives the put-callback
     /// wake re-entry and the link-status refresh — the surfaces a `process()`
     /// cannot reach itself.
+    #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
     /// `special(ABORT)`'s `callbackRequest` (sseqRecord.c:1188, :1212), taken
     /// by the put as a zero-delay `ReprocessAfter` whose token supersedes any
     /// pending `DLYn` timer. C cancels the timer only with over 0.1 s left
     /// (:1204) and otherwise lets it finish the abort; here any is superseded.
+    #[state]
     finish_now: bool,
     /// The record's `PRIO` band, read as each deferred step is requested. C
     /// re-stamps it once per cycle (sseqRecord.c:308), so a `PRIO` put
     /// mid-walk moves only the next cycle there.
+    #[state]
     band: crate::server::database::RecordBand,
     /// The `DOn`/`STRn` posts this cycle's writes OWE, each with the mask of
     /// the C `db_post_events` call site that made it (see `mark_value_write`).
     /// Drained by [`Record::take_cycle_posted_fields`] — on a put by the put
     /// path, on a process cycle by the monitor loop.
     /// A bit per `VALUE_WRITE_POSTS` entry.
+    #[state]
     pending_posts: u64,
     /// Monotonic generation guarding `refresh_link_status`. Each refresh
     /// classifies a *snapshot* of the `DOLn`/`LNKn`/`WAITn` link state
@@ -473,13 +493,17 @@ pub struct SseqRecord {
     /// must win over an earlier one regardless of which spawned task finishes
     /// first. The shared `LinkStatusGen` gate enforces it per link
     /// ([`link_ix`]): only the latest classification of a link is published.
+    #[state]
     link_gen: LinkStatusGen,
     /// `DOLnV`/`LNKnV` at [`link_ix`], what C's `checkLinks` and
     /// `init_record`/`special` classify.
+    #[state]
     link_status: [i16; 2 * NUM_STEPS],
     /// `DTn`/`LTn` at [`link_ix`]: the link's `dbGetLinkDBFtype` (C dbStatic
     /// `DBF_*`, -1 unknown).
+    #[state]
     link_types: [i16; 2 * NUM_STEPS],
+    #[state]
     link_check: LinkCheckState,
 }
 
@@ -1326,6 +1350,234 @@ impl SseqRecord {
     }
 }
 
+impl SseqRecord {
+    // SELM is DBF_MENU (sseqRecord.dbd:34): served as DBR_ENUM,
+    // labels from menu_field_choices.
+    #[inline(always)]
+    fn get_selm(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.selm as u16))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.val = match value {
+            EpicsValue::Long(v) => v,
+            _ => value
+                .to_f64()
+                .map(|v| v as i32)
+                .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?,
+        };
+        Ok(())
+    }
+
+    // SELN is `DBF_USHORT` (sseqRecord.dbd:40): client puts arrive
+    // converted to UShort; internal SELL link reads pass a Short.
+    #[inline(always)]
+    fn put_seln(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::UShort(v) => {
+                self.seln = v;
+                Ok(())
+            }
+            EpicsValue::Short(v) => {
+                self.seln = v as u16;
+                Ok(())
+            }
+            _ => {
+                let v = value
+                    .to_f64()
+                    .ok_or_else(|| CaError::TypeMismatch("SELN".into()))?;
+                self.seln = v as u16;
+                Ok(())
+            }
+        }
+    }
+
+    // BUSY / ABORTING are read-only to clients (the `field_io`
+    // read-only gate rejects external puts before this point), but
+    // the sequence machine drives them through `post_fields`
+    // (`put_field_internal`), which lands here. Store the value the
+    // machine already set so the monitor post reflects it.
+    #[inline(always)]
+    fn put_busy(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.busy = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("BUSY".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_aborting(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.aborting = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ABORTING".into()))?
+            as i16;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        // DOLnV / LNKnV link-status menu (menu(sseqLNKV),
+        // sseqRecord.dbd:118,125). The step digit sits before the
+        // trailing `V`, so `step_index_from_suffix` (which keys on
+        // the last char) does not recognise these. Live connection
+        // status from `refresh_link_status` (C `checkLinks`); the
+        // default for an unconfigured (empty) link is `CON`.
+        if let Some(idx) = Self::link_status_index(name) {
+            let status = self.link_status[link_ix(idx, name.starts_with("LNK"))];
+            return Some(EpicsValue::Enum(status as u16));
+        }
+        if let Some((idx, prefix)) = Self::step_index_from_suffix(name) {
+            let step = &self.steps[idx];
+            return match prefix {
+                "DLY" => Some(EpicsValue::Double(step.dly)),
+                "DOL" => Some(EpicsValue::String(step.dol.clone().into())),
+                "DO" => Some(EpicsValue::Double(step.dov)),
+                "LNK" => Some(EpicsValue::String(step.lnk.clone().into())),
+                "STR" => Some(EpicsValue::String(step.str_val.clone())),
+                "WAIT" => Some(EpicsValue::Short(step.wait)),
+                // Per-step link diagnostics, refreshed by
+                // `refresh_link_status` (C `checkLinks`): DOL/LNK
+                // target field type and the wait-config error. The
+                // default for an unconfigured link is unknown (-1).
+                "DT" => Some(EpicsValue::Short(self.link_types[link_ix(idx, false)])),
+                "LT" => Some(EpicsValue::Short(self.link_types[link_ix(idx, true)])),
+                "WERR" => Some(EpicsValue::Short(step.wait_err)),
+                // WTGn — live "outstanding put-callback" flag for
+                // this step (C `processCallback`/`putCallbackCB`
+                // toggle `waiting`).
+                "WTG" => Some(EpicsValue::Short(self.steps[idx].waiting)),
+                // IXn holds the step's own 0-based index
+                // (sseqRecord.dbd initial: IX1=0 .. IXA=9). Served from
+                // storage so a `caput SQ.IXA` override survives (IX1..IX9
+                // are read-only, so their cell stays at the init index).
+                "IX" => Some(EpicsValue::Short(step.ix)),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        // DOLnV / LNKnV link-status menus are read-only to clients;
+        // the link-status refresh (`post_fields` → `put_field_internal`)
+        // lands here to store the connection status it just computed.
+        if let Some(idx) = Self::link_status_index(name) {
+            let v = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))? as i16;
+            self.link_status[link_ix(idx, name.starts_with("LNK"))] = v;
+            return Ok(());
+        }
+        if let Some((idx, prefix)) = Self::step_index_from_suffix(name) {
+            let prec = self.prec;
+            let step = &mut self.steps[idx];
+            return match prefix {
+                "DLY" => {
+                    step.dly = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+                    Ok(())
+                }
+                "DOL" => match value {
+                    EpicsValue::String(s) => {
+                        step.dol = s;
+                        Ok(())
+                    }
+                    _ => Err(CaError::TypeMismatch(name.into())),
+                },
+                // C `special()` on a `DOn` put (sseqRecord.c:1108-1116)
+                // re-renders `STRn` from the new `DOn` at the record's
+                // PREC — the two are one value, never independent.
+                "DO" => {
+                    let dov = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+                    let w = step.set_numeric(dov, prec);
+                    // The put path posts `DOn` itself (C `dbPut`), so
+                    // `special()` posts only the derived `STRn`.
+                    self.mark_value_write(idx, StepView::Numeric, w, false);
+                    Ok(())
+                }
+                "LNK" => match value {
+                    EpicsValue::String(s) => {
+                        step.lnk = s;
+                        Ok(())
+                    }
+                    _ => Err(CaError::TypeMismatch(name.into())),
+                },
+                // C `special()` on a `STRn` put (sseqRecord.c:1129-1137)
+                // re-reads `DOn` as `atof(s)`.
+                "STR" => match value {
+                    EpicsValue::String(s) => {
+                        let w = step.set_string(s);
+                        self.mark_value_write(idx, StepView::String, w, false);
+                        Ok(())
+                    }
+                    _ => Err(CaError::TypeMismatch(name.into())),
+                },
+                "WAIT" => match value {
+                    EpicsValue::Short(v) => {
+                        step.wait = v;
+                        Ok(())
+                    }
+                    _ => Err(CaError::TypeMismatch(name.into())),
+                },
+                // WTG1..WTG9 are `special(SPC_NOMOD)` — the read-only
+                // gate refuses a client put, and only the machine's own
+                // `post_fields` (`put_field_internal`) reaches here with
+                // the 0/1 flag it just set. WTGA carries NO `SPC_NOMOD`
+                // in `sseqRecord.dbd`, so a client `caput SQ.WTGA v` also
+                // lands here and C stores `v` verbatim in the raw short.
+                // Store the raw `DBF_SHORT` either way (`as i16`), not a
+                // 0/1 bool, so the client override reads back unchanged.
+                "WTG" => {
+                    step.waiting = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                        as i16;
+                    Ok(())
+                }
+                // IX1..IX9 are `special(SPC_NOMOD)` (gate-refused);
+                // IXA is not, so `caput SQ.IXA v` stores `v` in the step's
+                // raw index short exactly as C does. Reached only for IXA
+                // on the client path (1..9 are refused upstream).
+                "IX" => {
+                    step.ix = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                        as i16;
+                    Ok(())
+                }
+                // DTn / LTn / WERRn are read-only to clients; the
+                // link-status refresh posts them via `post_fields`
+                // (`put_field_internal`), landing here. Store the
+                // value the refresh just computed.
+                "DT" | "LT" => {
+                    self.link_types[link_ix(idx, prefix == "LT")] = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                        as i16;
+                    Ok(())
+                }
+                "WERR" => {
+                    step.wait_err = value
+                        .to_f64()
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                        as i16;
+                    Ok(())
+                }
+                _ => Err(CaError::FieldNotFound(name.to_string())),
+            };
+        }
+        Err(CaError::FieldNotFound(name.to_string()))
+    }
+}
+
+#[record_impl]
 impl Record for SseqRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::sseq;
         fields:
@@ -1737,74 +1989,6 @@ impl Record for SseqRecord {
         }
     }
 
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Long(self.val)),
-            // SELM is DBF_MENU (sseqRecord.dbd:34): served as DBR_ENUM,
-            // labels from menu_field_choices.
-            "SELM" => Some(EpicsValue::Enum(self.selm as u16)),
-            "SELN" => Some(EpicsValue::UShort(self.seln)),
-            "SELL" => Some(EpicsValue::String(self.sell.clone().into())),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "ABORT" => Some(EpicsValue::Short(self.abort)),
-            // ABORTING (sseqRecord.dbd:820) is machine-driven: C
-            // `sseqRecord.c:special`/`asyncFinish` toggle it across an abort.
-            // The sequence machine here holds it live (1 while an abort is
-            // draining the outstanding step, 0 otherwise); read-only to
-            // clients.
-            "ABORTING" => Some(EpicsValue::Short(self.aborting)),
-            "BUSY" => Some(EpicsValue::Short(self.busy)),
-            _ => {
-                // DOLnV / LNKnV link-status menu (menu(sseqLNKV),
-                // sseqRecord.dbd:118,125). The step digit sits before the
-                // trailing `V`, so `step_index_from_suffix` (which keys on
-                // the last char) does not recognise these. Live connection
-                // status from `refresh_link_status` (C `checkLinks`); the
-                // default for an unconfigured (empty) link is `CON`.
-                if let Some(idx) = Self::link_status_index(name) {
-                    let status = self.link_status[link_ix(idx, name.starts_with("LNK"))];
-                    return Some(EpicsValue::Enum(status as u16));
-                }
-                if let Some((idx, prefix)) = Self::step_index_from_suffix(name) {
-                    let step = &self.steps[idx];
-                    return match prefix {
-                        "DLY" => Some(EpicsValue::Double(step.dly)),
-                        "DOL" => Some(EpicsValue::String(step.dol.clone().into())),
-                        "DO" => Some(EpicsValue::Double(step.dov)),
-                        "LNK" => Some(EpicsValue::String(step.lnk.clone().into())),
-                        "STR" => Some(EpicsValue::String(step.str_val.clone())),
-                        "WAIT" => Some(EpicsValue::Short(step.wait)),
-                        // Per-step link diagnostics, refreshed by
-                        // `refresh_link_status` (C `checkLinks`): DOL/LNK
-                        // target field type and the wait-config error. The
-                        // default for an unconfigured link is unknown (-1).
-                        "DT" => Some(EpicsValue::Short(self.link_types[link_ix(idx, false)])),
-                        "LT" => Some(EpicsValue::Short(self.link_types[link_ix(idx, true)])),
-                        "WERR" => Some(EpicsValue::Short(step.wait_err)),
-                        // WTGn — live "outstanding put-callback" flag for
-                        // this step (C `processCallback`/`putCallbackCB`
-                        // toggle `waiting`).
-                        "WTG" => Some(EpicsValue::Short(self.steps[idx].waiting)),
-                        // IXn holds the step's own 0-based index
-                        // (sseqRecord.dbd initial: IX1=0 .. IXA=9). Served from
-                        // storage so a `caput SQ.IXA` override survives (IX1..IX9
-                        // are read-only, so their cell stays at the init index).
-                        "IX" => Some(EpicsValue::Short(step.ix)),
-                        _ => None,
-                    };
-                }
-                None
-            }
-        }
-    }
-
     fn put_field_internal(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         // The framework's typed link read (`ProcessAction::ReadDbLink` →
         // `DOn`) delivers what C's `dbGetLink` delivered for the class the
@@ -1864,209 +2048,6 @@ impl Record for SseqRecord {
             (_, value) => return self.put_field(name, value),
         }
         Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                self.val = match value {
-                    EpicsValue::Long(v) => v,
-                    _ => value
-                        .to_f64()
-                        .map(|v| v as i32)
-                        .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?,
-                };
-                Ok(())
-            }
-            // SELM is DBF_MENU (sseqRecord.dbd:34): a client put arrives
-            // converted to Enum; internal callers may still pass a Short
-            // index. Store the menu index either way.
-            "SELM" => match value {
-                EpicsValue::Enum(v) => {
-                    self.selm = v as i16;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.selm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SELM".into())),
-            },
-            // SELN is `DBF_USHORT` (sseqRecord.dbd:40): client puts arrive
-            // converted to UShort; internal SELL link reads pass a Short.
-            "SELN" => match value {
-                EpicsValue::UShort(v) => {
-                    self.seln = v;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.seln = v as u16;
-                    Ok(())
-                }
-                _ => {
-                    let v = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch("SELN".into()))?;
-                    self.seln = v as u16;
-                    Ok(())
-                }
-            },
-            "SELL" => match value {
-                EpicsValue::String(s) => {
-                    self.sell = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SELL".into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("PREC".into())),
-            },
-            "ABORT" => match value {
-                EpicsValue::Short(v) => {
-                    self.abort = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("ABORT".into())),
-            },
-            // BUSY / ABORTING are read-only to clients (the `field_io`
-            // read-only gate rejects external puts before this point), but
-            // the sequence machine drives them through `post_fields`
-            // (`put_field_internal`), which lands here. Store the value the
-            // machine already set so the monitor post reflects it.
-            "BUSY" => {
-                self.busy = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("BUSY".into()))?
-                    as i16;
-                Ok(())
-            }
-            "ABORTING" => {
-                self.aborting = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ABORTING".into()))?
-                    as i16;
-                Ok(())
-            }
-            _ => {
-                // DOLnV / LNKnV link-status menus are read-only to clients;
-                // the link-status refresh (`post_fields` → `put_field_internal`)
-                // lands here to store the connection status it just computed.
-                if let Some(idx) = Self::link_status_index(name) {
-                    let v = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                        as i16;
-                    self.link_status[link_ix(idx, name.starts_with("LNK"))] = v;
-                    return Ok(());
-                }
-                if let Some((idx, prefix)) = Self::step_index_from_suffix(name) {
-                    let prec = self.prec;
-                    let step = &mut self.steps[idx];
-                    return match prefix {
-                        "DLY" => {
-                            step.dly = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                            Ok(())
-                        }
-                        "DOL" => match value {
-                            EpicsValue::String(s) => {
-                                step.dol = s;
-                                Ok(())
-                            }
-                            _ => Err(CaError::TypeMismatch(name.into())),
-                        },
-                        // C `special()` on a `DOn` put (sseqRecord.c:1108-1116)
-                        // re-renders `STRn` from the new `DOn` at the record's
-                        // PREC — the two are one value, never independent.
-                        "DO" => {
-                            let dov = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                            let w = step.set_numeric(dov, prec);
-                            // The put path posts `DOn` itself (C `dbPut`), so
-                            // `special()` posts only the derived `STRn`.
-                            self.mark_value_write(idx, StepView::Numeric, w, false);
-                            Ok(())
-                        }
-                        "LNK" => match value {
-                            EpicsValue::String(s) => {
-                                step.lnk = s;
-                                Ok(())
-                            }
-                            _ => Err(CaError::TypeMismatch(name.into())),
-                        },
-                        // C `special()` on a `STRn` put (sseqRecord.c:1129-1137)
-                        // re-reads `DOn` as `atof(s)`.
-                        "STR" => match value {
-                            EpicsValue::String(s) => {
-                                let w = step.set_string(s);
-                                self.mark_value_write(idx, StepView::String, w, false);
-                                Ok(())
-                            }
-                            _ => Err(CaError::TypeMismatch(name.into())),
-                        },
-                        "WAIT" => match value {
-                            EpicsValue::Short(v) => {
-                                step.wait = v;
-                                Ok(())
-                            }
-                            _ => Err(CaError::TypeMismatch(name.into())),
-                        },
-                        // WTG1..WTG9 are `special(SPC_NOMOD)` — the read-only
-                        // gate refuses a client put, and only the machine's own
-                        // `post_fields` (`put_field_internal`) reaches here with
-                        // the 0/1 flag it just set. WTGA carries NO `SPC_NOMOD`
-                        // in `sseqRecord.dbd`, so a client `caput SQ.WTGA v` also
-                        // lands here and C stores `v` verbatim in the raw short.
-                        // Store the raw `DBF_SHORT` either way (`as i16`), not a
-                        // 0/1 bool, so the client override reads back unchanged.
-                        "WTG" => {
-                            step.waiting = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                                as i16;
-                            Ok(())
-                        }
-                        // IX1..IX9 are `special(SPC_NOMOD)` (gate-refused);
-                        // IXA is not, so `caput SQ.IXA v` stores `v` in the step's
-                        // raw index short exactly as C does. Reached only for IXA
-                        // on the client path (1..9 are refused upstream).
-                        "IX" => {
-                            step.ix = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                                as i16;
-                            Ok(())
-                        }
-                        // DTn / LTn / WERRn are read-only to clients; the
-                        // link-status refresh posts them via `post_fields`
-                        // (`put_field_internal`), landing here. Store the
-                        // value the refresh just computed.
-                        "DT" | "LT" => {
-                            self.link_types[link_ix(idx, prefix == "LT")] = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                                as i16;
-                            Ok(())
-                        }
-                        "WERR" => {
-                            step.wait_err = value
-                                .to_f64()
-                                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                                as i16;
-                            Ok(())
-                        }
-                        _ => Err(CaError::FieldNotFound(name.to_string())),
-                    };
-                }
-                Err(CaError::FieldNotFound(name.to_string()))
-            }
-        }
     }
 
     fn menu_field_choices(&self, field: &str) -> Option<&'static [&'static str]> {

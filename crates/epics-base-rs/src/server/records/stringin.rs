@@ -1,6 +1,6 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead};
 use crate::server::record::{MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// EPICS `MAX_STRING_SIZE` — `val`/`oval`/`sval` are fixed 40-byte
@@ -21,14 +21,19 @@ fn truncated(s: &[u8]) -> &[u8] {
 /// buffers; `strncpy(..., sizeof(prec->val))` truncates every copy at
 /// 40. The Rust port uses `String`, so every VAL/OVAL write must be
 /// truncated to 39 chars + implicit NUL to match.
+#[derive(RecordFields)]
+#[record(type = "stringin")]
 pub struct StringinRecord {
+    #[field(put = Self::put_val)]
     pub val: PvString,
+    #[field(put = Self::put_oval)]
     pub oval: PvString,
     pub simm: i16,
     pub siml: PvString,
     pub siol: PvString,
     /// The SIOL read's buffer (`dbGetLink(&prec->siol, DBR_STRING,
     /// prec->sval)`, stringinRecord.c:208), copied to VAL on success.
+    #[field(put = Self::put_sval)]
     pub sval: PvString,
     pub sims: i16,
     pub sdly: f64,
@@ -67,6 +72,43 @@ impl StringinRecord {
     }
 }
 
+impl StringinRecord {
+    #[inline(always)]
+    fn put_oval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                self.oval.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("OVAL".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_sval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                self.sval.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("SVAL".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            // C truncates every VAL copy at MAX_STRING_SIZE (40).
+            EpicsValue::String(s) => {
+                self.val.set_bytes(truncated(s.as_bytes()));
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("VAL".into())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for StringinRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::stringin;
         fields:
@@ -203,29 +245,6 @@ impl Record for StringinRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val | CycleCell::Oval => CycleRead::ByName,
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn val(&self) -> Option<EpicsValue> {
         Some(EpicsValue::String(self.val.clone()))
     }
@@ -248,103 +267,10 @@ impl Record for StringinRecord {
         Ok(())
     }
 
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "OVAL" => Some(EpicsValue::String(self.oval.clone())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::String(self.sval.clone())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "MPST" => Some(EpicsValue::Short(self.mpst)),
-            "APST" => Some(EpicsValue::Short(self.apst)),
-            _ => None,
-        }
-    }
-
     // C `stringinRecord.c:117` copies VAL after `:112-115` returns a nonzero dset status.
     fn seed_deadband_tracking(&mut self, dset_init: crate::server::device_support::DsetInit) {
         if dset_init != crate::server::device_support::DsetInit::Failed {
             self.oval.clone_from(&self.val);
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                // C truncates every VAL copy at MAX_STRING_SIZE (40).
-                EpicsValue::String(s) => {
-                    self.val.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::String(s) => {
-                    self.oval.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OVAL".into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMM".into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(s) => {
-                    self.siml = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIML".into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(s) => {
-                    self.siol = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIOL".into())),
-            },
-            "SVAL" => match value {
-                EpicsValue::String(s) => {
-                    self.sval.set_bytes(truncated(s.as_bytes()));
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SVAL".into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMS".into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SDLY".into())),
-            },
-            "MPST" => match value {
-                EpicsValue::Short(v) => {
-                    self.mpst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("MPST".into())),
-            },
-            "APST" => match value {
-                EpicsValue::Short(v) => {
-                    self.apst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("APST".into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.to_string())),
         }
     }
 }

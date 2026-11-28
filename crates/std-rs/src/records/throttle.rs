@@ -7,6 +7,7 @@ use epics_base_rs::server::record::{
     LinkRead, LinkReadAs, ProcessAction, ProcessActions, ProcessOutcome, Record,
     parse_output_link_v2,
 };
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use epics_base_rs::server::records::link_status::{
     CheckBand, LINK_EXT_NC, LinkCheck, LinkCheckSpec, LinkCheckState, LinkRole, LinkRule,
     LinkStatusGen, LinkStatusPosts, link_is_external, post_link_status,
@@ -80,6 +81,8 @@ const PROCESS_POST_WAIT: u64 = 1 << 2;
 /// the minimum delay (DLY) has elapsed since the last output. If a new
 /// value arrives during the delay, it queues the latest value and sends
 /// it when the delay expires.
+#[derive(RecordFields)]
+#[record(type = "throttle", crate_path = "epics_base_rs", slots = "crate::records::dbd_generated::slots", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct ThrottleRecord {
     /// Set value (VAL)
     pub val: f64,
@@ -118,40 +121,52 @@ pub struct ThrottleRecord {
     /// Sync input link (SINP)
     pub sinp: PvString,
     /// OV then SIV, read-only: 0=ExtNC, 1=Ext, 2=Local, 3=Constant.
+    #[state]
     link_status: [i16; 2],
+    #[state]
     link_check: LinkCheckState,
     /// Sync trigger: 0=Idle, 1=Process (SYNC)
     pub sync: i16,
 
     // --- Private runtime state ---
     /// Whether limits are active (drvlh > drvll)
+    #[state]
     limit_flag: bool,
     /// Whether the DLY cooldown timer is armed — C `rpvtStruct.delay_flag`.
+    #[state]
     delay_active: bool,
     /// The value waiting to be written to OUT — C `rpvtStruct.wait_flag`
     /// together with the `prec->val` its `valuePut` reads at drain time.
     /// `is_some()` is exactly C's `wait_flag == 1`, the only thing
     /// `valuePut` branches on (throttleRecord.c:551).
+    #[state]
     pending_value: Option<f64>,
     /// [`POSTS`] marks `valuePut` made, drained by the framework.
+    #[state]
     posts: u64,
     /// [`PROCESS_POSTS`] marks `process()` made.
+    #[state]
     process_posts: u64,
     /// A `valuePut` ran whose tail is not yet taken.
+    #[state]
     tail_due: bool,
     /// `valuePut` ran a wait arm: STS posts after the forward link (:592).
+    #[state]
     tail_sts: bool,
     /// The last `process()` found VAL off OVAL (C :298).
+    #[state]
     val_moved: bool,
     /// A SYNC request has been made but not yet carried out — C
     /// `rpvtStruct.sync_flag`. Set while a value is still waiting to reach
     /// OUT, because C `valueSync` returns early in that case
     /// (throttleRecord.c:625-627) and the successful `dbPutLink` arm of
     /// `valuePut` finishes the sync instead (:569-570).
+    #[state]
     sync_flag: bool,
     /// What `special()` queued: the cooldown re-anchor of a DLY put
     /// (throttleRecord.c:400-408) and the SYNC read. Drained by
     /// `take_special_actions`.
+    #[state]
     special_actions: Vec<ProcessAction>,
     /// Whether the most recent `process()` cycle actually issued an OUT
     /// write. C `throttleRecord.c:308` has `recGblFwdLink` commented out
@@ -160,18 +175,21 @@ pub struct ThrottleRecord {
     /// was written. `should_fire_forward_link` returns this flag so a
     /// queuing-during-delay cycle or a rejected out-of-range cycle does
     /// NOT fire FLNK.
+    #[state]
     out_written: bool,
     /// Async DB handle + this record's name, installed by the framework via
     /// `set_async_context` when the record is registered. `None` until then
     /// (e.g. a `process()`-only unit test that never registers). Drives the
     /// OV/SIV link-status classification (C `init_record`/`special` →
     /// `dbNameToAddr`).
+    #[state]
     async_ctx: Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>,
     /// Generation gate for OV/SIV link-status refreshes — only the latest
     /// classification may publish, so an init-time snapshot finishing late
     /// cannot clobber a newer `special()` re-point (mirrors sseq; C
     /// re-validates OV/SIV on every OUT/SINP `special()`). Scoped to the
     /// OV/SIV refresh only; the `SYNC` read is not gated (see `special`).
+    #[state]
     link_gen: LinkStatusGen,
 }
 
@@ -384,6 +402,41 @@ impl ThrottleRecord {
     }
 }
 
+impl ThrottleRecord {
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "OV" => Some(EpicsValue::Short(self.link_status[0])),
+            "SIV" => Some(EpicsValue::Short(self.link_status[1])),
+            _ => None,
+        }
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        match name {
+            "OV" => match value {
+                EpicsValue::Short(v) => {
+                    self.link_status[0] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            },
+            "SIV" => match value {
+                EpicsValue::Short(v) => {
+                    self.link_status[1] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            },
+            _ => Err(CaError::FieldNotFound(name.into())),
+        }
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for ThrottleRecord {
     /// The one field C's `get_precision` departs from `prec->prec` for:
     /// `*precision = prec->dprec` when `fieldIndex == throttleRecordDLY`
@@ -554,186 +607,6 @@ impl Record for ThrottleRecord {
             _ => {}
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "SENT" => Some(EpicsValue::Double(self.sent)),
-            "OSENT" => Some(EpicsValue::Double(self.osent)),
-            "WAIT" => Some(EpicsValue::Short(self.wait)),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "DRVLH" => Some(EpicsValue::Double(self.drvlh)),
-            "DRVLL" => Some(EpicsValue::Double(self.drvll)),
-            "DRVLS" => Some(EpicsValue::Short(self.drvls)),
-            "DRVLC" => Some(EpicsValue::Short(self.drvlc)),
-            "VER" => Some(EpicsValue::String(self.ver.clone())),
-            "STS" => Some(EpicsValue::Short(self.sts)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "DPREC" => Some(EpicsValue::Short(self.dprec)),
-            "DLY" => Some(EpicsValue::Double(self.dly)),
-            "OUT" => Some(EpicsValue::String(self.out.clone())),
-            "OV" => Some(EpicsValue::Short(self.link_status[0])),
-            "SINP" => Some(EpicsValue::String(self.sinp.clone())),
-            "SIV" => Some(EpicsValue::Short(self.link_status[1])),
-            "SYNC" => Some(EpicsValue::Short(self.sync)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVLH" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvlh = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVLL" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvll = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVLC" => match value {
-                EpicsValue::Short(v) => {
-                    self.drvlc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DPREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.dprec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.dly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OUT" => match value {
-                EpicsValue::String(v) => {
-                    self.out = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SINP" => match value {
-                EpicsValue::String(v) => {
-                    self.sinp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SYNC" => match value {
-                EpicsValue::Short(v) => {
-                    self.sync = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SENT" => match value {
-                EpicsValue::Double(v) => {
-                    self.sent = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OSENT" => match value {
-                EpicsValue::Double(v) => {
-                    self.osent = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "WAIT" => match value {
-                EpicsValue::Short(v) => {
-                    self.wait = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVLS" => match value {
-                EpicsValue::Short(v) => {
-                    self.drvls = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "VER" => match value {
-                EpicsValue::String(v) => {
-                    self.ver = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "STS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sts = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OV" => match value {
-                EpicsValue::Short(v) => {
-                    self.link_status[0] = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIV" => match value {
-                EpicsValue::Short(v) => {
-                    self.link_status[1] = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {

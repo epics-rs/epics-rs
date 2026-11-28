@@ -5,6 +5,7 @@
 //! `P1SP`, `OSC` to `EXSC`, ...). IACT reads the sscan's BUSY so a running
 //! scan is never re-loaded; IMP reads its MPTS to clamp NP.
 
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::dbd_generated;
@@ -75,7 +76,12 @@ const LOAD_LINKS: [(&str, &str); 11] = [
 /// The writes only GO makes, after [`LOAD_LINKS`] (`scanparmRecord.c:208-214`).
 const GO_LINKS: [(&str, &str); 2] = [("OAQT", "AQT"), ("OSC", "SC")];
 
-#[derive(Default)]
+#[derive(Default, RecordFields)]
+#[record(
+    type = "scanparm",
+    crate_path = "epics_base_rs",
+    slots = "crate::records::dbd_generated::slots"
+)]
 pub struct ScanparmRecord {
     pub vers: f32,
     pub val: f64,
@@ -119,10 +125,14 @@ pub struct ScanparmRecord {
 
     /// Both of `process()`'s `dbGetLink`s succeeded this cycle; C returns
     /// their status ahead of everything else when either fails (`:136-142`).
+    #[state]
     reads_ok: bool,
     /// `prec->name`, for the debug traces.
+    #[state]
     name: String,
+    #[state]
     process_posts: u128,
+    #[state]
     monitor_posts: u128,
 }
 
@@ -207,26 +217,7 @@ fn long(name: &str, value: EpicsValue) -> CaResult<i32> {
     }
 }
 
-fn double(name: &str, value: EpicsValue) -> CaResult<f64> {
-    value
-        .to_f64()
-        .ok_or_else(|| CaError::TypeMismatch(name.into()))
-}
-
-fn menu(name: &str, value: EpicsValue) -> CaResult<u16> {
-    match value.convert_to(DbFieldType::Enum) {
-        EpicsValue::Enum(v) => Ok(v),
-        _ => Err(CaError::TypeMismatch(name.into())),
-    }
-}
-
-fn string(name: &str, value: EpicsValue) -> CaResult<PvString> {
-    match value {
-        EpicsValue::String(v) => Ok(v),
-        _ => Err(CaError::TypeMismatch(name.into())),
-    }
-}
-
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for ScanparmRecord {
     fn record_type(&self) -> &'static str {
         "scanparm"
@@ -412,86 +403,6 @@ impl Record for ScanparmRecord {
                 precision: Some(2),
                 ..Default::default()
             })
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        let s = |v: &PvString| Some(EpicsValue::String(v.clone()));
-        match name {
-            "VERS" => Some(EpicsValue::Float(self.vers)),
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "PRE" => Some(EpicsValue::Short(self.pre)),
-            "SM" => Some(EpicsValue::Enum(self.sm)),
-            "AR" => Some(EpicsValue::Enum(self.ar)),
-            "AFT" => Some(EpicsValue::Enum(self.aft)),
-            "PPV" => s(&self.ppv),
-            "RPV" => s(&self.rpv),
-            "DPV" => s(&self.dpv),
-            "TPV" => s(&self.tpv),
-            "SP" => Some(EpicsValue::Double(self.sp)),
-            "EP" => Some(EpicsValue::Double(self.ep)),
-            "NP" => Some(EpicsValue::Long(self.np)),
-            "SC" => Some(EpicsValue::Short(self.sc)),
-            "AQT" => Some(EpicsValue::Double(self.aqt)),
-            "MP" => Some(EpicsValue::Long(self.mp)),
-            "ACT" => Some(EpicsValue::Short(self.act)),
-            "LOAD" => Some(EpicsValue::Short(self.load)),
-            "GO" => Some(EpicsValue::Short(self.go)),
-            "STEP" => Some(EpicsValue::Double(self.step)),
-            "LSTP" => Some(EpicsValue::Double(self.lstp)),
-            "OPRE" | "OSM" | "OAR" | "OAFT" | "OPPV" | "ORPV" | "ODPV" | "OTPV" | "OSP" | "OEP"
-            | "ONP" | "OSC" | "OAQT" | "IMP" | "IACT" | "OLOAD" | "OGO" => s(self.link_text(name)),
-            _ => None,
-        }
-    }
-
-    /// Every declared field stores; the `SPC_NOMOD` ones (VERS, the links,
-    /// MP, ACT, STEP, LSTP) are refused to clients by the framework's
-    /// `check_no_mod` before they get here.
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VERS" => self.vers = double(name, value)? as f32,
-            "VAL" => self.val = double(name, value)?,
-            "PREC" => self.prec = short(name, value)?,
-            "PRE" => self.pre = short(name, value)?,
-            "SM" => self.sm = menu(name, value)?,
-            "AR" => self.ar = menu(name, value)?,
-            "AFT" => self.aft = menu(name, value)?,
-            "PPV" => self.ppv = string(name, value)?,
-            "RPV" => self.rpv = string(name, value)?,
-            "DPV" => self.dpv = string(name, value)?,
-            "TPV" => self.tpv = string(name, value)?,
-            "SP" => self.sp = double(name, value)?,
-            "EP" => self.ep = double(name, value)?,
-            "NP" => self.np = long(name, value)?,
-            "SC" => self.sc = short(name, value)?,
-            "AQT" => self.aqt = double(name, value)?,
-            "MP" => self.mp = long(name, value)?,
-            "ACT" => self.act = short(name, value)?,
-            "LOAD" => self.load = short(name, value)?,
-            "GO" => self.go = short(name, value)?,
-            "STEP" => self.step = double(name, value)?,
-            "LSTP" => self.lstp = double(name, value)?,
-            "OPRE" => self.opre = string(name, value)?,
-            "OSM" => self.osm = string(name, value)?,
-            "OAR" => self.oar = string(name, value)?,
-            "OAFT" => self.oaft = string(name, value)?,
-            "OPPV" => self.oppv = string(name, value)?,
-            "ORPV" => self.orpv = string(name, value)?,
-            "ODPV" => self.odpv = string(name, value)?,
-            "OTPV" => self.otpv = string(name, value)?,
-            "OSP" => self.osp = string(name, value)?,
-            "OEP" => self.oep = string(name, value)?,
-            "ONP" => self.onp = string(name, value)?,
-            "OSC" => self.osc = string(name, value)?,
-            "OAQT" => self.oaqt = string(name, value)?,
-            "IMP" => self.imp = string(name, value)?,
-            "IACT" => self.iact = string(name, value)?,
-            "OLOAD" => self.oload = string(name, value)?,
-            "OGO" => self.ogo = string(name, value)?,
-            _ => return Err(CaError::FieldNotFound(name.into())),
-        }
-        Ok(())
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {

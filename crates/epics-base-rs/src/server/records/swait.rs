@@ -1,3 +1,4 @@
+use crate::server::record::{RecordFields, record_impl};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +14,7 @@ use crate::server::rec_dyn_link::{
     CaType, Deliver, Io, LinkEvent, LinkHost, LinkSpec, NOTIFY_IN_PROGRESS, RecDynLink,
 };
 use crate::server::recgbl::PutReport;
-use crate::server::record::{CycleCell, CycleRead, CycleValue, ScanType};
+use crate::server::record::ScanType;
 use crate::server::record::{
     FieldMetadataOverride, MENU_YES_NO, ProcessAction, ProcessOutcome, Record, RecordProcessResult,
 };
@@ -104,18 +105,24 @@ const SWAIT_RPCL_SIZE: usize = 184;
 // (INxN = link name, INxP = process passive flag) instead of INPx.
 // Supports 12 numeric inputs (A-L), a CALC expression, and a single output link.
 // DOL/DOLD: desired output; DOPT: 0=use CALC, 1=use DOLD; OOPT: output condition.
+#[derive(RecordFields)]
+#[record(type = "swait", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct SwaitRecord {
+    #[field(put = Self::put_val)]
     pub val: f64,
+    #[field(put = Self::put_calc)]
     pub calc: String,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `calcPerform` refuses to run, so
     /// the record alarms on every process. See [`calc_compile`].
+    #[state]
     rpcl: Rpcl<SWAIT_RPCL_SIZE>,
     /// CLCV ("CALC Valid", `swaitRecord.dbd:433`, `DBF_LONG`) — `postfix()`'s
     /// return status, stored on every compile (`swaitRecord.c:304` at init,
     /// `:561` in `special(SPC_CALC)`) and posted `DBE_VALUE` (`:309`, `:566`).
     /// 0 when the CALC compiled, -1 when it did not; the same
     /// `calc_compile`-owned status calcout/scalcout/acalcout store.
+    #[field(put = Self::put_clcv)]
     pub clcv: i32,
     /// INIT ("Initialized?", `swaitRecord.dbd:42`, `DBF_SHORT`, `SPC_NOMOD`).
     /// C `swaitRecord.c:330` and `:374` set `pwait->init = TRUE` in
@@ -131,6 +138,7 @@ pub struct SwaitRecord {
     /// it cannot outlive the cycle that set it. A cycle whose calc never ran
     /// (the fetch gate failed, or the record is simulated) therefore raises no
     /// CALC_ALARM, exactly as C's per-cycle `nsev`/`nsta` do.
+    #[state]
     calc_alarm: bool,
     /// A successful `calcPerform` ran this cycle — C `swaitRecord.c:411`
     /// (`} else pwait->udf = FALSE;`), the ONLY place swait's own code clears
@@ -141,27 +149,34 @@ pub struct SwaitRecord {
     /// `common.udf` on swait's behalf. C never sets `udf = TRUE` and never
     /// re-derives it from VAL, so nothing else may either — see
     /// [`Record::clears_udf`]/[`Record::raises_udf_alarm`] below.
+    #[state]
     calc_succeeded: bool,
+    #[field(put = Self::put_oopt)]
     pub oopt: i16,
+    #[field(put = Self::put_dopt)]
     pub dopt: i16,
     // DOLN ("DOL PV Name", C `swaitRecord.dbd:150`, DBF_STRING/SPC_MOD) and
     // DOLD ("Desired Output Data", :466). With DOPT="Use DOL", C `execOutput`
     // (swaitRecord.c:763-772) reads DOLN's link into DOLD at OUTPUT time and
     // writes DOLD to OUT. With DOLV not PV_OK the get is skipped and DOLD keeps
     // whatever was written to it (an operator/client put, or the init value).
+    #[field(put = Self::put_doln)]
     pub doln: PvString,
+    #[field(put = Self::put_dold)]
     pub dold: f64,
     // OVAL ("Old Value", C `swaitRecord.dbd:440`): the VAL of the PREVIOUS
     // cycle. C sets it at `swaitRecord.c:471` (`pwait->oval = pwait->val`,
     // after the OOPT test that reads it) and never posts it or writes it out —
     // its only consumer is the OOPT comparison (:432-446). It is NOT an output
     // staging cell: `execOutput` composes the output value from VAL or DOLD.
+    #[field(put = Self::put_oval)]
     pub oval: f64,
     // OEVT ("Output Event") — C `swaitRecord.c` `pwait->oevt` (DBF_USHORT).
     // When output fires and `oevt > 0`, `execOutput` posts the numeric
     // software event (`post_event((int)oevt)`, swaitRecord.c:797); see
     // [`Record::output_event`]. swait has no IVOA field, so the post is
     // never suppressed by the framework Don't_drive veto.
+    #[field(put = Self::put_oevt)]
     pub oevt: u16,
     // ODLY ("Output Execute Delay", seconds) — C `swaitRecord.c` `pwait->odly`
     // (DBF_FLOAT). When output fires and `odly > 0`, `schedOutput`
@@ -169,10 +184,13 @@ pub struct SwaitRecord {
     // `odly` seconds via the watchdog, holding the record active (PACT=1); when
     // `odly == 0` it calls `execOutput` immediately. `f32` mirrors the C
     // `float` field so a CA client sees DBR_FLOAT (not DBR_DOUBLE).
+    #[field(put = Self::put_odly)]
     pub odly: f32,
     /// OUTN ("OUT PV Name", `swaitRecord.dbd:158`, DBF_STRING/SPC_MOD): the
     /// name of the output link, a PV name and not a link field.
+    #[field(put = Self::put_outn)]
     pub outn: PvString,
+    #[field(put = Self::put_prec)]
     pub prec: i16,
     // MDEL / ADEL (C `swaitRecord.dbd:477-486`, both DBF_DOUBLE): the monitor
     // and archive deadbands `monitor()` (swaitRecord.c:622-640) tests VAL
@@ -181,19 +199,26 @@ pub struct SwaitRecord {
     // both deadbands — and a client could not set them at all
     // (`FieldNotFound`). The A..L input posts inherit this mask, which is what
     // makes their DBE_LOG bit conditional.
+    #[field(put = Self::put_mdel)]
     pub mdel: f64,
+    #[field(put = Self::put_adel)]
     pub adel: f64,
     /// MLST / ALST — C `swaitRecord.dbd`, both `DBF_DOUBLE`
     /// `special(SPC_NOMOD)`. `monitor()` deadbands VAL against them
     /// (swaitRecord.c:630,639). The record served neither, so the
     /// framework had no cell to remember the last posted value in and
     /// treated every cycle as the first one.
+    #[field(put = Self::put_mlst)]
     pub mlst: f64,
+    #[field(put = Self::put_alst)]
     pub alst: f64,
     // INxN: input link names; INxP: process passive flags (0/1)
+    #[state]
     pub inp_names: [PvString; 12], // INAN..INLN
-    pub inp_passive: [i16; 12],    // INAP..INLP
+    #[state]
+    pub inp_passive: [i16; 12], // INAP..INLP
     // numeric input values A-L
+    #[state]
     pub num_vals: [f64; 12],
     // LA..LL ("Last Val of Input x", C `swaitRecord.dbd:298-331`, DBF_DOUBLE,
     // no SPC_NOMOD so a client may write them). C `monitor()`
@@ -203,21 +228,28 @@ pub struct SwaitRecord {
     // The record had no LA..LL at all,
     // so the change history C publishes was unreadable and a put was rejected
     // with `FieldNotFound`.
+    #[state]
     pub prev_vals: [f64; 12],
     // INAV..INLV / DOLV / OUTV — the `menu(swaitINAV)` PV-connection status of
     // each link, indexed as `SWAIT_PV_STATUS_FIELDS` (C keeps the same array,
     // swaitRecord.c:334-338). Read-only to clients (`special(SPC_NOMOD)`,
     // swaitRecord.dbd:166-250). Each is its link's state, written by
     // `name_changed` and `pv_search_callback`.
+    #[state]
     pv_status: [i16; 14],
     /// C `caLinkStruct[NUM_LINKS]`, indexed as `pv_status`.
+    #[state]
     links: [RecDynLink<Cb>; 14],
+    #[state]
     inbox: Arc<Inbox>,
     /// The band link events are applied on, read at each request. C sets
     /// `ioProcCb`'s at init and on a `PRIO` special (swaitRecord.c:315, :573).
+    #[state]
     band: crate::server::database::RecordBand,
     /// The `pv_status` and link-name posts owed, a bit per link.
+    #[state]
     status_posts: u16,
+    #[state]
     name_posts: u16,
     // This cycle's `fetch_values()` outcome. C `swaitRecord.c::process`
     // (407-414):
@@ -234,6 +266,7 @@ pub struct SwaitRecord {
     // — so unlike the calc family, a failed input ALSO raises READ_ALARM at
     // INVALID severity. The OOPT switch that follows (:425) is outside the
     // gate and runs against the frozen VAL.
+    #[state]
     fetch_failed: bool,
     // Simulation mode — C `swaitRecord.dbd:497-517` (SIOL, SVAL, SIML, SIMM,
     // SIMS) and `swaitRecord.c:402-422`. The record had none of these fields, so
@@ -252,42 +285,58 @@ pub struct SwaitRecord {
     // + `check_simulation_mode`): it resolves SIMM from SIML, reads SIOL into
     // SVAL, writes VAL, raises SIMM_ALARM, and pushes `simulation_active` here.
     pub siml: PvString,
+    #[field(put = Self::put_simm)]
     pub simm: i16,
     pub siol: PvString,
+    #[field(put = Self::put_sval)]
     pub sval: f64,
+    #[field(put = Self::put_sims)]
     pub sims: i16,
     // This cycle's simulation state, pushed by the framework through
     // `set_simulation_active` before `process()`. C `swaitRecord.c:407/415`: a
     // simulated cycle takes the `else` branch, which runs NEITHER
     // `fetch_values()` NOR `calcPerform()`.
+    #[state]
     simulation_active: bool,
     // The record's name and database, which every link is added on.
+    #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
+    #[state]
     link_events: Option<Arc<CallbackCell<LinkEvents>>>,
     /// This cycle's SCAN is I/O Intr.
+    #[state]
     io_intr: bool,
     /// C `cbStruct.procPending`: an input changed during the ODLY wait.
+    #[state]
     proc_pending: bool,
     /// This pass runs `recGblFwdLink`: C `process` when it schedules no
     /// output (swaitRecord.c:477-480), `execOutput` when OUTV is not PV OK
     /// (`:791-795`); otherwise OUT's put callback runs it (`:378-386`).
+    #[state]
     fwd_link: bool,
     // A refused CALC put's report, made by `special()` under the put's hold
     // and printed by the put's owner after it.
+    #[state]
     put_report: Option<PutReport>,
+    #[state]
     cached_should_output: bool,
     // ODLY delay state (C `cbStruct.outputWait`, an internal flag — swait has
     // no DLYA database field, unlike scalcout). `output_wait` marks that the
     // current `process()` call is the watchdog continuation re-entry; on it the
     // captured `pending_output` decision is restored so the framework writes
     // OUT + posts OEVT exactly once after the delay.
+    #[state]
     output_wait: bool,
+    #[state]
     pending_output: bool,
     /// The CLCV/CALC/CLCV posts owed by a CALC `special()`.
+    #[state]
     calc_post: bool,
     /// This cycle's `monitor()` posts of A..L and LA..LL, a bit per input.
+    #[state]
     input_changes: u16,
     /// `execOutput`'s read moved DOLD (`swaitRecord.c:769-770`).
+    #[state]
     dold_post: bool,
 }
 
@@ -738,6 +787,226 @@ const SWAIT_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 32] = {
     t
 };
 
+impl SwaitRecord {
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.val = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_calc(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.calc = s.as_str_lossy().into_owned();
+            self.recompile();
+        } else {
+            return Err(CaError::TypeMismatch("CALC".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_clcv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.clcv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oopt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.oopt = v;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_dopt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.dopt = v;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_doln(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.doln = s;
+        } else {
+            return Err(CaError::TypeMismatch("DOLN".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_dold(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.dold = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("DOLD".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oval = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OVAL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oevt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oevt = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OEVT".into()))? as u16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_odly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.odly = c_cast::f64_to_f32(
+            value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch("ODLY".into()))?,
+        );
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_outn(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.outn = s;
+        } else {
+            return Err(CaError::TypeMismatch("OUTN".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_prec(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.prec = v;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mdel(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mdel = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("MDEL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_adel(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.adel = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ADEL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mlst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mlst = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("MLST".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_alst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.alst = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("ALST".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.simm = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("SIMM".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.sval = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("SVAL".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.sims = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("SIMS".into()))? as i16;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(idx) = Self::num_val_index(name) {
+            return Some(EpicsValue::Double(self.num_vals[idx]));
+        }
+        if let Some(idx) = Self::prev_val_index(name) {
+            return Some(EpicsValue::Double(self.prev_vals[idx]));
+        }
+        if let Some(idx) = Self::pv_status_index(name) {
+            return Some(EpicsValue::Enum(self.pv_status[idx] as u16));
+        }
+        if let Some(idx) = Self::inp_name_index(name) {
+            return Some(EpicsValue::String(self.inp_names[idx].clone().into()));
+        }
+        if let Some(idx) = Self::inp_passive_index(name) {
+            return Some(EpicsValue::Short(self.inp_passive[idx]));
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(idx) = Self::num_val_index(name) {
+            self.num_vals[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        } else if let Some(idx) = Self::prev_val_index(name) {
+            self.prev_vals[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        } else if let Some(idx) = Self::pv_status_index(name) {
+            // SPC_NOMOD to clients.
+            self.pv_status[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                as i16;
+        } else if let Some(idx) = Self::inp_name_index(name) {
+            if let EpicsValue::String(s) = value {
+                self.inp_names[idx] = s;
+            } else {
+                return Err(CaError::TypeMismatch(name.into()));
+            }
+        } else if let Some(idx) = Self::inp_passive_index(name) {
+            if let EpicsValue::Short(v) = value {
+                self.inp_passive[idx] = v;
+            } else {
+                return Err(CaError::TypeMismatch(name.into()));
+            }
+        } else {
+            return Err(CaError::FieldNotFound(name.to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for SwaitRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::swait;
         fields:
@@ -1190,230 +1459,9 @@ impl Record for SwaitRecord {
         Some(EpicsValue::Double(self.val))
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
     // C `swaitRecord.dbd` declares SIML/SIMM/SIOL/SIMS and no SDLY, so the
     // simulation is always synchronous: the -1.0 `check_simulation_mode`
     // takes for an undeclared SDLY.
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: -1.0,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::Double(self.sval)),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "CALC" => Some(EpicsValue::String(self.calc.clone().into())),
-            "CLCV" => Some(EpicsValue::Long(self.clcv)),
-            "INIT" => Some(EpicsValue::Short(self.init)),
-            "OOPT" => Some(EpicsValue::Short(self.oopt)),
-            "DOPT" => Some(EpicsValue::Short(self.dopt)),
-            "DOLN" => Some(EpicsValue::String(self.doln.clone().into())),
-            "DOLD" => Some(EpicsValue::Double(self.dold)),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "OEVT" => Some(EpicsValue::UShort(self.oevt)),
-            "ODLY" => Some(EpicsValue::Float(self.odly)),
-            "OUTN" => Some(EpicsValue::String(self.outn.clone().into())),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            _ => {
-                if let Some(idx) = Self::num_val_index(name) {
-                    return Some(EpicsValue::Double(self.num_vals[idx]));
-                }
-                if let Some(idx) = Self::prev_val_index(name) {
-                    return Some(EpicsValue::Double(self.prev_vals[idx]));
-                }
-                if let Some(idx) = Self::pv_status_index(name) {
-                    return Some(EpicsValue::Enum(self.pv_status[idx] as u16));
-                }
-                if let Some(idx) = Self::inp_name_index(name) {
-                    return Some(EpicsValue::String(self.inp_names[idx].clone().into()));
-                }
-                if let Some(idx) = Self::inp_passive_index(name) {
-                    return Some(EpicsValue::Short(self.inp_passive[idx]));
-                }
-                None
-            }
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                self.val = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
-            }
-            "CALC" => {
-                if let EpicsValue::String(s) = value {
-                    self.calc = s.as_str_lossy().into_owned();
-                    self.recompile();
-                } else {
-                    return Err(CaError::TypeMismatch("CALC".into()));
-                }
-            }
-            "OVAL" => {
-                self.oval = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OVAL".into()))?;
-            }
-            "CLCV" => {
-                self.clcv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))?
-                    as i32;
-            }
-            "OOPT" => {
-                if let EpicsValue::Short(v) = value {
-                    self.oopt = v;
-                }
-            }
-            "DOPT" => {
-                if let EpicsValue::Short(v) = value {
-                    self.dopt = v;
-                }
-            }
-            "DOLN" => {
-                if let EpicsValue::String(s) = value {
-                    self.doln = s;
-                } else {
-                    return Err(CaError::TypeMismatch("DOLN".into()));
-                }
-            }
-            "DOLD" => {
-                self.dold = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("DOLD".into()))?;
-            }
-            "OEVT" => {
-                self.oevt = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OEVT".into()))?
-                    as u16;
-            }
-            "ODLY" => {
-                self.odly = c_cast::f64_to_f32(
-                    value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch("ODLY".into()))?,
-                );
-            }
-            "OUTN" => {
-                if let EpicsValue::String(s) = value {
-                    self.outn = s;
-                } else {
-                    return Err(CaError::TypeMismatch("OUTN".into()));
-                }
-            }
-            "SIML" => match value {
-                EpicsValue::String(s) => self.siml = s,
-                _ => return Err(CaError::TypeMismatch("SIML".into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(s) => self.siol = s,
-                _ => return Err(CaError::TypeMismatch("SIOL".into())),
-            },
-            "SIMM" => {
-                self.simm = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("SIMM".into()))?
-                    as i16;
-            }
-            "SIMS" => {
-                self.sims = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("SIMS".into()))?
-                    as i16;
-            }
-            "SVAL" => {
-                self.sval = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("SVAL".into()))?;
-            }
-            "MDEL" => {
-                self.mdel = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("MDEL".into()))?;
-            }
-            "ADEL" => {
-                self.adel = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ADEL".into()))?;
-            }
-            "MLST" => {
-                self.mlst = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("MLST".into()))?;
-            }
-            "ALST" => {
-                self.alst = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("ALST".into()))?;
-            }
-            "PREC" => {
-                if let EpicsValue::Short(v) = value {
-                    self.prec = v;
-                }
-            }
-            _ => {
-                if let Some(idx) = Self::num_val_index(name) {
-                    self.num_vals[idx] = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                } else if let Some(idx) = Self::prev_val_index(name) {
-                    self.prev_vals[idx] = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                } else if let Some(idx) = Self::pv_status_index(name) {
-                    // SPC_NOMOD to clients.
-                    self.pv_status[idx] = value
-                        .to_f64()
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                        as i16;
-                } else if let Some(idx) = Self::inp_name_index(name) {
-                    if let EpicsValue::String(s) = value {
-                        self.inp_names[idx] = s;
-                    } else {
-                        return Err(CaError::TypeMismatch(name.into()));
-                    }
-                } else if let Some(idx) = Self::inp_passive_index(name) {
-                    if let EpicsValue::Short(v) = value {
-                        self.inp_passive[idx] = v;
-                    } else {
-                        return Err(CaError::TypeMismatch(name.into()));
-                    }
-                } else {
-                    return Err(CaError::FieldNotFound(name.to_string()));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

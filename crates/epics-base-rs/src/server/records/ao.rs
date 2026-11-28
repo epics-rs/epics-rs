@@ -1,5 +1,5 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
+use crate::server::record::{CycleCell, CycleValue, OutView, RecordFields, record_impl};
 use crate::server::record::{FieldMetadataOverride, MENU_SIMM, ProcessOutcome, Record};
 use crate::types::{EpicsValue, PvString};
 
@@ -11,8 +11,11 @@ const AO_OIF_CHOICES: &[&str] = &["Full", "Incremental"];
 
 /// Analog output record with conversion and output policy support.
 /// LINR: 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+#[derive(RecordFields)]
+#[record(type = "ao")]
 pub struct AoRecord {
     // Display
+    #[field(accept(Long))]
     pub val: f64,
     pub egu: PvString,
     pub hopr: f64,
@@ -23,17 +26,20 @@ pub struct AoRecord {
     // Conversion
     pub rval: i32,
     pub oraw: i32, // old raw value for monitor
+    pub rbv: i32,  // readback value
+    pub orbv: i32, // old readback value
+    pub oval: f64,
     /// C `aoRecord.c:482` `prec->omod = (prec->oval != value);` — "the output
     /// moved this cycle". It opens the OVAL/RVAL/RBV post block on a cycle
     /// where VAL's own monitor mask is empty (`:535`), which is why it is a
     /// field and not a local: OROC can walk OVAL one step per cycle toward a
     /// VAL that has not moved since MLST.
     pub omod: u8,
-    pub rbv: i32,  // readback value
-    pub orbv: i32, // old readback value
-    pub oval: f64,
+    #[field(put = Self::put_linr)]
     pub linr: i16, // 0=NO_CONVERSION, 1=SLOPE, 2=LINEAR
+    #[field(put = Self::put_eguf)]
     pub eguf: f64,
+    #[field(put = Self::put_egul)]
     pub egul: f64,
     pub eslo: f64, // default 1.0
     pub eoff: f64, // engineering offset (defaults to egul for LINEAR)
@@ -42,6 +48,7 @@ pub struct AoRecord {
     // that value (promoted to DBR_DOUBLE over CA) and the RVAL+ROFF convert
     // uses C's epicsUInt32 addend. Storing it signed made a high-bit put read
     // back negative and convert with the wrong sign.
+    #[field(accept(Long))]
     pub roff: u32,
     /// `ASLO` — raw-to-engineering slope applied ahead of ESLO. `aoRecord.dbd`
     /// gives it NO `initial()`, so C's calloc'd record starts at 0.0 and every
@@ -77,6 +84,7 @@ pub struct AoRecord {
     /// `SOFT_ALARM/MAJOR_ALARM` and returns (rval left unchanged) in both
     /// cases (aoRecord.c:494-499); `check_alarms` consumes this flag to do
     /// the same.
+    #[state]
     bpt_error: bool,
     /// Set by `convert_readback()` when the asyn `raw → eng` readback's
     /// `LINR >= 3` breakpoint conversion fails (out of range or unresolvable
@@ -84,14 +92,18 @@ pub struct AoRecord {
     /// leaving `VAL` unchanged (devAsynInt32.c:988-990) — a different alarm
     /// from the forward `convert()`'s `SOFT/MAJOR`, so it has its own flag.
     /// `check_alarms` consumes it.
+    #[state]
     readback_bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
     /// used to resolve the `LINR >= 3` table lazily.
+    #[state]
     bpt_registry: Option<std::sync::Arc<crate::server::cvt_bpt::BreakTableRegistry>>,
     /// The resolved breakpoint table for the current `LINR` (C `pbrk` cache);
     /// reset to `None` when `LINR` changes so the next conversion re-resolves.
+    #[state]
     bpt_table: Option<std::sync::Arc<crate::server::cvt_bpt::BrkTable>>,
     /// Cached last breakpoint interval index (C `lbrk`).
+    #[state]
     lbrk: usize,
     /// Set by [`Record::set_device_did_compute`] when asyn device support has
     /// already produced the final `VAL`/`RVAL` from a raw device readback (the
@@ -101,6 +113,7 @@ pub struct AoRecord {
     /// faithful mirror of C `processAo`'s readback branch, which sets `rval`/
     /// `val` directly and returns without calling `convertAo` (devAsynInt32.c:
     /// 970-994). One-shot: cleared at the end of `process()`.
+    #[state]
     skip_convert: bool,
     // Simulation
     pub simm: i16,
@@ -167,6 +180,73 @@ impl AoRecord {
         Self {
             val,
             ..Default::default()
+        }
+    }
+
+    // SPC_LINCONV parity (aoRecord.c:249-267): LINR / EGUF / EGUL are
+    // tagged `special(SPC_LINCONV)` in aoRecord.dbd. C's `special()`
+    // rebases `eoff = egul` INSIDE `if ((linr == menuConvertLINEAR) &&
+    // pdset->special_linconv)` — the rebase is the device support's,
+    // and no soft dset supplies `special_linconv` (`devAoSoftRaw.c`,
+    // like `devAiSoftRaw.c:32-35`, leaves that dset slot NULL). On an
+    // ao the ungated rebase was worse than on an ai: EOFF feeds the
+    // VAL→RVAL convert, so retuning the display range EGUL moved the
+    // hardware output. See `ai.rs` for the full C excerpt.
+    // `special(SPC_LINCONV)` in aoRecord.dbd — C `special()` sets
+    // `prec->init = TRUE` for a put to any of LINR / EGUF / EGUL
+    // (aoRecord.c:254), so the retuned conversion starts fresh.
+    //
+    // The arm C opens with — `if (pdset->common.number < 6) {
+    // recGblDbaddrError(S_db_noMod, paddr, "ao: special"); return
+    // S_db_noMod; }` (aoRecord.c:250-253), refusing a legacy 5-entry
+    // DSET table that has no `special_linconv` slot — is deliberately
+    // absent here: every base-supplied soft dset declares `{6, ...}`
+    // (devAoSoft.c:39, devAoSoftRaw.c:38) so the refusal is
+    // unreachable through base's own device support, and this port's
+    // device support is the `DeviceSupport` trait
+    // (`server/device_support.rs:96`), which has no `number` field and
+    // no function-pointer table, so a short dset is unrepresentable by
+    // type rather than rejected at run time.
+    #[inline(always)]
+    fn put_linr(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                self.linr = v;
+                self.init = 1;
+                // A LINR change re-selects the breakpoint table (C
+                // `special_linconv`); drop the cached table + interval
+                // index so the next conversion resolves the new LINR.
+                self.bpt_table = None;
+                self.lbrk = 0;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUF.
+    #[inline(always)]
+    fn put_eguf(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.eguf = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// [`Self::put_linr`]'s SPC_LINCONV `init` for EGUL.
+    #[inline(always)]
+    fn put_egul(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Double(v) => {
+                self.egul = v;
+                self.init = 1;
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
         }
     }
 
@@ -344,6 +424,7 @@ impl AoRecord {
     }
 }
 
+#[record_impl]
 impl Record for AoRecord {
     // LINR/EGUF/EGUL reset the convert in `put_field`; menus are stored as
     // `i16` and served as ENUM, so neither maps.
@@ -686,363 +767,12 @@ impl Record for AoRecord {
         true
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "DRVH" => Some(EpicsValue::Double(self.drvh)),
-            "DRVL" => Some(EpicsValue::Double(self.drvl)),
-            "RVAL" => Some(EpicsValue::Long(self.rval)),
-            "ORAW" => Some(EpicsValue::Long(self.oraw)),
-            "RBV" => Some(EpicsValue::Long(self.rbv)),
-            "ORBV" => Some(EpicsValue::Long(self.orbv)),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "OMOD" => Some(EpicsValue::UChar(self.omod)),
-            "LINR" => Some(EpicsValue::Short(self.linr)),
-            "EGUF" => Some(EpicsValue::Double(self.eguf)),
-            "EGUL" => Some(EpicsValue::Double(self.egul)),
-            "ESLO" => Some(EpicsValue::Double(self.eslo)),
-            "EOFF" => Some(EpicsValue::Double(self.eoff)),
-            "ROFF" => Some(EpicsValue::ULong(self.roff)),
-            "ASLO" => Some(EpicsValue::Double(self.aslo)),
-            "AOFF" => Some(EpicsValue::Double(self.aoff)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "OIF" => Some(EpicsValue::Short(self.oif)),
-            "OROC" => Some(EpicsValue::Double(self.oroc)),
-            "PVAL" => Some(EpicsValue::Double(self.pval)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Double(self.ivov)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "INIT" => Some(EpicsValue::Short(self.init)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.val = v as f64;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu.set_bytes(v.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVH" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvh = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DRVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.drvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RVAL" => match value {
-                EpicsValue::Long(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // SPC_LINCONV parity (aoRecord.c:249-267): LINR / EGUF / EGUL are
-            // tagged `special(SPC_LINCONV)` in aoRecord.dbd. C's `special()`
-            // rebases `eoff = egul` INSIDE `if ((linr == menuConvertLINEAR) &&
-            // pdset->special_linconv)` — the rebase is the device support's,
-            // and no soft dset supplies `special_linconv` (`devAoSoftRaw.c`,
-            // like `devAiSoftRaw.c:32-35`, leaves that dset slot NULL). On an
-            // ao the ungated rebase was worse than on an ai: EOFF feeds the
-            // VAL→RVAL convert, so retuning the display range EGUL moved the
-            // hardware output. See `ai.rs` for the full C excerpt.
-            // `special(SPC_LINCONV)` in aoRecord.dbd — C `special()` sets
-            // `prec->init = TRUE` for a put to any of LINR / EGUF / EGUL
-            // (aoRecord.c:254), so the retuned conversion starts fresh.
-            //
-            // The arm C opens with — `if (pdset->common.number < 6) {
-            // recGblDbaddrError(S_db_noMod, paddr, "ao: special"); return
-            // S_db_noMod; }` (aoRecord.c:250-253), refusing a legacy 5-entry
-            // DSET table that has no `special_linconv` slot — is deliberately
-            // absent here: every base-supplied soft dset declares `{6, ...}`
-            // (devAoSoft.c:39, devAoSoftRaw.c:38) so the refusal is
-            // unreachable through base's own device support, and this port's
-            // device support is the `DeviceSupport` trait
-            // (`server/device_support.rs:96`), which has no `number` field and
-            // no function-pointer table, so a short dset is unrepresentable by
-            // type rather than rejected at run time.
-            "LINR" => match value {
-                EpicsValue::Short(v) => {
-                    self.linr = v;
-                    self.init = 1;
-                    // A LINR change re-selects the breakpoint table (C
-                    // `special_linconv`); drop the cached table + interval
-                    // index so the next conversion resolves the new LINR.
-                    self.bpt_table = None;
-                    self.lbrk = 0;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eguf = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGUL" => match value {
-                EpicsValue::Double(v) => {
-                    self.egul = v;
-                    self.init = 1;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ESLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.eslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.eoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // DBF_ULONG: accept the native unsigned carrier and the legacy signed
-            // Long (bit-preserving), so a full-range caput (4294967295) stores
-            // rather than being rejected as a type mismatch.
-            "ROFF" => match value {
-                EpicsValue::ULong(v) => {
-                    self.roff = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.roff = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ASLO" => match value {
-                EpicsValue::Double(v) => {
-                    self.aslo = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AOFF" => match value {
-                EpicsValue::Double(v) => {
-                    self.aoff = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OMSL" => match value {
-                EpicsValue::Short(v) => {
-                    self.omsl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DOL" => match value {
-                EpicsValue::String(v) => {
-                    self.dol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OIF" => match value {
-                EpicsValue::Short(v) => {
-                    self.oif = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OROC" => match value {
-                EpicsValue::Double(v) => {
-                    self.oroc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IVOV" => match value {
-                EpicsValue::Double(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` and `OIF` is `menu(aoOIF)`

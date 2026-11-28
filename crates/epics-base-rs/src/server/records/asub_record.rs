@@ -3,6 +3,7 @@ use crate::server::record::{
     FieldMetadataOverride, Ftype, InputFetchPolicy, InputLinkRequest, LinkReadAs, ProcessOutcome,
     Record,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Number of aSub channels. C `aSubRecord.c`: `NUM_ARGS == 21`
@@ -48,71 +49,93 @@ const LFLG_IGNORE: i16 = 0;
 /// [`EpicsValue`], which represents any scalar or array type — the
 /// `FTx` field selects the interpretation. The subroutine itself is
 /// invoked by the framework (`RecordInstance::subroutine`).
+#[derive(RecordFields)]
+#[record(type = "aSub", link_else = Self::link_other_text, get_else = Self::get_channel, put_else = Self::put_channel)]
 pub struct ASubRecord {
     /// The subroutine return status, published as VAL (`aSubRecord.c:224`
     /// `prec->val = status`). VAL is `DBF_LONG` (`aSubRecord.dbd.pod:126`), i.e.
     /// `epicsInt32`, so a string caput parses via `epicsParseLong` and an
     /// out-of-i32-range or fractional value is REFUSED — modeling it as i32
     /// keys the put on the integer row instead of accepting any double.
+    #[field(put = Self::put_val)]
     pub val: i32,
     /// The VAL `monitor()` last posted (`aSubRecord.c:414-416`), seeded from
     /// VAL by the init tail.
+    #[field(put = Self::put_oval)]
     pub oval: i32,
     pub snam: PvString,
     pub inam: PvString,
     /// Input links `INPA..INPU`. Private with `fta`: [`Self::put_field`] is
     /// their one writer, and it moves `links_generation`.
+    #[state]
     inp: [PvString; NUM_ARGS],
     /// Input values `A..U` — native typed via `fta`.
+    #[state]
     pub a: [EpicsValue; NUM_ARGS],
     /// Output values `VALA..VALU` — native typed via `ftva`. Private with
     /// `neva`: [`Self::put_field`] is their one writer, and it sets `out_dirty`.
+    #[state]
     vala: [EpicsValue; NUM_ARGS],
     /// `OVLA..OVLU` / `ONVA..ONVU`: the `vala`/`neva` that `monitor()` last
     /// posted (`aSubRecord.c:422-438`), seeded from them by the init tail.
+    #[state]
     ovla: [EpicsValue; NUM_ARGS],
+    #[state]
     onva: [i32; NUM_ARGS],
     /// Bit `i`: `vala[i]`/`neva[i]` written since the last ON CHANGE
     /// `monitor()`, which left every clean channel equal to its `OVLx`.
+    #[state]
     out_dirty: u32,
     /// Output links `OUTA..OUTU`. Private with `wired_outs`: [`Self::put_field`]
     /// is their one writer.
+    #[state]
     out: [PvString; NUM_ARGS],
     /// The `(OUTx, VALx)` pairs whose `OUTx` is set, in channel order: what
     /// C's push loop does work for, `dbPutLink` on an unset link being a no-op.
+    #[state]
     wired_outs: Vec<(&'static str, &'static str)>,
     /// Input element-type menu `FTA..FTU` (`menuFtype`).
+    #[state]
     fta: [i16; NUM_ARGS],
     /// Output element-type menu `FTVA..FTVU` (`menuFtype`).
+    #[state]
     pub ftva: [i16; NUM_ARGS],
     /// Input max-element counts `NOA..NOU`.
+    #[state]
     pub noa: [i32; NUM_ARGS],
     /// Output max-element counts `NOVA..NOVU`.
+    #[state]
     pub nova: [i32; NUM_ARGS],
     /// Input elements-used `NEA..NEU`.
+    #[state]
     pub nea: [i32; NUM_ARGS],
     /// Output elements-used `NEVA..NEVU`.
+    #[state]
     neva: [i32; NUM_ARGS],
     /// Bad-return severity (`menuAlarmSevr`, default NO_ALARM). C
     /// `aSubRecord.c::do_sub` raises `SOFT_ALARM` at this severity when the
     /// subroutine returns a negative status (applied by the framework's
     /// `run_registered_subroutine`, which also publishes the status as VAL).
+    #[field(put = Self::put_brsv)]
     pub brsv: i16,
     /// Display precision `PREC` for VAL. C `aSubRecord.c::get_precision`
     /// returns `prec->prec` as the precision of VAL (and any non-link field);
     /// the per-channel value fields use their link's precision, which the port
     /// does not track.
+    #[field(put = Self::put_prec)]
     pub prec: i16,
     /// Output event flag `EFLG` (`menu(aSubEFLG)`, default ON CHANGE). C
     /// `aSubRecord.c::monitor` gates `VALA..VALU`/`NEVA..NEVU` event posting:
     /// NEVER (never post), ON CHANGE (post on change — the framework default),
     /// ALWAYS (post every process).
+    #[field(put = Self::put_eflg)]
     pub eflg: i16,
     /// Subroutine-name input mode `LFLG` (`menu(aSubLFLG)`, default IGNORE). C
     /// `aSubRecord.c::fetch_values`: READ re-reads SNAM from the SUBL link
     /// each process and re-resolves the subroutine when it changes (the
     /// framework's processing path performs the read + re-resolution, as it
     /// owns the link and subroutine registry).
+    #[field(put = Self::put_lflg)]
     pub lflg: i16,
     /// Subroutine-name input link `SUBL` (`DBF_INLINK`). C `init_record`
     /// seeds SNAM from a constant SUBL; with LFLG=READ, `fetch_values` reads
@@ -128,9 +151,11 @@ pub struct ASubRecord {
     /// whole gate: `0` drives OUTA..OUTU, anything else drives nothing. A record
     /// that has never processed starts non-zero — no outputs before the first
     /// successful `do_sub`.
+    #[state]
     sub_status: i64,
     /// [`Record::input_links_generation`]: moved on by every write of an
     /// `INPx` text or of the `FTx`/`NOx` that [`Record::input_link_request`] reads.
+    #[state]
     links_generation: u64,
 }
 
@@ -430,6 +455,137 @@ fn copy_output(dst: &mut EpicsValue, src: &EpicsValue) {
 }
 
 impl ASubRecord {
+    /// The link fields no member stores.
+    #[inline(always)]
+    fn link_other_text(&self, link_field: &str) -> Option<&[u8]> {
+        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
+            return None;
+        };
+        let slot = usize::from(slot.checked_sub(b'A')?);
+        self.inp.get(slot).map(PvString::as_bytes)
+    }
+
+    /// The `A`..`U` channel fields' get.
+    #[inline(always)]
+    fn get_channel(&self, name: &str) -> Option<EpicsValue> {
+        let (chan, idx) = parse_channel(name)?;
+        Some(match chan {
+            Chan::Value => self.a[idx].clone(),
+            Chan::Inp => EpicsValue::String(self.inp[idx].clone().into()),
+            Chan::Val => channel_get(&self.vala[idx]),
+            Chan::Out => EpicsValue::String(self.out[idx].clone().into()),
+            Chan::Ft => EpicsValue::Short(self.fta[idx]),
+            Chan::Ftv => EpicsValue::Short(self.ftva[idx]),
+            // DBF_ULONG: the bits C's epicsUInt32 holds.
+            Chan::No => EpicsValue::ULong(self.noa[idx] as u32),
+            Chan::Nov => EpicsValue::ULong(self.nova[idx] as u32),
+            Chan::Ne => EpicsValue::ULong(self.nea[idx] as u32),
+            Chan::Nev => EpicsValue::ULong(self.neva[idx] as u32),
+            Chan::Onv => EpicsValue::ULong(self.onva[idx] as u32),
+        })
+    }
+
+    /// The `A`..`U` channel fields' put.
+    fn put_channel(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        let (chan, idx) =
+            parse_channel(name).ok_or_else(|| CaError::FieldNotFound(name.to_string()))?;
+        if matches!(chan, Chan::Val | Chan::Ftv | Chan::Nov | Chan::Nev) {
+            self.out_dirty |= 1 << idx;
+        }
+        match chan {
+            // Input value A..U — shaped to the channel's declared FTx/NOx.
+            // C `fetch_values` lands every link value in the FTx-typed
+            // NOx-element buffer (aSubRecord.c:278-288); a direct put takes
+            // the same conversion through `dbPut` into that buffer. NEx
+            // tracks the elements actually delivered.
+            Chan::Value => match shape_channel_value(value, self.fta[idx], self.noa[idx]) {
+                ChannelDelivery::Delivered { value, count } => {
+                    self.nea[idx] = count;
+                    self.a[idx] = value;
+                }
+                ChannelDelivery::Empty => self.nea[idx] = 0,
+            },
+            Chan::Inp | Chan::Out => {
+                let EpicsValue::String(s) = value else {
+                    return Err(CaError::TypeMismatch(name.into()));
+                };
+                if chan == Chan::Inp {
+                    self.inp[idx] = s;
+                    self.links_generation += 1;
+                } else {
+                    self.out[idx] = s;
+                    self.wired_outs = asub_output_links()
+                        .iter()
+                        .zip(&self.out)
+                        .filter(|(_, out)| !out.is_empty())
+                        .map(|(pair, _)| *pair)
+                        .collect();
+                }
+            }
+            // Output value VALA..VALU — shaped to the channel's declared
+            // FTVx/NOVx, the same rule as the input side: a C subroutine
+            // writes INTO the FTVx-typed NOVx-element buffer, so no other
+            // shape can leave `do_sub`, and the OUT push reads that buffer
+            // (`dbPutLink(&(&prec->outa)[i], (&prec->ftva)[i], ...)`,
+            // aSubRecord.c:237-239). NEVx tracks the elements written.
+            Chan::Val => match shape_channel_value(value, self.ftva[idx], self.nova[idx]) {
+                ChannelDelivery::Delivered { value, count } => {
+                    self.neva[idx] = count;
+                    self.vala[idx] = value;
+                }
+                ChannelDelivery::Empty => self.neva[idx] = 0,
+            },
+            Chan::Ft | Chan::Ftv | Chan::No | Chan::Nov | Chan::Ne | Chan::Nev | Chan::Onv => {
+                let v = match value {
+                    EpicsValue::Short(v) => v as i32,
+                    EpicsValue::Long(v) => v,
+                    other => other
+                        .to_f64()
+                        .map(|f| f as i32)
+                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?,
+                };
+                match chan {
+                    // FTx/NOx and FTVx/NOVx declare their cell's element type
+                    // and capacity: C `initFields` clamps them (out-of-menu
+                    // FTx -> CHAR at aSubRecord.c:186-187, NOx 0 -> 1 at
+                    // :189-190) and allocates the cell as a zero-filled
+                    // FTx-typed buffer with NEx = NOx (:192-196) — run for
+                    // both the input and the output triple. All four are
+                    // SPC_NOMOD, so these puts are the load path —
+                    // re-deriving the cell here is that allocation.
+                    Chan::Ft => {
+                        self.fta[idx] = channel_ftype(v as i16).index();
+                        self.links_generation += 1;
+                        self.a[idx] = channel_default(self.fta[idx], self.noa[idx]);
+                        self.nea[idx] = self.noa[idx].max(1);
+                    }
+                    Chan::No => {
+                        self.noa[idx] = v.max(1);
+                        self.links_generation += 1;
+                        self.a[idx] = channel_default(self.fta[idx], self.noa[idx]);
+                        self.nea[idx] = self.noa[idx];
+                    }
+                    Chan::Ftv => {
+                        self.ftva[idx] = channel_ftype(v as i16).index();
+                        self.vala[idx] = channel_default(self.ftva[idx], self.nova[idx]);
+                        self.neva[idx] = self.nova[idx].max(1);
+                    }
+                    Chan::Nov => {
+                        self.nova[idx] = v.max(1);
+                        self.vala[idx] = channel_default(self.ftva[idx], self.nova[idx]);
+                        self.neva[idx] = self.nova[idx];
+                    }
+                    Chan::Ne => self.nea[idx] = v,
+                    Chan::Nev => self.neva[idx] = v,
+                    // SPC_NOMOD: the load path only.
+                    Chan::Onv => self.onva[idx] = v,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The ON CHANGE arm of C `monitor()` (`aSubRecord.c:422-438`) over the
     /// channels written since it last ran: a clean one still equals its
     /// `OVLx`/`ONVx`.
@@ -493,6 +649,65 @@ fn same_prefix(old: &EpicsValue, new: &EpicsValue, nev: i32) -> bool {
     }
 }
 
+impl ASubRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // VAL is DBF_LONG; the string→native put parse already rejects a
+        // fractional / out-of-i32 caput in `coerce_put_value` (target is
+        // DBF_LONG from `get_field`). Here VAL is also the status field
+        // that subroutine closures and the framework assign directly with
+        // whatever numeric they hold — C `prec->val = status` truncates
+        // any arithmetic value to epicsInt32, so accept any numeric and
+        // project it onto DBF_LONG rather than rejecting a Double writer.
+        self.val = value
+            .to_dbf_i32()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        Ok(())
+    }
+
+    // SPC_NOMOD: only the init tail writes it.
+    #[inline(always)]
+    fn put_oval(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oval = value
+            .to_dbf_i32()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_brsv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.brsv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_prec(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.prec = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("PREC".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_eflg(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.eflg = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("EFLG".into()))? as i16;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_lflg(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.lflg = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("LFLG".into()))? as i16;
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for ASubRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::aSub;
         fields:
@@ -639,238 +854,6 @@ impl Record for ASubRecord {
             Some((Chan::Val, idx)) => channel_is_scalar(&self.vala[idx]),
             _ => false,
         }
-    }
-
-    /// C reads `prec->inpa..inpu` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 21 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        let slot = usize::from(slot.checked_sub(b'A')?);
-        self.inp.get(slot).map(PvString::as_bytes)
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        // Channels first: no scalar name below parses as one, and the OUT
-        // multi-output dispatch asks for all 21 `OUTx` every cycle.
-        if let Some((chan, idx)) = parse_channel(name) {
-            return Some(match chan {
-                Chan::Value => self.a[idx].clone(),
-                Chan::Inp => EpicsValue::String(self.inp[idx].clone().into()),
-                Chan::Val => channel_get(&self.vala[idx]),
-                Chan::Out => EpicsValue::String(self.out[idx].clone().into()),
-                Chan::Ft => EpicsValue::Short(self.fta[idx]),
-                Chan::Ftv => EpicsValue::Short(self.ftva[idx]),
-                // DBF_ULONG: the bits C's epicsUInt32 holds.
-                Chan::No => EpicsValue::ULong(self.noa[idx] as u32),
-                Chan::Nov => EpicsValue::ULong(self.nova[idx] as u32),
-                Chan::Ne => EpicsValue::ULong(self.nea[idx] as u32),
-                Chan::Nev => EpicsValue::ULong(self.neva[idx] as u32),
-                Chan::Onv => EpicsValue::ULong(self.onva[idx] as u32),
-            });
-        }
-        match name {
-            "VAL" => Some(EpicsValue::Long(self.val)),
-            "OVAL" => Some(EpicsValue::Long(self.oval)),
-            "SNAM" => Some(EpicsValue::String(self.snam.clone())),
-            "INAM" => Some(EpicsValue::String(self.inam.clone())),
-            "BRSV" => Some(EpicsValue::Short(self.brsv)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "EFLG" => Some(EpicsValue::Short(self.eflg)),
-            "LFLG" => Some(EpicsValue::Short(self.lflg)),
-            "SUBL" => Some(EpicsValue::String(self.subl.clone().into())),
-            "ONAM" => Some(EpicsValue::String(self.onam.clone())),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                // VAL is DBF_LONG; the string→native put parse already rejects a
-                // fractional / out-of-i32 caput in `coerce_put_value` (target is
-                // DBF_LONG from `get_field`). Here VAL is also the status field
-                // that subroutine closures and the framework assign directly with
-                // whatever numeric they hold — C `prec->val = status` truncates
-                // any arithmetic value to epicsInt32, so accept any numeric and
-                // project it onto DBF_LONG rather than rejecting a Double writer.
-                self.val = value
-                    .to_dbf_i32()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                return Ok(());
-            }
-            // SPC_NOMOD: only the init tail writes it.
-            "OVAL" => {
-                self.oval = value
-                    .to_dbf_i32()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                return Ok(());
-            }
-            "SNAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.snam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "INAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.inam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "BRSV" => {
-                self.brsv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "PREC" => {
-                self.prec = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("PREC".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "EFLG" => {
-                self.eflg = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("EFLG".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "LFLG" => {
-                self.lflg = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("LFLG".into()))?
-                    as i16;
-                return Ok(());
-            }
-            "SUBL" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.subl = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            "ONAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.onam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                };
-            }
-            _ => {}
-        }
-        let (chan, idx) =
-            parse_channel(name).ok_or_else(|| CaError::FieldNotFound(name.to_string()))?;
-        if matches!(chan, Chan::Val | Chan::Ftv | Chan::Nov | Chan::Nev) {
-            self.out_dirty |= 1 << idx;
-        }
-        match chan {
-            // Input value A..U — shaped to the channel's declared FTx/NOx.
-            // C `fetch_values` lands every link value in the FTx-typed
-            // NOx-element buffer (aSubRecord.c:278-288); a direct put takes
-            // the same conversion through `dbPut` into that buffer. NEx
-            // tracks the elements actually delivered.
-            Chan::Value => match shape_channel_value(value, self.fta[idx], self.noa[idx]) {
-                ChannelDelivery::Delivered { value, count } => {
-                    self.nea[idx] = count;
-                    self.a[idx] = value;
-                }
-                ChannelDelivery::Empty => self.nea[idx] = 0,
-            },
-            Chan::Inp | Chan::Out => {
-                let EpicsValue::String(s) = value else {
-                    return Err(CaError::TypeMismatch(name.into()));
-                };
-                if chan == Chan::Inp {
-                    self.inp[idx] = s;
-                    self.links_generation += 1;
-                } else {
-                    self.out[idx] = s;
-                    self.wired_outs = asub_output_links()
-                        .iter()
-                        .zip(&self.out)
-                        .filter(|(_, out)| !out.is_empty())
-                        .map(|(pair, _)| *pair)
-                        .collect();
-                }
-            }
-            // Output value VALA..VALU — shaped to the channel's declared
-            // FTVx/NOVx, the same rule as the input side: a C subroutine
-            // writes INTO the FTVx-typed NOVx-element buffer, so no other
-            // shape can leave `do_sub`, and the OUT push reads that buffer
-            // (`dbPutLink(&(&prec->outa)[i], (&prec->ftva)[i], ...)`,
-            // aSubRecord.c:237-239). NEVx tracks the elements written.
-            Chan::Val => match shape_channel_value(value, self.ftva[idx], self.nova[idx]) {
-                ChannelDelivery::Delivered { value, count } => {
-                    self.neva[idx] = count;
-                    self.vala[idx] = value;
-                }
-                ChannelDelivery::Empty => self.neva[idx] = 0,
-            },
-            Chan::Ft | Chan::Ftv | Chan::No | Chan::Nov | Chan::Ne | Chan::Nev | Chan::Onv => {
-                let v = match value {
-                    EpicsValue::Short(v) => v as i32,
-                    EpicsValue::Long(v) => v,
-                    other => other
-                        .to_f64()
-                        .map(|f| f as i32)
-                        .ok_or_else(|| CaError::TypeMismatch(name.into()))?,
-                };
-                match chan {
-                    // FTx/NOx and FTVx/NOVx declare their cell's element type
-                    // and capacity: C `initFields` clamps them (out-of-menu
-                    // FTx -> CHAR at aSubRecord.c:186-187, NOx 0 -> 1 at
-                    // :189-190) and allocates the cell as a zero-filled
-                    // FTx-typed buffer with NEx = NOx (:192-196) — run for
-                    // both the input and the output triple. All four are
-                    // SPC_NOMOD, so these puts are the load path —
-                    // re-deriving the cell here is that allocation.
-                    Chan::Ft => {
-                        self.fta[idx] = channel_ftype(v as i16).index();
-                        self.links_generation += 1;
-                        self.a[idx] = channel_default(self.fta[idx], self.noa[idx]);
-                        self.nea[idx] = self.noa[idx].max(1);
-                    }
-                    Chan::No => {
-                        self.noa[idx] = v.max(1);
-                        self.links_generation += 1;
-                        self.a[idx] = channel_default(self.fta[idx], self.noa[idx]);
-                        self.nea[idx] = self.noa[idx];
-                    }
-                    Chan::Ftv => {
-                        self.ftva[idx] = channel_ftype(v as i16).index();
-                        self.vala[idx] = channel_default(self.ftva[idx], self.nova[idx]);
-                        self.neva[idx] = self.nova[idx].max(1);
-                    }
-                    Chan::Nov => {
-                        self.nova[idx] = v.max(1);
-                        self.vala[idx] = channel_default(self.ftva[idx], self.nova[idx]);
-                        self.neva[idx] = self.nova[idx];
-                    }
-                    Chan::Ne => self.nea[idx] = v,
-                    Chan::Nev => self.neva[idx] = v,
-                    // SPC_NOMOD: the load path only.
-                    Chan::Onv => self.onva[idx] = v,
-                    _ => unreachable!(),
-                }
-            }
-        }
-        Ok(())
     }
 
     /// C `aSubRecord.c::special` (SPC_MOD on SNAM) resolves the name via

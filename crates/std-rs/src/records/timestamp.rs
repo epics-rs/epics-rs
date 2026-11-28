@@ -4,6 +4,7 @@ use epics_base_rs::server::record::{
     EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, FieldIx, Monitor, ProcessContext, ProcessOutcome,
     Record, declared_field_ix,
 };
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use epics_base_rs::types::{EpicsValue, PvString};
 
 use super::dbd_generated;
@@ -44,8 +45,15 @@ const TIMESTAMP_FORMATS: &[&str] = &[
 /// Timestamp record — generates formatted timestamp strings.
 ///
 /// Ported from EPICS std module `timestampRecord.c`.
+#[derive(RecordFields)]
+#[record(
+    type = "timestamp",
+    crate_path = "epics_base_rs",
+    slots = "crate::records::dbd_generated::slots"
+)]
 pub struct TimestampRecord {
     /// Current formatted timestamp string (VAL).
+    #[field(put = Self::put_val)]
     pub val: PvString,
     /// Previous value for change detection (OVAL).
     pub oval: PvString,
@@ -67,6 +75,7 @@ pub struct TimestampRecord {
     /// `tse == epicsTimeEventDeviceTime`: device-time takes the raw OS
     /// clock (`epicsTimeFromTime_t(&time, time(0))`, whole seconds, no
     /// fraction); any other value uses the EPICS time-stamp framework.
+    #[state]
     tse: i16,
 }
 
@@ -191,6 +200,22 @@ fn round_subsec_to_millis(nsec: u32) -> u32 {
     frac / 1_000_000
 }
 
+impl TimestampRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(v) => {
+                // VAL is a `char[40]` field in C; the last byte is the
+                // NUL terminator, so 39 visible bytes at most.
+                self.val = truncate_to(v, VAL_VISIBLE_MAX);
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for TimestampRecord {
     epics_base_rs::slot_map!(crate::records::dbd_generated::slots::timestamp;
         RVAL => rval);
@@ -208,58 +233,6 @@ impl Record for TimestampRecord {
         self.val = formatted;
         self.rval = sec_past_epoch;
         Ok(ProcessOutcome::complete())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "OVAL" => Some(EpicsValue::String(self.oval.clone())),
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "TST" => Some(EpicsValue::Short(self.tst)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::String(v) => {
-                    // VAL is a `char[40]` field in C; the last byte is the
-                    // NUL terminator, so 39 visible bytes at most.
-                    self.val = truncate_to(v, VAL_VISIBLE_MAX);
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RVAL" => match value {
-                EpicsValue::ULong(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TST" => match value {
-                EpicsValue::Short(v) => {
-                    // TST is a plain DBF_MENU field — C stores whatever
-                    // value is written and `format_timestamp` selects
-                    // the format via a `switch` whose `default:` branch
-                    // covers any out-of-range value. Do NOT clamp here:
-                    // C `timestampRecord.dbd` declares no field range,
-                    // and a read-back must reflect the raw value.
-                    self.tst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::String(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {

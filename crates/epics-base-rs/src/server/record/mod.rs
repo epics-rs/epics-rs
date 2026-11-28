@@ -48,6 +48,7 @@ pub(crate) use device_menu_registry::{
     has_contributed_device_menu, has_device_object, has_no_device_support, init_dev_sup,
     load_dbd_device, merged_device_menu, served_choice,
 };
+pub use epics_macros_rs::{RecordFields, record_impl};
 pub use link::{
     CaLink, CalcArg, CalcLink, CalcVal, ConstLoadError, ConstantLink, DbLink, DbLinkType,
     ExternalForward, ExternalRef, ForwardSlot, HwLink, HwLinkKind, JlinkValue, JsonLinkParse,
@@ -106,3 +107,4 @@ pub(crate) use record_trait::{
 };
 pub use scan::{ScanList, ScanType, SimModeScan};
 pub use sparse_text::{AlarmText, SparseText};
+pub use store::RecordFields;

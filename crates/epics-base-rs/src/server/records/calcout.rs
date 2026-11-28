@@ -1,4 +1,5 @@
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
+use crate::server::record::{RecordFields, record_impl};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::calc_compile;
@@ -127,10 +128,13 @@ enum ExecPass {
 }
 
 /// Calcout record — calc with output.
+#[derive(RecordFields)]
+#[record(type = "calcout", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct CalcoutRecord {
     pub val: f64,
     pub calc: String,
     pub oopt: i16, // Output Option: 0=Every, 1=OnChange, 2=WhenZero, 3=WhenNonzero, 4=TransZero, 5=TransNonzero
+    #[state]
     cached_should_output: bool, // Cached result from process() for framework
     pub dopt: i16, // Data Option: 0=Use CALC, 1=Use OCAL
     pub ocal: String,
@@ -162,26 +166,47 @@ pub struct CalcoutRecord {
     pub inpt: PvString,
     pub inpu: PvString,
     // Input values (A..U)
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub a: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub b: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub c: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub d: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub e: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub f: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub g: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub h: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub i: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub j: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub k: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub l: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub m: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub n: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub o: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub p: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub q: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub r: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub s: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub t: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u)]
     pub u: f64,
     // Previous values LA..LU
     pub la: f64,
@@ -225,9 +250,11 @@ pub struct CalcoutRecord {
     // Delay-active flag (DLYA) — C `prec->dlya`. Set to 1 while an ODLY
     // delay is pending, cleared on the delayed re-process. Externally
     // readable (DBF_SHORT) so clients can observe the pending state.
+    #[field(put = Self::put_dlya)]
     pub dlya: u16,
     /// This cycle set or cleared DLYA, which C posts from `process()` with a
     /// literal `DBE_VALUE` (`calcoutRecord.c:279`, `:296`).
+    #[state]
     dlya_moved: bool,
     // OEVT ("Event To Issue") — C `calcoutRecord.c` `prec->oevt` (DBF_STRING).
     // When output fires and OEVT names a non-empty event, `execOutput` posts
@@ -238,52 +265,67 @@ pub struct CalcoutRecord {
     // The delayed re-process must write the output that the *original*
     // cycle decided on, not re-evaluate should_output() against the
     // (by then stale) pval/val.
+    #[state]
     pending_output: bool,
     /// `prec->pact` at `process()` entry: C takes the delayed-output arm only
     /// with PACT held, so a re-entry after a device-link put cleared it
     /// (`dbAccess.c:1194`) is a fresh cycle.
+    #[state]
     pact: bool,
     // Per-cycle facts, consumed by the alarm hooks of the cycle that set them.
+    #[state]
     calc_pass: CalcPass,
+    #[state]
     exec_pass: ExecPass,
     // This cycle's `fetch_values()` outcome, pushed by the framework through
     // `set_fetch_gate_failed`. C `calcoutRecord.c::process` (237) runs
     // `calcPerform` only `if (fetch_values(prec) == 0)`: a failed input link
     // freezes VAL/UDF and raises no CALC_ALARM, while the OOPT switch, the
     // output and the monitors still run against the frozen VAL.
+    #[state]
     fetch_gate_failed: bool,
     // Cached compiled expressions (RPCL/ORPC equivalents)
     // C `RPCL` / `ORPC`. Always a program: an empty or uncompilable CALC/OCAL
     // carries C's empty `END_EXPRESSION` postfix, which `calcPerform` refuses to
     // run, so the record alarms on every process. See [`calc_compile`].
+    #[state]
     rpcl: crate::calc::Rpcl<CALCOUT_RPCL_SIZE>,
+    #[state]
     orpc: crate::calc::Rpcl<CALCOUT_RPCL_SIZE>,
     // CLCV/OCLV — `DBF_LONG` expression-validity fields
     // (calcoutRecord.dbd.pod:729,1049). C stores `postfix()`'s RETURN VALUE
     // here (`prec->clcv = postfix(...)`, calcoutRecord.c:327,338), i.e. 0 when
     // the expression compiled and -1 when it did not — not the CALC_ERR_* code,
     // which only reaches the errlog line.
+    #[field(put = Self::put_clcv)]
     pub clcv: i32,
+    #[field(put = Self::put_oclv)]
     pub oclv: i32,
     // Per-input link connection status INAV..INUV and the OUT-link status
     // OUTV, menu(calcoutINAV), in `CALCOUT_LINK_CHECK` order. C
     // `calcoutRecord.c::init_record` (calcoutRecord.c:160-189) classifies
     // each INPA..INPU input link and the OUT link into these; `checkLinks`
     // moves them as their CA links connect.
+    #[state]
     link_status: [i16; 22],
+    #[state]
     link_check: LinkCheckState,
     // The common OUT-link text as `init_links` saw it at load, for the init
     // classification; a runtime OUT put classifies nothing.
+    #[state]
     out: Box<[u8]>,
     // The posts the last `special()` owes, a bit per put-post table entry:
     // one put's worth, so a mark no put path drains is overwritten, never
     // queued.
+    #[state]
     put_posts: u64,
     // Async surface for posting the live INAV..INUV/OUTV diagnostics
     // (C `checkLinks`), wired by `set_async_context`.
+    #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
     // A refused CALC/OCAL put's report, made by `special()` under the put's
     // hold and printed by the put's owner after it.
+    #[state]
     put_report: Option<PutReport>,
     // Monotonic generation guarding the link-status refresh. Each refresh
     // classifies a *snapshot* of the link strings off-thread; a later
@@ -291,6 +333,7 @@ pub struct CalcoutRecord {
     // of which spawned task finishes first. The shared `LinkStatusGen` gate
     // enforces the invariant — only the latest classification may be
     // published. See `link_status::LinkStatusGen`.
+    #[state]
     link_gen: LinkStatusGen,
 }
 
@@ -679,6 +722,95 @@ const CALCOUT_OOPT_CHOICES: &[&str] = &[
 /// C `menu(calcoutDOPT)` (`calcoutRecord.dbd.pod:41-43`).
 const CALCOUT_DOPT_CHOICES: &[&str] = &["Use CALC", "Use OCAL"];
 
+impl CalcoutRecord {
+    #[inline(always)]
+    fn put_a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        let v = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        match name {
+            "A" => self.a = v,
+            "B" => self.b = v,
+            "C" => self.c = v,
+            "D" => self.d = v,
+            "E" => self.e = v,
+            "F" => self.f = v,
+            "G" => self.g = v,
+            "H" => self.h = v,
+            "I" => self.i = v,
+            "J" => self.j = v,
+            "K" => self.k = v,
+            "L" => self.l = v,
+            "M" => self.m = v,
+            "N" => self.n = v,
+            "O" => self.o = v,
+            "P" => self.p = v,
+            "Q" => self.q = v,
+            "R" => self.r = v,
+            "S" => self.s = v,
+            "T" => self.t = v,
+            "U" => self.u = v,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // SPC_NOMOD: refused at runtime by `check_no_mod_in_db_put`.
+    #[inline(always)]
+    fn put_dlya(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.dlya = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("DLYA".into()))? as u16;
+        Ok(())
+    }
+
+    // Plain DBF_LONG fields in C (calcoutRecord.dbd.pod:729,1049) — a
+    // client may write them; the next CALC/OCAL put overwrites them.
+    #[inline(always)]
+    fn put_clcv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.clcv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_oclv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.oclv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("OCLV".into()))? as i32;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        Self::status_index(name).map(|i| EpicsValue::Enum(self.link_status[i] as u16))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        // INAV..INUV / OUTV link-status menus are read-only to
+        // clients (SPC_NOMOD, calcoutRecord.dbd.pod:867); the
+        // link-status refresh (`post_fields` → `put_field_internal`)
+        // lands here to store the connection status it just computed.
+        let Some(idx) = Self::status_index(name) else {
+            return Err(CaError::FieldNotFound(name.to_string()));
+        };
+        self.link_status[idx] = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+            as i16;
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for CalcoutRecord {
     // The menus are `i16` served as ENUM, so they map no slot.
     crate::slot_map!(crate::server::record::dbd_generated::slots::calcout;
@@ -1071,528 +1203,12 @@ impl Record for CalcoutRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C reads `prec->inpa..inpu` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 21 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        Some(match slot {
-            b'A' => self.inpa.as_bytes(),
-            b'B' => self.inpb.as_bytes(),
-            b'C' => self.inpc.as_bytes(),
-            b'D' => self.inpd.as_bytes(),
-            b'E' => self.inpe.as_bytes(),
-            b'F' => self.inpf.as_bytes(),
-            b'G' => self.inpg.as_bytes(),
-            b'H' => self.inph.as_bytes(),
-            b'I' => self.inpi.as_bytes(),
-            b'J' => self.inpj.as_bytes(),
-            b'K' => self.inpk.as_bytes(),
-            b'L' => self.inpl.as_bytes(),
-            b'M' => self.inpm.as_bytes(),
-            b'N' => self.inpn.as_bytes(),
-            b'O' => self.inpo.as_bytes(),
-            b'P' => self.inpp.as_bytes(),
-            b'Q' => self.inpq.as_bytes(),
-            b'R' => self.inpr.as_bytes(),
-            b'S' => self.inps.as_bytes(),
-            b'T' => self.inpt.as_bytes(),
-            b'U' => self.inpu.as_bytes(),
-            _ => return None,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "CALC" => Some(EpicsValue::String(self.calc.clone().into())),
-            "CLCV" => Some(EpicsValue::Long(self.clcv)),
-            "OCLV" => Some(EpicsValue::Long(self.oclv)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "PVAL" => Some(EpicsValue::Double(self.pval)),
-            "OOPT" => Some(EpicsValue::Short(self.oopt)),
-            "ODLY" => Some(EpicsValue::Double(self.odly)),
-            "DLYA" => Some(EpicsValue::UShort(self.dlya)),
-            "OEVT" => Some(EpicsValue::String(self.oevt.clone())),
-            "DOPT" => Some(EpicsValue::Short(self.dopt)),
-            "OCAL" => Some(EpicsValue::String(self.ocal.clone().into())),
-            "OVAL" => Some(EpicsValue::Double(self.oval)),
-            "POVL" => Some(EpicsValue::Double(self.povl)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Double(self.ivov)),
-            "INPA" => Some(EpicsValue::String(self.inpa.clone().into())),
-            "INPB" => Some(EpicsValue::String(self.inpb.clone().into())),
-            "INPC" => Some(EpicsValue::String(self.inpc.clone().into())),
-            "INPD" => Some(EpicsValue::String(self.inpd.clone().into())),
-            "INPE" => Some(EpicsValue::String(self.inpe.clone().into())),
-            "INPF" => Some(EpicsValue::String(self.inpf.clone().into())),
-            "INPG" => Some(EpicsValue::String(self.inpg.clone().into())),
-            "INPH" => Some(EpicsValue::String(self.inph.clone().into())),
-            "INPI" => Some(EpicsValue::String(self.inpi.clone().into())),
-            "INPJ" => Some(EpicsValue::String(self.inpj.clone().into())),
-            "INPK" => Some(EpicsValue::String(self.inpk.clone().into())),
-            "INPL" => Some(EpicsValue::String(self.inpl.clone().into())),
-            "INPM" => Some(EpicsValue::String(self.inpm.clone().into())),
-            "INPN" => Some(EpicsValue::String(self.inpn.clone().into())),
-            "INPO" => Some(EpicsValue::String(self.inpo.clone().into())),
-            "INPP" => Some(EpicsValue::String(self.inpp.clone().into())),
-            "INPQ" => Some(EpicsValue::String(self.inpq.clone().into())),
-            "INPR" => Some(EpicsValue::String(self.inpr.clone().into())),
-            "INPS" => Some(EpicsValue::String(self.inps.clone().into())),
-            "INPT" => Some(EpicsValue::String(self.inpt.clone().into())),
-            "INPU" => Some(EpicsValue::String(self.inpu.clone().into())),
-            "A" => Some(EpicsValue::Double(self.a)),
-            "B" => Some(EpicsValue::Double(self.b)),
-            "C" => Some(EpicsValue::Double(self.c)),
-            "D" => Some(EpicsValue::Double(self.d)),
-            "E" => Some(EpicsValue::Double(self.e)),
-            "F" => Some(EpicsValue::Double(self.f)),
-            "G" => Some(EpicsValue::Double(self.g)),
-            "H" => Some(EpicsValue::Double(self.h)),
-            "I" => Some(EpicsValue::Double(self.i)),
-            "J" => Some(EpicsValue::Double(self.j)),
-            "K" => Some(EpicsValue::Double(self.k)),
-            "L" => Some(EpicsValue::Double(self.l)),
-            "M" => Some(EpicsValue::Double(self.m)),
-            "N" => Some(EpicsValue::Double(self.n)),
-            "O" => Some(EpicsValue::Double(self.o)),
-            "P" => Some(EpicsValue::Double(self.p)),
-            "Q" => Some(EpicsValue::Double(self.q)),
-            "R" => Some(EpicsValue::Double(self.r)),
-            "S" => Some(EpicsValue::Double(self.s)),
-            "T" => Some(EpicsValue::Double(self.t)),
-            "U" => Some(EpicsValue::Double(self.u)),
-            "LA" => Some(EpicsValue::Double(self.la)),
-            "LB" => Some(EpicsValue::Double(self.lb)),
-            "LC" => Some(EpicsValue::Double(self.lc)),
-            "LD" => Some(EpicsValue::Double(self.ld)),
-            "LE" => Some(EpicsValue::Double(self.le)),
-            "LF" => Some(EpicsValue::Double(self.lf)),
-            "LG" => Some(EpicsValue::Double(self.lg)),
-            "LH" => Some(EpicsValue::Double(self.lh)),
-            "LI" => Some(EpicsValue::Double(self.li)),
-            "LJ" => Some(EpicsValue::Double(self.lj)),
-            "LK" => Some(EpicsValue::Double(self.lk)),
-            "LL" => Some(EpicsValue::Double(self.ll)),
-            "LM" => Some(EpicsValue::Double(self.lm)),
-            "LN" => Some(EpicsValue::Double(self.ln)),
-            "LO" => Some(EpicsValue::Double(self.lo)),
-            "LP" => Some(EpicsValue::Double(self.lp)),
-            "LQ" => Some(EpicsValue::Double(self.lq)),
-            "LR" => Some(EpicsValue::Double(self.lr)),
-            "LS" => Some(EpicsValue::Double(self.ls)),
-            "LT" => Some(EpicsValue::Double(self.lt)),
-            "LU" => Some(EpicsValue::Double(self.lu)),
-            // INAV..INUV / OUTV link-status menus (menu(calcoutINAV),
-            // calcoutRecord.dbd.pod:865-1012), served as DBR_ENUM; labels
-            // from menu_field_choices. Live status from refresh_link_status.
-            _ => Self::status_index(name).map(|i| EpicsValue::Enum(self.link_status[i] as u16)),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            // C `dbPut` stores the string, then `special()` compiles it and
-            // records the postfix() status in CLCV — see `Self::special`.
-            "CALC" => match value {
-                EpicsValue::String(s) => {
-                    self.calc = s.as_str_lossy().into_owned();
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("CALC".into())),
-            },
-            // Plain DBF_LONG fields in C (calcoutRecord.dbd.pod:729,1049) — a
-            // client may write them; the next CALC/OCAL put overwrites them.
-            "CLCV" => {
-                self.clcv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("CLCV".into()))?
-                    as i32;
-                Ok(())
-            }
-            "OCLV" => {
-                self.oclv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("OCLV".into()))?
-                    as i32;
-                Ok(())
-            }
-            // PVAL (DBF_DOUBLE, "Previous Value", calcoutRecord.dbd.pod:718-720)
-            // carries no `special()`/`pp()`, so C `dbPut` stores it verbatim like
-            // any plain field — a client `caput CO.PVAL 5` succeeds. It is
-            // TRANSIENT: `process()` overwrites `pval = val` at the end of each
-            // cycle (calcoutRecord.c:263 `prec->pval = prec->val`), so the stored
-            // value stands only until the next process. Mirrors VAL's DBF_DOUBLE
-            // arm above (same type, same record). The port previously had no arm
-            // and rejected the put with `FieldNotFound`.
-            "PVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.pval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("PVAL".into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(s) => {
-                    self.egu.set_bytes(s.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OOPT" => match value {
-                EpicsValue::Short(v) => {
-                    self.oopt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OOPT".into())),
-            },
-            "ODLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.odly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("ODLY".into())),
-            },
-            // SPC_NOMOD: refused at runtime by `check_no_mod_in_db_put`.
-            "DLYA" => {
-                self.dlya = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("DLYA".into()))?
-                    as u16;
-                Ok(())
-            }
-            "OEVT" => match value {
-                EpicsValue::String(s) => {
-                    self.oevt = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OEVT".into())),
-            },
-            "DOPT" => match value {
-                EpicsValue::Short(v) => {
-                    self.dopt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("DOPT".into())),
-            },
-            "OCAL" => match value {
-                EpicsValue::String(s) => {
-                    self.ocal = s.as_str_lossy().into_owned();
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OCAL".into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("OVAL".into())),
-            },
-            "POVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.povl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("POVL".into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IVOA".into())),
-            },
-            "IVOV" => match value {
-                EpicsValue::Double(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IVOV".into())),
-            },
-            "INPA" => match value {
-                EpicsValue::String(s) => {
-                    self.inpa = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPA".into())),
-            },
-            "INPB" => match value {
-                EpicsValue::String(s) => {
-                    self.inpb = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPB".into())),
-            },
-            "INPC" => match value {
-                EpicsValue::String(s) => {
-                    self.inpc = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPC".into())),
-            },
-            "INPD" => match value {
-                EpicsValue::String(s) => {
-                    self.inpd = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPD".into())),
-            },
-            "INPE" => match value {
-                EpicsValue::String(s) => {
-                    self.inpe = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPE".into())),
-            },
-            "INPF" => match value {
-                EpicsValue::String(s) => {
-                    self.inpf = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPF".into())),
-            },
-            "INPG" => match value {
-                EpicsValue::String(s) => {
-                    self.inpg = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPG".into())),
-            },
-            "INPH" => match value {
-                EpicsValue::String(s) => {
-                    self.inph = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPH".into())),
-            },
-            "INPI" => match value {
-                EpicsValue::String(s) => {
-                    self.inpi = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPI".into())),
-            },
-            "INPJ" => match value {
-                EpicsValue::String(s) => {
-                    self.inpj = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPJ".into())),
-            },
-            "INPK" => match value {
-                EpicsValue::String(s) => {
-                    self.inpk = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPK".into())),
-            },
-            "INPL" => match value {
-                EpicsValue::String(s) => {
-                    self.inpl = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPL".into())),
-            },
-            "INPM" => match value {
-                EpicsValue::String(s) => {
-                    self.inpm = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPM".into())),
-            },
-            "INPN" => match value {
-                EpicsValue::String(s) => {
-                    self.inpn = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPN".into())),
-            },
-            "INPO" => match value {
-                EpicsValue::String(s) => {
-                    self.inpo = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPO".into())),
-            },
-            "INPP" => match value {
-                EpicsValue::String(s) => {
-                    self.inpp = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPP".into())),
-            },
-            "INPQ" => match value {
-                EpicsValue::String(s) => {
-                    self.inpq = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPQ".into())),
-            },
-            "INPR" => match value {
-                EpicsValue::String(s) => {
-                    self.inpr = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPR".into())),
-            },
-            "INPS" => match value {
-                EpicsValue::String(s) => {
-                    self.inps = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPS".into())),
-            },
-            "INPT" => match value {
-                EpicsValue::String(s) => {
-                    self.inpt = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPT".into())),
-            },
-            "INPU" => match value {
-                EpicsValue::String(s) => {
-                    self.inpu = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("INPU".into())),
-            },
-            "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K" | "L" | "M" | "N"
-            | "O" | "P" | "Q" | "R" | "S" | "T" | "U" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                match name {
-                    "A" => self.a = v,
-                    "B" => self.b = v,
-                    "C" => self.c = v,
-                    "D" => self.d = v,
-                    "E" => self.e = v,
-                    "F" => self.f = v,
-                    "G" => self.g = v,
-                    "H" => self.h = v,
-                    "I" => self.i = v,
-                    "J" => self.j = v,
-                    "K" => self.k = v,
-                    "L" => self.l = v,
-                    "M" => self.m = v,
-                    "N" => self.n = v,
-                    "O" => self.o = v,
-                    "P" => self.p = v,
-                    "Q" => self.q = v,
-                    "R" => self.r = v,
-                    "S" => self.s = v,
-                    "T" => self.t = v,
-                    "U" => self.u = v,
-                    _ => unreachable!(),
-                }
-                Ok(())
-            }
-            _ => {
-                // INAV..INUV / OUTV link-status menus are read-only to
-                // clients (SPC_NOMOD, calcoutRecord.dbd.pod:867); the
-                // link-status refresh (`post_fields` → `put_field_internal`)
-                // lands here to store the connection status it just computed.
-                let Some(idx) = Self::status_index(name) else {
-                    return Err(CaError::FieldNotFound(name.to_string()));
-                };
-                self.link_status[idx] = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                    as i16;
-                Ok(())
-            }
-        }
     }
 
     fn menu_field_choices(&self, field: &str) -> Option<&'static [&'static str]> {

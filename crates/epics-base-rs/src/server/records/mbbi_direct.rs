@@ -1,6 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleHooks, CycleRead, CycleValue};
 use crate::server::record::{MENU_SIMM, ProcessOutcome, RawSoftEntry, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::EpicsValue;
 use crate::types::PvString;
 
@@ -9,31 +10,48 @@ use crate::types::PvString;
 // as Char (0/1). C `mbbiDirectRecord.c` defines `NUM_BITS 32`, so the
 // bit-field interface spans B0..B1F (32 fields).
 // On process: RVAL is shifted right by SHFT and stored in VAL and bit fields.
+#[derive(RecordFields)]
+#[record(type = "mbbiDirect", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct MbbiDirectRecord {
+    #[field(hand, get = Self::get_val, put = Self::put_val)]
     pub val: u32,
     // RVAL/ORAW/MASK are DBF_ULONG (mbbiDirectRecord.dbd.pod:112,116,121) —
     // u32 so high-bit raw/mask values round-trip without sign loss.
+    #[field(put = Self::put_rval)]
     pub rval: u32,
     pub oraw: u32,
+    #[field(put = Self::put_mask)]
     pub mask: u32,
     // SHFT is DBF_USHORT (mbbiDirectRecord.dbd.pod:131). VAL/NOBT/MLST are
     // DBF_LONG/DBF_SHORT (signed) on the Direct variant, unlike mbbi.
+    #[field(put = Self::put_shft)]
     pub shft: u16,
+    #[field(put = Self::put_nobt)]
     pub nobt: i16,
+    #[field(hand, get = Self::get_mlst, put = Self::put_mlst)]
     pub mlst: u32,
+    #[state]
     pub bits: [u8; 32], // B0-B1F
+    #[field(put = Self::put_simm)]
     pub simm: i16,
+    #[field(put = Self::put_siml)]
     pub siml: PvString,
+    #[field(put = Self::put_siol)]
     pub siol: PvString,
     // SVAL is `DBF_LONG` (mbbiDirectRecord.dbd.pod:173) — the BUFFER C's
     // `readValue` reads SIOL into as `DBR_ULONG` (mbbiDirectRecord.c:260), so
     // it holds the u32's bits, before publishing `val = sval`.
+    #[field(put = Self::put_sval)]
     pub sval: i32,
+    #[field(put = Self::put_sims)]
     pub sims: i16,
+    #[field(put = Self::put_sdly)]
     pub sdly: f64,
+    #[state]
     skip_convert: bool,
     /// DTYP is `Raw Soft Channel`, whose `read_mbbi` returns 0 even when
     /// `dbGetLink` failed (`devMbbiDirectSoftRaw.c:58-65`).
+    #[state]
     raw_soft_dset: bool,
 }
 
@@ -75,7 +93,194 @@ pub const BIT_NAMES: [&str; 32] = [
     "B1D", "B1E", "B1F",
 ];
 
+impl MbbiDirectRecord {
+    // RVAL/MASK are DBF_ULONG: accept the native ULong and tolerate
+    // the legacy signed Long (device support / autosave).
+    #[inline(always)]
+    fn put_rval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.rval = match value {
+            EpicsValue::ULong(v) => v,
+            EpicsValue::Long(v) => v as u32,
+            _ => return Err(CaError::TypeMismatch("RVAL".into())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mask(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mask = match value {
+            EpicsValue::ULong(v) => v,
+            EpicsValue::Long(v) => v as u32,
+            _ => return Err(CaError::TypeMismatch("MASK".into())),
+        };
+        Ok(())
+    }
+
+    // SHFT is DBF_USHORT: accept UShort, tolerate Enum/Short.
+    #[inline(always)]
+    fn put_shft(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.shft = match value {
+            EpicsValue::UShort(v) => v,
+            EpicsValue::Enum(v) => v,
+            EpicsValue::Short(v) => v as u16,
+            _ => return Err(CaError::TypeMismatch("SHFT".into())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_nobt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.nobt = v;
+        } else {
+            return Err(CaError::TypeMismatch("NOBT".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.simm = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMM".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siml(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siml = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIML".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siol(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siol = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIOL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Long(v) = value {
+            self.sval = v;
+        } else {
+            return Err(CaError::TypeMismatch("SVAL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.sims = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMS".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sdly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            self.sdly = v;
+        } else {
+            return Err(CaError::TypeMismatch("SDLY".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_val(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Long(self.val as i32))
+    }
+
+    #[inline(always)]
+    fn get_mlst(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Long(self.mlst as i32))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Long(v) => self.val = v as u32,
+            EpicsValue::Short(v) => self.val = v as u32,
+            EpicsValue::Char(v) => self.val = v as u32,
+            _ => return Err(CaError::TypeMismatch("VAL".into())),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mlst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Long(v) => self.mlst = v as u32,
+            _ => return Err(CaError::TypeMismatch("MLST".into())),
+        }
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        // B0..B1F are DBF_UCHAR (mbbiDirectRecord.dbd.pod). Serve the bit as
+        // the native `UChar` (unsigned) — it still projects to `DBR_CHAR` on
+        // the wire (`dbr.rs`: `UChar -> Char`), so a client's `caget` reports
+        // DBF_CHAR exactly as C does, but the put-coercion target derived from
+        // this value (`dbput_request`) is now the unsigned 0..=255 range
+        // instead of signed i8. C `dbFastPutConvert[DBR_STRING][DBF_UCHAR]`
+        // accepts `caput .Bn 255`; the prior `Char` representation made the
+        // port refuse everything above i8-max (128..=255).
+        BIT_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .map(|idx| EpicsValue::UChar(self.bits[idx]))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        let Some(idx) = BIT_NAMES.iter().position(|&n| n == name) else {
+            return Err(CaError::FieldNotFound(name.to_string()));
+        };
+        // B0..B1F are DBF_UCHAR: C stores the cast byte, and only `monitor()`'s
+        // re-derive (`mbbiDirectRecord.c:221`) normalises it.
+        let bit = match value {
+            EpicsValue::UChar(v) => v,
+            EpicsValue::Char(v) => v as u8,
+            EpicsValue::Short(v) => v as u8,
+            EpicsValue::Long(v) => v as u8,
+            _ => return Err(CaError::TypeMismatch(name.into())),
+        };
+        // INPUT record: Bx is DERIVED from VAL, so a Bx put must NOT fold back
+        // into VAL (unlike mbboDirect). Store the raw bit transiently; the
+        // `pp(TRUE)` put processes the record, and process() re-derives every
+        // bit from the unchanged VAL, overwriting this (C `mbbiDirectRecord.c`
+        // has no `special` for Bx and never updates VAL on a bit put — VAL
+        // stays put).
+        self.bits[idx] = bit;
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for MbbiDirectRecord {
+    // VAL is a `u32` member the `DBF_LONG` class does not hold.
+    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
+        match cell {
+            CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val as i32)),
+            _ => CycleRead::Absent,
+        }
+    }
+
     crate::slot_map!(crate::server::record::dbd_generated::slots::mbbiDirect;
         fields:
         RVAL => rval,
@@ -308,172 +513,6 @@ impl Record for MbbiDirectRecord {
         }
         self.skip_convert = false;
         Ok(ProcessOutcome::complete())
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val as i32)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Long(self.val as i32)),
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "ORAW" => Some(EpicsValue::ULong(self.oraw)),
-            "MASK" => Some(EpicsValue::ULong(self.mask)),
-            "SHFT" => Some(EpicsValue::UShort(self.shft)),
-            "NOBT" => Some(EpicsValue::Short(self.nobt)),
-            "MLST" => Some(EpicsValue::Long(self.mlst as i32)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::Long(self.sval)),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            // B0..B1F are DBF_UCHAR (mbbiDirectRecord.dbd.pod). Serve the bit as
-            // the native `UChar` (unsigned) — it still projects to `DBR_CHAR` on
-            // the wire (`dbr.rs`: `UChar -> Char`), so a client's `caget` reports
-            // DBF_CHAR exactly as C does, but the put-coercion target derived
-            // from this value (`dbput_request`) is now the unsigned 0..=255 range
-            // instead of signed i8. C `dbFastPutConvert[DBR_STRING][DBF_UCHAR]`
-            // accepts `caput .Bn 255`; the prior `Char` representation made the
-            // port refuse everything above i8-max (128..=255).
-            _ => BIT_NAMES
-                .iter()
-                .position(|&n| n == name)
-                .map(|idx| EpicsValue::UChar(self.bits[idx])),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Long(v) => self.val = v as u32,
-                EpicsValue::Short(v) => self.val = v as u32,
-                EpicsValue::Char(v) => self.val = v as u32,
-                _ => return Err(CaError::TypeMismatch("VAL".into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Long(v) => self.mlst = v as u32,
-                _ => return Err(CaError::TypeMismatch("MLST".into())),
-            },
-            // RVAL/MASK are DBF_ULONG: accept the native ULong and tolerate
-            // the legacy signed Long (device support / autosave).
-            "RVAL" => {
-                self.rval = match value {
-                    EpicsValue::ULong(v) => v,
-                    EpicsValue::Long(v) => v as u32,
-                    _ => return Err(CaError::TypeMismatch("RVAL".into())),
-                };
-            }
-            "MASK" => {
-                self.mask = match value {
-                    EpicsValue::ULong(v) => v,
-                    EpicsValue::Long(v) => v as u32,
-                    _ => return Err(CaError::TypeMismatch("MASK".into())),
-                };
-            }
-            // SHFT is DBF_USHORT: accept UShort, tolerate Enum/Short.
-            "SHFT" => {
-                self.shft = match value {
-                    EpicsValue::UShort(v) => v,
-                    EpicsValue::Enum(v) => v,
-                    EpicsValue::Short(v) => v as u16,
-                    _ => return Err(CaError::TypeMismatch("SHFT".into())),
-                };
-            }
-            "NOBT" => {
-                if let EpicsValue::Short(v) = value {
-                    self.nobt = v;
-                } else {
-                    return Err(CaError::TypeMismatch("NOBT".into()));
-                }
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMM".into()));
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIML".into()));
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIOL".into()));
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMS".into()));
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SDLY".into()));
-                }
-            }
-            "SVAL" => {
-                if let EpicsValue::Long(v) = value {
-                    self.sval = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SVAL".into()));
-                }
-            }
-            _ => {
-                if let Some(idx) = BIT_NAMES.iter().position(|&n| n == name) {
-                    // B0..B1F are DBF_UCHAR: C stores the cast byte, and only
-                    // `monitor()`'s re-derive (`mbbiDirectRecord.c:221`)
-                    // normalises it.
-                    let bit = match value {
-                        EpicsValue::UChar(v) => v,
-                        EpicsValue::Char(v) => v as u8,
-                        EpicsValue::Short(v) => v as u8,
-                        EpicsValue::Long(v) => v as u8,
-                        _ => return Err(CaError::TypeMismatch(name.into())),
-                    };
-                    // INPUT record: Bx is DERIVED from VAL, so a Bx put must
-                    // NOT fold back into VAL (unlike mbboDirect). Store the raw
-                    // bit transiently; the `pp(TRUE)` put processes the record,
-                    // and process() re-derives every bit from the unchanged VAL,
-                    // overwriting this (C `mbbiDirectRecord.c` has no `special`
-                    // for Bx and never updates VAL on a bit put — VAL stays put).
-                    self.bits[idx] = bit;
-                } else {
-                    return Err(CaError::FieldNotFound(name.to_string()));
-                }
-            }
-        }
-        Ok(())
     }
 
     fn set_device_did_compute(&mut self, did: bool) {

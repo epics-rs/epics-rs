@@ -1,4 +1,5 @@
-use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
+use crate::server::record::{CycleCell, CycleValue, OutView};
+use crate::server::record::{RecordFields, record_impl};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult};
@@ -10,15 +11,20 @@ use crate::types::{EpicsValue, PvString};
 
 /// Binary output record matching C boRecord behavior.
 /// VAL is converted to RVAL using MASK before writing to hardware.
+#[derive(RecordFields)]
+#[record(type = "bo")]
 pub struct BoRecord {
+    #[field(put = Self::put_val)]
     pub val: u16,
     // RVAL/ORAW/RBV/ORBV/MASK are DBF_ULONG (boRecord.dbd.pod:252/256/299/
     // 303/261): unsigned 32-bit raw/readback/mask words. C stores epicsUInt32,
     // so high-bit masks (e.g. 0x80000000) must round-trip without sign loss.
+    #[field(accept(Long))]
     pub rval: u32,
     pub oraw: u32, // old raw value for monitor
     pub rbv: u32,  // readback value
     pub orbv: u32, // old readback value
+    #[field(accept(Long))]
     pub mask: u32, // hardware mask from device support
     // Strings
     pub znam: PvString,
@@ -27,8 +33,10 @@ pub struct BoRecord {
     pub zsv: i16,
     pub osv: i16,
     pub cosv: i16,
+    #[field(accept(Enum))]
     pub lalm: u16, // last alarm value (for COS alarm)
     // Monitor
+    #[field(accept(Enum))]
     pub mlst: u16, // last monitored value
     // Output control
     pub omsl: i16,     // 0=supervisory, 1=closed_loop
@@ -36,6 +44,7 @@ pub struct BoRecord {
     pub high: f64,     // seconds to hold output high (toggle delay)
     // Invalid output
     pub ivoa: i16, // 0=Continue, 1=Don't drive, 2=Set to IVOV
+    #[field(accept(Enum))]
     pub ivov: u16, // invalid output value
     // Simulation
     pub simm: i16,
@@ -49,6 +58,7 @@ pub struct BoRecord {
     /// would recompute RVAL from VAL and discard the readback — C `processBo`
     /// sets `rval`/`val` from the callback and returns without re-converting
     /// (devAsynInt32.c:1201-1204 / devAsynUInt32Digital.c:730-733).
+    #[state]
     skip_convert: bool,
 }
 
@@ -134,6 +144,38 @@ pub(crate) fn set_bo_high_limit(value: f64) {
     BO_HIGH_LIMIT.store(value.to_bits(), Ordering::Relaxed);
 }
 
+impl BoRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Enum(v) => {
+                self.val = v;
+                Ok(())
+            }
+            EpicsValue::Long(v) => {
+                self.val = v as u16;
+                Ok(())
+            }
+            EpicsValue::Short(v) => {
+                self.val = v as u16;
+                Ok(())
+            }
+            // C rset `put_enum_str` (boRecord.c), reached from
+            // `dbConvert.c::putStringEnum` — one converter, shared with the
+            // framework's put paths (see `Record::enum_str_state`).
+            EpicsValue::String(ref s) => {
+                let resolved = crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
+                if let EpicsValue::Enum(v) = resolved {
+                    self.val = v;
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for BoRecord {
     // The menus are stored as `i16` and served as ENUM, so they stay General.
     crate::slot_map!(crate::server::record::dbd_generated::slots::bo;
@@ -490,256 +532,12 @@ impl Record for BoRecord {
         }
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::UShort(v)) => self.lalm = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Enum(self.val)),
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "ORAW" => Some(EpicsValue::ULong(self.oraw)),
-            "RBV" => Some(EpicsValue::ULong(self.rbv)),
-            "ORBV" => Some(EpicsValue::ULong(self.orbv)),
-            "MASK" => Some(EpicsValue::ULong(self.mask)),
-            "ZNAM" => Some(EpicsValue::String(self.znam.clone())),
-            "ONAM" => Some(EpicsValue::String(self.onam.clone())),
-            "ZSV" => Some(EpicsValue::Short(self.zsv)),
-            "OSV" => Some(EpicsValue::Short(self.osv)),
-            "COSV" => Some(EpicsValue::Short(self.cosv)),
-            "LALM" => Some(EpicsValue::UShort(self.lalm)),
-            "MLST" => Some(EpicsValue::UShort(self.mlst)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "HIGH" => Some(EpicsValue::Double(self.high)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::UShort(self.ivov)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Enum(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.val = v as u16;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.val = v as u16;
-                    Ok(())
-                }
-                // C rset `put_enum_str` (boRecord.c), reached from
-                // `dbConvert.c::putStringEnum` — one converter, shared with the
-                // framework's put paths (see `Record::enum_str_state`).
-                EpicsValue::String(ref s) => {
-                    let resolved =
-                        crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
-                    if let EpicsValue::Enum(v) = resolved {
-                        self.val = v;
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // RVAL/MASK are DBF_ULONG: a client put arrives as ULong, internal
-            // / device-support callers may still pass Long (same bit pattern).
-            "RVAL" => match value {
-                EpicsValue::ULong(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.rval = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MASK" => match value {
-                EpicsValue::ULong(v) => {
-                    self.mask = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.mask = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ZNAM" => match value {
-                EpicsValue::String(v) => {
-                    self.znam.set_bytes(v.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ONAM" => match value {
-                EpicsValue::String(v) => {
-                    self.onam.set_bytes(v.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ZSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.zsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.osv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.cosv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // LALM/MLST are DBF_USHORT: accept a client UShort put, tolerate an
-            // internal Enum (same u16 value).
-            "LALM" => match value {
-                EpicsValue::UShort(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::UShort(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OMSL" => match value {
-                EpicsValue::Short(v) => {
-                    self.omsl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DOL" => match value {
-                EpicsValue::String(v) => {
-                    self.dol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HIGH" => match value {
-                EpicsValue::Double(v) => {
-                    self.high = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "IVOA" => match value {
-                EpicsValue::Short(v) => {
-                    self.ivoa = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // IVOV is DBF_USHORT: accept a client UShort put, tolerate Enum.
-            "IVOV" => match value {
-                EpicsValue::UShort(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.ivov = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` (`boRecord.dbd.pod`): the binary

@@ -23,6 +23,7 @@ pub use crate::registry::{
     unregister_port,
 };
 
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use io_intr::{IoIntrBinding, IoIntrSample, IoIntrScan, RegisterRefusal};
 
 use std::collections::HashMap;
@@ -213,13 +214,13 @@ const DRTO_CHOICES: &[&str] = &["Unknown", "N", "Y"];
 ///
 /// C indexes the array unchecked because a dbd menu field cannot hold an index
 /// outside its menu (dbPut validates the choice against the menu). This port's
-/// fields are plain `i32`, so an index C could never produce takes the menu's
+/// fields hold any `u16`, so an index C could never produce takes the menu's
 /// index-0 "Unknown" — the choice that configures nothing and that the driver
 /// rejects, which is the closest defined behavior to C's.
-fn menu_choice(choices: &'static [&'static str], index: i32) -> &'static str {
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| choices.get(i).copied())
+fn menu_choice(choices: &'static [&'static str], index: u16) -> &'static str {
+    choices
+        .get(usize::from(index))
+        .copied()
         .unwrap_or(choices[0])
 }
 
@@ -231,28 +232,28 @@ fn menu_choice(choices: &'static [&'static str], index: i32) -> &'static str {
 ///
 /// Derived from [`BAUD_CHOICES`] so the record cannot send one text and read back
 /// against another.
-fn baud_choice_index(text: &str) -> i32 {
+fn baud_choice_index(text: &str) -> u16 {
     BAUD_CHOICES
         .iter()
         .position(|choice| *choice == text)
-        .unwrap_or(0) as i32
+        .unwrap_or(0) as u16
 }
 
 /// `asynFMT` menu value for ASCII I/O format (`asynFMT_ASCII` in EPICS
 /// `asynRecord.dbd`). On output C escape-translates AOUT; on input the
 /// read destination is the AINP string (`asynRecord.c:1486`,`:1503-1509`).
-const ASYN_FMT_ASCII: i32 = 0;
+const ASYN_FMT_ASCII: u16 = 0;
 
 /// `asynFMT` menu value for Hybrid I/O format (`asynFMT_Hybrid`). On
 /// output C escape-translates the binary BOUT buffer read as a C string;
 /// on input the read destination is the BINP byte buffer
 /// (`asynRecord.c:1491-1495`,`:1507-1510`).
-const ASYN_FMT_HYBRID: i32 = 1;
+const ASYN_FMT_HYBRID: u16 = 1;
 
 /// `asynFMT` menu value for binary I/O format (`asynFMT_Binary`). Selects
 /// the raw BOUT / BINP byte buffers over the ASCII AOUT / AINP strings and
 /// suppresses escape translation (`asynRecord.c:1496-1502`).
-const ASYN_FMT_BINARY: i32 = 2;
+const ASYN_FMT_BINARY: u16 = 2;
 
 /// The record's two `SPC_DBADDR` byte-array fields — the ones C's `cvt_dbaddr`
 /// hands `dbPut` a buffer for, and therefore the ones whose element count
@@ -403,6 +404,15 @@ fn open_trace_file(tfil: &str) -> std::io::Result<TraceFile> {
     }
 }
 
+/// The bytes of a BOUT/BINP put: a `DBR_CHAR` array, or a string's bytes.
+fn put_bytes(v: &EpicsValue) -> Vec<u8> {
+    match v {
+        EpicsValue::CharArray(b) => b.clone().to_vec(),
+        EpicsValue::String(s) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 // ===== AsynRecord =====
 
 // `AsynRecord::own_raise` states.
@@ -411,18 +421,24 @@ const RAISE_OPEN: u8 = 1;
 const RAISE_HEARD: u8 = 2;
 
 /// Full asynRecord with all 67 fields.
+#[derive(RecordFields)]
+#[record(
+    type = "asyn",
+    crate_path = "epics_base_rs",
+    slots = "epics_base_rs::server::record::dbd_generated::slots"
+)]
 pub struct AsynRecord {
     // --- Address fields ---
     pub port: String,
     pub addr: i32,
-    pub pcnct: i32, // Port Connect/Disconnect (menu: 0=Disconnect, 1=Connect)
+    pub pcnct: u16, // Port Connect/Disconnect (menu: 0=Disconnect, 1=Connect)
     pub drvinfo: String,
     pub reason: i32,
 
     // --- I/O control ---
-    pub tmod: i32,     // Transfer mode (menu asynTMOD)
+    pub tmod: u16,     // Transfer mode (menu asynTMOD)
     pub tmot: f64,     // Timeout (sec)
-    pub iface: i32,    // Interface (menu asynINTERFACE)
+    pub iface: u16,    // Interface (menu asynINTERFACE)
     pub octetiv: i32,  // asynOctet is valid
     pub optioniv: i32, // asynOption is valid
     pub gpibiv: i32,   // asynGPIB is valid
@@ -433,22 +449,24 @@ pub struct AsynRecord {
     // --- asynOctet output ---
     pub aout: String,
     pub oeos: String,
+    #[field(hand, get = Self::get_bout, put = Self::put_bout)]
     pub bout: Vec<u8>, // head of the OMAX-byte buffer; reads serve NOWT bytes
     pub omax: i32,
     pub nowt: i32,
     pub nawt: i32,
-    pub ofmt: i32, // Output format (menu asynFMT)
+    pub ofmt: u16, // Output format (menu asynFMT)
 
     // --- asynOctet input ---
     pub ainp: String,
     pub tinp: String,
     pub ieos: String,
+    #[field(hand, get = Self::get_binp, put = Self::put_binp)]
     pub binp: Vec<u8>, // head of the IMAX-byte buffer; reads serve NORD bytes
     pub imax: i32,
     pub nrrd: i32,
     pub nord: i32,
-    pub ifmt: i32, // Input format (menu asynFMT)
-    pub eomr: i32, // EOM reason
+    pub ifmt: u16, // Input format (menu asynFMT)
+    pub eomr: u16, // EOM reason
 
     // --- Int32/UInt32/Float64 data ---
     pub i32inp: i32,
@@ -460,61 +478,65 @@ pub struct AsynRecord {
     pub f64out: f64,
 
     // --- Serial control ---
-    pub baud: i32,
+    pub baud: u16,
     pub lbaud: i32,
-    pub prty: i32,
-    pub dbit: i32,
-    pub sbit: i32,
-    pub mctl: i32,
-    pub fctl: i32,
-    pub ixon: i32,
-    pub ixoff: i32,
-    pub ixany: i32,
+    pub prty: u16,
+    pub dbit: u16,
+    pub sbit: u16,
+    pub mctl: u16,
+    pub fctl: u16,
+    pub ixon: u16,
+    pub ixoff: u16,
+    pub ixany: u16,
 
     // --- IP options ---
     pub hostinfo: String,
-    pub drto: i32,
+    pub drto: u16,
 
     // --- GPIB ---
-    pub ucmd: i32,
-    pub acmd: i32,
-    pub spr: i32,
+    pub ucmd: u16,
+    pub acmd: u16,
+    pub spr: u8,
 
     // --- Trace control ---
     pub tmsk: i32,
-    pub tb0: i32,
-    pub tb1: i32,
-    pub tb2: i32,
-    pub tb3: i32,
-    pub tb4: i32,
-    pub tb5: i32,
+    pub tb0: u16,
+    pub tb1: u16,
+    pub tb2: u16,
+    pub tb3: u16,
+    pub tb4: u16,
+    pub tb5: u16,
     pub tiom: i32,
-    pub tib0: i32,
-    pub tib1: i32,
-    pub tib2: i32,
+    pub tib0: u16,
+    pub tib1: u16,
+    pub tib2: u16,
     pub tinm: i32,
-    pub tinb0: i32,
-    pub tinb1: i32,
-    pub tinb2: i32,
-    pub tinb3: i32,
+    pub tinb0: u16,
+    pub tinb1: u16,
+    pub tinb2: u16,
+    pub tinb3: u16,
     pub tsiz: i32,
     pub tfil: String,
 
     // --- Connection management ---
-    pub auct: i32, // Autoconnect (menu: 0=noAutoConnect, 1=autoConnect)
-    pub cnct: i32, // Connect/Disconnect (menu: 0=Disconnect, 1=Connect)
-    pub enbl: i32, // Enable/Disable (menu: 0=Disable, 1=Enable)
+    pub auct: u16, // Autoconnect (menu: 0=noAutoConnect, 1=autoConnect)
+    pub cnct: u16, // Connect/Disconnect (menu: 0=Disconnect, 1=Connect)
+    pub enbl: u16, // Enable/Disable (menu: 0=Disable, 1=Enable)
 
     // --- Misc ---
     pub val: i32,
+    #[field(hand, get = Self::get_errs, put = Self::put_errs)]
     pub errs: Errs,
-    pub aqr: i32,
+    pub aqr: u8,
 
     // --- Runtime state (not EPICS fields) ---
+    #[state]
     device_user: crate::manager::DeviceUser,
+    #[state]
     resolved_reason: usize,
     /// C `pasynUser->drvUser`: written only by a successful
     /// `drvUser->create` (asynRecord.c:1250), as C's is.
+    #[state]
     drv_user: Option<crate::port::DrvUser>,
 
     // The record's canonical name plus a cycle-free handle to its own
@@ -523,27 +545,35 @@ pub struct AsynRecord {
     // `dbDefineRecord`). Lets `process()` run port I/O off the scan thread
     // and re-enter on completion, and lets the exception callback take the
     // record's hold from the port's side (`with_record`).
+    #[state]
     async_ctx: Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>,
     /// The name as the asyn trace prints it, made once here so the cycle
     /// that copies it into its I/O plan never re-validates the bytes.
+    #[state]
     trace_name: String,
     /// The record's `PRIO` band, which each request carries and reads as it
     /// completes: C's `callbackRequestProcessCallback(..., pasynRec->prio, ...)`.
+    #[state]
     band: RecordBand,
     /// The `asynCallbackSpecial` requests queued on a blocking port.
+    #[state]
     special_lane: Arc<CallbackCell<SpecialLane>>,
     /// The record's `asynCallbackSpecial` requests — see
     /// [`Self::special_request`].
+    #[state]
     special_cells: Vec<SpecialCell>,
     // The process request C makes once with `createAsynUser(asynCallbackProcess,
     // queueTimeoutCallbackProcess)` (asynRecord.c:306-308): the plan the port
     // thread runs and the outcome it leaves for the completion re-entry.
+    #[state]
     process_job: Arc<ProcessJob>,
     // That request on the connected port — queued by `process()` without
     // allocating, cancelled by `AQR`.
+    #[state]
     process_cell: Option<Arc<RequestCell>>,
     // C `stateIO` (asynRecord.c:216): `process()` queued the request and
     // returned `AsyncPending`; the next entry is its completion.
+    #[state]
     io_pending: bool,
 
     // Set by the exception callback (C `exceptCallback`, asynRecord.c:903-917)
@@ -554,19 +584,24 @@ pub struct AsynRecord {
     // the fallback for a record with no database handle or no runtime: with
     // both, the callback refreshes under the record's hold at once, as C
     // does, and never sets this flag.
+    #[state]
     status_dirty: Arc<AtomicBool>,
     // The window [`AsynRecord::raise_exception`] holds open while one of the
     // record's own setters runs: `RAISE_OPEN`, or `RAISE_HEARD` once the
     // registered callback has left an exception to the refresh after it.
+    #[state]
     own_raise: Arc<AtomicU8>,
     // Owner handle for the registered exception callback so it can
     // be removed on disconnect / drop (C `exceptionCallbackRemove`,
     // asynRecord.c:523,1154,1313).
+    #[state]
     except_cb: Option<ExceptionCallbackGuard>,
     // The SCAN put `cancelIOInterruptScan` makes, built once the record has a
     // database, so `special()` leaves it to the put path without allocating.
+    #[state]
     cancel_scan: Option<epics_base_rs::server::record::SharedAfterWork>,
     // The put that reached `special()` owes `cancel_scan` once the hold drops.
+    #[state]
     cancel_scan_owed: bool,
     // The record alarm `(stat, sevr)` raised by this process cycle's I/O — the C
     // `recGblSetSevr(pasynRec, …)` calls in the `perform*IO` helpers `performIO`
@@ -576,28 +611,34 @@ pub struct AsynRecord {
     // via `rec_gbl_set_sevr`. Every complete-returning process cycle reaches
     // `check_alarms`, so the `take()` is the single clear point — no path
     // stages an alarm and then bypasses the consumer.
+    #[state]
     io_alarm: Option<(u16, AlarmSeverity)>,
     // C `old.traceFd` (asynRecord.c:203): the identity of the trace sink this
     // record last saw or installed. `monitorStatus` compares the port's current
     // sink against it and writes TFIL = "Unknown" when another thread re-pointed
     // the trace file (:1119-1124). C's `calloc` leaves it NULL, the errlog
     // sink's id, so a first sample of any other sink is a change.
+    #[state]
     old_trace_file_id: usize,
 
     // C `asynRecPvt`'s I/O Intr half — `ioScanPvt`, `interruptPvt`,
     // `interruptLock` and `gotValue` (asynRecord.c:228-232). Shared with the
     // record's `asynRecordDevice` device support, which is the framework's
     // `get_ioint_info` seam; see [`io_intr`].
+    #[state]
     io_intr: Arc<IoIntrScan>,
 
     // C `asynRecPvt.old` (asynRecord.c:147-208), what every `POST_IF_NEW`
     // compares against.
+    #[state]
     old: PvtOld,
     // A bit per [`ASYN_POSTS`] entry: the posts C makes under the record's
     // lock, held for the framework to emit under the same hold.
+    #[state]
     post_marks: u128,
     // The furthest [`ASYN_POSTS`] entry marked since the last take, so the
     // next mark lands at or after it — see [`AsynRecord::mark`].
+    #[state]
     post_cursor: u32,
 }
 
@@ -613,10 +654,10 @@ struct PvtOld {
     nord: i32,
     nowt: i32,
     nawt: i32,
-    spr: i32,
-    ucmd: i32,
-    acmd: i32,
-    eomr: i32,
+    spr: u8,
+    ucmd: u16,
+    acmd: u16,
+    eomr: u16,
     i32inp: i32,
     ui32inp: u32,
     f64inp: f64,
@@ -1115,7 +1156,7 @@ struct IoPlan {
     // Write inputs (`performOctetIO`/`performGPIBIO`, asynRecord.c:1470+).
     octet_out: Vec<u8>,
     octet_out_len: usize,
-    ofmt: i32,
+    ofmt: u16,
     i32out: i32,
     ui32out: u32,
     ui32mask: u32,
@@ -1130,7 +1171,7 @@ struct IoPlan {
     // NRRD-limited short read can never reach `in_len` and never reads as
     // overflow — the same reason C's check is independent of NRRD.
     in_len: usize,
-    ifmt: i32,
+    ifmt: u16,
     /// The record user's `pasynUser->errorMessage` as the cycle starts.
     error_message: ErrorMessage,
 }
@@ -1175,10 +1216,10 @@ struct IoOutcome {
     /// ran — refused, timed out, cancelled — leaves those fields as they were.
     nowt: Option<i32>,
     nrrd: Option<i32>,
-    ucmd: Option<i32>,
-    acmd: Option<i32>,
+    ucmd: Option<u16>,
+    acmd: Option<u16>,
     nawt: Option<i32>,
-    eomr: Option<i32>,
+    eomr: Option<u16>,
     nord: Option<i32>,
     tinp: Option<String>,
     ainp: Option<String>,
@@ -1188,7 +1229,7 @@ struct IoOutcome {
     f64inp: Option<f64>,
     /// The serial-poll response byte C reads straight into the SPR field
     /// (`read(…, (char *) &pasynRec->spr, 1, …)`, asynRecord.c:1729-1731).
-    spr: Option<i32>,
+    spr: Option<u8>,
     errs: Option<Errs>,
     /// Record alarm `(stat, sevr)` this I/O cycle raises — the C
     /// `recGblSetSevr(pasynRec, …)` calls scattered through the `perform*IO`
@@ -1673,7 +1714,7 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
             // moved into the IFMT-selected input field.
             let nread = data.len();
 
-            out.eomr = Some(eom as i32);
+            out.eomr = Some(eom as u16);
             // NORD is the raw transfer count (C `nord = nbytesTransferred`,
             // asynRecord.c:1627) — independent of the overflow
             // NUL-truncation below and of UTF-8-lossy expansion.
@@ -1954,7 +1995,7 @@ fn record_phase_result(
             let (data, status) = octet_outcome(res).into_parts();
             let err = status.err();
             if let Some(byte) = data.first() {
-                out.spr = Some(i32::from(*byte));
+                out.spr = Some(*byte);
             }
             if err.is_some() || data.len() != 1 {
                 // C's `%s` tail is `pasynUser->errorMessage`, stale after a
@@ -3143,8 +3184,18 @@ impl AsynRecord {
     /// `getOptions`'s menu values in [`ASYN_POSTS`] order; HOSTINFO's slot is 0.
     fn option_values(&self) -> [i32; 12] {
         [
-            self.baud, self.lbaud, self.prty, self.sbit, self.dbit, self.mctl, self.fctl,
-            self.ixon, self.ixoff, self.ixany, self.drto, 0,
+            self.baud.into(),
+            self.lbaud,
+            self.prty.into(),
+            self.sbit.into(),
+            self.dbit.into(),
+            self.mctl.into(),
+            self.fctl.into(),
+            self.ixon.into(),
+            self.ixoff.into(),
+            self.ixany.into(),
+            self.drto.into(),
+            0,
         ]
     }
 
@@ -3540,7 +3591,7 @@ impl AsynRecord {
     fn publish_io_intr_binding(&mut self) {
         let binding = self.device_user.device().map(|entry| IoIntrBinding {
             handle: entry.handle.clone(),
-            iface: InterfaceType::from_u16(self.iface as u16),
+            iface: InterfaceType::from_u16(self.iface),
             addr: self.addr,
             reason: self.resolved_reason,
             ui32mask: self.ui32mask,
@@ -3676,7 +3727,7 @@ impl AsynRecord {
     /// or a link that dropped) reported "Connected" on a dead wire.
     fn refresh_connected_state(&mut self) {
         let connected = self.device_user.is_connected().unwrap_or(false);
-        self.cnct = i32::from(connected);
+        self.cnct = u16::from(connected);
     }
 
     /// C `monitorStatus` (asynRecord.c:1042-1140) on the scan thread: re-import
@@ -3704,10 +3755,10 @@ impl AsynRecord {
         // observable: on a record bound to no device the *last* of the three is
         // the text `special()` splices into "connectDevice failed: %s" (:515).
         let auto = self.device_user.is_auto_connect().unwrap_or(false);
-        self.auct = i32::from(auto);
+        self.auct = u16::from(auto);
         self.refresh_connected_state();
         let enabled = self.device_user.is_enabled().unwrap_or(false);
-        self.enbl = i32::from(enabled);
+        self.enbl = u16::from(enabled);
 
         // The `POST_IF_NEW` block (:1102-1139), TFIL on C's own test (:1119).
         let cur = self.status_values();
@@ -3729,29 +3780,29 @@ impl AsynRecord {
     fn status_values(&self) -> [i32; 30] {
         [
             self.tmsk,
-            self.tb0,
-            self.tb1,
-            self.tb2,
-            self.tb3,
-            self.tb4,
-            self.tb5,
+            self.tb0.into(),
+            self.tb1.into(),
+            self.tb2.into(),
+            self.tb3.into(),
+            self.tb4.into(),
+            self.tb5.into(),
             self.tiom,
-            self.tib0,
-            self.tib1,
-            self.tib2,
+            self.tib0.into(),
+            self.tib1.into(),
+            self.tib2.into(),
             self.tinm,
-            self.tinb0,
-            self.tinb1,
-            self.tinb2,
-            self.tinb3,
+            self.tinb0.into(),
+            self.tinb1.into(),
+            self.tinb2.into(),
+            self.tinb3.into(),
             self.tsiz,
             0,
-            self.auct,
-            self.cnct,
-            self.pcnct,
+            self.auct.into(),
+            self.cnct.into(),
+            self.pcnct.into(),
             self.reason,
             0,
-            self.enbl,
+            self.enbl.into(),
             self.octetiv,
             self.optioniv,
             self.gpibiv,
@@ -3820,7 +3871,7 @@ impl AsynRecord {
                         // (its IFACE field) so an on-demand driver creates the
                         // parameter with the type this record will read it as.
                         let req = crate::port::DrvUserRequest::new(&self.drvinfo, self.addr)
-                            .with_iface(InterfaceType::from_u16(self.iface as u16).as_asyn_iface());
+                            .with_iface(InterfaceType::from_u16(self.iface).as_asyn_iface());
                         match entry.handle.drv_user_create_on_put(&req) {
                             Ok(info) => {
                                 self.resolved_reason = info.reason;
@@ -4199,7 +4250,7 @@ impl AsynRecord {
     /// `gpibAddressedCmd` replace — a UCMD put must not rewrite the record's
     /// transfer sizes.
     fn fill_io_plan(&self, plan: &mut IoPlan, gpib: Option<GpibCycle>) {
-        let iface = InterfaceType::from_u16(self.iface as u16);
+        let iface = InterfaceType::from_u16(self.iface);
         // C `performOctetIO` (asynRecord.c:1503-1517): the input buffer is
         // chosen by IFMT — ASCII reads into the fixed 40-byte AINP string
         // (`inlen = sizeof(ainp)`), Hybrid and Binary into the IMAX-sized BINP
@@ -4225,7 +4276,7 @@ impl AsynRecord {
         // …and neither does a `TMOD = NoI/O` cycle: C's callback skips
         // `performIO` entirely (asynRecord.c:827), so the clamps and the payload
         // build are as unreachable there as they are for a GPIB command.
-        let tmod = TransferMode::from_u16(self.tmod as u16);
+        let tmod = TransferMode::from_u16(self.tmod);
         let missing = match gpib {
             Some(_) => (!self.port_has(crate::interfaces::InterfaceType::Gpib))
                 .then(|| crate::interfaces::InterfaceType::Gpib.asyn_name()),
@@ -4284,10 +4335,12 @@ impl AsynRecord {
             GpibAddressedRequest, addressed_request, universal_cmd_byte,
         };
         if self.ucmd != 0 {
-            return Some(GpibCycle::Universal(universal_cmd_byte(self.ucmd)));
+            return Some(GpibCycle::Universal(universal_cmd_byte(i32::from(
+                self.ucmd,
+            ))));
         }
         if self.acmd != 0 {
-            let request = addressed_request(self.acmd, self.addr);
+            let request = addressed_request(i32::from(self.acmd), self.addr);
             return Some(match request {
                 GpibAddressedRequest::Frame(frame) => GpibCycle::Addressed(frame),
                 GpibAddressedRequest::SerialPoll => GpibCycle::SerialPoll,
@@ -4477,6 +4530,54 @@ const MENU_GPIB_ACMD: &[&str] = &[
 
 // ===== Record trait implementation =====
 
+impl AsynRecord {
+    #[inline(always)]
+    fn get_bout(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::CharArray(
+            read_head(&self.bout, self.nowt, self.omax).into(),
+        ))
+    }
+
+    #[inline(always)]
+    fn get_binp(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::CharArray(
+            read_head(&self.binp, self.nord, self.imax).into(),
+        ))
+    }
+
+    // C serves ERRS as a `DBR_CHAR` array of exactly `ERR_SIZE` elements
+    // (`cvt_dbaddr` :956-962, `get_array_info` :976-979) — the whole buffer,
+    // NUL-padded, not the message length. A `DBF_STRING` here clipped a
+    // 68-character connect diagnostic to 39 and handed the client the wrong
+    // DBR type (R18-85).
+    #[inline(always)]
+    fn get_errs(&self) -> Option<EpicsValue> {
+        let mut buf = self.errs.as_bytes().to_vec();
+        buf.resize(ERR_SIZE, 0);
+        Some(EpicsValue::CharArray(buf.into()))
+    }
+
+    #[inline(always)]
+    fn put_bout(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.put_array_field(AsynArrayField::Bout, put_bytes(&value));
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_binp(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.put_array_field(AsynArrayField::Binp, put_bytes(&value));
+        Ok(())
+    }
+
+    // `cvt_dbaddr` marks ERRS `SPC_NOMOD` (asynRecord.c:962); the database's
+    // NOMOD gate refuses a client put.
+    #[inline(always)]
+    fn put_errs(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.store_errs(value)
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for AsynRecord {
     fn record_type(&self) -> &'static str {
         "asyn"
@@ -4616,358 +4717,6 @@ impl Record for AsynRecord {
         if let Some((stat, sevr)) = self.io_alarm.take() {
             rec_gbl_set_sevr(common, stat, sevr);
         }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "PORT" => Some(EpicsValue::String(self.port.clone().into())),
-            "ADDR" => Some(EpicsValue::Long(self.addr)),
-            "PCNCT" => Some(EpicsValue::Enum(self.pcnct as u16)),
-            "DRVINFO" => Some(EpicsValue::String(self.drvinfo.clone().into())),
-            "REASON" => Some(EpicsValue::Long(self.reason)),
-            "TMOD" => Some(EpicsValue::Enum(self.tmod as u16)),
-            "TMOT" => Some(EpicsValue::Double(self.tmot)),
-            "IFACE" => Some(EpicsValue::Enum(self.iface as u16)),
-            "OCTETIV" => Some(EpicsValue::Long(self.octetiv)),
-            "OPTIONIV" => Some(EpicsValue::Long(self.optioniv)),
-            "GPIBIV" => Some(EpicsValue::Long(self.gpibiv)),
-            "I32IV" => Some(EpicsValue::Long(self.i32iv)),
-            "UI32IV" => Some(EpicsValue::Long(self.ui32iv)),
-            "F64IV" => Some(EpicsValue::Long(self.f64iv)),
-            "AOUT" => Some(EpicsValue::String(self.aout.clone().into())),
-            "OEOS" => Some(EpicsValue::String(self.oeos.clone().into())),
-            "BOUT" => Some(EpicsValue::CharArray(
-                read_head(&self.bout, self.nowt, self.omax).into(),
-            )),
-            "OMAX" => Some(EpicsValue::Long(self.omax)),
-            "NOWT" => Some(EpicsValue::Long(self.nowt)),
-            "NAWT" => Some(EpicsValue::Long(self.nawt)),
-            "OFMT" => Some(EpicsValue::Enum(self.ofmt as u16)),
-            "AINP" => Some(EpicsValue::String(self.ainp.clone().into())),
-            "TINP" => Some(EpicsValue::String(self.tinp.clone().into())),
-            "IEOS" => Some(EpicsValue::String(self.ieos.clone().into())),
-            "BINP" => Some(EpicsValue::CharArray(
-                read_head(&self.binp, self.nord, self.imax).into(),
-            )),
-            "IMAX" => Some(EpicsValue::Long(self.imax)),
-            "NRRD" => Some(EpicsValue::Long(self.nrrd)),
-            "NORD" => Some(EpicsValue::Long(self.nord)),
-            "IFMT" => Some(EpicsValue::Enum(self.ifmt as u16)),
-            "EOMR" => Some(EpicsValue::Enum(self.eomr as u16)),
-            "I32INP" => Some(EpicsValue::Long(self.i32inp)),
-            "I32OUT" => Some(EpicsValue::Long(self.i32out)),
-            "UI32INP" => Some(EpicsValue::ULong(self.ui32inp)),
-            "UI32OUT" => Some(EpicsValue::ULong(self.ui32out)),
-            "UI32MASK" => Some(EpicsValue::ULong(self.ui32mask)),
-            "F64INP" => Some(EpicsValue::Double(self.f64inp)),
-            "F64OUT" => Some(EpicsValue::Double(self.f64out)),
-            "BAUD" => Some(EpicsValue::Enum(self.baud as u16)),
-            "LBAUD" => Some(EpicsValue::Long(self.lbaud)),
-            "PRTY" => Some(EpicsValue::Enum(self.prty as u16)),
-            "DBIT" => Some(EpicsValue::Enum(self.dbit as u16)),
-            "SBIT" => Some(EpicsValue::Enum(self.sbit as u16)),
-            "MCTL" => Some(EpicsValue::Enum(self.mctl as u16)),
-            "FCTL" => Some(EpicsValue::Enum(self.fctl as u16)),
-            "IXON" => Some(EpicsValue::Enum(self.ixon as u16)),
-            "IXOFF" => Some(EpicsValue::Enum(self.ixoff as u16)),
-            "IXANY" => Some(EpicsValue::Enum(self.ixany as u16)),
-            "HOSTINFO" => Some(EpicsValue::String(self.hostinfo.clone().into())),
-            "DRTO" => Some(EpicsValue::Enum(self.drto as u16)),
-            "UCMD" => Some(EpicsValue::Enum(self.ucmd as u16)),
-            "ACMD" => Some(EpicsValue::Enum(self.acmd as u16)),
-            "SPR" => Some(EpicsValue::UChar(self.spr as u8)),
-            "TMSK" => Some(EpicsValue::Long(self.tmsk)),
-            "TB0" => Some(EpicsValue::Enum(self.tb0 as u16)),
-            "TB1" => Some(EpicsValue::Enum(self.tb1 as u16)),
-            "TB2" => Some(EpicsValue::Enum(self.tb2 as u16)),
-            "TB3" => Some(EpicsValue::Enum(self.tb3 as u16)),
-            "TB4" => Some(EpicsValue::Enum(self.tb4 as u16)),
-            "TB5" => Some(EpicsValue::Enum(self.tb5 as u16)),
-            "TIOM" => Some(EpicsValue::Long(self.tiom)),
-            "TIB0" => Some(EpicsValue::Enum(self.tib0 as u16)),
-            "TIB1" => Some(EpicsValue::Enum(self.tib1 as u16)),
-            "TIB2" => Some(EpicsValue::Enum(self.tib2 as u16)),
-            "TINM" => Some(EpicsValue::Long(self.tinm)),
-            "TINB0" => Some(EpicsValue::Enum(self.tinb0 as u16)),
-            "TINB1" => Some(EpicsValue::Enum(self.tinb1 as u16)),
-            "TINB2" => Some(EpicsValue::Enum(self.tinb2 as u16)),
-            "TINB3" => Some(EpicsValue::Enum(self.tinb3 as u16)),
-            "TSIZ" => Some(EpicsValue::Long(self.tsiz)),
-            "TFIL" => Some(EpicsValue::String(self.tfil.clone().into())),
-            "AUCT" => Some(EpicsValue::Enum(self.auct as u16)),
-            "CNCT" => Some(EpicsValue::Enum(self.cnct as u16)),
-            "ENBL" => Some(EpicsValue::Enum(self.enbl as u16)),
-            "VAL" => Some(EpicsValue::Long(self.val)),
-            // C serves ERRS as a `DBR_CHAR` array of exactly `ERR_SIZE`
-            // elements (`cvt_dbaddr` :956-962, `get_array_info` :976-979) — the
-            // whole buffer, NUL-padded, not the message length. A `DBF_STRING`
-            // here clipped a 68-character connect diagnostic to 39 and handed
-            // the client the wrong DBR type (R18-85).
-            "ERRS" => {
-                let mut buf = self.errs.as_bytes().to_vec();
-                buf.resize(ERR_SIZE, 0);
-                Some(EpicsValue::CharArray(buf.into()))
-            }
-            "AQR" => Some(EpicsValue::UChar(self.aqr as u8)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        // Helper closures for type coercion
-        let to_i32 = |v: &EpicsValue| -> i32 { v.to_f64().unwrap_or(0.0) as i32 };
-        let to_u32 = |v: &EpicsValue| -> u32 { v.to_f64().unwrap_or(0.0) as u32 };
-        let to_f64 = |v: &EpicsValue| -> f64 { v.to_f64().unwrap_or(0.0) };
-        // The framework's put row has already rendered a number put to a
-        // string field, at this record's `get_precision` (`asynRecord.c:994`).
-        let to_str = |v: &EpicsValue| -> CaResult<String> {
-            match v {
-                EpicsValue::String(s) => Ok(s.as_str_lossy().into_owned()),
-                _ => Err(CaError::TypeMismatch(name.into())),
-            }
-        };
-        let to_bytes = |v: &EpicsValue| -> Vec<u8> {
-            match v {
-                EpicsValue::CharArray(b) => b.clone().to_vec(),
-                EpicsValue::String(s) => s.as_bytes().to_vec(),
-                _ => Vec::new(),
-            }
-        };
-
-        match name {
-            "PORT" => {
-                self.port = to_str(&value)?;
-            }
-            "ADDR" => {
-                self.addr = to_i32(&value);
-            }
-            "PCNCT" => {
-                self.pcnct = to_i32(&value);
-            }
-            "DRVINFO" => {
-                self.drvinfo = to_str(&value)?;
-            }
-            "REASON" => {
-                self.reason = to_i32(&value);
-            }
-            "TMOD" => {
-                self.tmod = to_i32(&value);
-            }
-            "TMOT" => {
-                self.tmot = to_f64(&value);
-            }
-            "IFACE" => {
-                self.iface = to_i32(&value);
-            }
-            "OCTETIV" => {
-                self.octetiv = to_i32(&value);
-            }
-            "OPTIONIV" => {
-                self.optioniv = to_i32(&value);
-            }
-            "GPIBIV" => {
-                self.gpibiv = to_i32(&value);
-            }
-            "I32IV" => {
-                self.i32iv = to_i32(&value);
-            }
-            "UI32IV" => {
-                self.ui32iv = to_i32(&value);
-            }
-            "F64IV" => {
-                self.f64iv = to_i32(&value);
-            }
-            "AOUT" => {
-                self.aout = to_str(&value)?;
-            }
-            "OEOS" => {
-                self.oeos = to_str(&value)?;
-            }
-            "BOUT" => {
-                self.put_array_field(AsynArrayField::Bout, to_bytes(&value));
-            }
-            "OMAX" => {
-                self.omax = to_i32(&value);
-            }
-            "NOWT" => {
-                self.nowt = to_i32(&value);
-            }
-            "NAWT" => {
-                self.nawt = to_i32(&value);
-            }
-            "OFMT" => {
-                self.ofmt = to_i32(&value);
-            }
-            "AINP" => {
-                self.ainp = to_str(&value)?;
-            }
-            "TINP" => {
-                self.tinp = to_str(&value)?;
-            }
-            "IEOS" => {
-                self.ieos = to_str(&value)?;
-            }
-            "BINP" => {
-                self.put_array_field(AsynArrayField::Binp, to_bytes(&value));
-            }
-            "IMAX" => {
-                self.imax = to_i32(&value);
-            }
-            "NRRD" => {
-                self.nrrd = to_i32(&value);
-            }
-            "NORD" => {
-                self.nord = to_i32(&value);
-            }
-            "IFMT" => {
-                self.ifmt = to_i32(&value);
-            }
-            "EOMR" => {
-                self.eomr = to_i32(&value);
-            }
-            "I32INP" => {
-                self.i32inp = to_i32(&value);
-            }
-            "I32OUT" => {
-                self.i32out = to_i32(&value);
-            }
-            "UI32INP" => {
-                self.ui32inp = to_u32(&value);
-            }
-            "UI32OUT" => {
-                self.ui32out = to_u32(&value);
-            }
-            "UI32MASK" => {
-                self.ui32mask = to_u32(&value);
-            }
-            "F64INP" => {
-                self.f64inp = to_f64(&value);
-            }
-            "F64OUT" => {
-                self.f64out = to_f64(&value);
-            }
-            "BAUD" => {
-                self.baud = to_i32(&value);
-            }
-            "LBAUD" => {
-                self.lbaud = to_i32(&value);
-            }
-            "PRTY" => {
-                self.prty = to_i32(&value);
-            }
-            "DBIT" => {
-                self.dbit = to_i32(&value);
-            }
-            "SBIT" => {
-                self.sbit = to_i32(&value);
-            }
-            "MCTL" => {
-                self.mctl = to_i32(&value);
-            }
-            "FCTL" => {
-                self.fctl = to_i32(&value);
-            }
-            "IXON" => {
-                self.ixon = to_i32(&value);
-            }
-            "IXOFF" => {
-                self.ixoff = to_i32(&value);
-            }
-            "IXANY" => {
-                self.ixany = to_i32(&value);
-            }
-            "HOSTINFO" => {
-                self.hostinfo = to_str(&value)?;
-            }
-            "DRTO" => {
-                self.drto = to_i32(&value);
-            }
-            "UCMD" => {
-                self.ucmd = to_i32(&value);
-            }
-            "ACMD" => {
-                self.acmd = to_i32(&value);
-            }
-            "SPR" => {
-                self.spr = to_i32(&value);
-            }
-            "TMSK" => {
-                self.tmsk = to_i32(&value);
-            }
-            "TB0" => {
-                self.tb0 = to_i32(&value);
-            }
-            "TB1" => {
-                self.tb1 = to_i32(&value);
-            }
-            "TB2" => {
-                self.tb2 = to_i32(&value);
-            }
-            "TB3" => {
-                self.tb3 = to_i32(&value);
-            }
-            "TB4" => {
-                self.tb4 = to_i32(&value);
-            }
-            "TB5" => {
-                self.tb5 = to_i32(&value);
-            }
-            "TIOM" => {
-                self.tiom = to_i32(&value);
-            }
-            "TIB0" => {
-                self.tib0 = to_i32(&value);
-            }
-            "TIB1" => {
-                self.tib1 = to_i32(&value);
-            }
-            "TIB2" => {
-                self.tib2 = to_i32(&value);
-            }
-            "TINM" => {
-                self.tinm = to_i32(&value);
-            }
-            "TINB0" => {
-                self.tinb0 = to_i32(&value);
-            }
-            "TINB1" => {
-                self.tinb1 = to_i32(&value);
-            }
-            "TINB2" => {
-                self.tinb2 = to_i32(&value);
-            }
-            "TINB3" => {
-                self.tinb3 = to_i32(&value);
-            }
-            "TSIZ" => {
-                self.tsiz = to_i32(&value);
-            }
-            "TFIL" => {
-                self.tfil = to_str(&value)?;
-            }
-            "AUCT" => {
-                self.auct = to_i32(&value);
-            }
-            "CNCT" => {
-                self.cnct = to_i32(&value);
-            }
-            "ENBL" => {
-                self.enbl = to_i32(&value);
-            }
-            "VAL" => {
-                self.val = to_i32(&value);
-            }
-            // `cvt_dbaddr` marks ERRS `SPC_NOMOD` (asynRecord.c:962); the
-            // database's NOMOD gate refuses a client put.
-            "ERRS" => self.store_errs(value)?,
-            "AQR" => {
-                self.aqr = to_i32(&value);
-            }
-            _ => {
-                return Err(CaError::FieldNotFound(name.to_string()));
-            }
-        }
-        Ok(())
     }
 
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
@@ -5153,9 +4902,9 @@ impl Record for AsynRecord {
                     // moves without its monitor is a field the operator's screen
                     // never learns about (R14-47).
                     // REMEMBER_STATE(cnct), re-read, POST_IF_NEW(cnct).
-                    self.old.status[19] = self.cnct;
+                    self.old.status[19] = self.cnct.into();
                     self.refresh_connected_state();
-                    if post_if_new(self.cnct, &mut self.old.status[19]) {
+                    if post_if_new(self.cnct.into(), &mut self.old.status[19]) {
                         self.mark(STATUS_AT.map(|at| at + 19));
                     }
                     self.cancel_io_interrupt_scan();
@@ -5506,7 +5255,7 @@ impl AsynRecord {
     fn mark_monitor(&mut self) {
         let mut bits = 0u128;
         if matches!(
-            TransferMode::from_u16(self.tmod as u16),
+            TransferMode::from_u16(self.tmod),
             TransferMode::Read | TransferMode::WriteRead
         ) {
             bits |= if self.ifmt == ASYN_FMT_ASCII {
@@ -5804,7 +5553,7 @@ mod tests {
             Some(EpicsValue::ULong(0x8000_0001))
         );
         // ...including from the DBR_DOUBLE form a CA client actually puts.
-        rec.put_field("UI32MASK", EpicsValue::Double(4294967295.0))
+        rec.put_field_internal("UI32MASK", EpicsValue::Double(4294967295.0))
             .unwrap();
         assert_eq!(
             rec.get_field("UI32MASK"),
@@ -6030,7 +5779,7 @@ mod tests {
     #[test]
     fn test_process_no_io_mode() {
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         let result = rec.process().unwrap();
         assert_eq!(result.result, RecordProcessResult::Complete);
     }
@@ -6038,7 +5787,7 @@ mod tests {
     #[test]
     fn test_process_not_connected() {
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
         rec.process().unwrap();
         // C `process()` on stateNoDevice (asynRecord.c:357).
         assert_eq!(rec.errs, "Not connect to a port");
@@ -6052,7 +5801,7 @@ mod tests {
     #[test]
     fn a_process_with_no_port_raises_state_minor() {
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
 
         rec.process().unwrap();
         assert_eq!(rec.errs, "Not connect to a port");
@@ -6080,8 +5829,8 @@ mod tests {
     #[test]
     fn a_canceled_queued_request_raises_state_major() {
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::Read as i32;
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.tmod = TransferMode::Read as u16;
+        rec.iface = InterfaceType::Int32 as u16;
 
         // C `cancelRequest` with the request still queued: `wasQueued == true`.
         rec.process_job.unrun(Unrun::Canceled);
@@ -6370,7 +6119,7 @@ mod tests {
             let mut rec = AsynRecord::default();
             rec.port = name.to_string();
             rec.connect_device().unwrap();
-            rec.tmod = TransferMode::NoIo as i32;
+            rec.tmod = TransferMode::NoIo as u16;
             (rec, rt)
         };
 
@@ -6411,7 +6160,7 @@ mod tests {
             "r10_47_noio",
             GpibSpyPort::new("r10_47_noio", calls.clone()),
         );
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         rec.errs = Errs::from("Read error, timeout");
 
         rec.process().unwrap();
@@ -7043,7 +6792,7 @@ mod tests {
             GpibSpyPort::new("r10_55_ucmd", calls.clone()),
         );
 
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         rec.ucmd = 1; // Device Clear (DCL)
         rec.process().unwrap();
 
@@ -7171,7 +6920,7 @@ mod tests {
         rec.connect_device().unwrap();
         assert_eq!(rec.gpibiv, 0, "an octet transport has no asynGpib");
 
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         rec.ucmd = 1;
         rec.process().unwrap();
         assert_eq!(rec.errs, "No asynGpib interface");
@@ -8014,7 +7763,7 @@ mod tests {
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.tmod = TransferMode::NoIo as i32; // process() does no I/O
+        rec.tmod = TransferMode::NoIo as u16; // process() does no I/O
         let _ = rec.connect_device();
         assert_eq!(rec.cnct, 1);
         assert_eq!(rec.tinm as u32, TraceInfoMask::TIME.bits());
@@ -8108,7 +7857,7 @@ mod tests {
         ascii.port = port_name.to_string();
         let _ = ascii.connect_device();
         ascii.iface = 0; // asynOctet
-        ascii.tmod = TransferMode::Read as i32;
+        ascii.tmod = TransferMode::Read as u16;
         ascii.imax = 256;
         ascii.ifmt = ASYN_FMT_ASCII;
         ascii.binp = b"SENTINEL".to_vec();
@@ -8128,7 +7877,7 @@ mod tests {
         binary.port = port_name.to_string();
         let _ = binary.connect_device();
         binary.iface = 0;
-        binary.tmod = TransferMode::Read as i32;
+        binary.tmod = TransferMode::Read as u16;
         binary.imax = 256;
         binary.ifmt = ASYN_FMT_BINARY;
         binary.ainp = "SENTINEL".to_string();
@@ -8216,8 +7965,8 @@ mod tests {
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
         let _ = rec.connect_device();
-        rec.iface = InterfaceType::Octet as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Octet as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.ifmt = ASYN_FMT_BINARY;
         rec.imax = 256;
         rec.process().unwrap();
@@ -8322,7 +8071,7 @@ mod tests {
         ascii.port = port_name.to_string();
         let _ = ascii.connect_device();
         ascii.iface = 0; // asynOctet
-        ascii.tmod = TransferMode::Read as i32;
+        ascii.tmod = TransferMode::Read as u16;
         ascii.imax = 256;
         ascii.ifmt = ASYN_FMT_ASCII;
         ascii.nord = 5;
@@ -8347,7 +8096,7 @@ mod tests {
         binary.port = port_name.to_string();
         let _ = binary.connect_device();
         binary.iface = 0;
-        binary.tmod = TransferMode::Read as i32;
+        binary.tmod = TransferMode::Read as u16;
         binary.imax = 256;
         binary.ifmt = ASYN_FMT_BINARY;
         binary.nord = 7;
@@ -8372,7 +8121,7 @@ mod tests {
         writer.port = port_name.to_string();
         let _ = writer.connect_device();
         writer.iface = 0;
-        writer.tmod = TransferMode::Write as i32;
+        writer.tmod = TransferMode::Write as u16;
         writer.ofmt = ASYN_FMT_ASCII;
         writer.aout = "hello".to_string();
         writer.nawt = 9;
@@ -8508,8 +8257,8 @@ mod tests {
             let mut rec = AsynRecord::default();
             rec.port = port_name.to_string();
             let _ = rec.connect_device();
-            rec.iface = iface as i32;
-            rec.tmod = tmod as i32;
+            rec.iface = iface as u16;
+            rec.tmod = tmod as u16;
             rec.process().unwrap();
             rec.errs.to_string()
         };
@@ -8626,8 +8375,8 @@ mod tests {
             rec.port = port_name.to_string();
             let _ = rec.connect_device();
             rec.resolved_reason = reason;
-            rec.iface = iface as i32;
-            rec.tmod = TransferMode::Read as i32;
+            rec.iface = iface as u16;
+            rec.tmod = TransferMode::Read as u16;
             rec.ui32mask = 0xFF;
             rec.i32inp = 9;
             rec.ui32inp = 9;
@@ -8869,8 +8618,8 @@ mod tests {
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
         let _ = rec.connect_device();
-        rec.iface = InterfaceType::Octet as i32;
-        rec.tmod = TransferMode::WriteRead as i32;
+        rec.iface = InterfaceType::Octet as u16;
+        rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
         rec.aout = "CMD".to_string();
@@ -8884,7 +8633,7 @@ mod tests {
         assert_eq!(read_alarm(&mut rec).1, AlarmSeverity::NoAlarm);
 
         // TMOD=Flush is a flush-only cycle: still nothing in ERRS.
-        rec.tmod = TransferMode::Flush as i32;
+        rec.tmod = TransferMode::Flush as u16;
         rec.process().unwrap();
         assert_eq!(rec.errs, "", "a flush-only cycle reports nothing either");
     }
@@ -8979,8 +8728,8 @@ mod tests {
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
         let _ = rec.connect_device();
-        rec.iface = InterfaceType::Octet as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Octet as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.ifmt = ASYN_FMT_ASCII;
 
         rec.process().unwrap();
@@ -9077,7 +8826,7 @@ mod tests {
         rec.port = port_name.to_string();
         let _ = rec.connect_device();
         rec.iface = 0; // asynOctet
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
         rec.imax = 256;
         rec.ifmt = ASYN_FMT_ASCII;
         rec.process().unwrap();
@@ -9104,7 +8853,7 @@ mod tests {
         bin.port = port_name.to_string();
         let _ = bin.connect_device();
         bin.iface = 0;
-        bin.tmod = TransferMode::Read as i32;
+        bin.tmod = TransferMode::Read as u16;
         bin.imax = 256;
         bin.ifmt = ASYN_FMT_BINARY;
         bin.process().unwrap();
@@ -9442,7 +9191,7 @@ mod tests {
         // --- Boundary 2: refused process I/O on the same disabled port. C
         // reports "queueRequest failed" with STATE/MINOR and never enters
         // performIO (asynRecord.c:342-361).
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
         rec.nord = 0;
         rec.process().unwrap();
         assert_eq!(
@@ -9570,12 +9319,12 @@ mod tests {
         entry_handle.set_enable(-1, false).unwrap();
         rec.baud = baud_choice_index("9600");
         rec.special("BAUD", true, &Default::default()).unwrap();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         rec.process().unwrap();
         assert_eq!(rec.errs, "queueRequest failed");
         entry_handle.set_enable(-1, true).unwrap();
-        rec.tmod = TransferMode::Read as i32;
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.tmod = TransferMode::Read as u16;
+        rec.iface = InterfaceType::Int32 as u16;
         rec.process().unwrap();
 
         let printed = std::fs::read_to_string(&path).unwrap();
@@ -9628,7 +9377,7 @@ mod tests {
         rec.port = port_name.to_string();
         rec.connect_device().unwrap();
         let port = rec.device_user.device().unwrap().handle.clone();
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
         rec.ofmt = ASYN_FMT_BINARY;
         rec.ifmt = ASYN_FMT_BINARY;
         (rec.omax, rec.imax) = (8, 16);
@@ -9642,9 +9391,9 @@ mod tests {
         let no_iface = (alarm_status::COMM_ALARM, AlarmSeverity::Major);
 
         port.set_enable(-1, false).unwrap();
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.iface = InterfaceType::Int32 as u16;
         process(&mut rec, "queueRequest failed", refused);
-        rec.iface = InterfaceType::Octet as i32;
+        rec.iface = InterfaceType::Octet as u16;
         (rec.nowt, rec.nrrd) = (500, 900);
         process(&mut rec, "queueRequest failed", refused);
         assert_eq!((rec.nowt, rec.nrrd), (500, 900));
@@ -9656,9 +9405,9 @@ mod tests {
         port.set_enable(-1, true).unwrap();
         process(&mut rec, "No asynGpib interface", no_iface);
         assert_eq!(rec.ucmd, 0);
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.iface = InterfaceType::Int32 as u16;
         process(&mut rec, "No asynInt32 interface", no_iface);
-        rec.iface = InterfaceType::Octet as i32;
+        rec.iface = InterfaceType::Octet as u16;
         rec.process().unwrap();
         assert_eq!((rec.nowt, rec.nrrd), (8, 16));
     }
@@ -9755,8 +9504,8 @@ mod tests {
             "one request for the set and its readback"
         );
 
-        rec.iface = InterfaceType::Octet as i32;
-        rec.tmod = TransferMode::WriteRead as i32;
+        rec.iface = InterfaceType::Octet as u16;
+        rec.tmod = TransferMode::WriteRead as u16;
         rec.aout = "hi".to_string();
         let before = gates();
         rec.process().unwrap();
@@ -10151,7 +9900,7 @@ mod tests {
             rec.port = port_name.to_string();
             let _ = rec.connect_device();
             rec.iface = 0; // asynOctet
-            rec.tmod = TransferMode::Write as i32;
+            rec.tmod = TransferMode::Write as u16;
             rec.ofmt = ASYN_FMT_ASCII;
             rec.aout = "hello".to_string(); // nwrite = 5
             rec.nawt = 99; // stale count from a previous cycle
@@ -10280,12 +10029,12 @@ mod tests {
         );
         register_port(port_name, handle, &crate::registry::open_owner()).unwrap();
 
-        let mk = |iface: i32, tmod: TransferMode| {
+        let mk = |iface: u16, tmod: TransferMode| {
             let mut rec = AsynRecord::default();
             rec.port = port_name.to_string();
             let _ = rec.connect_device();
             rec.iface = iface;
-            rec.tmod = tmod as i32;
+            rec.tmod = tmod as u16;
             rec.imax = 256;
             rec
         };
@@ -10612,12 +10361,12 @@ mod tests {
         );
     }
 
-    fn read_rec(port_name: &str, ifmt: i32, imax: i32, nrrd: i32) -> AsynRecord {
+    fn read_rec(port_name: &str, ifmt: u16, imax: i32, nrrd: i32) -> AsynRecord {
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
         let _ = rec.connect_device();
         rec.iface = 0;
-        rec.tmod = TransferMode::Read as i32;
+        rec.tmod = TransferMode::Read as u16;
         rec.ifmt = ifmt;
         rec.imax = imax;
         rec.nrrd = nrrd;
@@ -10720,8 +10469,8 @@ mod tests {
         let mut rec = AsynRecord::default();
         rec.port = port.to_string();
         let _ = rec.connect_device();
-        rec.iface = InterfaceType::Octet as i32;
-        rec.tmod = TransferMode::WriteRead as i32;
+        rec.iface = InterfaceType::Octet as u16;
+        rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
         rec.aout = "CMD".to_string();
@@ -10743,8 +10492,8 @@ mod tests {
     fn io_phase_plan_matches_c_perform_io() {
         let plan = |tmod: TransferMode, iface: InterfaceType| -> Vec<IoPhase> {
             let mut rec = AsynRecord::default();
-            rec.tmod = tmod as i32;
-            rec.iface = iface as i32;
+            rec.tmod = tmod as u16;
+            rec.iface = iface as u16;
             let mut plan = rec.build_io_plan();
             plan.missing = None; // the record has no port to ask
             io_phases(&plan).iter().collect()
@@ -10771,7 +10520,7 @@ mod tests {
         // A missing interface is the callback's one phase, whatever TMOD
         // (asynRecord.c:1328-1360).
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::Write as i32;
+        rec.tmod = TransferMode::Write as u16;
         let phases: Vec<IoPhase> = io_phases(&rec.build_io_plan()).iter().collect();
         assert_eq!(phases, [IoPhase::NoInterface("asynOctet")]);
     }
@@ -11231,7 +10980,7 @@ mod tests {
             let mut rec = AsynRecord::default();
             rec.port = port.to_string();
             rec.connect_device().unwrap();
-            rec.iface = InterfaceType::Octet as i32;
+            rec.iface = InterfaceType::Octet as u16;
             rec
         };
         // What the callback writes once it runs.
@@ -11242,7 +10991,7 @@ mod tests {
 
         // Binary output: NOWT > OMAX clamps to OMAX.
         let mut rec = on_port();
-        rec.tmod = TransferMode::WriteRead as i32;
+        rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_BINARY;
         rec.ifmt = ASYN_FMT_BINARY;
         rec.omax = 8;
@@ -11258,7 +11007,7 @@ mod tests {
         // ASCII input: the read capacity is sizeof(AINP), not IMAX
         // (asynRecord.c:1505-1506), so NRRD clamps to 40 even with IMAX=80.
         let mut ascii = on_port();
-        ascii.tmod = TransferMode::Read as i32;
+        ascii.tmod = TransferMode::Read as u16;
         ascii.ifmt = ASYN_FMT_ASCII;
         ascii.imax = 80;
         ascii.nrrd = 900;
@@ -11271,7 +11020,7 @@ mod tests {
         // A Read-only cycle still clamps NOWT, and a Write-only cycle still
         // clamps NRRD: C runs both clamps before any TMOD test.
         let mut read_only = on_port();
-        read_only.tmod = TransferMode::Read as i32;
+        read_only.tmod = TransferMode::Read as u16;
         read_only.ofmt = ASYN_FMT_BINARY;
         read_only.omax = 4;
         read_only.nowt = 99;
@@ -11281,7 +11030,7 @@ mod tests {
         // ASCII/Hybrid output is not length-bounded by NOWT in C, so the NOWT
         // clamp is Binary-only (asynRecord.c:1496-1501).
         let mut ascii_out = on_port();
-        ascii_out.tmod = TransferMode::Write as i32;
+        ascii_out.tmod = TransferMode::Write as u16;
         ascii_out.ofmt = ASYN_FMT_ASCII;
         ascii_out.omax = 4;
         ascii_out.nowt = 99;
@@ -11291,8 +11040,8 @@ mod tests {
         // A register interface never reaches performOctetIO, so neither field
         // is touched (asynRecord.c:1326-1360).
         let mut i32_rec = on_port();
-        i32_rec.iface = InterfaceType::Int32 as i32;
-        i32_rec.tmod = TransferMode::WriteRead as i32;
+        i32_rec.iface = InterfaceType::Int32 as u16;
+        i32_rec.tmod = TransferMode::WriteRead as u16;
         i32_rec.ofmt = ASYN_FMT_BINARY;
         i32_rec.omax = 8;
         i32_rec.nowt = 500;
@@ -11450,8 +11199,8 @@ mod tests {
         let mut rec = AsynRecord::default();
         rec.device_user
             .attach_for_test(canblock_int32_entry(7), rec.addr);
-        rec.tmod = TransferMode::Read as i32;
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.tmod = TransferMode::Read as u16;
+        rec.iface = InterfaceType::Int32 as u16;
         rec.resolved_reason = 0;
 
         // A live database handle whose record set does NOT contain this record:
@@ -11569,8 +11318,8 @@ mod tests {
             .attach_for_test(crate::registry::PortEntry { handle }, rec.addr);
         let db = PvDatabase::new();
         rec.set_async_context("ASYNSPQ_REC".into(), db.async_handle());
-        rec.tmod = TransferMode::Read as i32;
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.tmod = TransferMode::Read as u16;
+        rec.iface = InterfaceType::Int32 as u16;
 
         // The port thread is inside the driver, so nothing queued behind it runs.
         assert_eq!(
@@ -11684,8 +11433,8 @@ mod tests {
 
         let mut rec = AsynRecord::default();
         rec.device_user.attach_for_test(entry, rec.addr);
-        rec.tmod = TransferMode::Read as i32;
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.tmod = TransferMode::Read as u16;
+        rec.iface = InterfaceType::Int32 as u16;
         rec.resolved_reason = 0;
         let db = PvDatabase::new();
         rec.async_ctx = Some(("ASYNAQR_REC".into(), db.async_handle()));
@@ -13020,7 +12769,7 @@ A.OEOS
         // …and each of the three posting sites fired its monitor.
         assert_eq!(
             baud_sub.recv().await,
-            Some(EpicsValue::Enum(baud_choice_index("19200") as u16)),
+            Some(EpicsValue::Enum(baud_choice_index("19200"))),
             "getOptions posts BAUD (asynRecord.c:1926)"
         );
         assert_eq!(
@@ -13115,8 +12864,8 @@ A.OEOS
                 .unwrap();
             rec.port = port_name.to_string();
             rec.special("PORT", true, &Default::default()).unwrap();
-            rec.iface = InterfaceType::Octet as i32;
-            rec.tmod = TransferMode::Read as i32;
+            rec.iface = InterfaceType::Octet as u16;
+            rec.tmod = TransferMode::Read as u16;
             rec.ifmt = ASYN_FMT_ASCII;
         }
 
@@ -13447,7 +13196,7 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         let _ = rec.connect_device();
         assert_eq!(rec.cnct, 1);
 
@@ -13516,7 +13265,7 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         let _ = rec.connect_device();
         assert_eq!(rec.cnct, 1);
         rec.status_dirty.store(false, Ordering::Release);
@@ -13595,7 +13344,7 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         let _ = rec.connect_device();
         assert_eq!(rec.cnct, 1);
 
@@ -13669,7 +13418,7 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.tmod = TransferMode::NoIo as i32;
+        rec.tmod = TransferMode::NoIo as u16;
         let _ = rec.connect_device();
         assert_eq!(rec.cnct, 1);
         let foreign_exception = |mask| {
@@ -13810,8 +13559,8 @@ A.OEOS
 
         // performIO refuses the interface the port does not implement, with
         // COMM_ALARM/MAJOR_ALARM and no I/O (C :1345-1348).
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.process().unwrap();
         assert_eq!(rec.errs, "No asynInt32 interface");
         assert_eq!(rec.i32inp, 0, "no read ran");
@@ -13821,7 +13570,7 @@ A.OEOS
         assert_eq!(c.nsev, AlarmSeverity::Major);
 
         // The interface it does implement still runs.
-        rec.iface = InterfaceType::Octet as i32;
+        rec.iface = InterfaceType::Octet as u16;
         rec.errs = Errs::EMPTY;
         rec.imax = 16;
         rec.ifmt = ASYN_FMT_ASCII;
@@ -14036,7 +13785,7 @@ A.OEOS
     #[test]
     fn an_io_timeout_is_not_a_queue_timeout() {
         let mut rec = AsynRecord::default();
-        rec.tmod = TransferMode::WriteRead as i32;
+        rec.tmod = TransferMode::WriteRead as u16;
         let plan = rec.build_io_plan();
 
         let mut out = IoOutcome::default();
@@ -14566,7 +14315,7 @@ A.OEOS
             (rec, rt)
         };
         let cnct = |rec: &mut AsynRecord, value: &str| {
-            rec.put_field("CNCT", EpicsValue::String(value.into()))
+            rec.put_field_internal("CNCT", EpicsValue::String(value.into()))
                 .unwrap();
             rec.special("CNCT", true, &Default::default()).unwrap();
         };
@@ -14902,8 +14651,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_int32".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
 
         // iocInit: the DSET hands the framework the record's scan list, which is
@@ -14953,8 +14702,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_not_armed".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -14989,8 +14738,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_drop".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15046,8 +14795,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r12_46_no_port".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15108,8 +14857,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r12_46_rearm".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15147,8 +14896,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r12_46_with_port".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15185,7 +14934,7 @@ A.OEOS
         let (rt, _reads) = io_intr_port("r11_46_octet");
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_octet".to_string();
-        rec.iface = InterfaceType::Octet as i32;
+        rec.iface = InterfaceType::Octet as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15204,7 +14953,7 @@ A.OEOS
         let (rt, _reads) = io_intr_port("r11_46_f64");
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_f64".to_string();
-        rec.iface = InterfaceType::Float64 as i32;
+        rec.iface = InterfaceType::Float64 as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15217,7 +14966,7 @@ A.OEOS
         let (rt, _reads) = io_intr_port("r11_46_ui32");
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_ui32".to_string();
-        rec.iface = InterfaceType::UInt32Digital as i32;
+        rec.iface = InterfaceType::UInt32Digital as u16;
         rec.ui32mask = 0x0F;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
@@ -15287,7 +15036,7 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = port_name.to_string();
-        rec.iface = InterfaceType::Int32 as i32;
+        rec.iface = InterfaceType::Int32 as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15319,8 +15068,8 @@ A.OEOS
 
         let mut rec = AsynRecord::default();
         rec.port = "r11_46_cancel".to_string();
-        rec.iface = InterfaceType::Int32 as i32;
-        rec.tmod = TransferMode::Read as i32;
+        rec.iface = InterfaceType::Int32 as u16;
+        rec.tmod = TransferMode::Read as u16;
         rec.connect_device().unwrap();
         let scan = rec.io_intr_scan();
         let _wakeups = scan.take_receiver().unwrap();
@@ -15358,7 +15107,7 @@ A.OEOS
                     rec.reason = 3;
                     reason = 3;
                 }
-                "IFACE" => rec.iface = InterfaceType::Int32 as i32,
+                "IFACE" => rec.iface = InterfaceType::Int32 as u16,
                 "UI32MASK" => rec.ui32mask = 0x0F,
                 "PCNCT" => rec.pcnct = 0,
                 _ => unreachable!(),

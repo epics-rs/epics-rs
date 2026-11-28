@@ -227,8 +227,8 @@ fn a_blocking_port_cycle_queues_and_completes_without_allocating() {
             (InterfaceType::Int32, TransferMode::Read),
             (InterfaceType::Octet, TransferMode::Write),
         ] {
-            rec.iface = iface as i32;
-            rec.tmod = tmod as i32;
+            rec.iface = iface as u16;
+            rec.tmod = tmod as u16;
             blocking_cycle(&mut rec);
             let allocs: u64 = (0..3).map(|_| blocking_cycle(&mut rec)).sum();
             assert_eq!(allocs, 0, "{iface:?} {tmod:?}");

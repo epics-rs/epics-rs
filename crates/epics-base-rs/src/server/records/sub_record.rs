@@ -1,6 +1,7 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{InputFetchPolicy, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Number of subroutine input arguments. C `subRecord.c`:
@@ -54,6 +55,8 @@ const INP_VAL_PAIRS: [(&str, &str); INP_ARG_MAX] = [
 /// process. C `subRecord.c` exposes 21 inputs `A..U` fed from links
 /// `INPA..INPU`; the subroutine itself is invoked by the framework
 /// (`RecordInstance::subroutine`).
+#[derive(RecordFields)]
+#[record(type = "sub", link_else = Self::link_other_text, get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct SubRecord {
     pub val: f64,
     pub snam: PvString,
@@ -63,10 +66,13 @@ pub struct SubRecord {
     /// `.db` load, not runtime-settable by clients.
     pub inam: PvString,
     /// Input links `INPA..INPU`.
+    #[state]
     pub inp: [PvString; INP_ARG_MAX],
     /// Input values `A..U`.
+    #[state]
     pub a: [f64; INP_ARG_MAX],
     /// `LA..LU`: the `A..U` `monitor()` last posted.
+    #[state]
     pub la: [f64; INP_ARG_MAX],
     /// Monitor / archive deadbands and last-posted trackers. C
     /// `subRecord.c::monitor` (lines 386-394) gates the `VAL` post on the
@@ -75,15 +81,21 @@ pub struct SubRecord {
     /// the HxSV/LxSV severities and HYST are framework-common fields
     /// (`RecordInstance` allocates an `AnalogAlarmConfig` for `sub`); only
     /// these record-owned trackers live here, mirroring `calc`.
+    #[field(put = Self::put_mdel_adel_lalm_mlst_alst)]
     pub mdel: f64,
+    #[field(put = Self::put_mdel_adel_lalm_mlst_alst)]
     pub adel: f64,
+    #[field(put = Self::put_mdel_adel_lalm_mlst_alst)]
     pub lalm: f64,
+    #[field(put = Self::put_mdel_adel_lalm_mlst_alst)]
     pub mlst: f64,
+    #[field(put = Self::put_mdel_adel_lalm_mlst_alst)]
     pub alst: f64,
     /// Bad-return severity (`menuAlarmSevr`, default NO_ALARM). C
     /// `subRecord.c::do_sub` raises `SOFT_ALARM` at this severity when the
     /// subroutine returns a negative status (applied by the framework's
     /// `run_registered_subroutine`).
+    #[field(put = Self::put_brsv)]
     pub brsv: i16,
 }
 
@@ -106,6 +118,89 @@ impl Default for SubRecord {
     }
 }
 
+impl SubRecord {
+    /// The link fields no member stores.
+    #[inline(always)]
+    fn link_other_text(&self, link_field: &str) -> Option<&[u8]> {
+        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
+            return None;
+        };
+        let slot = usize::from(slot.checked_sub(b'A')?);
+        self.inp.get(slot).map(PvString::as_bytes)
+    }
+
+    #[inline(always)]
+    fn put_mdel_adel_lalm_mlst_alst(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        let v = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        match name {
+            "MDEL" => self.mdel = v,
+            "ADEL" => self.adel = v,
+            "LALM" => self.lalm = v,
+            "MLST" => self.mlst = v,
+            "ALST" => self.alst = v,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_brsv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.brsv = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))? as i16;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(idx) = INP_NAMES.iter().position(|&n| n == name) {
+            return Some(EpicsValue::String(self.inp[idx].clone().into()));
+        }
+        if let Some(idx) = VAL_NAMES.iter().position(|&n| n == name) {
+            return Some(EpicsValue::Double(self.a[idx]));
+        }
+        if let Some(idx) = PREV_NAMES.iter().position(|&n| n == name) {
+            return Some(EpicsValue::Double(self.la[idx]));
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(idx) = INP_NAMES.iter().position(|&n| n == name) {
+            return match value {
+                EpicsValue::String(s) => {
+                    self.inp[idx] = s;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            };
+        }
+        if let Some(idx) = VAL_NAMES.iter().position(|&n| n == name) {
+            self.a[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+            return Ok(());
+        }
+        if let Some(idx) = PREV_NAMES.iter().position(|&n| n == name) {
+            self.la[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+            return Ok(());
+        }
+        Err(CaError::FieldNotFound(name.to_string()))
+    }
+}
+
+#[record_impl]
 impl Record for SubRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::sub;
         fields:
@@ -260,56 +355,12 @@ impl Record for SubRecord {
         false
     }
 
-    /// C reads `prec->inpa..inpu` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 21 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        let slot = usize::from(slot.checked_sub(b'A')?);
-        self.inp.get(slot).map(PvString::as_bytes)
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => return Some(EpicsValue::Double(self.val)),
-            "SNAM" => return Some(EpicsValue::String(self.snam.clone())),
-            "INAM" => return Some(EpicsValue::String(self.inam.clone())),
-            "MDEL" => return Some(EpicsValue::Double(self.mdel)),
-            "ADEL" => return Some(EpicsValue::Double(self.adel)),
-            "LALM" => return Some(EpicsValue::Double(self.lalm)),
-            "MLST" => return Some(EpicsValue::Double(self.mlst)),
-            "ALST" => return Some(EpicsValue::Double(self.alst)),
-            "BRSV" => return Some(EpicsValue::Short(self.brsv)),
-            _ => {}
-        }
-        if let Some(idx) = INP_NAMES.iter().position(|&n| n == name) {
-            return Some(EpicsValue::String(self.inp[idx].clone().into()));
-        }
-        if let Some(idx) = VAL_NAMES.iter().position(|&n| n == name) {
-            return Some(EpicsValue::Double(self.a[idx]));
-        }
-        if let Some(idx) = PREV_NAMES.iter().position(|&n| n == name) {
-            return Some(EpicsValue::Double(self.la[idx]));
-        }
-        None
     }
 
     /// C `subRecord.c::special` (SPC_MOD on SNAM, `:188-193`) resolves the name
@@ -320,82 +371,6 @@ impl Record for SubRecord {
     /// performed by the put owner; see [`Record::is_subroutine_name_field`].
     fn is_subroutine_name_field(&self, field: &str) -> bool {
         field == "SNAM"
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                return match value {
-                    EpicsValue::Double(v) => {
-                        self.val = v;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch("VAL".into())),
-                };
-            }
-            "SNAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.snam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch("SNAM".into())),
-                };
-            }
-            "INAM" => {
-                return match value {
-                    EpicsValue::String(s) => {
-                        self.inam = s;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch("INAM".into())),
-                };
-            }
-            "MDEL" | "ADEL" | "LALM" | "MLST" | "ALST" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                match name {
-                    "MDEL" => self.mdel = v,
-                    "ADEL" => self.adel = v,
-                    "LALM" => self.lalm = v,
-                    "MLST" => self.mlst = v,
-                    "ALST" => self.alst = v,
-                    _ => unreachable!(),
-                }
-                return Ok(());
-            }
-            "BRSV" => {
-                self.brsv = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("BRSV".into()))?
-                    as i16;
-                return Ok(());
-            }
-            _ => {}
-        }
-        if let Some(idx) = INP_NAMES.iter().position(|&n| n == name) {
-            return match value {
-                EpicsValue::String(s) => {
-                    self.inp[idx] = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            };
-        }
-        if let Some(idx) = VAL_NAMES.iter().position(|&n| n == name) {
-            self.a[idx] = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-            return Ok(());
-        }
-        if let Some(idx) = PREV_NAMES.iter().position(|&n| n == name) {
-            self.la[idx] = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-            return Ok(());
-        }
-        Err(CaError::FieldNotFound(name.to_string()))
     }
 
     /// C `subRecord.c:104`: every CONSTANT input link is loaded into its value

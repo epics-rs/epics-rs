@@ -1,13 +1,16 @@
 use super::calc_compile;
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
-    CycleCell, CycleRead, CycleValue, FieldSlot, InputFetchPolicy, ProcessOutcome, Record,
+    CycleCell, CycleValue, FieldSlot, InputFetchPolicy, ProcessOutcome, Record,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Calc record — evaluates CALC expression with inputs A-U.
 ///
 /// Matches epics-base PR #655 (12 → 21 inputs, A-L → A-U).
+#[derive(RecordFields)]
+#[record(type = "calc", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct CalcRecord {
     pub val: f64,
     pub calc: String,
@@ -23,54 +26,82 @@ pub struct CalcRecord {
     pub alst: f64,
     pub mlst: f64,
     // Input link strings (INPA..INPU)
+    #[field(put = Self::put_inp_link)]
     inpa: PvString,
+    #[field(put = Self::put_inp_link)]
     inpb: PvString,
+    #[field(put = Self::put_inp_link)]
     inpc: PvString,
+    #[field(put = Self::put_inp_link)]
     inpd: PvString,
+    #[field(put = Self::put_inp_link)]
     inpe: PvString,
+    #[field(put = Self::put_inp_link)]
     inpf: PvString,
+    #[field(put = Self::put_inp_link)]
     inpg: PvString,
+    #[field(put = Self::put_inp_link)]
     inph: PvString,
+    #[field(put = Self::put_inp_link)]
     inpi: PvString,
+    #[field(put = Self::put_inp_link)]
     inpj: PvString,
+    #[field(put = Self::put_inp_link)]
     inpk: PvString,
+    #[field(put = Self::put_inp_link)]
     inpl: PvString,
+    #[field(put = Self::put_inp_link)]
     inpm: PvString,
+    #[field(put = Self::put_inp_link)]
     inpn: PvString,
+    #[field(put = Self::put_inp_link)]
     inpo: PvString,
+    #[field(put = Self::put_inp_link)]
     inpp: PvString,
+    #[field(put = Self::put_inp_link)]
     inpq: PvString,
+    #[field(put = Self::put_inp_link)]
     inpr: PvString,
+    #[field(put = Self::put_inp_link)]
     inps: PvString,
+    #[field(put = Self::put_inp_link)]
     inpt: PvString,
+    #[field(put = Self::put_inp_link)]
     inpu: PvString,
     /// Bit `i` set ⟺ `INP<i>` is non-empty. Written only by
     /// [`Self::set_inp_link`], the single writer of the 21 texts, so
     /// [`Record::set_input_link_slots`] answers off it without touching them.
+    #[state]
     inp_set: u64,
     /// [`Record::input_links_generation`]: moved on by [`Self::set_inp_link`],
     /// the one writer of `INPA..INPU` (private fields — nothing else can
     /// store a text without going through it).
+    #[state]
     inp_generation: u64,
     // Input values A-U
+    #[state]
     pub vars: [f64; crate::calc::CALC_NARGS],
     // Previous values LA-LU (saved after each process)
+    #[state]
     pub prev: [f64; crate::calc::CALC_NARGS],
     // This cycle's `calcPerform` outcome (C `calcRecord.c:121-123`). A per-cycle
     // fact, not record state: `check_alarms` — the owner of this record's alarm
     // transitions — consumes it, so it cannot outlive the cycle that set it.
+    #[state]
     calc_alarm: bool,
     // This cycle's `fetch_values()` outcome, pushed by the framework through
     // `set_fetch_gate_failed`. C `calcRecord.c::process` (120) runs
     // `calcPerform` only `if (fetch_values(prec) == 0)`, so a failed input link
     // freezes VAL and UDF and raises no CALC_ALARM — while everything after the
     // calc (LA..LU advance, alarms, monitors, forward link) still runs.
+    #[state]
     fetch_gate_failed: bool,
     // This cycle ran `calcPerform` and it SUCCEEDED — the one condition under
     // which C writes `prec->udf` (`calcRecord.c:124`, the `else` of the
     // `calcPerform` test, itself inside the `fetch_values` gate at `:120`).
     // Consumed by `check_alarms`, which owns the write; a cycle that never sets
     // it leaves UDF frozen, which is what the gated arms of C do.
+    #[state]
     value_computed: bool,
     // Alarm-range time-constant filter (epics-base calcRecord.c::checkAlarms).
     // AFTC > 0 enables an exponential smoothing of the integer alarmRange
@@ -81,13 +112,16 @@ pub struct CalcRecord {
     // C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     // empty `END_EXPRESSION` postfix, which `calcPerform` refuses to run — the
     // record then alarms on every process. See [`calc_compile`].
+    #[state]
     rpcl: crate::calc::Rpcl<CALC_RPCL_SIZE>,
     // C `prec->name`, handed over at creation by `set_async_context`. Only the
     // record knows it, which is why C prints its bad-CALC report from
     // `init_record`/`special` and not from `postfix()`.
+    #[state]
     name: Option<crate::types::RecordName>,
     // The refused CALC put's report, made by `special` under the put's hold
     // and taken by the put's owner through `take_put_report`.
+    #[state]
     put_report: Option<crate::server::recgbl::PutReport>,
 }
 
@@ -246,15 +280,12 @@ impl CalcRecord {
         self.inp_generation += 1;
     }
 
-    fn put_inp_link(
-        &mut self,
-        slot: usize,
-        field: &'static str,
-        value: EpicsValue,
-    ) -> CaResult<()> {
+    /// The put of `INPA`..`INPU`, whose last letter is the slot.
+    #[inline(always)]
+    fn put_inp_link(&mut self, field: &'static str, value: EpicsValue) -> CaResult<()> {
         match value {
             EpicsValue::String(s) => {
-                self.set_inp_link(slot, s);
+                self.set_inp_link(usize::from(field.as_bytes()[3] - b'A'), s);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(field.into())),
@@ -304,6 +335,33 @@ fn prev_index(name: &str) -> Option<usize> {
     }
 }
 
+impl CalcRecord {
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(i) = var_index(name) {
+            return Some(EpicsValue::Double(self.vars[i]));
+        }
+        prev_index(name).map(|i| EpicsValue::Double(self.prev[i]))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        match var_index(name) {
+            Some(i) => match value.to_f64() {
+                Some(f) => {
+                    self.vars[i] = f;
+                    Ok(())
+                }
+                None => Err(CaError::TypeMismatch(name.into())),
+            },
+            None => Err(CaError::FieldNotFound(name.to_string())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for CalcRecord {
     fn acts_before_process(&self) -> bool {
         false
@@ -463,54 +521,6 @@ impl Record for CalcRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C reads `prec->inpa..inpu` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 21 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        // INPA..INPU differ in their last byte alone, so the cycle's 21 asks
-        // cost one shape test and one indexed branch instead of 21 name
-        // compares.
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        Some(match slot {
-            b'A' => self.inpa.as_bytes(),
-            b'B' => self.inpb.as_bytes(),
-            b'C' => self.inpc.as_bytes(),
-            b'D' => self.inpd.as_bytes(),
-            b'E' => self.inpe.as_bytes(),
-            b'F' => self.inpf.as_bytes(),
-            b'G' => self.inpg.as_bytes(),
-            b'H' => self.inph.as_bytes(),
-            b'I' => self.inpi.as_bytes(),
-            b'J' => self.inpj.as_bytes(),
-            b'K' => self.inpk.as_bytes(),
-            b'L' => self.inpl.as_bytes(),
-            b'M' => self.inpm.as_bytes(),
-            b'N' => self.inpn.as_bytes(),
-            b'O' => self.inpo.as_bytes(),
-            b'P' => self.inpp.as_bytes(),
-            b'Q' => self.inpq.as_bytes(),
-            b'R' => self.inpr.as_bytes(),
-            b'S' => self.inps.as_bytes(),
-            b'T' => self.inpt.as_bytes(),
-            b'U' => self.inpu.as_bytes(),
-            _ => return None,
-        })
-    }
-
-    /// C `monitor()` and `checkAlarms` read these as struct members. `calc`
-    /// declares no OVAL and no HYST (`calcRecord.dbd.pod`).
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
-            CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
-            CycleCell::Oval | CycleCell::Hyst => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
@@ -518,184 +528,6 @@ impl Record for CalcRecord {
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        if let Some(i) = var_index(name) {
-            return Some(EpicsValue::Double(self.vars[i]));
-        }
-        if let Some(i) = prev_index(name) {
-            return Some(EpicsValue::Double(self.prev[i]));
-        }
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "CALC" => Some(EpicsValue::String(self.calc.clone().into())),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "AFTC" => Some(EpicsValue::Double(self.aftc)),
-            "AFVL" => Some(EpicsValue::Double(self.afvl)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "INPA" => Some(EpicsValue::String(self.inpa.clone().into())),
-            "INPB" => Some(EpicsValue::String(self.inpb.clone().into())),
-            "INPC" => Some(EpicsValue::String(self.inpc.clone().into())),
-            "INPD" => Some(EpicsValue::String(self.inpd.clone().into())),
-            "INPE" => Some(EpicsValue::String(self.inpe.clone().into())),
-            "INPF" => Some(EpicsValue::String(self.inpf.clone().into())),
-            "INPG" => Some(EpicsValue::String(self.inpg.clone().into())),
-            "INPH" => Some(EpicsValue::String(self.inph.clone().into())),
-            "INPI" => Some(EpicsValue::String(self.inpi.clone().into())),
-            "INPJ" => Some(EpicsValue::String(self.inpj.clone().into())),
-            "INPK" => Some(EpicsValue::String(self.inpk.clone().into())),
-            "INPL" => Some(EpicsValue::String(self.inpl.clone().into())),
-            "INPM" => Some(EpicsValue::String(self.inpm.clone().into())),
-            "INPN" => Some(EpicsValue::String(self.inpn.clone().into())),
-            "INPO" => Some(EpicsValue::String(self.inpo.clone().into())),
-            "INPP" => Some(EpicsValue::String(self.inpp.clone().into())),
-            "INPQ" => Some(EpicsValue::String(self.inpq.clone().into())),
-            "INPR" => Some(EpicsValue::String(self.inpr.clone().into())),
-            "INPS" => Some(EpicsValue::String(self.inps.clone().into())),
-            "INPT" => Some(EpicsValue::String(self.inpt.clone().into())),
-            "INPU" => Some(EpicsValue::String(self.inpu.clone().into())),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        if let Some(i) = var_index(name) {
-            return match value.to_f64() {
-                Some(f) => {
-                    self.vars[i] = f;
-                    Ok(())
-                }
-                None => Err(CaError::TypeMismatch(name.into())),
-            };
-        }
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            // C `dbPut` stores the string first and only then runs
-            // `special(SPC_CALC)`, which is what re-compiles RPCL and decides
-            // whether the put is accepted. `Self::special` owns both — a bad
-            // expression must still be stored here (C stores it) so that
-            // `caget calc.CALC` reads back what the client wrote.
-            "CALC" => match value {
-                EpicsValue::String(s) => {
-                    self.calc = s.as_str_lossy().into_owned();
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("CALC".into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(s) => {
-                    self.egu.set_bytes(s.as_bytes());
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "HOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.hopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LOPR" => match value {
-                EpicsValue::Double(v) => {
-                    self.lopr = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ADEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.adel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AFTC" => match value {
-                EpicsValue::Double(v) => {
-                    self.aftc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AFVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.afvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "LALM" => match value {
-                EpicsValue::Double(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ALST" => match value {
-                EpicsValue::Double(v) => {
-                    self.alst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::Double(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "INPA" => self.put_inp_link(0, "INPA", value),
-            "INPB" => self.put_inp_link(1, "INPB", value),
-            "INPC" => self.put_inp_link(2, "INPC", value),
-            "INPD" => self.put_inp_link(3, "INPD", value),
-            "INPE" => self.put_inp_link(4, "INPE", value),
-            "INPF" => self.put_inp_link(5, "INPF", value),
-            "INPG" => self.put_inp_link(6, "INPG", value),
-            "INPH" => self.put_inp_link(7, "INPH", value),
-            "INPI" => self.put_inp_link(8, "INPI", value),
-            "INPJ" => self.put_inp_link(9, "INPJ", value),
-            "INPK" => self.put_inp_link(10, "INPK", value),
-            "INPL" => self.put_inp_link(11, "INPL", value),
-            "INPM" => self.put_inp_link(12, "INPM", value),
-            "INPN" => self.put_inp_link(13, "INPN", value),
-            "INPO" => self.put_inp_link(14, "INPO", value),
-            "INPP" => self.put_inp_link(15, "INPP", value),
-            "INPQ" => self.put_inp_link(16, "INPQ", value),
-            "INPR" => self.put_inp_link(17, "INPR", value),
-            "INPS" => self.put_inp_link(18, "INPS", value),
-            "INPT" => self.put_inp_link(19, "INPT", value),
-            "INPU" => self.put_inp_link(20, "INPU", value),
-            _ => Err(CaError::FieldNotFound(name.to_string())),
-        }
     }
 
     /// C `calcRecord.c:103`: every CONSTANT input link is loaded into its value

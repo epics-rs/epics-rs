@@ -1,5 +1,6 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{FieldDeclaration, MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::PvString;
 use crate::types::{EpicsValue, SharedArray};
 
@@ -224,26 +225,39 @@ impl LongStringVal {
 // Long string input record (EPICS 7).
 // Native CA type is DBR_CHAR array; SIZV (default 256) sets the max byte count.
 // LEN and OLEN are VAL's and OVAL's element counts.
+#[derive(RecordFields)]
+#[record(type = "lsi", get_else = Self::get_other_field)]
 pub struct LsiRecord {
+    #[field(hand, get = Self::val, put = Self::put_val)]
     pub val: LongStringVal,
+    #[field(hand, get = Self::get_oval)]
     pub oval: LongStringVal,
+    #[field(put = Self::put_sizv)]
     pub sizv: u16,
+    #[field(put = Self::put_simm)]
     pub simm: i16,
+    #[field(put = Self::put_siml)]
     pub siml: PvString,
+    #[field(put = Self::put_siol)]
     pub siol: PvString,
+    #[field(put = Self::put_sims)]
     pub sims: i16,
+    #[field(put = Self::put_sdly)]
     pub sdly: f64,
     /// `menuPost` Post Value Monitors: `menuPost_OnChange` (0, default)
     /// posts DBE_VALUE only on a real change; `menuPost_Always` (1) posts
     /// DBE_VALUE every write (C `lsiRecord.dbd.pod` MPST, monitor:
     /// `if (mpst == menuPost_Always) events |= DBE_VALUE;`).
+    #[field(put = Self::put_mpst)]
     pub mpst: i16,
     /// `menuPost` Post Archive Monitors: same as [`Self::mpst`] for the
     /// DBE_LOG (archive) mask (C `lsiRecord.dbd.pod` APST, monitor:
     /// `if (apst == menuPost_Always) events |= DBE_LOG;`).
+    #[field(put = Self::put_apst)]
     pub apst: i16,
     /// LEN owed by `special()` on a VAL put, or by `monitor()`'s
     /// `len != olen` on the cycle it ran; `take_cycle_posted_fields` takes it.
+    #[state]
     len_marked: bool,
 }
 
@@ -296,6 +310,112 @@ impl LsiRecord {
     }
 }
 
+impl LsiRecord {
+    #[inline(always)]
+    fn put_sizv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // SIZV is DBF_USHORT (lsiRecord.dbd.pod:75): a client put
+        // arrives as UShort, internal callers may still pass Short.
+        self.sizv = match value {
+            EpicsValue::UShort(v) => v,
+            EpicsValue::Short(v) => v as u16,
+            _ => return Err(CaError::TypeMismatch("SIZV".into())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.simm = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMM".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siml(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siml = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIML".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siol(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siol = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIOL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.sims = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMS".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sdly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            self.sdly = v;
+        } else {
+            return Err(CaError::TypeMismatch("SDLY".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mpst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.mpst = v;
+        } else {
+            return Err(CaError::TypeMismatch("MPST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_apst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.apst = v;
+        } else {
+            return Err(CaError::TypeMismatch("APST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_oval(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::CharArray(self.oval.elements().clone()))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let capacity = self.capacity();
+        self.val.put(value, capacity)
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "LEN" => Some(EpicsValue::ULong(self.val.len())),
+            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
+            _ => None,
+        }
+    }
+}
+
+#[record_impl]
 impl Record for LsiRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::lsi;
         fields:;
@@ -523,40 +643,6 @@ impl Record for LsiRecord {
         }
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => self.val(),
-            "OVAL" => Some(EpicsValue::CharArray(self.oval.elements().clone())),
-            "SIZV" => Some(EpicsValue::UShort(self.sizv)),
-            "LEN" => Some(EpicsValue::ULong(self.val.len())),
-            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "MPST" => Some(EpicsValue::Short(self.mpst)),
-            "APST" => Some(EpicsValue::Short(self.apst)),
-            _ => None,
-        }
-    }
-
     /// C `lsiRecord.c:46-55`: SIZV clamps to [16, 0x7fff] and sizes VAL.
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
@@ -575,75 +661,6 @@ impl Record for LsiRecord {
             ("LEN", EpicsValue::ULong(n)) => self.val.set_len(n),
             ("OLEN", EpicsValue::ULong(n)) => self.oval.set_len(n),
             (name, value) => return self.put_field(name, value),
-        }
-        Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                let capacity = self.capacity();
-                self.val.put(value, capacity)?;
-            }
-            "SIZV" => {
-                // SIZV is DBF_USHORT (lsiRecord.dbd.pod:75): a client put
-                // arrives as UShort, internal callers may still pass Short.
-                self.sizv = match value {
-                    EpicsValue::UShort(v) => v,
-                    EpicsValue::Short(v) => v as u16,
-                    _ => return Err(CaError::TypeMismatch("SIZV".into())),
-                };
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMM".into()));
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIML".into()));
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIOL".into()));
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMS".into()));
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SDLY".into()));
-                }
-            }
-            "MPST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.mpst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("MPST".into()));
-                }
-            }
-            "APST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.apst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("APST".into()));
-                }
-            }
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
         }
         Ok(())
     }

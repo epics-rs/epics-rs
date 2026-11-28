@@ -1,3 +1,4 @@
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,8 @@ const DELAY_CALLBACK: DelayedCallback = DelayedCallback::new(1);
 /// autocount hold.
 const AUTO_CALLBACK: DelayedCallback = DelayedCallback::new(2);
 
+#[derive(RecordFields)]
+#[record(type = "scaler", crate_path = "epics_base_rs", slots = "crate::records::dbd_generated::slots", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct ScalerRecord {
     // --- Control/Status ---
     pub val: f64,
@@ -97,18 +100,25 @@ pub struct ScalerRecord {
     pub coutp: PvString,
 
     // --- Per-channel arrays (64 channels) ---
+    #[state]
     pub d: [i16; MAX_SCALER_CHANNELS],
+    #[state]
     pub g: [i16; MAX_SCALER_CHANNELS],
+    #[state]
     pub pr: [u32; MAX_SCALER_CHANNELS],
+    #[state]
     pub s: [u32; MAX_SCALER_CHANNELS],
+    #[state]
     pub nm: [PvString; MAX_SCALER_CHANNELS],
 
     /// The dset `process()` calls; `None` until device support binds one.
+    #[state]
     dset: Option<ScalerDset>,
 
     /// C devScalerAsyn `pPvt->done`: raised by the driver's done interrupt
     /// ([`DoneInterrupt`](crate::device_support::scaler_asyn::DoneInterrupt)),
     /// read and cleared by `process()`.
+    #[state]
     done: Arc<AtomicBool>,
 
     /// Channel-1 preset captured by `process()` at the start of a
@@ -119,6 +129,7 @@ pub struct ScalerRecord {
     /// alone changed PR1 (e.g. the user wrote TP and `frac(tp*freq)
     /// >= 0.5`). `process()` writes this; `run_start_count` reads it
     /// as the true pre-guard baseline for `count_start_finalize_tp`.
+    #[state]
     pub(crate) reqstart_old_pr1: u32,
 
     /// Carries C's `special()` COUTP put — and only that one.
@@ -133,6 +144,7 @@ pub struct ScalerRecord {
     /// It is NOT the record's "should COUTP fire" state: C's other COUTP put
     /// (`:463`, on the finish edge) is independent, is emitted by `process()` on
     /// its own, and both fire on a user stop. Never merge the two.
+    #[state]
     special_actions: Vec<ProcessAction>,
 
     /// The `db_post_events` calls C's `special()` made on the put now in flight,
@@ -144,6 +156,7 @@ pub struct ScalerRecord {
     /// its `after == false` pre-pass — which the framework runs on EVERY put
     /// (`field_io.rs:937`) — retires the previous put's list, and each `after`
     /// arm records exactly what C's matching case posts.
+    #[state]
     side_effect_posts: PostTable,
 
     /// The forward-link decision C makes *inside* `process()`.
@@ -157,6 +170,7 @@ pub struct ScalerRecord {
     /// there answers a different question than C asked. `process()` is
     /// the single owner: it clears this flag on entry and sets it at
     /// exactly C's `recGblFwdLink` line; the hook only reports it.
+    #[state]
     fire_fwd_link: bool,
 
     /// The `db_post_events` C's `process()` and `updateCounts()` make ahead of
@@ -166,6 +180,7 @@ pub struct ScalerRecord {
     /// carries the alarm `recGblResetAlarms` (`:764`) has not yet committed,
     /// and posts on a cycle that never reaches `monitor()` too. Set where C
     /// posts, taken by [`Record::take_process_posted_fields`].
+    #[state]
     process_posts: u128,
 }
 
@@ -686,6 +701,94 @@ fn cycle_outcome(emit: bool, actions: Vec<ProcessAction>) -> ProcessOutcome {
     }
 }
 
+impl ScalerRecord {
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(i) = parse_indexed_field(name, "NM") {
+            return Some(EpicsValue::String(self.nm[i].clone()));
+        }
+        if let Some(i) = parse_indexed_field(name, "PR") {
+            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323).
+            return Some(EpicsValue::ULong(self.pr[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "S") {
+            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649).
+            return Some(EpicsValue::ULong(self.s[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "G") {
+            return Some(EpicsValue::Short(self.g[i]));
+        }
+        if let Some(i) = parse_indexed_field(name, "D") {
+            return Some(EpicsValue::Short(self.d[i]));
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(i) = parse_indexed_field(name, "NM") {
+            match value {
+                EpicsValue::String(v) => {
+                    self.nm[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "PR") {
+            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323):
+            // accept the native ULong and tolerate the legacy signed
+            // Long carrier (the reinterpret preserves the bit pattern).
+            match value {
+                EpicsValue::ULong(v) => {
+                    self.pr[i] = v;
+                    Ok(())
+                }
+                EpicsValue::Long(v) => {
+                    self.pr[i] = v as u32;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "G") {
+            match value {
+                EpicsValue::Short(v) => {
+                    self.g[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "D") {
+            match value {
+                EpicsValue::Short(v) => {
+                    self.d[i] = v;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else if let Some(i) = parse_indexed_field(name, "S") {
+            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649):
+            // accept the native ULong and tolerate the legacy signed
+            // Long carrier.
+            match value {
+                EpicsValue::ULong(v) => {
+                    self.s[i] = v;
+                    Ok(())
+                }
+                EpicsValue::Long(v) => {
+                    self.s[i] = v as u32;
+                    Ok(())
+                }
+                _ => Err(CaError::TypeMismatch(name.into())),
+            }
+        } else {
+            Err(CaError::FieldNotFound(name.into()))
+        }
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for ScalerRecord {
     fn record_type(&self) -> &'static str {
         "scaler"
@@ -1061,262 +1164,6 @@ impl Record for ScalerRecord {
         // here — under CONT=AutoCount the auto-count block has already
         // moved `ss` to WAITING/COUNTING by the time the framework asks.
         self.fire_fwd_link
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => return Some(EpicsValue::Double(self.val)),
-            "FREQ" => return Some(EpicsValue::Double(self.freq)),
-            "CNT" => return Some(EpicsValue::Short(self.cnt)),
-            "PCNT" => return Some(EpicsValue::Short(self.pcnt)),
-            "SS" => return Some(EpicsValue::Short(self.ss)),
-            "US" => return Some(EpicsValue::Short(self.us)),
-            "CONT" => return Some(EpicsValue::Short(self.cont)),
-            "RATE" => return Some(EpicsValue::Float(self.rate)),
-            "RAT1" => return Some(EpicsValue::Float(self.rat1)),
-            "DLY" => return Some(EpicsValue::Float(self.dly)),
-            "DLY1" => return Some(EpicsValue::Float(self.dly1)),
-            "NCH" => return Some(EpicsValue::Short(self.nch)),
-            "TP" => return Some(EpicsValue::Double(self.tp)),
-            "TP1" => return Some(EpicsValue::Double(self.tp1)),
-            "T" => return Some(EpicsValue::Double(self.t)),
-            "VERS" => return Some(EpicsValue::Float(self.vers)),
-            "PREC" => return Some(EpicsValue::Short(self.prec)),
-            "EGU" => return Some(EpicsValue::String(self.egu.clone())),
-            "OUT" => return Some(EpicsValue::String(self.out.clone())),
-            "COUT" => return Some(EpicsValue::String(self.cout.clone())),
-            "COUTP" => return Some(EpicsValue::String(self.coutp.clone())),
-            _ => {}
-        }
-        if let Some(i) = parse_indexed_field(name, "NM") {
-            return Some(EpicsValue::String(self.nm[i].clone()));
-        }
-        if let Some(i) = parse_indexed_field(name, "PR") {
-            // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323).
-            return Some(EpicsValue::ULong(self.pr[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "S") {
-            // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649).
-            return Some(EpicsValue::ULong(self.s[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "G") {
-            return Some(EpicsValue::Short(self.g[i]));
-        }
-        if let Some(i) = parse_indexed_field(name, "D") {
-            return Some(EpicsValue::Short(self.d[i]));
-        }
-        None
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "FREQ" => match value {
-                EpicsValue::Double(v) => {
-                    self.freq = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CNT" => match value {
-                EpicsValue::Short(v) => {
-                    self.cnt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CONT" => match value {
-                EpicsValue::Short(v) => {
-                    self.cont = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RATE" => match value {
-                EpicsValue::Float(v) => {
-                    self.rate = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RAT1" => match value {
-                EpicsValue::Float(v) => {
-                    self.rat1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DLY" => match value {
-                EpicsValue::Float(v) => {
-                    self.dly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DLY1" => match value {
-                EpicsValue::Float(v) => {
-                    self.dly1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TP" => match value {
-                EpicsValue::Double(v) => {
-                    self.tp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TP1" => match value {
-                EpicsValue::Double(v) => {
-                    self.tp1 = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PREC" => match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "EGU" => match value {
-                EpicsValue::String(v) => {
-                    self.egu = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OUT" => match value {
-                EpicsValue::String(v) => {
-                    self.out = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COUT" => match value {
-                EpicsValue::String(v) => {
-                    self.cout = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COUTP" => match value {
-                EpicsValue::String(v) => {
-                    self.coutp = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "PCNT" => match value {
-                EpicsValue::Short(v) => {
-                    self.pcnt = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SS" => match value {
-                EpicsValue::Short(v) => {
-                    self.ss = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "US" => match value {
-                EpicsValue::Short(v) => {
-                    self.us = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "NCH" => match value {
-                EpicsValue::Short(v) => {
-                    self.nch = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "T" => match value {
-                EpicsValue::Double(v) => {
-                    self.t = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "VERS" => match value {
-                EpicsValue::Float(v) => {
-                    self.vers = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => {
-                if let Some(i) = parse_indexed_field(name, "NM") {
-                    match value {
-                        EpicsValue::String(v) => {
-                            self.nm[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "PR") {
-                    // PR1..PR64 are DBF_ULONG (scalerRecord.dbd:945-1323):
-                    // accept the native ULong and tolerate the legacy signed
-                    // Long carrier (the reinterpret preserves the bit pattern).
-                    match value {
-                        EpicsValue::ULong(v) => {
-                            self.pr[i] = v;
-                            Ok(())
-                        }
-                        EpicsValue::Long(v) => {
-                            self.pr[i] = v as u32;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "G") {
-                    match value {
-                        EpicsValue::Short(v) => {
-                            self.g[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "D") {
-                    match value {
-                        EpicsValue::Short(v) => {
-                            self.d[i] = v;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else if let Some(i) = parse_indexed_field(name, "S") {
-                    // S1..S64 are DBF_ULONG (scalerRecord.dbd:1334-1649):
-                    // accept the native ULong and tolerate the legacy signed
-                    // Long carrier.
-                    match value {
-                        EpicsValue::ULong(v) => {
-                            self.s[i] = v;
-                            Ok(())
-                        }
-                        EpicsValue::Long(v) => {
-                            self.s[i] = v as u32;
-                            Ok(())
-                        }
-                        _ => Err(CaError::TypeMismatch(name.into())),
-                    }
-                } else {
-                    Err(CaError::FieldNotFound(name.into()))
-                }
-            }
-        }
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {

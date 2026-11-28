@@ -4,6 +4,7 @@ use crate::error::{CaError, CaResult};
 use crate::server::record::{
     FieldDeclaration, InputLinkRequest, LinkReadAs, ProcessOutcome, Record,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 // printf record (EPICS 7).
@@ -19,24 +20,32 @@ use crate::types::{EpicsValue, PvString};
 // therefore store the raw `EpicsValue` per slot so a `%s` conversion
 // can recover the string content instead of stringifying a
 // coerced f64.
+#[derive(RecordFields)]
+#[record(type = "printf", link_else = Self::link_other_text, get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct PrintfRecord {
     /// VAL's `LEN` elements. Shared, so the cycle's readers (`val`, the
     /// monitor post, the OUT write) take a reference to it instead of a copy.
+    #[field(hand, get = Self::val, put = Self::put_val)]
     pub val: LongStringVal,
+    #[field(put = Self::put_sizv)]
     pub sizv: u16,
     /// Private with `inp_links`: [`Record::put_field`] is their one writer,
     /// and it moves `links_generation`.
+    #[field(put = Self::put_fmt)]
     fmt: PvString,
     /// INP0-INP9: input link strings.
+    #[state]
     inp_links: [PvString; 10],
     /// A-J: current values from the input links, kept in their native
     /// type. `%s` reads the string form, numeric conversions read the
     /// numeric form.
+    #[state]
     pub vals: [EpicsValue; 10],
     /// IVLS: the "Invalid Link String" emitted in place of any format
     /// directive whose input link did not resolve this cycle. C
     /// `printfRecord.c:306-307` `flags & F_BADLNK ? prec->ivls : format`;
     /// DBF_STRING `size(16)`, `initial("LNK")`.
+    #[field(put = Self::put_ivls)]
     pub ivls: PvString,
     /// Per-cycle scratch: which of INP0..INP9 produced a value this
     /// cycle (link configured AND fetch succeeded). Set by the
@@ -44,21 +53,28 @@ pub struct PrintfRecord {
     /// `process()`. `apply_fmt` treats a consumed slot that is not
     /// resolved as a bad link — the framework analogue of C
     /// `RTN_SUCCESS(dbGetLink(...))` / `recGblInitConstantLink` failing.
+    #[state]
     resolved: [bool; 10],
     /// `process`'s format buffer, kept so a cycle formats without allocating.
+    #[state]
     fmt_buf: Vec<u8>,
     /// `fmt` compiled by [`Self::set_fmt`], its one writer, so a cycle
     /// formats without parsing it again.
+    #[state]
     prog: Vec<FmtOp>,
     /// [`Self::slot_requests`] of `prog`, written with it by [`Self::set_fmt`]
     /// so the per-cycle [`Record::input_link_request`] is a lookup.
+    #[state]
     requests: [InputLinkRequest; 10],
     /// [`Record::input_links_generation`]: moved on by every write of an
     /// `INPn` text or of the `FMT` that [`Record::input_link_request`] reads.
+    #[state]
     links_generation: u64,
     /// `prec->pact` as this pass entered `process()`.
+    #[state]
     pact: bool,
     /// This pass reached the `recGblGetTimeStamp` at `printfRecord.c:382`.
+    #[state]
     stamp_asked: bool,
 }
 
@@ -159,6 +175,16 @@ enum LengthMod {
 }
 
 impl PrintfRecord {
+    /// The link fields no member stores.
+    #[inline(always)]
+    fn link_other_text(&self, link_field: &str) -> Option<&[u8]> {
+        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
+            return None;
+        };
+        let slot = usize::from(slot.checked_sub(b'0')?);
+        self.inp_links.get(slot).map(PvString::as_bytes)
+    }
+
     /// The bytes `%s` / `%ls` print: the `DBR_STRING` text, or the char
     /// array up to its NUL.
     fn val_as_bytes(v: &EpicsValue) -> std::borrow::Cow<'_, [u8]> {
@@ -712,6 +738,92 @@ fn pad_tail(out: &mut Vec<u8>, start: usize, width: usize, left_align: bool, zer
     }
 }
 
+impl PrintfRecord {
+    #[inline(always)]
+    fn put_sizv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // SIZV is DBF_USHORT (printfRecord.dbd.pod:202): a client put
+        // arrives as UShort, internal callers may still pass Short.
+        match value {
+            EpicsValue::UShort(v) => self.sizv = v,
+            EpicsValue::Short(v) => self.sizv = v as u16,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_fmt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.set_fmt(s);
+        } else {
+            return Err(CaError::TypeMismatch("FMT".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_ivls(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            // C dbd `field(IVLS,DBF_STRING) size(16)`: a 16-byte
+            // buffer holds at most 15 bytes plus the NUL.
+            self.ivls.set_bytes(&s.as_bytes()[..s.len().min(15)]);
+        } else {
+            return Err(CaError::TypeMismatch("IVLS".into()));
+        }
+        Ok(())
+    }
+
+    // C `cvt_dbaddr` (`printfRecord.c:410-421`) types VAL `DBF_STRING` over a
+    // `SIZV`-wide buffer, so a client put is `putStringString` — a byte copy,
+    // capped at the field size. `pp(TRUE)` then reprocesses and `apply_fmt`
+    // overwrites what was stored, which is why the compiled softIoc accepts
+    // `caput PRF.VAL 7` and still reads back the formatted result; refusing the
+    // put was the divergence. Same shape as the `lsi`/`lso` VAL hooks: SIZV
+    // bounds a DBR_STRING and a DBR_CHAR source alike.
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.val.put(value, (self.sizv as usize).saturating_sub(1))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "LEN" => Some(EpicsValue::ULong(self.val.len())),
+            _ => {
+                if let Some(idx) = Self::inp_index(name) {
+                    return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
+                }
+                if let Some(idx) = Self::val_index(name) {
+                    return Some(self.vals[idx].clone());
+                }
+                None
+            }
+        }
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(idx) = Self::inp_index(name) {
+            if let EpicsValue::String(s) = value {
+                self.inp_links[idx] = s;
+                self.links_generation += 1;
+            } else {
+                return Err(CaError::TypeMismatch(name.into()));
+            }
+        } else if let Some(idx) = Self::val_index(name) {
+            // Store the raw value so `%s` can recover the
+            // string form of a string-typed input link.
+            self.vals[idx] = value;
+        } else {
+            return Err(CaError::FieldNotFound(name.to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for PrintfRecord {
     // FMT recompiles on put and LEN is VAL's length, so neither maps.
     crate::slot_map!(crate::server::record::dbd_generated::slots::printf;
@@ -830,36 +942,6 @@ impl Record for PrintfRecord {
         Some(crate::server::record::ValueView::Char(self.val.elements()))
     }
 
-    /// C reads `prec->inp0..inp9` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 10 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        let slot = usize::from(slot.checked_sub(b'0')?);
-        self.inp_links.get(slot).map(PvString::as_bytes)
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => self.val(),
-            "LEN" => Some(EpicsValue::ULong(self.val.len())),
-            "SIZV" => Some(EpicsValue::UShort(self.sizv)),
-            "FMT" => Some(EpicsValue::String(self.fmt.clone())),
-            "IVLS" => Some(EpicsValue::String(self.ivls.clone())),
-            _ => {
-                if let Some(idx) = Self::inp_index(name) {
-                    return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
-                }
-                if let Some(idx) = Self::val_index(name) {
-                    return Some(self.vals[idx].clone());
-                }
-                None
-            }
-        }
-    }
-
     /// C `printfRecord.c:335-344`: SIZV clamps to [16, 0x7fff].
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
@@ -876,65 +958,6 @@ impl Record for PrintfRecord {
         match (name, value) {
             ("LEN", EpicsValue::ULong(n)) => self.val.set_len(n),
             (name, value) => return self.put_field(name, value),
-        }
-        Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "SIZV" => {
-                // SIZV is DBF_USHORT (printfRecord.dbd.pod:202): a client put
-                // arrives as UShort, internal callers may still pass Short.
-                match value {
-                    EpicsValue::UShort(v) => self.sizv = v,
-                    EpicsValue::Short(v) => self.sizv = v as u16,
-                    _ => {}
-                }
-            }
-            // C `cvt_dbaddr` (`printfRecord.c:410-421`) types VAL `DBF_STRING`
-            // over a `SIZV`-wide buffer, so a client put is `putStringString` —
-            // a byte copy, capped at the field size. `pp(TRUE)` then reprocesses
-            // and `apply_fmt` overwrites what was stored, which is why the
-            // compiled softIoc accepts `caput PRF.VAL 7` and still reads back
-            // the formatted result; refusing the put was the divergence.
-            // Same shape as the `lsi`/`lso` VAL arms: SIZV bounds a DBR_STRING
-            // and a DBR_CHAR source alike.
-            "VAL" => {
-                self.val
-                    .put(value, (self.sizv as usize).saturating_sub(1))?;
-            }
-            "FMT" => {
-                if let EpicsValue::String(s) = value {
-                    self.set_fmt(s);
-                } else {
-                    return Err(CaError::TypeMismatch("FMT".into()));
-                }
-            }
-            "IVLS" => {
-                if let EpicsValue::String(s) = value {
-                    // C dbd `field(IVLS,DBF_STRING) size(16)`: a 16-byte
-                    // buffer holds at most 15 bytes plus the NUL.
-                    self.ivls.set_bytes(&s.as_bytes()[..s.len().min(15)]);
-                } else {
-                    return Err(CaError::TypeMismatch("IVLS".into()));
-                }
-            }
-            _ => {
-                if let Some(idx) = Self::inp_index(name) {
-                    if let EpicsValue::String(s) = value {
-                        self.inp_links[idx] = s;
-                        self.links_generation += 1;
-                    } else {
-                        return Err(CaError::TypeMismatch(name.into()));
-                    }
-                } else if let Some(idx) = Self::val_index(name) {
-                    // Store the raw value so `%s` can recover the
-                    // string form of a string-typed input link.
-                    self.vals[idx] = value;
-                } else {
-                    return Err(CaError::FieldNotFound(name.to_string()));
-                }
-            }
         }
         Ok(())
     }

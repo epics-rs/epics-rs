@@ -3,6 +3,7 @@ use crate::server::record::{
     AlarmSeverity, CyclePostMask, FieldMetadataOverride, ParsedLink, ProcessAction, ProcessContext,
     ProcessOutcome, Record, parse_link_v2, parse_output_link_v2,
 };
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::EpicsValue;
 use crate::types::PvString;
 
@@ -97,6 +98,8 @@ const TRANSFORM_VERS_PRECISION: i16 = 2;
 /// Processing: reads inputs via INPA-INPP links, evaluates CLCA-CLCP expressions
 /// (each can reference all 16 variables A-P), stores results back into A-P,
 /// then writes outputs via OUTA-OUTP links.
+#[derive(RecordFields)]
+#[record(type = "transform", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct TransformRecord {
     /// VERS: C `vers = VERSION` in `init_record` pass 0; a `.db` VERS lands
     /// until then.
@@ -111,7 +114,9 @@ pub struct TransformRecord {
     /// field's entire behaviour. Aliasing VAL to channel A (the port's previous
     /// shape) made `caget .VAL` return A and fired a `.VAL` monitor on every A
     /// change — neither happens on C.
+    #[field(put = Self::put_val)]
     pub val: f64,
+    #[state]
     pub vals: [f64; NUM_CHANNELS],
     /// `LA..LP` — "Prev Value of A".."Prev Value of P"
     /// (`transformRecord.dbd:505-584`, DBF_DOUBLE, `special(SPC_NOMOD)`).
@@ -126,9 +131,12 @@ pub struct TransformRecord {
     /// These cells are C's OTHER use of `l*`: they are the right-hand side of the `same` test that gates the
     /// conditional calc (`:575`, see `process`), so they must be read there and
     /// nowhere else derived.
+    #[state]
     lvals: [f64; NUM_CHANNELS],
+    #[state]
     pub calcs: [String; NUM_CHANNELS],
     /// C `RPCA..RPCP`.
+    #[state]
     rpc: [Rpcl<TRANSFORM_RPC_SIZE>; NUM_CHANNELS],
     /// `CMTA..CMTP` — "Comment A".."Comment P" (`transformRecord.dbd:681-741`,
     /// DBF_STRING `size(39)`, and note NO `special`).
@@ -144,14 +152,19 @@ pub struct TransformRecord {
     /// Because the `.dbd` gives them no `special`, a runtime put here does NOT
     /// recompile anything — C picks the new macro up at the next CLCx compile
     /// (`special`, `:682`), and so does [`Self::recompile`].
+    #[state]
     cmts: [String; NUM_CHANNELS],
     /// INPA..INPP / OUTA..OUTP. Private with `inp_linked` / `out_linked`:
     /// [`Self::put_field`] is their one writer.
+    #[state]
     inp_links: [PvString; NUM_CHANNELS],
+    #[state]
     out_links: [PvString; NUM_CHANNELS],
     /// Bit `i` set when `inp_links[i]` is not C's CONSTANT ([`Self::no_inlink`]).
+    #[state]
     inp_linked: u16,
     /// Bit `i` set when `out_links[i]` is not C's CONSTANT ([`Self::no_outlink`]).
+    #[state]
     out_linked: u16,
     pub copt: i16, // calc option: 0=Conditional (calc only an unlinked, unchanged channel), 1=Always. Gates CALC-eval, NOT the OUTx write.
     pub ivla: i16, // 0=Ignore error, 1=Do Nothing
@@ -161,12 +174,14 @@ pub struct TransformRecord {
     /// `A..P` itself while the record is not processing. It is ONE of the two
     /// terms of C's `new_value`; the other is the `same` test against
     /// [`Self::lvals`]. It is NOT a synonym for either.
+    #[state]
     map: [bool; NUM_CHANNELS],
     /// This cycle's pending input-link severity (`dbCommon.nsev`), pushed by
     /// the framework through [`Record::set_process_context`] before
     /// `process()` runs — C folds an MS-class link's severity into `nsev`
     /// inside `dbGetLink`, i.e. before the record body reads it
     /// (`transformRecord.c:554`).
+    #[state]
     nsev: AlarmSeverity,
     /// `dbCommon.udf` as transform maintains it. C `transformRecord.c:524`
     /// clears `ptran->udf` at the top of every `process()` and sets it TRUE
@@ -177,6 +192,7 @@ pub struct TransformRecord {
     /// the framework's default `value_is_undefined()` (VAL is NaN) can never
     /// express it. Both [`Record::value_is_undefined`] and
     /// [`Record::check_alarms`] read this cell.
+    #[state]
     calc_failed: bool,
     /// `IAV..IPV` / `OAV..OPV` — the per-channel link-connection status C
     /// derives in `init_record` (`transformRecord.c:444-473`) and re-derives in
@@ -184,16 +200,21 @@ pub struct TransformRecord {
     /// [`Self::refresh_link_status`] (through `post_fields`), never by a
     /// client: the fields are `special(SPC_NOMOD)`.
     /// IAV..IPV then OAV..OPV, `TRANSFORM_LINK_CHECK` order.
+    #[state]
     link_status: [i16; 2 * NUM_CHANNELS],
+    #[state]
     link_check: LinkCheckState,
     /// Async surface + generation gate for `refresh_link_status`, the shape
     /// calcout/scalcout/acalcout use (see `link_status::post_link_status`).
     /// sseq and swait own link-status fields too but post them from their own
     /// refresh, because their field sets are not one enum per link.
+    #[state]
     async_ctx: Option<(crate::types::RecordName, AsyncDbHandle)>,
+    #[state]
     link_gen: LinkStatusGen,
     /// A refused CLCx's report, made by `recompile` and printed by
     /// `init_record` or, for a put, by the put's owner after the hold.
+    #[state]
     put_report: Option<PutReport>,
     /// C `transformRecord.c:807` `prpvt->firstCalcPosted`. `rpvt` is
     /// `calloc`'d in `init_record`, `monitor()` sets this to 1
@@ -203,14 +224,17 @@ pub struct TransformRecord {
     /// `init_record` copies `*plvalue = *pvalue`, so without it the first
     /// cycle of a record nobody has written finds every channel unchanged and
     /// a `DBE_LOG` archiver takes no initial sample.
+    #[state]
     first_calc_posted: bool,
     /// The channels `monitor()` posts this cycle (`:797-806`), bit `i` for
     /// channel `i`, decided where `l* = *` is committed and TAKEN by
     /// [`Record::take_cycle_posted_fields`]; bit `16 + i` is CLCx's status.
+    #[state]
     posts: u32,
     /// CAV..CPV, C's `pcalcInvalid`: `sCalcPostfix()`'s 0/-1 for each CLCx,
     /// 0 for an empty one. Written by [`Self::recompile`] and by a client put
     /// (the fields carry no `special`).
+    #[state]
     cav: [i32; NUM_CHANNELS],
 }
 
@@ -640,6 +664,124 @@ const TRANSFORM_COPT_CHOICES: &[&str] = &["Conditional", "Always"];
 /// error", 1="Do Nothing".
 const TRANSFORM_IVLA_CHOICES: &[&str] = &["Ignore error", "Do Nothing"];
 
+impl TransformRecord {
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // Stored and readable back, but inert: no calc, output link or
+        // monitor consumes it (C `transformRecord.c` never reads `->val`).
+        self.val = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        if let Some(idx) = Self::channel_index(name) {
+            return Some(EpicsValue::Double(self.vals[idx]));
+        }
+        if let Some(idx) = Self::calc_field_index(name) {
+            return Some(EpicsValue::String(self.calcs[idx].clone().into()));
+        }
+        if let Some(idx) = Self::cmt_field_index(name) {
+            return Some(EpicsValue::String(self.cmts[idx].clone().into()));
+        }
+        if let Some(idx) = Self::calc_valid_index(name) {
+            return Some(EpicsValue::Long(self.cav[idx]));
+        }
+        if let Some(idx) = Self::inp_field_index(name) {
+            return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
+        }
+        if let Some(idx) = Self::out_field_index(name) {
+            return Some(EpicsValue::String(self.out_links[idx].clone().into()));
+        }
+        if let Some(idx) = Self::last_value_index(name) {
+            return Some(EpicsValue::Double(self.lvals[idx]));
+        }
+        if let Some(slot) = Self::link_status_slot(name) {
+            return Some(EpicsValue::Enum(self.link_status[slot] as u16));
+        }
+        None
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let Some(idx) = Self::channel_index(name) {
+            self.vals[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+            return Ok(());
+        }
+        if let Some(idx) = Self::calc_field_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    // Stored only: C compiles in `special()`, after `dbPut`
+                    // has stored the string, and `init_record` compiles the
+                    // loaded set.
+                    self.calcs[idx] = s.as_str_lossy().into_owned();
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        if let Some(idx) = Self::calc_valid_index(name) {
+            self.cav[idx] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                as i32;
+            return Ok(());
+        }
+        if let Some(idx) = Self::cmt_field_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    // Stored only. CMTx has no `special` in the `.dbd`, so C
+                    // does not recompile any CLCx here either — the new macro
+                    // reaches the programs at the next compile.
+                    self.cmts[idx] = s.as_str_lossy().into_owned();
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        if let Some(idx) = Self::inp_field_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    self.inp_links[idx] = s;
+                    let parsed = parse_link_v2(&self.inp_links[idx]);
+                    Self::set_linked(&mut self.inp_linked, idx, &parsed);
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        if let Some(idx) = Self::out_field_index(name) {
+            match value {
+                EpicsValue::String(s) => {
+                    self.out_links[idx] = s;
+                    let parsed = parse_output_link_v2(&self.out_links[idx]);
+                    Self::set_linked(&mut self.out_linked, idx, &parsed);
+                    return Ok(());
+                }
+                _ => return Err(CaError::TypeMismatch(name.into())),
+            }
+        }
+        // IAV..IPV / OAV..OPV are `special(SPC_NOMOD)` to clients; this arm
+        // exists for the link-status refresh (`post_fields` ->
+        // `put_field_internal`), which is their only writer.
+        if let Some(slot) = Self::link_status_slot(name) {
+            self.link_status[slot] = value
+                .to_f64()
+                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
+                as i16;
+            return Ok(());
+        }
+        Err(CaError::FieldNotFound(name.to_string()))
+    }
+}
+
+#[record_impl]
 impl Record for TransformRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::transform;
         fields:
@@ -970,158 +1112,6 @@ impl Record for TransformRecord {
         };
         let slot = usize::from(slot.checked_sub(b'A')?);
         self.inp_links.get(slot).map(PvString::as_bytes)
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        if name == "VAL" {
-            // The dummy result field — never written by process()/monitor().
-            return Some(EpicsValue::Double(self.val));
-        }
-        if name == "COPT" {
-            return Some(EpicsValue::Short(self.copt));
-        }
-        if name == "IVLA" {
-            return Some(EpicsValue::Short(self.ivla));
-        }
-        if name == "PREC" {
-            return Some(EpicsValue::Short(self.prec));
-        }
-        if name == "VERS" {
-            return Some(EpicsValue::Float(self.vers));
-        }
-        if let Some(idx) = Self::channel_index(name) {
-            return Some(EpicsValue::Double(self.vals[idx]));
-        }
-        if let Some(idx) = Self::calc_field_index(name) {
-            return Some(EpicsValue::String(self.calcs[idx].clone().into()));
-        }
-        if let Some(idx) = Self::cmt_field_index(name) {
-            return Some(EpicsValue::String(self.cmts[idx].clone().into()));
-        }
-        if let Some(idx) = Self::calc_valid_index(name) {
-            return Some(EpicsValue::Long(self.cav[idx]));
-        }
-        if let Some(idx) = Self::inp_field_index(name) {
-            return Some(EpicsValue::String(self.inp_links[idx].clone().into()));
-        }
-        if let Some(idx) = Self::out_field_index(name) {
-            return Some(EpicsValue::String(self.out_links[idx].clone().into()));
-        }
-        if let Some(idx) = Self::last_value_index(name) {
-            return Some(EpicsValue::Double(self.lvals[idx]));
-        }
-        if let Some(slot) = Self::link_status_slot(name) {
-            return Some(EpicsValue::Enum(self.link_status[slot] as u16));
-        }
-        None
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        if name == "VAL" {
-            // Stored and readable back, but inert: no calc, output link or
-            // monitor consumes it (C `transformRecord.c` never reads `->val`).
-            self.val = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch("VAL".into()))?;
-            return Ok(());
-        }
-        if name == "COPT" {
-            match value {
-                EpicsValue::Short(v) => {
-                    self.copt = v;
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch("COPT".into())),
-            }
-        }
-        if name == "IVLA" {
-            match value {
-                EpicsValue::Short(v) => {
-                    self.ivla = v;
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch("IVLA".into())),
-            }
-        }
-        if name == "PREC" {
-            match value {
-                EpicsValue::Short(v) => {
-                    self.prec = v;
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch("PREC".into())),
-            }
-        }
-        if let Some(idx) = Self::channel_index(name) {
-            self.vals[idx] = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-            return Ok(());
-        }
-        if let Some(idx) = Self::calc_field_index(name) {
-            match value {
-                EpicsValue::String(s) => {
-                    // Stored only: C compiles in `special()`, after `dbPut`
-                    // has stored the string, and `init_record` compiles the
-                    // loaded set.
-                    self.calcs[idx] = s.as_str_lossy().into_owned();
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch(name.into())),
-            }
-        }
-        if let Some(idx) = Self::calc_valid_index(name) {
-            self.cav[idx] = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                as i32;
-            return Ok(());
-        }
-        if let Some(idx) = Self::cmt_field_index(name) {
-            match value {
-                EpicsValue::String(s) => {
-                    // Stored only. CMTx has no `special` in the `.dbd`, so C
-                    // does not recompile any CLCx here either — the new macro
-                    // reaches the programs at the next compile.
-                    self.cmts[idx] = s.as_str_lossy().into_owned();
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch(name.into())),
-            }
-        }
-        if let Some(idx) = Self::inp_field_index(name) {
-            match value {
-                EpicsValue::String(s) => {
-                    self.inp_links[idx] = s;
-                    let parsed = parse_link_v2(&self.inp_links[idx]);
-                    Self::set_linked(&mut self.inp_linked, idx, &parsed);
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch(name.into())),
-            }
-        }
-        if let Some(idx) = Self::out_field_index(name) {
-            match value {
-                EpicsValue::String(s) => {
-                    self.out_links[idx] = s;
-                    let parsed = parse_output_link_v2(&self.out_links[idx]);
-                    Self::set_linked(&mut self.out_linked, idx, &parsed);
-                    return Ok(());
-                }
-                _ => return Err(CaError::TypeMismatch(name.into())),
-            }
-        }
-        // IAV..IPV / OAV..OPV are `special(SPC_NOMOD)` to clients; this arm
-        // exists for the link-status refresh (`post_fields` ->
-        // `put_field_internal`), which is their only writer.
-        if let Some(slot) = Self::link_status_slot(name) {
-            self.link_status[slot] = value
-                .to_f64()
-                .ok_or_else(|| CaError::TypeMismatch(name.into()))?
-                as i16;
-            return Ok(());
-        }
-        Err(CaError::FieldNotFound(name.to_string()))
     }
 
     fn set_async_context(&mut self, name: crate::types::RecordName, db: AsyncDbHandle) {

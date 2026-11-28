@@ -1,3 +1,4 @@
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::PvString;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -27,14 +28,20 @@ use crate::types::{EpicsValue, SharedArray};
 /// Counting wraps at `UINT_MAX` exactly as C does (`add_count`:
 /// `if (*pdest == UINT_MAX) *pdest = 0; (*pdest)++;`) — `u32::wrapping_add`,
 /// with no signed slot to reinterpret.
+#[derive(RecordFields)]
+#[record(type = "histogram")]
 pub struct HistogramRecord {
     /// Bucket counts (C epicsUInt32 — wraps at UINT_MAX). Shared, so the
     /// monitor post takes a reference to the bins instead of a copy.
+    #[field(hand, get = Self::get_val, put = Self::put_val)]
     pub val: SharedArray<u32>,
+    #[field(hand, get = Self::get_nelm, put = Self::put_nelm)]
     pub nelm: i32, // Number of buckets
     pub ulim: f64, // Upper limit
     pub llim: f64, // Lower limit
+    #[field(put = Self::put_wdth)]
     pub wdth: f64, // Width of one bucket = (ulim-llim)/nelm
+    #[field(put = Self::put_sgnl)]
     pub sgnl: f64, // Signal value to bin (C: DBF_DOUBLE, special(SPC_MOD))
     /// C `field(SVL,DBF_INLINK)` (`histogramRecord.dbd.pod:212`) — "Signal Value
     /// Location", the record's ONLY input link. `histogramRecord` declares NO
@@ -49,7 +56,9 @@ pub struct HistogramRecord {
     pub cmd: i16,  // 0=Read, 1=Clear, 2=Start, 3=Stop
     pub csta: i16, // Counting state — TRUE while counting is enabled
     pub sdel: f64, // Signal deadband (monitor refresh period, seconds)
+    #[field(hand, get = Self::get_mdel, put = Self::put_mdel)]
     pub mdel: i32, // Monitor count deadband
+    #[field(hand, get = Self::get_mcnt, put = Self::put_mcnt)]
     pub mcnt: i32, // Counts accumulated since last monitor post
     // Simulation block (histogramRecord.dbd.pod:245-282). SIMM is
     // DBF_MENU menu(menuYesNo) (NO/YES), SIMS is DBF_MENU menu(menuAlarmSevr);
@@ -72,18 +81,21 @@ pub struct HistogramRecord {
     /// FALSE;`. UDF lives in the common fields, which `init_record` cannot
     /// reach, so the outcome is carried here and folded in by
     /// `post_init_finalize_undef` (the same shape aao uses for its constant DOL).
+    #[state]
     constant_svl_loaded: bool,
     /// A `special(SPC_RESET)` write to SDEL asked for `wdogInit`
     /// (`histogramRecord.c:266-268`). `special()` has no database handle, so
     /// the request is latched here and drained by `take_special_actions` as a
     /// [`crate::server::record::ProcessAction::ArmWatchdog`] — the same shape
     /// the scaler uses for the `dbPutLink` its `special()` performs.
+    #[state]
     rearm_watchdog: bool,
     /// `clear_histogram` ran and owes C's closing `prec->udf = FALSE`
     /// (`histogramRecord.c:361`). Set inside the clear, not at its callers, so
     /// the CMD arm and the ULIM/LLIM arm cannot drift apart; drained by
     /// `take_udf_clear` at the after-put owner, which can reach the common
     /// fields this record cannot.
+    #[state]
     cleared_udf: bool,
 }
 
@@ -232,6 +244,124 @@ pub(crate) fn set_histogram_sdel_precision(value: i32) {
     HISTOGRAM_SDEL_PRECISION.store(value, Ordering::Relaxed);
 }
 
+impl HistogramRecord {
+    // SPC_NOMOD: a runtime put is refused by the database's
+    // `check_no_mod_in_db_put`; reaching here is a `.db` store.
+    #[inline(always)]
+    fn put_wdth(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.wdth = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("WDTH".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sgnl(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.sgnl = value.to_f64().unwrap_or(0.0);
+        Ok(())
+    }
+
+    // C's epicsUInt32 counters (DBF_ULONG), surfaced as-is.
+    #[inline(always)]
+    fn get_val(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULongArray(self.val.clone()))
+    }
+
+    // The DBF types are the `.dbd.pod`'s: NELM is DBF_USHORT (:163), MDEL/MCNT
+    // are DBF_SHORT (:229,:234). The value variant is what CA and PVA project
+    // the native type from, so it must agree with the `FieldDesc` — as VAL's
+    // ULongArray does.
+    #[inline(always)]
+    fn get_nelm(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::UShort(self.nelm as u16))
+    }
+
+    #[inline(always)]
+    fn get_mdel(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Short(self.mdel as i16))
+    }
+
+    #[inline(always)]
+    fn get_mcnt(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Short(self.mcnt as i16))
+    }
+
+    // C `get_array_info` (`histogramRecord.c:310-318`) answers `*no_elements =
+    // prec->nelm` and `*offset = 0` unconditionally, and `put_array_info` is
+    // `NULL` (`:56`), so the bin array is always NELM wide and a short request
+    // writes its head and leaves the tail. Storing the request verbatim shrank
+    // the channel — a one-element `caput` left `caget` reporting a single bin
+    // where the compiled softIoc still reports NELM.
+    //
+    // A SCALAR request is one of those short requests, not a type error: VAL
+    // is `special(SPC_DBADDR)`, so `dbAccess.c:1350` sends even `nRequest ==
+    // 1` through the array arm, and pvxs's `putScalar`
+    // (`iocsource.cpp:599-601`) is exactly that put — it is what a channel
+    // whose `dbChannelFinalElements` is 1 writes. Refusing it made `histogram`
+    // the one array destination in the port that answered `TypeMismatch`
+    // where the compiled softIoc stores bin 0, which is the complaint
+    // `coerce_put_value`'s doc already records against this hook.
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let arr = match value {
+            EpicsValue::ULongArray(arr) => arr,
+            EpicsValue::ULong(v) => vec![v].into(),
+            _ => return Err(CaError::TypeMismatch("VAL".into())),
+        };
+        let width = self.nelm.max(1) as usize;
+        self.val.resize(width, 0);
+        for (slot, v) in self
+            .val
+            .make_mut()
+            .iter_mut()
+            .zip(arr.into_iter().take(width))
+        {
+            *slot = v;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mdel(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match crate::server::records::count_put(&value) {
+            Some(v) => {
+                self.mdel = v;
+                Ok(())
+            }
+            None => Err(CaError::TypeMismatch("MDEL".into())),
+        }
+    }
+
+    // C `field(NELM,DBF_USHORT){ promptgroup special(SPC_NOMOD) }`: settable
+    // at `.db` load (dbStaticLib bypasses SPC_NOMOD), runtime-immutable. The
+    // runtime block is the field_io `read_only` gate (the FieldDesc carries
+    // `read_only: true`), so a CA/PVA caput is still rejected; this serves the
+    // builder, sizing the bin array exactly like `new()` (a `.db` stores
+    // through `load_field`).
+    #[inline(always)]
+    fn put_nelm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match crate::server::records::count_put(&value) {
+            Some(n) => {
+                let n = n.max(1);
+                self.nelm = n as i32;
+                self.val = vec![0; n as usize].into();
+                self.recompute_wdth();
+                Ok(())
+            }
+            None => Err(CaError::TypeMismatch("NELM".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_mcnt(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.mcnt = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("MCNT".into()))? as i32;
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for HistogramRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::histogram;
         fields:;
@@ -640,52 +770,6 @@ impl Record for HistogramRecord {
         Ok(())
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SVL" => Some(self.svl.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            // C's epicsUInt32 counters (DBF_ULONG), surfaced as-is.
-            "VAL" => Some(EpicsValue::ULongArray(self.val.clone())),
-            // The DBF types are the `.dbd.pod`'s: NELM is DBF_USHORT (:163),
-            // MDEL/MCNT are DBF_SHORT (:229,:234). The value variant is what CA
-            // and PVA project the native type from, so it must agree with the
-            // `FieldDesc` — as VAL's ULongArray does.
-            "NELM" => Some(EpicsValue::UShort(self.nelm as u16)),
-            "ULIM" => Some(EpicsValue::Double(self.ulim)),
-            "LLIM" => Some(EpicsValue::Double(self.llim)),
-            "WDTH" => Some(EpicsValue::Double(self.wdth)),
-            "SGNL" => Some(EpicsValue::Double(self.sgnl)),
-            "SVL" => Some(EpicsValue::String(self.svl.clone().into())),
-            "CMD" => Some(EpicsValue::Short(self.cmd)),
-            "CSTA" => Some(EpicsValue::Short(self.csta)),
-            "SDEL" => Some(EpicsValue::Double(self.sdel)),
-            "MDEL" => Some(EpicsValue::Short(self.mdel as i16)),
-            "MCNT" => Some(EpicsValue::Short(self.mcnt as i16)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::Double(self.sval)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
     /// A `.db` NELM is stored, not sized: `init_record` allocates the bin array
     /// from it, as C does.
     fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
@@ -695,181 +779,6 @@ impl Record for HistogramRecord {
                 Ok(())
             }
             _ => self.put_field(name, value),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            // C `get_array_info` (`histogramRecord.c:310-318`) answers
-            // `*no_elements = prec->nelm` and `*offset = 0` unconditionally, and
-            // `put_array_info` is `NULL` (`:56`), so the bin array is always
-            // NELM wide and a short request writes its head and leaves the tail.
-            // Storing the request verbatim shrank the channel — a one-element
-            // `caput` left `caget` reporting a single bin where the compiled
-            // softIoc still reports NELM.
-            //
-            // A SCALAR request is one of those short requests, not a type
-            // error: VAL is `special(SPC_DBADDR)`, so `dbAccess.c:1350` sends
-            // even `nRequest == 1` through the array arm, and pvxs's
-            // `putScalar` (`iocsource.cpp:599-601`) is exactly that put — it
-            // is what a channel whose `dbChannelFinalElements` is 1 writes.
-            // Refusing it made `histogram` the one array destination in the
-            // port that answered `TypeMismatch` where the compiled softIoc
-            // stores bin 0, which is the complaint `coerce_put_value`'s doc
-            // already records against this arm.
-            "VAL" => {
-                let arr = match value {
-                    EpicsValue::ULongArray(arr) => arr,
-                    EpicsValue::ULong(v) => vec![v].into(),
-                    _ => return Err(CaError::TypeMismatch("VAL".into())),
-                };
-                let width = self.nelm.max(1) as usize;
-                self.val.resize(width, 0);
-                for (slot, v) in self
-                    .val
-                    .make_mut()
-                    .iter_mut()
-                    .zip(arr.into_iter().take(width))
-                {
-                    *slot = v;
-                }
-                Ok(())
-            }
-            // ULIM/LLIM/SDEL are `special(SPC_RESET)` — the arms STORE ONLY.
-            // The side effects belong to `special()` (C runs them in
-            // `dbPutSpecial(paddr, 1)`, after `dbPut` stored the value), which
-            // is also what keeps the load path C-faithful: dbStaticLib never
-            // calls `special()`, and `init_record` pass 0 derives WDTH from the
-            // fields as loaded, in either order.
-            "ULIM" => match value {
-                EpicsValue::Double(v) => {
-                    self.ulim = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("ULIM".into())),
-            },
-            "LLIM" => match value {
-                EpicsValue::Double(v) => {
-                    self.llim = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("LLIM".into())),
-            },
-            "SGNL" => {
-                self.sgnl = value.to_f64().unwrap_or(0.0);
-                Ok(())
-            }
-            "SVL" => match value {
-                EpicsValue::String(s) => {
-                    self.svl = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SVL".into())),
-            },
-            "CMD" => match value {
-                EpicsValue::Short(v) => {
-                    self.cmd = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("CMD".into())),
-            },
-            // `special(SPC_NOMOD)` — the load path only (see the FieldDesc).
-            // At runtime CSTA moves through CMD's `special()`, never here.
-            "CSTA" => match value {
-                EpicsValue::Short(v) => {
-                    self.csta = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("CSTA".into())),
-            },
-            "SDEL" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdel = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SDEL".into())),
-            },
-            "MDEL" => match crate::server::records::count_put(&value) {
-                Some(v) => {
-                    self.mdel = v;
-                    Ok(())
-                }
-                None => Err(CaError::TypeMismatch("MDEL".into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMM".into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(s) => {
-                    self.siol = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIOL".into())),
-            },
-            "SVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.sval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SVAL".into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(s) => {
-                    self.siml = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIML".into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SIMS".into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SDLY".into())),
-            },
-            // C `field(NELM,DBF_USHORT){ promptgroup special(SPC_NOMOD) }`:
-            // settable at `.db` load (dbStaticLib bypasses SPC_NOMOD), runtime-
-            // immutable. The runtime block is the field_io `read_only` gate (the
-            // FieldDesc carries `read_only: true`), so a CA/PVA caput is still
-            // rejected; this arm serves the builder, sizing the bin array
-            // exactly like `new()` (a `.db` stores through `load_field`).
-            "NELM" => match crate::server::records::count_put(&value) {
-                Some(n) => {
-                    let n = n.max(1);
-                    self.nelm = n as i32;
-                    self.val = vec![0; n as usize].into();
-                    self.recompute_wdth();
-                    Ok(())
-                }
-                None => Err(CaError::TypeMismatch("NELM".into())),
-            },
-            // SPC_NOMOD: a runtime put is refused by the database's
-            // `check_no_mod_in_db_put`; reaching here is a `.db` store.
-            "WDTH" => {
-                self.wdth = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("WDTH".into()))?;
-                Ok(())
-            }
-            "MCNT" => {
-                self.mcnt = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("MCNT".into()))?
-                    as i32;
-                Ok(())
-            }
-            _ => Err(CaError::FieldNotFound(name.to_string())),
         }
     }
 

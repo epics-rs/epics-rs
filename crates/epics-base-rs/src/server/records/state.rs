@@ -1,7 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::database::AsyncDbHandle;
-use crate::server::record::{CycleCell, CycleRead};
 use crate::server::record::{ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// `VAL`/`OVAL` are `size(20)` `char[20]` buffers in C
@@ -26,16 +26,21 @@ fn truncate_bytes(s: PvString, max: usize) -> PvString {
 /// **Deprecated** in upstream EPICS (slated for removal in EPICS 7.1; replace
 /// with a `stringin`). C `init_record` pass 0 prints a deprecation warning;
 /// the port mirrors it in [`Record::init_record`].
+#[derive(RecordFields)]
+#[record(type = "state")]
 pub struct StateRecord {
     /// `VAL` — the published state string (`DBF_STRING`, `size(20)`,
     /// `pp(TRUE)`).
+    #[field(put = Self::put_val)]
     pub val: PvString,
     /// `OVAL` — previously posted value (`DBF_STRING`, `SPC_NOMOD`),
     /// the change tracker for `VAL` monitors.
+    #[field(put = Self::put_oval)]
     pub oval: PvString,
     /// Record name, delivered by the framework at `add_record`
     /// ([`Record::set_async_context`]); used to name the deprecation
     /// warning exactly as C does.
+    #[state]
     name: Option<crate::types::RecordName>,
 }
 
@@ -58,6 +63,27 @@ impl StateRecord {
     }
 }
 
+impl StateRecord {
+    #[inline(always)]
+    fn put_oval(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => self.oval = truncate_bytes(s, STATE_SIZE - 1),
+            _ => return Err(CaError::TypeMismatch("OVAL".into())),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => self.val = truncate_bytes(s, STATE_SIZE - 1),
+            _ => return Err(CaError::TypeMismatch("VAL".into())),
+        }
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for StateRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::state;
         fields:;
@@ -119,13 +145,6 @@ impl Record for StateRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val | CycleCell::Oval => CycleRead::ByName,
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn val(&self) -> Option<EpicsValue> {
         Some(EpicsValue::String(self.val.clone()))
     }
@@ -134,29 +153,6 @@ impl Record for StateRecord {
     /// the default would copy VAL through [`Self::val`] to say the same.
     fn value_is_undefined(&self) -> bool {
         false
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "OVAL" => Some(EpicsValue::String(self.oval.clone())),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::String(s) => self.val = truncate_bytes(s, STATE_SIZE - 1),
-                _ => return Err(CaError::TypeMismatch("VAL".into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::String(s) => self.oval = truncate_bytes(s, STATE_SIZE - 1),
-                _ => return Err(CaError::TypeMismatch("OVAL".into())),
-            },
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
-        }
-        Ok(())
     }
 }
 

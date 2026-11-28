@@ -7,7 +7,7 @@
 //! Rust type the class does not hold, or one the `.dbd` does not declare, does
 //! not compile.
 
-use super::{CycleRead, CycleValue, DeclaredStore, SlotMut, SlotRef};
+use super::{CycleCell, CycleRead, CycleValue, DeclaredStore, SimmCells, SlotMut, SlotRef};
 use crate::error::{CaError, CaResult};
 use crate::types::{EpicsValue, PvString};
 
@@ -108,6 +108,37 @@ pub trait FieldStore<T> {
     fn link_text(_member: &T) -> Option<&[u8]> {
         None
     }
+
+    /// The bytes [`Self::get`] serves as `EpicsValue::String`, lent; `None`
+    /// for a class that serves no text. An accessor copies every member's text
+    /// at one site, which LLVM inlines where it leaves a copy in each arm of a
+    /// large match out of line.
+    #[inline(always)]
+    fn text(_member: &T) -> Option<&[u8]> {
+        None
+    }
+}
+
+/// A record type's own fields as its members hold them, which
+/// `#[derive(RecordFields)]` writes from the `.dbd`: the answers a hand
+/// `impl Record` under `#[record_impl]` gives for every field it does not
+/// serve itself.
+pub trait RecordFields {
+    /// `get_field` of a member field; `None` for a name no member holds.
+    fn get_member(&self, name: &str) -> Option<EpicsValue>;
+
+    /// `put_field` into a member field; `FieldNotFound` for a name no member
+    /// holds.
+    fn put_member(&mut self, name: &str, value: EpicsValue) -> CaResult<()>;
+
+    /// `link_text_ref` of a link member.
+    fn member_link_text(&self, link_field: &str) -> Option<&[u8]>;
+
+    /// `simm_cells` from the SIMM/SIMS/SDLY members.
+    fn member_simm_cells(&self) -> Option<SimmCells>;
+
+    /// `cycle_cell` from the members storing the cells.
+    fn member_cycle_cell(&self, cell: CycleCell) -> CycleRead;
 }
 
 #[inline(always)]
@@ -178,6 +209,7 @@ numeric!(Double: f64 => Double; slotted);
 numeric!(Float: f32 => Float; slotted);
 numeric!(Long: i32 => Long; slotted);
 numeric!(Int64: i64 => Int64; slotted);
+numeric!(ULong: u32 => ULong);
 // A `DBF_USHORT` or `DBF_ENUM` member takes a Short or Long too: C `dbPut`
 // converts any source into the field, and link reads such as SELL into SELN
 // still hand a Short.
@@ -186,15 +218,22 @@ numeric!(Enum: u16 => Enum | Long | Short; slotted);
 numeric!(Short: i16 => Short);
 // `DBF_CHAR` is signed in C; the member keeps the byte `EpicsValue::Char` does.
 numeric!(Char: u8 => Char);
-// The index, as a Short: the framework serves it as `DBR_ENUM` with the
-// `.dbd`'s `menu()` choices.
+numeric!(UChar: u8 => UChar);
+// The index, as a Short or, kept unsigned, an Enum: the framework serves it as
+// `DBR_ENUM` with the `.dbd`'s `menu()` choices either way.
 numeric!(Menu: i16 => Short);
+numeric!(Menu: u16 => Enum | Long | Short);
 
 /// A `DBF_STRING` member kept byte-for-byte.
 impl FieldStore<PvString> for String {
     #[inline(always)]
     fn get(member: &PvString) -> EpicsValue {
         EpicsValue::String(member.clone())
+    }
+
+    #[inline(always)]
+    fn text(member: &PvString) -> Option<&[u8]> {
+        Some(member.as_bytes())
     }
 
     /// The member keeps its buffer, so a reserve made at load holds.
@@ -232,6 +271,11 @@ impl FieldStore<std::string::String> for String {
     }
 
     #[inline(always)]
+    fn text(member: &std::string::String) -> Option<&[u8]> {
+        Some(member.as_bytes())
+    }
+
+    #[inline(always)]
     fn put(member: &mut std::string::String, value: EpicsValue, field: &str) -> CaResult<()> {
         match value {
             EpicsValue::String(v) => *member = v.as_str_lossy().into_owned(),
@@ -259,6 +303,11 @@ impl FieldStore<PvString> for Link {
 
     #[inline(always)]
     fn link_text(member: &PvString) -> Option<&[u8]> {
+        Some(member.as_bytes())
+    }
+
+    #[inline(always)]
+    fn text(member: &PvString) -> Option<&[u8]> {
         Some(member.as_bytes())
     }
 }

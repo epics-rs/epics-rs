@@ -8,6 +8,7 @@
 //! through — so this record type, like every other, has exactly one declaration
 //! and it is the `.dbd`.
 
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// C `mcaRecordDebug` (`mcaRecord.c:117-118`), the iocsh variable
@@ -117,16 +118,19 @@ impl Default for Roi {
 ///
 /// Field names below are the `.dbd`'s, lower-cased; the generated table is the
 /// declaration of every one of them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, RecordFields)]
+#[record(type = "mca", crate_path = "epics_base_rs", slots = "crate::record::dbd_generated::slots", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct McaRecord {
     /// `VERS` — C `init_record` pass 0 stores [`VERSION`].
     pub vers: f64,
     /// `VAL` — the spectrum. `NMAX` elements wide, element type `FTVL`
     /// (`special(SPC_DBADDR)`; C re-types it from FTVL in `cvt_dbaddr`,
     /// `mcaRecord.c:847-863`).
+    #[field(hand, get = Self::get_val, put = Self::put_val)]
     pub val: EpicsValue,
     /// `BG` — the interpolated background curve `sum_ROIs` writes under each
     /// enabled region. Same width and element type as [`Self::val`].
+    #[field(hand, get = Self::get_bg, put = Self::put_bg)]
     pub bg: EpicsValue,
     pub hopr: f64,
     pub lopr: f64,
@@ -138,6 +142,7 @@ pub struct McaRecord {
     pub prec: i16,
     /// `FTVL` — the spectrum's element type. `special(SPC_NOMOD)`, `.dbd`
     /// `initial("5")` = `LONG`.
+    #[field(hand, get = Self::get_ftvl, put = Self::put_ftvl)]
     pub ftvl: Ftype,
 
     /// `STRT` — start acquisition (`menu(mcaSTRT)`, `pp(TRUE)`).
@@ -159,6 +164,7 @@ pub struct McaRecord {
     /// `CHAS` — channel-advance source (`menu(mcaCHAS)`).
     pub chas: u16,
     /// `NUSE` — channels in use. Clamped to `NMAX` on every path.
+    #[field(put = Self::put_nuse)]
     pub nuse: i32,
     pub seq: i32,
     /// `DWEL` — dwell time per channel. Device support may write back the
@@ -211,7 +217,11 @@ pub struct McaRecord {
     pub hyst: f64,
     pub lalm: f64,
 
+    // C mca reads SIMM in its device half (`readValue`) and never hands it to
+    // the recGbl simulation helpers, so these stay out of `simm_cells`.
+    #[field(hand, get = Self::get_simm, put = Self::put_simm)]
     pub simm: u16,
+    #[field(hand, get = Self::get_sims, put = Self::put_sims)]
     pub sims: u16,
 
     /// `MMAP` / `RMAP` — C's per-cycle "post this field" bitmaps
@@ -229,6 +239,7 @@ pub struct McaRecord {
     pub newr: u32,
 
     /// The 32 regions of interest.
+    #[state]
     pub roi: [Roi; NUM_ROI],
 
     /// C's `PSTATUS` — the last status device support read back. It is declared
@@ -240,18 +251,22 @@ pub struct McaRecord {
     /// status the read was decided on (`McaRecord::apply_status` must
     /// not commit it early, or a client sees acquisition stop before the final
     /// spectrum is posted — C `mcaRecord.c:735-742`).
+    #[state]
     pub status: McaStatus,
 
     /// Where each open pass's device half stopped. State, not a field.
+    #[state]
     pub resume: cycle::ResumeStack,
 
     /// The C `recGblGetTimeStamp` sites (`:762`, `:811`) this pass reached,
     /// which ask for its stamp. State, not a field.
+    #[state]
     pub stamp_sites: cycle::StampSites,
 
     /// The sites whose ask the stamp point took, which
     /// [`Record::time_stamped`] fills from the TIME it stored. State, not a
     /// field.
+    #[state]
     pub stamp_due: cycle::StampSites,
 }
 
@@ -623,10 +638,6 @@ fn as_u16(name: &str, v: &EpicsValue) -> CaResult<u16> {
     Ok(as_f64(name, v)?.max(0.0) as u16)
 }
 
-fn as_u32(name: &str, v: &EpicsValue) -> CaResult<u32> {
-    Ok(as_f64(name, v)?.max(0.0) as u32)
-}
-
 /// A string field's put: the framework's put row has already rendered a
 /// number at the record's `get_precision` (`mcaRecord.c:892`).
 fn as_string(name: &str, v: &EpicsValue) -> CaResult<PvString> {
@@ -636,6 +647,118 @@ fn as_string(name: &str, v: &EpicsValue) -> CaResult<PvString> {
     }
 }
 
+impl McaRecord {
+    // C clamps NUSE to NMAX at `init_record` (:439), in `special`'s
+    // process arm (:535) and nowhere else — so a `caput NUSE 9999`
+    // reads back as 9999 until the record next processes. Clamping at
+    // the WRITE makes "NUSE <= NMAX" hold by construction instead of by
+    // a later visit, which is the same invariant C is reaching for.
+    #[inline(always)]
+    fn put_nuse(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.nuse = as_i32(name, &value)?.min(self.nmax);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_val(&self) -> Option<EpicsValue> {
+        Some(self.served_array(&self.val))
+    }
+
+    #[inline(always)]
+    fn get_bg(&self) -> Option<EpicsValue> {
+        Some(self.served_array(&self.bg))
+    }
+
+    #[inline(always)]
+    fn get_ftvl(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.ftvl.index() as u16))
+    }
+
+    #[inline(always)]
+    fn get_simm(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.simm))
+    }
+
+    #[inline(always)]
+    fn get_sims(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.sims))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.land_spectrum(value)?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_bg(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.land_array_field(value, |r| &mut r.bg)?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_ftvl(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let index = as_i16(name, &value)?;
+        self.ftvl = Ftype::from_index(index)
+            .ok_or_else(|| CaError::TypeMismatch(format!("FTVL: no menuFtype {index}")))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.simm = as_u16(name, &value)?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.sims = as_u16(name, &value)?;
+        Ok(())
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        let (i, member) = roi_field(name)?;
+        let r = &self.roi[i];
+        Some(match member {
+            "LO" => EpicsValue::Long(r.lo),
+            "HI" => EpicsValue::Long(r.hi),
+            "BG" => EpicsValue::Short(r.nbg),
+            "IP" => EpicsValue::Enum(r.is_preset),
+            "" => EpicsValue::Double(r.sum),
+            "N" => EpicsValue::Double(r.net),
+            "P" => EpicsValue::Double(r.preset),
+            "NM" => EpicsValue::String(r.name.clone()),
+            _ => return None,
+        })
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        let Some((i, member)) = roi_field(name) else {
+            return Err(CaError::FieldNotFound(name.to_string()));
+        };
+        match member {
+            "LO" => self.roi[i].lo = as_i32(name, &value)?,
+            "HI" => self.roi[i].hi = as_i32(name, &value)?,
+            "BG" => self.roi[i].nbg = as_i16(name, &value)?,
+            "IP" => self.roi[i].is_preset = as_u16(name, &value)?,
+            "P" => self.roi[i].preset = as_f64(name, &value)?,
+            "NM" => self.roi[i].name = as_string(name, &value)?,
+            // `R{i}` and `R{i}N` are `special(SPC_NOMOD)`: the record
+            // computes them. The framework's put gate refuses a client write
+            // from the declaration; an internal put lands here.
+            "" => self.roi[i].sum = as_f64(name, &value)?,
+            "N" => self.roi[i].net = as_f64(name, &value)?,
+            _ => return Err(CaError::FieldNotFound(name.to_string())),
+        }
+        Ok(())
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for McaRecord {
     fn record_type(&self) -> &'static str {
         "mca"
@@ -728,181 +851,12 @@ impl Record for McaRecord {
         Some(&[])
     }
 
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        if let Some((i, member)) = roi_field(name) {
-            let r = &self.roi[i];
-            return Some(match member {
-                "LO" => EpicsValue::Long(r.lo),
-                "HI" => EpicsValue::Long(r.hi),
-                "BG" => EpicsValue::Short(r.nbg),
-                "IP" => EpicsValue::Enum(r.is_preset),
-                "" => EpicsValue::Double(r.sum),
-                "N" => EpicsValue::Double(r.net),
-                "P" => EpicsValue::Double(r.preset),
-                "NM" => EpicsValue::String(r.name.clone()),
-                _ => return None,
-            });
-        }
-        Some(match name {
-            "VERS" => EpicsValue::Double(self.vers),
-            "VAL" => self.served_array(&self.val),
-            "BG" => self.served_array(&self.bg),
-            "HOPR" => EpicsValue::Double(self.hopr),
-            "LOPR" => EpicsValue::Double(self.lopr),
-            "NMAX" => EpicsValue::Long(self.nmax),
-            "NORD" => EpicsValue::Long(self.nord),
-            "PREC" => EpicsValue::Short(self.prec),
-            "FTVL" => EpicsValue::Enum(self.ftvl.index() as u16),
-            "STRT" => EpicsValue::Enum(self.strt),
-            "ERST" => EpicsValue::Enum(self.erst),
-            "STOP" => EpicsValue::Enum(self.stop),
-            "ACQG" => EpicsValue::Enum(self.acqg),
-            "READ" => EpicsValue::Enum(self.read),
-            "RDNG" => EpicsValue::Enum(self.rdng),
-            "RDNS" => EpicsValue::Enum(self.rdns),
-            "ERAS" => EpicsValue::Enum(self.eras),
-            "CHAS" => EpicsValue::Enum(self.chas),
-            "NUSE" => EpicsValue::Long(self.nuse),
-            "SEQ" => EpicsValue::Long(self.seq),
-            "DWEL" => EpicsValue::Double(self.dwel),
-            "PSCL" => EpicsValue::Long(self.pscl),
-            "PRTM" => EpicsValue::Double(self.prtm),
-            "PLTM" => EpicsValue::Double(self.pltm),
-            "PCT" => EpicsValue::Double(self.pct),
-            "PCTL" => EpicsValue::Long(self.pctl),
-            "PCTH" => EpicsValue::Long(self.pcth),
-            "PSWP" => EpicsValue::Long(self.pswp),
-            "MODE" => EpicsValue::Enum(self.mode),
-            "CALO" => EpicsValue::Double(self.calo),
-            "CALS" => EpicsValue::Double(self.cals),
-            "CALQ" => EpicsValue::Double(self.calq),
-            "EGU" => EpicsValue::String(self.egu.clone()),
-            "TTH" => EpicsValue::Double(self.tth),
-            "ERTM" => EpicsValue::Double(self.ertm),
-            "ELTM" => EpicsValue::Double(self.eltm),
-            "DTIM" => EpicsValue::Double(self.dtim),
-            "IDTIM" => EpicsValue::Double(self.idtim),
-            "STIM" => EpicsValue::String(self.stim.clone()),
-            "RTIM" => EpicsValue::Double(self.rtim),
-            "ACT" => EpicsValue::Long(self.act),
-            "NACK" => EpicsValue::Short(self.nack),
-            "HIHI" => EpicsValue::Double(self.hihi),
-            "LOLO" => EpicsValue::Double(self.lolo),
-            "HIGH" => EpicsValue::Double(self.high),
-            "LOW" => EpicsValue::Double(self.low),
-            "HHSV" => EpicsValue::Enum(self.hhsv),
-            "LLSV" => EpicsValue::Enum(self.llsv),
-            "HSV" => EpicsValue::Enum(self.hsv),
-            "LSV" => EpicsValue::Enum(self.lsv),
-            "HYST" => EpicsValue::Double(self.hyst),
-            "LALM" => EpicsValue::Double(self.lalm),
-            "SIMM" => EpicsValue::Enum(self.simm),
-            "SIMS" => EpicsValue::Enum(self.sims),
-            "MMAP" => EpicsValue::ULong(self.mmap),
-            "RMAP" => EpicsValue::ULong(self.rmap),
-            "NEWV" => EpicsValue::ULong(self.newv),
-            "NEWR" => EpicsValue::ULong(self.newr),
-            _ => return None,
-        })
-    }
-
     /// A `.db` NUSE is stored as loaded, as C's `dbPutString` stores it;
     /// `init_record` pass 1 clamps it to NMAX (`mcaRecord.c:439`).
     fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         match name {
             "NUSE" => self.nuse = as_i32(name, &value)?,
             _ => return self.put_field(name, value),
-        }
-        Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        if let Some((i, member)) = roi_field(name) {
-            match member {
-                "LO" => self.roi[i].lo = as_i32(name, &value)?,
-                "HI" => self.roi[i].hi = as_i32(name, &value)?,
-                "BG" => self.roi[i].nbg = as_i16(name, &value)?,
-                "IP" => self.roi[i].is_preset = as_u16(name, &value)?,
-                "P" => self.roi[i].preset = as_f64(name, &value)?,
-                "NM" => self.roi[i].name = as_string(name, &value)?,
-                // `R{i}` and `R{i}N` are `special(SPC_NOMOD)`: the record
-                // computes them. The framework's put gate refuses a client write
-                // from the declaration; an internal put lands here.
-                "" => self.roi[i].sum = as_f64(name, &value)?,
-                "N" => self.roi[i].net = as_f64(name, &value)?,
-                _ => return Err(CaError::FieldNotFound(name.to_string())),
-            }
-            return Ok(());
-        }
-        match name {
-            "VERS" => self.vers = as_f64(name, &value)?,
-            "VAL" => self.land_spectrum(value)?,
-            "BG" => self.land_array_field(value, |r| &mut r.bg)?,
-            "HOPR" => self.hopr = as_f64(name, &value)?,
-            "LOPR" => self.lopr = as_f64(name, &value)?,
-            "NMAX" => self.nmax = as_i32(name, &value)?,
-            "NORD" => self.nord = as_i32(name, &value)?,
-            "PREC" => self.prec = as_i16(name, &value)?,
-            "FTVL" => {
-                let index = as_i16(name, &value)?;
-                self.ftvl = Ftype::from_index(index)
-                    .ok_or_else(|| CaError::TypeMismatch(format!("FTVL: no menuFtype {index}")))?;
-            }
-            "STRT" => self.strt = as_u16(name, &value)?,
-            "ERST" => self.erst = as_u16(name, &value)?,
-            "STOP" => self.stop = as_u16(name, &value)?,
-            "ACQG" => self.acqg = as_u16(name, &value)?,
-            "READ" => self.read = as_u16(name, &value)?,
-            "RDNG" => self.rdng = as_u16(name, &value)?,
-            "RDNS" => self.rdns = as_u16(name, &value)?,
-            "ERAS" => self.eras = as_u16(name, &value)?,
-            "CHAS" => self.chas = as_u16(name, &value)?,
-            // C clamps NUSE to NMAX at `init_record` (:439), in `special`'s
-            // process arm (:535) and nowhere else — so a `caput NUSE 9999`
-            // reads back as 9999 until the record next processes. Clamping at
-            // the WRITE makes "NUSE <= NMAX" hold by construction instead of by
-            // a later visit, which is the same invariant C is reaching for.
-            "NUSE" => self.nuse = as_i32(name, &value)?.min(self.nmax),
-            "SEQ" => self.seq = as_i32(name, &value)?,
-            "DWEL" => self.dwel = as_f64(name, &value)?,
-            "PSCL" => self.pscl = as_i32(name, &value)?,
-            "PRTM" => self.prtm = as_f64(name, &value)?,
-            "PLTM" => self.pltm = as_f64(name, &value)?,
-            "PCT" => self.pct = as_f64(name, &value)?,
-            "PCTL" => self.pctl = as_i32(name, &value)?,
-            "PCTH" => self.pcth = as_i32(name, &value)?,
-            "PSWP" => self.pswp = as_i32(name, &value)?,
-            "MODE" => self.mode = as_u16(name, &value)?,
-            "CALO" => self.calo = as_f64(name, &value)?,
-            "CALS" => self.cals = as_f64(name, &value)?,
-            "CALQ" => self.calq = as_f64(name, &value)?,
-            "EGU" => self.egu = as_string(name, &value)?,
-            "TTH" => self.tth = as_f64(name, &value)?,
-            "ERTM" => self.ertm = as_f64(name, &value)?,
-            "ELTM" => self.eltm = as_f64(name, &value)?,
-            "DTIM" => self.dtim = as_f64(name, &value)?,
-            "IDTIM" => self.idtim = as_f64(name, &value)?,
-            "STIM" => self.stim = as_string(name, &value)?,
-            "RTIM" => self.rtim = as_f64(name, &value)?,
-            "ACT" => self.act = as_i32(name, &value)?,
-            "NACK" => self.nack = as_i16(name, &value)?,
-            "HIHI" => self.hihi = as_f64(name, &value)?,
-            "LOLO" => self.lolo = as_f64(name, &value)?,
-            "HIGH" => self.high = as_f64(name, &value)?,
-            "LOW" => self.low = as_f64(name, &value)?,
-            "HHSV" => self.hhsv = as_u16(name, &value)?,
-            "LLSV" => self.llsv = as_u16(name, &value)?,
-            "HSV" => self.hsv = as_u16(name, &value)?,
-            "LSV" => self.lsv = as_u16(name, &value)?,
-            "HYST" => self.hyst = as_f64(name, &value)?,
-            "LALM" => self.lalm = as_f64(name, &value)?,
-            "SIMM" => self.simm = as_u16(name, &value)?,
-            "SIMS" => self.sims = as_u16(name, &value)?,
-            "MMAP" => self.mmap = as_u32(name, &value)?,
-            "RMAP" => self.rmap = as_u32(name, &value)?,
-            "NEWV" => self.newv = as_u32(name, &value)?,
-            "NEWR" => self.newr = as_u32(name, &value)?,
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
         }
         Ok(())
     }

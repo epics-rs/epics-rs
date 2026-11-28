@@ -490,11 +490,46 @@ impl MotorRecord {
         // with mip = MIP_RETRY (maybeRetry armed it at the pause stop),
         // and C preserves rcnt so repeated Pause/Go cycles count against
         // RTRY.
+        //
+        // C 2280-2281: the relative legs measure from DRBV. A RETRY
+        // dispatch RMOD-scales both — arithmetic (rtry-rcnt+1)/rtry
+        // (2358-2368) or geometric 1/2^(rcnt-1) (2370-2383) — and each
+        // scaled leg is floored at one raw step (the ±1 clamps). RMOD_I
+        // dispatches nothing and skips LVIO (2384), so a target put during
+        // its settle stays parked; RMOD_D scales nothing and has no floor.
+        // The clamp works in signed-MRES steps like C.
+        let mut relpos = self.pos.dval - self.pos.drbv;
+        let mut relbpos =
+            Self::compute_backlash_pretarget(self.pos.dval, self.retry.bdst) - self.pos.drbv;
         if !self.stat.mip.contains(MipFlags::RETRY) {
             if self.retry.rcnt != 0 {
                 self.mark(m::RCNT);
             }
             self.retry.rcnt = 0;
+        } else {
+            let factor = match self.retry.rmod {
+                RetryMode::Arithmetic => {
+                    let rtry = f64::from(self.retry.rtry);
+                    Some((rtry - f64::from(self.retry.rcnt) + 1.0) / rtry)
+                }
+                RetryMode::Geometric => Some(1.0 / 2.0_f64.powi(i32::from(self.retry.rcnt) - 1)),
+                RetryMode::InPosition => return,
+                RetryMode::Default => None,
+            };
+            if let Some(factor) = factor {
+                let mres = self.conv.mres;
+                let scale_and_floor = |egu: f64| {
+                    let steps = egu * factor / mres;
+                    let steps = if steps.abs() < 1.0 {
+                        if steps > 0.0 { 1.0 } else { -1.0 }
+                    } else {
+                        steps
+                    };
+                    steps * mres
+                };
+                relpos = scale_and_floor(relpos);
+                relbpos = scale_and_floor(relbpos);
+            }
         }
 
         // C 2391-2395: preferred_dir, computed once for the LVIO check
@@ -554,40 +589,6 @@ impl MotorRecord {
         // C compares BVEL/VELO and BACC/ACCL with exact == (2487-2488).
         let same_vel = self.vel.bvel == self.vel.velo && self.vel.bacc == self.vel.accl;
         let use_rel = self.use_relative_moves();
-
-        // C 2280-2281: the relative legs measure from DRBV. A RETRY
-        // dispatch RMOD-scales both — arithmetic (rtry-rcnt+1)/rtry
-        // (2358-2368) or geometric 1/2^(rcnt-1) (2370-2383) — and each
-        // scaled leg is floored at one raw step (the ±1 clamps). RMOD_D
-        // scales nothing and has no floor; non-retry dispatches are
-        // untouched. The clamp works in signed-MRES steps like C.
-        let mut relpos = self.pos.dval - self.pos.drbv;
-        let mut relbpos =
-            Self::compute_backlash_pretarget(self.pos.dval, self.retry.bdst) - self.pos.drbv;
-        if self.stat.mip.contains(MipFlags::RETRY) {
-            let factor = match self.retry.rmod {
-                RetryMode::Arithmetic => {
-                    let rtry = f64::from(self.retry.rtry);
-                    Some((rtry - f64::from(self.retry.rcnt) + 1.0) / rtry)
-                }
-                RetryMode::Geometric => Some(1.0 / 2.0_f64.powi(i32::from(self.retry.rcnt) - 1)),
-                _ => None,
-            };
-            if let Some(factor) = factor {
-                let mres = self.conv.mres;
-                let scale_and_floor = |egu: f64| {
-                    let steps = egu * factor / mres;
-                    let steps = if steps.abs() < 1.0 {
-                        if steps > 0.0 { 1.0 } else { -1.0 }
-                    } else {
-                        steps
-                    };
-                    steps * mres
-                };
-                relpos = scale_and_floor(relpos);
-                relbpos = scale_and_floor(relbpos);
-            }
-        }
 
         let within_range = if use_rel {
             // C 2493: relbpos in (signed-MRES) steps against one step —
@@ -667,40 +668,37 @@ impl MotorRecord {
         self.internal.lval = self.pos.val;
         self.internal.lrvl = self.pos.rval;
 
-        if backlash {
+        let (rel_distance, abs_position, velocity, acceleration) = if backlash {
             // Case 3 (C 2518-2524): first leg to the pretarget at slew
             // speed, no FRAC; the final approach runs from postprocess.
             // The relative leg is the (RMOD-scaled) relbpos.
-            self.emit_move(
-                effects,
-                use_rel,
-                relbpos,
-                move_target,
-                self.vel.velo,
-                self.move_accel_egu(),
-            );
+            (relbpos, move_target, self.vel.velo, self.move_accel_egu())
         } else if single_leg_slew {
             // Case 1 (C 2479-2489): one leg at slew speed; FRAC scales
             // the (RMOD-scaled) relpos (2487-2488).
-            self.emit_move(
-                effects,
-                use_rel,
+            (
                 relpos * frac,
                 currpos + frac * (self.pos.dval - currpos),
                 self.vel.velo,
                 self.move_accel_egu(),
-            );
+            )
         } else {
             // Case 2 (C 2491-2517): one leg at backlash speed, FRAC.
-            self.emit_move(
-                effects,
-                use_rel,
+            (
                 relpos * frac,
                 currpos + frac * (self.pos.dval - currpos),
                 self.vel.bvel,
                 self.backlash_accel_egu(),
-            );
-        }
+            )
+        };
+        self.emit_move(
+            effects,
+            use_rel,
+            rel_distance,
+            abs_position,
+            velocity,
+            acceleration,
+        );
     }
 
     /// C do_work's top block (1854-1907) for a pass that reaches do_work:

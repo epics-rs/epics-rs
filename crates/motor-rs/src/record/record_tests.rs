@@ -13702,3 +13702,104 @@ fn test_in_position_retry_on_idle_record_clears_dmov() {
     assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
     assert_eq!((rec.retry.rcnt, rec.stat.dmov), (2, 0));
 }
+
+/// A move to 50 that stops 0.2 short under RMOD_I with DLY 0: its done
+/// callback's maybeRetry starts the in-position settle (C 1427-1438).
+fn settling_in_position() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.01;
+    rec.conv.eres = 0.003;
+    rec.conv.ueip = true;
+    rec.limits.dhlm = 100.0;
+    rec.limits.dllm = -100.0;
+    rec.retry.rtry = 3;
+    rec.retry.rdbd = 0.025;
+    rec.retry.rmod = RetryMode::InPosition;
+    rec.stat.msta = MstaFlags::DONE;
+    rec.pos.dval = 50.0;
+    rec.pos.val = 50.0;
+    rec.plan_motion(CommandSource::Val);
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        2500.0, 8333.0, true,
+    )));
+    rec.do_process();
+    rec.set_event(MotorEvent::DeviceUpdate(encoder_status(
+        4980.0, 16600.0, false,
+    )));
+    let e = rec.do_process();
+    assert!(e.schedule_delay.is_some());
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
+    rec
+}
+
+#[test]
+fn test_in_position_settle_parks_a_put_past_the_limit() {
+    // C 2384: under RMOD_I the move block returns while MIP_RETRY is up,
+    // ahead of LVIO (2397-2415), so a target put during the settle stays
+    // parked and the watchdog loop goes on.
+    let mut rec = settling_in_position();
+    rec.put_field("VAL", EpicsValue::Double(150.0)).unwrap();
+    let e = rec.plan_motion(CommandSource::Val);
+    assert!(e.commands.is_empty());
+    assert_eq!(
+        (rec.limits.lvio, rec.pos.dval, rec.stat.dmov),
+        (0, 150.0, 0)
+    );
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
+}
+
+#[test]
+fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
+    // A put riding a settle pass (pp FALSE, so 1384 does not take it)
+    // reaches maybeRetry with the old DIFF; its RMOD_I arm re-arms the
+    // watchdog (1432-1438) and the put's do_work returns at 2384, ahead of
+    // LVIO. Later passes measure DIFF to the new target until the give-up
+    // (1059-1073) copies it into the lasts with MISS set: the axis never
+    // goes there and no LVIO is raised.
+    let mut rec = settling_in_position();
+    let stopped = || MotorEvent::DeviceUpdate(encoder_status(4980.0, 16600.0, false));
+    rec.set_event(MotorEvent::DelayExpired);
+    rec.do_process();
+    rec.put_field("VAL", EpicsValue::Double(150.0)).unwrap();
+    rec.set_event(stopped());
+    let e = rec.do_process();
+    assert!(e.commands.is_empty(), "{:?}", e.commands);
+    assert!(e.schedule_delay.is_some());
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
+    assert_eq!(
+        (
+            rec.retry.rcnt,
+            rec.limits.lvio,
+            rec.pos.dval,
+            rec.internal.ldvl,
+            rec.stat.dmov
+        ),
+        (2, 0, 150.0, 50.0, 0)
+    );
+    for rcnt in [3, 4] {
+        rec.set_event(MotorEvent::DelayExpired);
+        rec.do_process();
+        rec.set_event(stopped());
+        let e = rec.do_process();
+        assert!(
+            !e.commands.iter().any(|c| matches!(
+                c,
+                MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
+            )),
+            "{:?}",
+            e.commands
+        );
+        assert_eq!(rec.retry.rcnt, rcnt);
+    }
+    assert!(rec.stat.mip.is_empty(), "mip {:?}", rec.stat.mip);
+    assert_eq!(
+        (
+            rec.retry.miss,
+            rec.limits.lvio,
+            rec.stat.dmov,
+            rec.pos.dval,
+            rec.internal.ldvl
+        ),
+        (1, 0, 1, 150.0, 150.0)
+    );
+}

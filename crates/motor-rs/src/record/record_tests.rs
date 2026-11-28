@@ -54,7 +54,6 @@ fn test_default_values() {
     assert_eq!(rec.pos.val, 0.0);
     assert!(rec.stat.dmov != 0);
     assert!(rec.stat.movn == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert_eq!(rec.ctrl.spmg, SpmgMode::Go);
     // C dbd: MRES has no initial(); init sets 1.0.
@@ -253,7 +252,7 @@ fn test_limit_strike_completes_move_and_clears_buttons() {
     rec.put_field("JVEL", EpicsValue::Double(2.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
         rec.stat.cdir != 0,
         "forward jog commands positive direction"
@@ -271,7 +270,6 @@ fn test_limit_strike_completes_move_and_clears_buttons() {
 
     let _ = rec.check_completion();
     assert!(rec.stat.dmov != 0, "the jog completes despite done=false");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -282,7 +280,7 @@ fn test_driver_problem_completes_and_clears_buttons() {
     rec.stat.msta = MstaFlags::DONE;
     rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Homf);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 
     let fault = asyn_rs::interfaces::motor::MotorStatus {
         problem: true,
@@ -454,7 +452,7 @@ fn test_absolute_move_sets_dmov_false() {
 
     let effects = rec.plan_motion(CommandSource::Val);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     // C 2527-2535: the speeds, then the move; GO's completion processes the
     // record and the driver wakes its poller, so no status refresh follows.
     assert!(!effects.request_poll);
@@ -472,7 +470,6 @@ fn test_absolute_move_sets_dmov_false() {
 #[test]
 fn test_stop_during_move() {
     let mut rec = MotorRecord::new();
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 1;
@@ -508,7 +505,6 @@ fn test_jog_start_stop() {
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Jogf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
     assert!(rec.stat.mip.contains(MipFlags::JOGF));
     // C 2140-2142: SET_VEL_BASE, SET_ACCEL, JOG.
     assert!(matches!(
@@ -535,7 +531,6 @@ fn test_home_forward() {
     rec.ctrl.homf = 1;
     let effects = rec.plan_motion(CommandSource::Homf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
     assert!(rec.stat.mip.contains(MipFlags::HOMF));
     // C does not clear the button at dispatch: HOMF reads back 1 for
     // the whole home and clears at completion (postProcess 893-906).
@@ -1434,7 +1429,6 @@ fn test_paused_homf_dispatches_at_go() {
         "Go dispatches the home latched while paused"
     );
     assert!(rec.stat.mip.contains(MipFlags::HOMF));
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
     assert!(rec.stat.dmov == 0);
 }
 
@@ -1775,12 +1769,11 @@ fn test_dly_delays_finalization() {
     let mut rec = MotorRecord::new();
     rec.timing.dly = 1.0;
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.dmov = 0; // motion in progress
     rec.retry.rdbd = 0.0; // no retry
 
     let effects = rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
+    assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
     assert!(effects.schedule_delay.is_some());
     assert!(rec.stat.dmov == 0); // still false during delay
 }
@@ -1789,7 +1782,6 @@ fn test_dly_delays_finalization() {
 fn test_retry_on_position_error() {
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     // MRES smaller than RDBD so enforceMinRetryDeadband (run at the top
     // of check_completion, C parity with do_work) leaves RDBD untouched.
@@ -1800,7 +1792,7 @@ fn test_retry_on_position_error() {
     rec.pos.drbv = 9.5; // error = 0.5 > rdbd
 
     let effects = rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(
         rec.stat.mip.contains(MipFlags::RETRY),
         "retry marked in MIP"
@@ -1813,7 +1805,6 @@ fn test_retry_on_position_error() {
 fn test_miss_when_retries_exhausted() {
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     // MRES smaller than RDBD so enforceMinRetryDeadband is a no-op here.
     rec.conv.mres = 0.001;
@@ -1826,7 +1817,7 @@ fn test_miss_when_retries_exhausted() {
     let _effects = rec.check_completion();
     assert!(rec.retry.miss != 0);
     // Should finalize (or delay)
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 #[test]
@@ -1838,7 +1829,6 @@ fn test_ls_stop_syncs_drive_values_to_readback() {
     // this sync the record advertises the unreached target forever.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.internal.lval = 10.0;
@@ -1873,8 +1863,7 @@ fn test_ls_stop_syncs_drive_values_to_readback() {
     // The GET_INFO reply: pp runs postProcess.
     let effects = rec.check_completion();
     assert!(effects.commands.is_empty(), "{:?}", effects.commands);
-    assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle, "LS-stop finalizes");
+    assert!(rec.stat.dmov != 0, "LS-stop finalizes");
     assert_eq!(
         rec.pos.val, 9.0,
         "VAL adopts the limit readback (C postProcess)"
@@ -1934,7 +1923,6 @@ fn test_ls_error_update_skips_the_rlnk_put() {
     rec.conv.mres = 1.0;
     rec.links.rlnk = "sink.PROC".into();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.cdir = 1;
@@ -1958,7 +1946,6 @@ fn test_ls_stop_replays_a_target_written_before_the_get_info_reply() {
     // do_work instead of letting postProcess sync it away.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.conv.mres = 1.0;
@@ -2232,7 +2219,7 @@ fn test_val_parked_during_backlash_final_leg_replays_at_once() {
     let _ = rec.check_completion();
     rec.process_motor_info(&status_at(5100.0, false));
     let _ = rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::BacklashFinal);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE_BL));
     rec.process_motor_info(&status_at(5050.0, true));
     let _ = rec.check_completion();
     rec.pos.val = 30.0;
@@ -2680,7 +2667,7 @@ fn test_val_parked_during_backlash_leg_replays_at_its_end() {
         "{:?}",
         effects.commands
     );
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 }
 
 #[test]
@@ -2698,7 +2685,7 @@ fn test_latent_stop_wins_over_same_pass_val_write() {
     rec.pos.dval = 50.0;
     rec.pos.val = 50.0;
     let _ = rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     // Bare .STOP write latches ctrl.stop without processing; the next
     // process pass is triggered by a VAL write.
@@ -3124,7 +3111,7 @@ fn test_hw_blocked_jog_fires_implicit_get_info_button_stays() {
     );
     assert!(sends_get_info(&effects));
     assert!(rec.ctrl.jogf != 0, "button stays latched");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 #[test]
@@ -3193,7 +3180,7 @@ fn test_put_pass_reads_an_injected_device_update() {
     rec.init_record(1).unwrap();
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.do_process();
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     let done = MotorStatus {
         done: true,
@@ -3204,11 +3191,9 @@ fn test_put_pass_reads_an_injected_device_update() {
     rec.put_field("CNEN", EpicsValue::Short(1)).unwrap();
     rec.set_event(MotorEvent::DeviceUpdate(done));
     rec.do_process(); // the put's pass
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 
     rec.do_process(); // the update's own pass
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 }
 
@@ -3233,7 +3218,6 @@ fn test_put_pass_reads_a_delay_expiry() {
     };
     rec.process_motor_info(&done);
     rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
     assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
 
     rec.put_field("CNEN", EpicsValue::Short(1)).unwrap();
@@ -3245,7 +3229,6 @@ fn test_put_pass_reads_a_delay_expiry() {
 
     rec.process_motor_info(&done);
     rec.do_process(); // the GET_INFO answer's pass
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
     assert!(
         !rec.stat
@@ -3291,7 +3274,7 @@ fn test_stup_busy_ack_callback_skips_completion() {
     rec.conv.mres = 1.0;
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(rec.stat.dmov == 0);
 
     let done = MotorStatus {
@@ -3305,9 +3288,8 @@ fn test_stup_busy_ack_callback_skips_completion() {
     rec.internal.stup_ack = true;
     rec.set_event(MotorEvent::DeviceUpdate(done.clone()));
     rec.do_process();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::MainMove,
+    assert!(
+        rec.stat.mip.contains(MipFlags::MOVE),
         "ack callback does not complete the motion"
     );
     assert!(rec.stat.dmov == 0);
@@ -3315,7 +3297,6 @@ fn test_stup_busy_ack_callback_skips_completion() {
     // The next ordinary poll completes it.
     rec.set_event(MotorEvent::DeviceUpdate(done));
     rec.do_process();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 }
 
@@ -3527,7 +3508,6 @@ fn test_spmg_stop_defers_sync_and_dmov_to_completion() {
     // sets pp=TRUE and mip=MIP_STOP — the VAL<-RBV sync and DMOV happen
     // when the axis actually stops (postProcess), not at put time.
     let mut rec = MotorRecord::new();
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 1;
@@ -3553,7 +3533,6 @@ fn test_spmg_stop_defers_sync_and_dmov_to_completion() {
     rec.pos.rrbv = 3000;
     let _ = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.pos.val, 30.0, "synced to the actual rest position");
     assert_eq!(rec.pos.dval, 30.0);
 }
@@ -3565,7 +3544,6 @@ fn test_stop_before_the_axis_moves_syncs_targets_at_once() {
     // stop pass (syncTargetPosition), then sets MIP_STOP.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 0;
@@ -3658,8 +3636,7 @@ fn test_stop_during_retry_finalizes_immediately_without_sync() {
     // the drive fields keep the user target.
     let mut rec = MotorRecord::new();
     // Armed-but-undispatched retry (paused): mip = MIP_RETRY with the
-    // axis at rest. An in-flight retry would be MainMove + RETRY|MOVE.
-    rec.stat.phase = MotionPhase::Idle;
+    // axis at rest. An in-flight retry would be RETRY|MOVE.
     rec.stat.mip = MipFlags::RETRY;
     rec.stat.dmov = 0;
     rec.pos.val = 50.0;
@@ -3915,7 +3892,7 @@ fn test_queued_home_button_clears_at_home_completion() {
             .iter()
             .any(|c| matches!(c, MotorCommand::Home { .. }))
     );
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 
     // Home completes → button cleared, no re-fire fuel left.
     rec.stat.msta = MstaFlags::DONE;
@@ -3958,7 +3935,7 @@ fn test_latent_homf_fires_on_move_block_pass() {
         rec.ctrl.homf != 0,
         "button reads 1 during the home (C 893-906)"
     );
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 }
 
 #[test]
@@ -4030,7 +4007,7 @@ fn test_latent_jog_release_stops_jog() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
 
     rec.ctrl.jogf = 0; // bare release
     rec.pos.val = 30.0;
@@ -4044,7 +4021,6 @@ fn test_latent_jog_release_stops_jog() {
         "latent release must stop the jog"
     );
     assert!(rec.stat.mip.contains(MipFlags::JOG_STOP));
-    assert_eq!(rec.stat.phase, MotionPhase::JogStopping);
 }
 
 /// C: a jog whose button is released with the opposite one latched only
@@ -4124,7 +4100,7 @@ fn test_held_jog_button_does_not_refire_during_own_jog() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
 
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
@@ -4545,7 +4521,7 @@ fn test_stop_emits_command_even_when_record_idle() {
     // After an InPosition retry the record finalizes to Idle while the servo
     // may still be settling; a STOP must still reach the driver.
     let mut rec = MotorRecord::new();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(
@@ -4575,7 +4551,6 @@ fn test_spmg_stop_emits_command_even_when_record_idle() {
 #[test]
 fn test_stop_during_delaywait_emits_stop_but_keeps_waiting() {
     let mut rec = MotorRecord::new();
-    rec.stat.phase = MotionPhase::DelayWait;
     rec.timing.dly = 1.0;
     rec.stat.dmov = 0;
     rec.stat.mip.insert(MipFlags::DELAY_REQ);
@@ -4602,15 +4577,13 @@ fn test_delaywait_finalizes_after_delay_expires() {
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.timing.dly = 0.5;
-    rec.stat.phase = MotionPhase::DelayWait;
     rec.stat.dmov = 0;
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.mip = MipFlags::MOVE | MipFlags::DELAY_REQ;
     // Poll tick mid-wait: stays waiting.
     rec.check_completion();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::DelayWait,
+    assert!(
+        rec.stat.mip.contains(MipFlags::DELAY_REQ),
         "poll must not truncate DLY"
     );
     assert!(rec.stat.dmov == 0);
@@ -4620,7 +4593,6 @@ fn test_delaywait_finalizes_after_delay_expires() {
     rec.do_process();
     assert!(rec.stat.mip.contains(MipFlags::DELAY_ACK));
     rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 }
 
@@ -4728,7 +4700,6 @@ fn test_retry_when_diff_equals_rdbd() {
     // C maybeRetry 1049: `fabs(diff) >= rdbd`.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.retry.rdbd = 0.5;
     rec.retry.rtry = 3;
@@ -4744,7 +4715,6 @@ fn test_retry_when_diff_equals_rdbd() {
 fn test_retry_when_diff_exceeds_rdbd() {
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.retry.rdbd = 0.5;
     rec.retry.rtry = 3;
@@ -4752,7 +4722,7 @@ fn test_retry_when_diff_exceeds_rdbd() {
     rec.pos.drbv = 9.0; // diff == 1.0 > rdbd
 
     rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(
         rec.stat.mip.contains(MipFlags::RETRY),
         "retry marked in MIP"
@@ -4867,7 +4837,7 @@ fn test_ra_problem_does_not_emit_stop_command() {
     // Motion in progress
     rec.put_field("VAL", EpicsValue::Double(50.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     // Driver reports a problem mid-motion
     let status = MotorStatus {
@@ -5216,7 +5186,7 @@ fn test_home_proceeds_when_position_outside_soft_limits() {
             .any(|c| matches!(c, MotorCommand::Home { .. })),
         "home command should still be emitted past soft limits"
     );
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 }
 
 #[test]
@@ -5341,7 +5311,7 @@ fn test_forward_jog_at_high_limit_is_rejected_and_clears_button() {
     );
     assert!(rec.ctrl.jogf == 0, "JOGF button cleared");
     assert!(rec.limits.lvio != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 #[test]
@@ -5407,18 +5377,17 @@ fn test_reverse_jog_at_high_limit_is_allowed() {
 
 #[test]
 fn test_jog_finalize_clears_jog_button_when_driver_stops() {
-    // phase=Jog, jogf still latched, driver reports done — record must
+    // MIP_JOGF, jogf still latched, driver reports done — record must
     // clear ctrl.jogf so the next process pass does not re-issue the jog.
     let mut rec = jogging();
     rec.retry.bdst = 0.0; // no jog backlash
     assert_eq!(rec.stat.mip, MipFlags::JOGF);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
 
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.movn = 0;
     rec.check_completion();
 
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(
         rec.ctrl.jogf == 0,
         "JOGF button should clear on driver stop"
@@ -5444,11 +5413,7 @@ fn test_stop_field_during_active_jog_does_not_resume_jog() {
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.movn = 0;
     let effects = rec.check_completion();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Idle,
-        "must finalize, not resume jog"
-    );
+    assert_eq!(rec.stat.dmov, 1, "must finalize, not resume jog");
     assert!(
         !effects
             .commands
@@ -5497,7 +5462,6 @@ fn test_jog_started_while_moving_only_stops() {
         "{:?}",
         effects.commands
     );
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert!(rec.stat.dmov != 0);
     assert!(rec.ctrl.jogf != 0, "JOGF stays latched");
@@ -5508,13 +5472,12 @@ fn test_homing_finalize_clears_home_button() {
     let mut rec = MotorRecord::new();
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
-    rec.stat.phase = MotionPhase::Homing;
     rec.stat.dmov = 0;
 
     rec.stat.msta = MstaFlags::DONE;
     rec.check_completion();
 
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(
         rec.ctrl.homf == 0,
         "HOMF button should clear on driver done"
@@ -5528,7 +5491,6 @@ fn test_val_write_clears_homf_during_homing() {
     let mut rec = MotorRecord::new();
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
-    rec.stat.phase = MotionPhase::Homing;
 
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
@@ -5542,7 +5504,6 @@ fn test_dval_write_clears_homr_during_reverse_homing() {
     let mut rec = MotorRecord::new();
     rec.ctrl.homr = 1;
     rec.stat.mip.insert(MipFlags::HOMR);
-    rec.stat.phase = MotionPhase::Homing;
 
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     rec.plan_motion(CommandSource::Dval);
@@ -5555,7 +5516,6 @@ fn test_val_write_does_not_clear_buttons_when_not_homing() {
     // If a regular move is in progress, VAL retarget shouldn't touch HOMF/HOMR.
     let mut rec = MotorRecord::new();
     rec.stat.mip.insert(MipFlags::MOVE);
-    rec.stat.phase = MotionPhase::MainMove;
     rec.ctrl.homf = 0;
     rec.ctrl.homr = 0;
 
@@ -5612,7 +5572,7 @@ fn test_urip_rdbl_error_blocks_new_move() {
     let effects = rec.plan_motion(CommandSource::Val);
     // No move commands emitted, motor stays Idle
     assert!(effects.commands.is_empty());
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 #[test]
@@ -5627,7 +5587,7 @@ fn test_urip_rdbl_error_refuses_in_flight_retarget_without_stop() {
     rec.set_rdbl_error(false); // start healthy
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     // RDBL link errors; a new target arrives.
     rec.set_rdbl_error(true);
@@ -5638,7 +5598,7 @@ fn test_urip_rdbl_error_refuses_in_flight_retarget_without_stop() {
         rec.pos.val, 10.0,
         "refused target rolls back to the in-flight target (C 2436)"
     );
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     // The next poll pass stops the axis (C 3691-3697).
     rec.process_motor_info(&status_at(5.0, true));
@@ -5708,7 +5668,7 @@ fn test_urip_rdbl_error_stops_in_flight_on_the_next_callback() {
     rec.conv.urip = true;
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     // RDBL fails mid-motion: the next callback stops the axis.
     rec.set_rdbl_error(true);
@@ -5813,7 +5773,7 @@ fn test_urip_rdbl_error_stop_clears_latched_buttons() {
     rec.conv.urip = true;
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_ne!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 0);
 
     rec.set_rdbl_error(true);
     rec.process_motor_info(&status_at(5.0, true));
@@ -6062,7 +6022,6 @@ fn test_external_move_detected_when_driver_moves_while_idle() {
     use asyn_rs::interfaces::motor::MotorStatus;
     let mut rec = MotorRecord::new();
     // Record sits Idle, DMOV=true
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 
     let status = MotorStatus {
@@ -6305,7 +6264,6 @@ fn test_external_move_that_ends_normally_completes_through_pp() {
         }
         assert!(rec.stat.dmov != 0, "dly {dly}");
         assert!(rec.stat.mip.is_empty(), "dly {dly}: {:?}", rec.stat.mip);
-        assert_eq!(rec.stat.phase, MotionPhase::Idle, "dly {dly}");
     }
 }
 
@@ -6564,7 +6522,7 @@ fn test_external_move_in_progress_keeps_dmov_false_via_do_process() {
 fn test_stop_during_external_move_emits_stop() {
     use asyn_rs::interfaces::motor::MotorStatus;
     let mut rec = MotorRecord::new();
-    // External move flagged (phase stays Idle, MIP_EXTERNAL set).
+    // External move flagged (MIP_EXTERNAL set).
     rec.process_motor_info(&MotorStatus {
         moving: true,
         done: false,
@@ -6685,14 +6643,14 @@ fn test_closed_loop_db_dol_suppresses_button_dispatch() {
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Jogf);
     assert!(effects.commands.is_empty(), "no jog under closed loop");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(rec.ctrl.jogf != 0, "button stays latched for an OMSL flip");
 
     rec.ctrl.jogf = 0;
     rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Homf);
     assert!(effects.commands.is_empty(), "no home under closed loop");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(rec.ctrl.homf != 0, "button stays latched");
 }
 
@@ -6811,17 +6769,15 @@ fn test_latent_jog_fires_on_no_event_pass_after_omsl_flip() {
 
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.do_process();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Idle,
-        "bypassed under closed loop"
-    );
+    assert_eq!(rec.stat.dmov, 1, "bypassed under closed loop");
     assert!(rec.ctrl.jogf != 0, "button latched");
 
     rec.put_field("OMSL", EpicsValue::Short(0)).unwrap();
     rec.do_process();
-    assert_eq!(rec.stat.phase, MotionPhase::Jog, "latched jog dispatches");
-    assert!(rec.stat.mip.contains(MipFlags::JOGF));
+    assert!(
+        rec.stat.mip.contains(MipFlags::JOGF),
+        "latched jog dispatches"
+    );
     assert!(rec.stat.dmov == 0);
 }
 
@@ -6853,7 +6809,7 @@ fn test_latent_tweak_folds_and_moves_after_omsl_flip() {
     rec.do_process();
     assert_eq!(rec.pos.val, 11.0, "fold lands on the supervisory pass");
     assert!(rec.ctrl.twf == 0, "button consumed by the fold");
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove, "move dispatched");
+    assert!(rec.stat.mip.contains(MipFlags::MOVE), "move dispatched");
 }
 
 #[test]
@@ -6870,7 +6826,7 @@ fn test_limit_blocked_homf_fires_on_idle_poll_when_limit_clears() {
 
     rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
     rec.do_process();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle, "blocked by HLS");
+    assert_eq!(rec.stat.dmov, 1, "blocked by HLS");
     assert!(rec.ctrl.homf != 0, "button stays latched");
 
     // The poll that reports the switch released.
@@ -6880,12 +6836,10 @@ fn test_limit_blocked_homf_fires_on_idle_poll_when_limit_clears() {
     };
     rec.set_event(MotorEvent::DeviceUpdate(cleared));
     rec.do_process();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Homing,
+    assert!(
+        rec.stat.mip.contains(MipFlags::HOMF),
         "latched home dispatches"
     );
-    assert!(rec.stat.mip.contains(MipFlags::HOMF));
     assert!(rec.ctrl.homf != 0, "button reads back 1 for the whole home");
 }
 
@@ -6904,7 +6858,7 @@ fn test_stup_ack_pass_runs_latent_collection() {
     rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
     rec.do_process();
     assert!(rec.ctrl.homf != 0, "blocked HOMF stays latched");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
 
     let cleared = MotorStatus {
         done: true,
@@ -6913,12 +6867,10 @@ fn test_stup_ack_pass_runs_latent_collection() {
     rec.internal.stup_ack = true;
     rec.set_event(MotorEvent::DeviceUpdate(cleared));
     rec.do_process();
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Homing,
+    assert!(
+        rec.stat.mip.contains(MipFlags::HOMF),
         "ack pass dispatches the latched home"
     );
-    assert!(rec.stat.mip.contains(MipFlags::HOMF));
 }
 
 #[test]
@@ -6928,7 +6880,6 @@ fn test_stop_sync_skipped_under_closed_loop_omsl() {
     // test) — the drive values belong to the DOL cascade.
     let mut rec = MotorRecord::new();
     rec.links.omsl = 1; // no DB-link DOL needed: the C gate tests OMSL only
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 1;
@@ -6947,7 +6898,6 @@ fn test_stop_sync_skipped_under_closed_loop_omsl() {
     rec.pos.drbv = 30.0;
     let _ = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.pos.val, 50.0, "closed loop keeps the DOL target");
     assert_eq!(rec.pos.dval, 50.0);
 }
@@ -9090,7 +9040,7 @@ fn test_pause_during_active_jog_syncs_and_button_resumes_jog() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
 
@@ -9250,7 +9200,7 @@ fn test_val_written_during_home_replays_at_completion() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.ctrl.homf = 1;
     rec.plan_motion(CommandSource::Homf);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
 
@@ -9299,7 +9249,7 @@ fn test_val_written_during_jog_stops_it_and_is_dropped() {
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
 
@@ -9338,7 +9288,7 @@ fn test_val_written_during_jog_dropped_on_commanded_stop() {
     // Button released: commanded jog stop.
     rec.ctrl.jogf = 0;
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::JogStopping);
+    assert!(rec.stat.mip.contains(MipFlags::JOG_STOP));
 
     let effects = complete_stop_at(&mut rec, 30.0);
     assert!(
@@ -9374,7 +9324,11 @@ fn test_val_written_during_jog_backlash_replays_at_bl2_done() {
     rec.ctrl.jogf = 0;
     rec.plan_motion(CommandSource::Jogf);
     let effects = complete_stop_at(&mut rec, 30.0);
-    assert_eq!(rec.stat.phase, MotionPhase::JogBacklash);
+    assert!(
+        rec.stat
+            .mip
+            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
+    );
     assert!(!effects.commands.is_empty(), "BL1 dispatched");
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
@@ -9467,7 +9421,6 @@ fn test_sync_waits_out_a_sub_step_replay() {
 #[test]
 fn test_stop_during_retry_leaves_a_latched_sync() {
     let mut rec = MotorRecord::new();
-    rec.stat.phase = MotionPhase::Idle;
     rec.stat.mip = MipFlags::RETRY;
     rec.stat.dmov = 0;
     rec.pos.val = 50.0;
@@ -9497,7 +9450,7 @@ fn jogging_record() -> MotorRecord {
     rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
     rec
@@ -9562,7 +9515,7 @@ fn test_jog_away_from_limit_does_not_stop() {
     rec.pos.dval = 95.0;
     rec.put_field("JOGR", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogr);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
 
@@ -9682,7 +9635,7 @@ fn test_home_search_disables_lvio_check() {
     rec.put_field("LLM", EpicsValue::Double(-100.0)).unwrap();
     rec.ctrl.homf = 1;
     rec.plan_motion(CommandSource::Homf);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
     rec.limits.lvio = 1; // latched from an earlier refusal
@@ -9693,7 +9646,6 @@ fn test_home_search_disables_lvio_check() {
     // ctrl.homf is a pulse (cleared at dispatch); MIP_HOMF marks the
     // home in flight.
     assert!(rec.stat.mip.contains(MipFlags::HOMF), "home keeps running");
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
 }
 
 #[test]
@@ -9707,7 +9659,7 @@ fn test_jog_lvio_in_set_mode_does_not_stop() {
     assert!(rec.limits.lvio != 0, "violation still recorded");
     assert!(effects.commands.is_empty(), "SET mode suppresses the stop");
     assert!(rec.ctrl.jogf != 0, "buttons untouched");
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
 }
 
 // --- Latent tweak collection (C 2167-2181) ---
@@ -9933,7 +9885,7 @@ fn test_sudden_jog_stop_skips_backlash() {
     rec.retry.bdst = 2.0;
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     rec.stat.msta = MstaFlags::MOVING;
     rec.stat.movn = 1;
 
@@ -9948,12 +9900,11 @@ fn test_sudden_jog_stop_skips_backlash() {
     );
     assert!(rec.stat.dmov != 0);
     assert_eq!(rec.pos.val, 30.0, "synced at the rest position");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
 fn test_commanded_jog_stop_still_corrects_backlash() {
-    // Boundary: the commanded release (JogStopping = C MIP_JOG_STOP)
+    // Boundary: the commanded release (C MIP_JOG_STOP)
     // keeps the postProcess backlash correction (932-947).
     let mut rec = MotorRecord::new();
     rec.init_record(1).unwrap();
@@ -9967,10 +9918,14 @@ fn test_commanded_jog_stop_still_corrects_backlash() {
 
     rec.ctrl.jogf = 0;
     rec.plan_motion(CommandSource::Jogf);
-    assert_eq!(rec.stat.phase, MotionPhase::JogStopping);
+    assert!(rec.stat.mip.contains(MipFlags::JOG_STOP));
 
     let effects = complete_stop_at(&mut rec, 30.0);
-    assert_eq!(rec.stat.phase, MotionPhase::JogBacklash);
+    assert!(
+        rec.stat
+            .mip
+            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
+    );
     assert!(
         effects
             .commands
@@ -10152,7 +10107,7 @@ fn test_jogf_release_while_idle_is_noop() {
     rec.put_field("JOGF", EpicsValue::Short(0)).unwrap();
     let effects = rec.plan_motion(CommandSource::Jogf);
     assert!(effects.commands.is_empty(), "no spurious stop command");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert_eq!(rec.stat.mip, MipFlags::empty());
 }
 
@@ -10182,7 +10137,6 @@ fn test_queued_home_resumes_with_homf_mip() {
             .any(|c| matches!(c, MotorCommand::Home { forward: true, .. }))
     );
     assert_eq!(rec.stat.mip, MipFlags::HOMF, "C 866 keeps the HOME bit");
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
 }
 
 #[test]
@@ -10421,7 +10375,7 @@ fn test_spmg_move_restores_to_pause_on_close_enough() {
     rec.retry.rdbd = 0.1;
     rec.put_field("VAL", EpicsValue::Double(50.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.movn = 0;
@@ -10464,7 +10418,7 @@ fn test_spmg_move_giveup_miss_keeps_move() {
     rec.stat.movn = 0;
     rec.check_completion();
     assert!(rec.retry.miss != 0, "give-up latches MISS");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert_eq!(
         rec.ctrl.spmg,
         SpmgMode::Move,
@@ -10482,12 +10436,12 @@ fn test_spmg_move_home_completion_keeps_move() {
     rec.internal.lspg = SpmgMode::Move;
     rec.ctrl.homf = 1;
     rec.plan_motion(CommandSource::Homf);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 
     rec.stat.msta = MstaFlags::DONE;
     rec.stat.movn = 0;
     rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert_eq!(
         rec.ctrl.spmg,
         SpmgMode::Move,
@@ -11402,7 +11356,7 @@ mod jvel_live_retune {
             rec.put_field("JOGR", EpicsValue::Short(1)).unwrap();
             rec.plan_motion(CommandSource::Jogr);
         }
-        assert_eq!(rec.stat.phase, MotionPhase::Jog);
+        assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
         rec.stat.msta = MstaFlags::MOVING;
         rec.stat.movn = 1;
         rec
@@ -11558,7 +11512,6 @@ mod dly_orphan_guard {
         let mut rec = MotorRecord::new();
         rec.stat.mip = MipFlags::MOVE | MipFlags::DELAY_REQ;
         rec.stat.dmov = 0;
-        rec.stat.phase = MotionPhase::DelayWait;
         rec.set_event(MotorEvent::DelayExpired);
         let effects = rec.do_process();
         assert!(rec.stat.mip.contains(MipFlags::DELAY_ACK));
@@ -11587,7 +11540,7 @@ mod retry_after_dly_settle {
         rec.timing.dly = 0.2;
         rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
         rec.do_process();
-        assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+        assert!(rec.stat.mip.contains(MipFlags::MOVE));
 
         // Driver stops 2.0 short of the target: completion pass.
         rec.stat.msta = MstaFlags::DONE;
@@ -11603,7 +11556,6 @@ mod retry_after_dly_settle {
             "no retry before the DLY settle: {:?}",
             effects.commands
         );
-        assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
         assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
         assert!(effects.schedule_delay.is_some(), "delay armed");
         assert_eq!(rec.retry.rcnt, 0, "no retry counted yet");
@@ -11641,7 +11593,7 @@ mod retry_after_dly_settle {
     /// close enough clears MISS and ends a Move one-shot in Pause
     /// (1083-1101); a readback that drifted during DLY retries (1077).
     fn assert_post_delay_maybe_retry(rec: &mut MotorRecord, drift: bool) {
-        assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
+        assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
         rec.ctrl.spmg = SpmgMode::Move;
         rec.internal.lspg = SpmgMode::Move;
         rec.set_event(MotorEvent::DelayExpired);
@@ -11674,7 +11626,7 @@ mod retry_after_dly_settle {
             rec.stat.msta = MstaFlags::DONE;
             rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
             rec.do_process();
-            assert_eq!(rec.stat.phase, MotionPhase::Homing);
+            assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
 
             rec.stat.movn = 0;
             let effects = rec.check_completion();
@@ -11691,12 +11643,12 @@ mod retry_after_dly_settle {
             rec.stat.msta = MstaFlags::DONE;
             rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
             rec.do_process();
-            assert_eq!(rec.stat.phase, MotionPhase::Jog);
+            assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
             rec.stat.msta = MstaFlags::MOVING;
             rec.stat.movn = 1;
             rec.put_field("JOGF", EpicsValue::Short(0)).unwrap();
             rec.do_process();
-            assert_eq!(rec.stat.phase, MotionPhase::JogStopping);
+            assert!(rec.stat.mip.contains(MipFlags::JOG_STOP));
 
             rec.stat.msta = MstaFlags::DONE;
             rec.stat.movn = 0;
@@ -11797,7 +11749,6 @@ mod miss_semantics {
 
     fn completed_short(rec: &mut MotorRecord) {
         rec.stat.msta = MstaFlags::DONE;
-        rec.stat.phase = MotionPhase::MainMove;
         rec.stat.mip = MipFlags::MOVE;
         rec.conv.mres = 0.001;
         rec.retry.rdbd = 0.1;
@@ -11813,7 +11764,7 @@ mod miss_semantics {
         completed_short(&mut rec);
         rec.retry.rtry = 0;
         rec.check_completion();
-        assert_eq!(rec.stat.phase, MotionPhase::Idle);
+        assert_eq!(rec.stat.dmov, 1);
         assert!(rec.retry.miss == 0, "rtry==0 must not latch MISS");
     }
 
@@ -11846,7 +11797,7 @@ mod miss_semantics {
         rec.limits.hls = 1;
         rec.check_completion();
         rec.check_completion();
-        assert_eq!(rec.stat.phase, MotionPhase::Idle);
+        assert_eq!(rec.stat.dmov, 1);
         assert!(rec.retry.miss != 0, "no maybeRetry pass clears MISS");
         assert_eq!(rec.retry.rcnt, 0, "no retry dispatched against the limit");
     }
@@ -11872,7 +11823,7 @@ mod miss_semantics {
         rec.retry.miss = 1;
         rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
         rec.do_process();
-        assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+        assert!(rec.stat.mip.contains(MipFlags::MOVE));
         assert!(
             rec.retry.miss != 0,
             "dispatch must not clear MISS (C only writes it in maybeRetry)"
@@ -11888,7 +11839,7 @@ mod miss_semantics {
         rec.retry.rtry = 3;
         rec.retry.miss = 1;
         rec.check_completion();
-        assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+        assert!(rec.stat.mip.contains(MipFlags::MOVE));
         assert!(
             rec.stat.mip.contains(MipFlags::RETRY),
             "retry marked in MIP"
@@ -12069,7 +12020,6 @@ fn test_lvio_refused_retry_collapses_to_done() {
     );
     assert!(rec.stat.mip.is_empty());
     assert!(rec.stat.dmov != 0, "refused retry completes (C 2446-2451)");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.retry.rcnt, 1, "the armed retry kept its count");
 }
 
@@ -12359,7 +12309,6 @@ fn test_same_value_unblinked_pass_after_miss_giveup_refuses_with_get_info() {
     let mut rec = MotorRecord::new();
     rec.set_device_state(crate::device_state::new_shared_state());
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.conv.mres = 0.001;
@@ -12411,7 +12360,6 @@ fn test_same_value_dbput_after_miss_giveup_redispatches() {
     rec.set_device_state(state.clone());
     anchor(&mut rec, &state);
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.conv.mres = 0.001;
@@ -12440,7 +12388,7 @@ fn test_same_value_dbput_after_miss_giveup_redispatches() {
         "C 2455: blinked same-value re-put re-dispatches the missed move"
     );
     assert!(rec.stat.dmov == 0, "move in flight");
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(
         rec.retry.miss != 0,
         "MISS stays latched until maybeRetry lands close enough"
@@ -12453,7 +12401,6 @@ fn test_new_target_after_miss_giveup_dispatches() {
     // target re-enters the move block via `dval != ldvl` (C 2241).
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    rec.stat.phase = MotionPhase::MainMove;
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.conv.mres = 0.001;
@@ -12478,7 +12425,7 @@ fn test_new_target_after_miss_giveup_dispatches() {
         "a new target dispatches normally after the give-up"
     );
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 }
 
 #[test]
@@ -12706,7 +12653,6 @@ fn test_blinked_put_onto_hw_limit_completes_with_readback_adopted() {
     rec.set_event(MotorEvent::DeviceUpdate(on_limit));
     rec.do_process();
     assert!(rec.stat.dmov != 0, "the GET_INFO reply completes the pulse");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.pos.val, 0.0, "VAL adopts the limit readback");
     assert_eq!(rec.internal.ldvl, rec.pos.dval, "lasts follow the sync");
 

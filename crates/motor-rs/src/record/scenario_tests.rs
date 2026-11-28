@@ -92,7 +92,6 @@ fn absolute_move_reaches_target_and_sets_dmov() {
 
     // Verify move started
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
     assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert_eq!(motion(&effects).len(), 1);
     assert!(matches!(
@@ -106,7 +105,6 @@ fn absolute_move_reaches_target_and_sets_dmov() {
 
     // Verify completion
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert!((rec.pos.rbv - 50.0).abs() < 1e-6);
     assert!((rec.pos.drbv - 50.0).abs() < 1e-6);
@@ -175,7 +173,7 @@ fn backlash_generates_two_phase_move() {
     rec.pos.drbv = 0.0;
     let effects = rec.plan_motion(CommandSource::Val);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(rec.internal.backlash_pending);
 
     // First command should go to pretarget (dval - bdst = -10 - 1 = -11),
@@ -195,7 +193,6 @@ fn backlash_generates_two_phase_move() {
     let effects = rec.check_completion();
 
     // Should start backlash final (move to dval)
-    assert_eq!(rec.stat.phase, MotionPhase::BacklashFinal);
     assert!(rec.stat.mip.contains(MipFlags::MOVE_BL));
     assert!(!rec.internal.backlash_pending);
     // C 955-968: the final leg writes no SET_VEL_BASE.
@@ -223,7 +220,6 @@ fn backlash_generates_two_phase_move() {
 
     // Should be finalized
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -241,7 +237,7 @@ fn retry_reissues_move_when_error_exceeds_rdbd() {
     complete_move(&mut rec, 9.95); // error=0.05 > rdbd=0.01
     let effects = rec.check_completion();
 
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(
         rec.stat.mip.contains(MipFlags::RETRY),
         "retry marked in MIP"
@@ -326,7 +322,6 @@ fn jog_start_stop_backlash_sequence() {
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Jogf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
     assert!(rec.stat.mip.contains(MipFlags::JOGF));
     assert!(matches!(
         motion(&effects)[0],
@@ -344,7 +339,11 @@ fn jog_start_stop_backlash_sequence() {
     let effects = rec.check_completion();
     // C: jog backlash is unconditional when |BDST| >= |MRES|
     // Phase 1 (BL1): move to pretarget at slew velocity
-    assert_eq!(rec.stat.phase, MotionPhase::JogBacklash);
+    assert!(
+        rec.stat
+            .mip
+            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
+    );
     assert!(!effects.commands.is_empty());
 
     // BL1 completes at pretarget
@@ -367,7 +366,6 @@ fn home_forward_reverse_marks_homed() {
     rec.ctrl.homf = 1;
     let effects = rec.plan_motion(CommandSource::Homf);
     assert!(rec.stat.dmov == 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
     assert!(rec.stat.mip.contains(MipFlags::HOMF));
     assert!(rec.ctrl.homf != 0); // stays latched until home completion (C 893-906)
     assert!(matches!(
@@ -389,7 +387,6 @@ fn home_forward_reverse_marks_homed() {
     let _effects = rec.check_completion();
     assert!(rec.stat.athm != 0);
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -406,7 +403,7 @@ fn dly_delays_final_dmov_assertion() {
     let effects = rec.check_completion();
 
     // Should be in delay wait
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
+    assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
     assert!(effects.schedule_delay.is_some());
     assert!(rec.stat.dmov == 0);
 
@@ -420,7 +417,6 @@ fn dly_delays_final_dmov_assertion() {
     complete_move(&mut rec, 10.0);
     let _effects = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -1121,7 +1117,7 @@ fn coalesced_put_and_status_share_one_pass() {
 
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.process().unwrap();
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
     assert!(rec.stat.dmov == 0);
     state.lock().unwrap().pending_actions.take();
 
@@ -1130,12 +1126,10 @@ fn coalesced_put_and_status_share_one_pass() {
     rec.put_field("CNEN", EpicsValue::Short(1)).unwrap();
     rec.process().unwrap(); // the put's pass
     assert_eq!(rec.pos.rbv, 10.0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 
     rec.process().unwrap(); // the status's own pass (its io_intr pulse)
     assert_eq!(rec.pos.rbv, 10.0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.stat.dmov != 0);
 }
 
@@ -1211,7 +1205,6 @@ fn coalesced_put_and_delay_expiry_ack_on_the_put_pass() {
     // The move completes: DLY schedules the settle watchdog.
     state.lock().unwrap().latest_status = Some(idle_status_at(2, 10.0));
     rec.process().unwrap();
-    assert_eq!(rec.stat.phase, MotionPhase::DelayWait);
     assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
     let actions = state.lock().unwrap().pending_actions.take().unwrap();
     let delay = actions.schedule_delay.expect("watchdog armed");
@@ -1230,14 +1223,12 @@ fn coalesced_put_and_delay_expiry_ack_on_the_put_pass() {
 
     rec.process().unwrap(); // the expiry's own pass
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(!rec.stat.mip.contains(MipFlags::DELAY_ACK));
 
     // The fresh poll reads an idle axis.
     state.lock().unwrap().latest_status = Some(idle_status_at(3, 10.0));
     rec.process().unwrap();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
 }
 
 #[test]
@@ -1374,7 +1365,6 @@ fn dbput_to_same_position_completes_on_its_pass() {
     rec.pos.rbv = 0.0;
     rec.pos.drbv = 0.0;
     rec.stat.dmov = 1;
-    rec.stat.phase = MotionPhase::Idle;
 
     rec.special("VAL", false, &Default::default()).unwrap();
     assert!(rec.stat.dmov == 0, "pass-0 blink drops DMOV");
@@ -1387,7 +1377,6 @@ fn dbput_to_same_position_completes_on_its_pass() {
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(effects.commands.is_empty(), "no motor command");
     assert!(!effects.request_poll, "nothing left for a later pass");
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(rec.should_fire_forward_link(), "C 1509: FLNK on this pass");
 }
 
@@ -1498,7 +1487,7 @@ fn sequential_moves_verify_position() {
             rec.stat.dmov != 0,
             "DMOV should be 1 after completion at {target}"
         );
-        assert_eq!(rec.stat.phase, MotionPhase::Idle);
+        assert_eq!(rec.stat.dmov, 1);
         assert!(
             (rec.pos.rbv - target).abs() < 1e-6,
             "RBV should be {target}, got {}",
@@ -1781,7 +1770,7 @@ fn sim_motor_homing() {
 
 /// Drive a positional move to the retry-exhaustion (give-up) edge.
 /// Returns with the record one short-completion away from give-up:
-/// rtry=1, rcnt already 1, phase back in MainMove.
+/// rtry=1, rcnt already 1, MIP_MOVE back in flight.
 fn arm_give_up(rec: &mut MotorRecord) {
     rec.retry.rdbd = 0.01;
     rec.retry.rtry = 1;
@@ -1792,7 +1781,7 @@ fn arm_give_up(rec: &mut MotorRecord) {
     complete_move(rec, 9.5);
     let _ = rec.check_completion();
     assert_eq!(rec.retry.rcnt, 1, "first short completion retries");
-    assert_eq!(rec.stat.phase, MotionPhase::MainMove);
+    assert!(rec.stat.mip.contains(MipFlags::MOVE));
 }
 
 #[test]
@@ -1808,9 +1797,8 @@ fn give_up_refires_held_jogf_same_pass() {
     let effects = rec.check_completion();
 
     assert!(rec.retry.miss != 0, "give-up latches MISS");
-    assert_eq!(
-        rec.stat.phase,
-        MotionPhase::Jog,
+    assert!(
+        rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR),
         "held JOGF re-fires in the give-up pass"
     );
     assert!(
@@ -1834,7 +1822,7 @@ fn give_up_refires_held_homf_same_pass() {
     let effects = rec.check_completion();
 
     assert!(rec.retry.miss != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Homing);
+    assert!(rec.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR));
     assert!(
         effects
             .commands
@@ -1856,7 +1844,6 @@ fn give_up_no_button_finalizes_quietly() {
 
     assert!(rec.retry.miss != 0);
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert_eq!(rec.stat.mip, MipFlags::empty());
     assert!(
         effects.commands.is_empty(),
@@ -1886,7 +1873,6 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
     assert!(
         !effects
             .commands
@@ -1899,7 +1885,7 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
 
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(
         !effects
             .commands
@@ -1927,7 +1913,7 @@ fn pp_resync_requests_forced_poll_for_held_home() {
     rec.ctrl.homf = 1;
     // Reached only with the axis already done and idle (make_record sets
     // msta=DONE; a fresh record is Idle with movn=false).
-    assert_eq!(rec.stat.phase, MotionPhase::Idle);
+    assert_eq!(rec.stat.dmov, 1);
     assert!(rec.stat.movn == 0);
 
     let effects = rec.check_completion();
@@ -1988,7 +1974,7 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     // Idle poll while Paused: the held jog must NOT re-fire.
     complete_move(&mut rec, 10.0);
     let effects = rec.check_completion();
-    assert_ne!(rec.stat.phase, MotionPhase::Jog);
+    assert!(!rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
         effects.commands.is_empty(),
         "Paused: held jog must wait for SPMG=Go, got {:?}",
@@ -1999,7 +1985,7 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     // button.
     rec.ctrl.spmg = SpmgMode::Go;
     let effects = rec.plan_motion(CommandSource::Spmg);
-    assert_eq!(rec.stat.phase, MotionPhase::Jog);
+    assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
         effects.commands.iter().any(|c| matches!(
             c,

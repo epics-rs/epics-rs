@@ -166,7 +166,6 @@ impl MotorRecord {
                 self.internal.pp = 1;
                 match queued {
                     QueuedMotion::Home { forward } => {
-                        self.set_phase(MotionPhase::Homing);
                         // C 869: the postProcess home re-fire resets the
                         // retry counter, like the direct dispatch (2069).
                         self.retry.rcnt = 0;
@@ -396,12 +395,11 @@ impl MotorRecord {
         BlockExit::Collect
     }
 
-    /// Finalize motion: set Idle, DMOV=true. MIP is the caller's: C sets it
+    /// Finalize motion: DMOV=true. MIP is the caller's: C sets it
     /// per site (maybeRetry 1055/1063/1088, the stop during a retry 1878).
     // Inlined into retry_test, it costs every callback pass a saved register.
     #[inline(never)]
     pub(crate) fn finalize_motion(&mut self, effects: &mut ProcessEffects) {
-        self.set_phase(MotionPhase::Idle);
         self.set_dmov(true);
         self.set_movn(false);
         // RCNT is NOT zeroed at completion: C resets it only at dispatch
@@ -495,7 +493,6 @@ impl MotorRecord {
         }
         // C 1395 leaves MIP unmarked; do_work's dispatch marks it (2462).
         self.stat.mip = MipFlags::empty();
-        self.set_phase(MotionPhase::Idle);
         if self.ctrl.stop != 0 {
             // do_work's top block takes the stop at MIP_DONE (1874-1888):
             // no move, DMOV TRUE from 1351, and pp still TRUE, so the
@@ -552,11 +549,6 @@ impl MotorRecord {
         }
     }
 
-    /// Set motion phase.
-    pub(crate) fn set_phase(&mut self, new_phase: MotionPhase) {
-        self.stat.phase = new_phase;
-    }
-
     /// C process() retry test (motorRecord.cc:1405-1456), the single owner
     /// of a stopped callback's choice between DONE, maybeRetry and the DLY
     /// watchdog. Every stopped callback that dispatches no new leg calls it
@@ -590,7 +582,6 @@ impl MotorRecord {
                     self.timing.dly,
                 ));
             }
-            self.set_phase(MotionPhase::DelayWait);
             return BlockExit::ProcessExit;
         }
         // Nothing more runs: DMOV is TRUE from 1351, and a MIP left
@@ -617,7 +608,6 @@ impl MotorRecord {
         }
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
-        self.set_phase(MotionPhase::Idle);
         self.internal.pp = 1;
         self.internal.backlash_pending = false;
         self.internal.queued_motion = None;
@@ -691,7 +681,6 @@ impl MotorRecord {
                 self.mark(m::RCNT);
                 self.stat.mip = MipFlags::RETRY | MipFlags::DELAY_REQ;
                 self.mark(m::MIP);
-                self.set_phase(MotionPhase::DelayWait);
                 effects.schedule_delay = Some(epics_base_rs::runtime::time::duration_from_secs(
                     self.timing.dly,
                 ));
@@ -720,7 +709,6 @@ impl MotorRecord {
             // C 1077-1078: DMOV FALSE, unposted, so Go's move block
             // enters on !dmov (2241).
             self.stat.dmov = 0;
-            self.set_phase(MotionPhase::Idle);
         } else {
             // Close enough or RTRY disabled. C maybeRetry: the
             // close-enough else-branch clears MISS
@@ -738,7 +726,6 @@ impl MotorRecord {
             // during the motion; under Pause it stays parked for Go.
             if self.pos.dval != self.internal.ldvl && self.can_accept_command() {
                 self.stat.mip = MipFlags::empty();
-                self.set_phase(MotionPhase::Idle);
                 return self.retry_move_block(effects);
             }
             // C 1088: a jog request parked under Pause outlives the
@@ -797,7 +784,6 @@ impl MotorRecord {
         // C 975: the final leg arms pp, so its completion replays a
         // target parked during it and a Pause syncs like a commanded stop.
         self.internal.pp = 1;
-        self.set_phase(MotionPhase::BacklashFinal);
         self.stat.mip = MipFlags::MOVE_BL;
         self.mark(m::MIP);
         let frac = f64::from(self.retry.frac);
@@ -845,7 +831,6 @@ impl MotorRecord {
         // MIP_JOG_STOP branch at 908-947 runs after the gated entry).
         // Phase 1 (BL1): move to backlash pretarget (dval - bdst) at slew velocity
         let pretarget = self.pos.dval - self.retry.bdst;
-        self.set_phase(MotionPhase::JogBacklash);
         self.stat.mip = MipFlags::JOG_BL1;
         self.mark(m::MIP);
         // CDIR is the sign of the stroke this leg actually commands, in raw

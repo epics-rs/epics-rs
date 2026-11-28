@@ -115,21 +115,6 @@ impl MstaFlags {
     }
 }
 
-/// Motor motion phase — internal state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MotionPhase {
-    #[default]
-    Idle,
-    MainMove,
-    BacklashFinal,
-    Retry,
-    Jog,
-    JogStopping,
-    JogBacklash,
-    Homing,
-    DelayWait,
-}
-
 /// SPMG mode — command gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpmgMode {
@@ -790,7 +775,6 @@ impl ProcessEffects {
 #[derive(Debug)]
 pub enum MotorError {
     CommunicationError(String),
-    InvalidStateTransition { from: MotionPhase, event: String },
     LimitViolation,
     InvalidFieldValue(String),
 }
@@ -799,9 +783,6 @@ impl std::fmt::Display for MotorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CommunicationError(s) => write!(f, "communication error: {s}"),
-            Self::InvalidStateTransition { from, event } => {
-                write!(f, "invalid state transition from {from:?} on {event}")
-            }
             Self::LimitViolation => write!(f, "soft limit violation"),
             Self::InvalidFieldValue(s) => write!(f, "invalid field value: {s}"),
         }

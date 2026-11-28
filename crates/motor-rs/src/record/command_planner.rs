@@ -629,7 +629,7 @@ impl MotorRecord {
         // read forward, unlike the f64 sign of `diff`.
         self.stat.cdir = i16::from(self.pos.rdif >= 0);
 
-        // Set MIP and phase. C 2461 is `mip |= MIP_MOVE` behind the
+        // Set MIP. C 2461 is `mip |= MIP_MOVE` behind the
         // `mip == MIP_DONE || mip == MIP_RETRY` gate (2455): the RETRY
         // bit survives into the in-flight move, keeping the dispatch
         // marked as a retry (the AJF readback-link retry-count fix).
@@ -640,7 +640,6 @@ impl MotorRecord {
             self.stat.mip.insert(MipFlags::RETRY);
             self.mark(m::MIP);
         }
-        self.set_phase(MotionPhase::MainMove);
         self.internal.backlash_pending = backlash;
         // C 2523: a move that will need a backlash correction arms pp
         // ("do backlash from postprocess()"). Collaterally, a Pause that
@@ -870,7 +869,6 @@ impl MotorRecord {
             self.stat.mip = MipFlags::JOGR;
             self.mark(m::MIP);
         }
-        self.set_phase(MotionPhase::Jog);
         self.emit_jog(forward, effects);
         // C 2146: the jog dispatch returns in-section — pass consumed.
         true
@@ -911,7 +909,6 @@ impl MotorRecord {
         // same branch: STOP_AXIS is sent again on top of the in-flight
         // stop, whose completion takes the JOG_STOP backlash (postProcess
         // 908-958).
-        let queued = self.stat.mip.contains(MipFlags::STOP);
         // C 2153-2154: mip |= MIP_JOG_STOP; mip &= ~(MIP_JOGF | MIP_JOGR).
         // With the JOG bits gone, the deceleration is no longer "a jog"
         // to the enter_do_work LVIO recompute (1466 gates on MIP_JOG,
@@ -920,9 +917,6 @@ impl MotorRecord {
         // neither write; MIP posts at the stop completion.
         self.stat.mip.insert(MipFlags::JOG_STOP);
         self.stat.mip.remove(MipFlags::JOGF | MipFlags::JOGR);
-        if !queued {
-            self.set_phase(MotionPhase::JogStopping);
-        }
         effects.commands.push(MotorCommand::stop_axis());
     }
 
@@ -1119,8 +1113,8 @@ impl MotorRecord {
         // C 2023-2033: mip = MIP_HOMF/HOMR wholesale, then the movn branch
         // ORs in MIP_STOP — a queued home reads back as HOMF|STOP. The
         // replay discriminator stays internal.queued_motion (see
-        // start_jog). The gate is MOVN alone: an external move runs
-        // with the phase Idle.
+        // start_jog). The gate is MOVN alone (2026), so it also stops an
+        // external move, whose MIP is only MIP_EXTERNAL (1319).
         if self.stat.movn != 0 {
             self.stat.mip = if forward {
                 MipFlags::HOMF
@@ -1158,7 +1152,6 @@ impl MotorRecord {
             self.stat.mip = MipFlags::HOMR;
             self.mark(m::MIP);
         }
-        self.set_phase(MotionPhase::Homing);
 
         // C: home direction is inverted when MRES is negative
         // if ((MIP_HOMF && mres>0) || (MIP_HOMR && mres<0)) => HOME_FOR else HOME_REV
@@ -1512,7 +1505,6 @@ impl MotorRecord {
         }
         if self.stat.mip.is_empty() && self.stat.dmov == 0 {
             self.set_dmov(true);
-            self.set_phase(MotionPhase::Idle);
         }
     }
 
@@ -1750,7 +1742,6 @@ impl MotorRecord {
                 self.stat.dmov = 1;
                 // C 2206-2226, all unconditional.
                 self.mark(m::VAL | m::OFF | m::RBV | m::MIP | m::DMOV);
-                self.set_phase(MotionPhase::Idle);
             }
             // A C defect not copied: C 2215 stores the offset unchecked, so
             // a NaN or infinite VAL, RLV, TWV or DOL makes OFF, RBV and the

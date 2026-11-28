@@ -548,7 +548,7 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
     // Phase 1: the move completes (finalize runs; the jog is NOT fired in
     // the completion pass).
     let completed = wait_until(Duration::from_secs(2), || {
-        motor_record(&|r| r.stat().dmov != 0 && r.stat().phase == MotionPhase::Idle)
+        motor_record(&|r| r.stat().dmov != 0)
     })
     .await;
     assert!(completed, "the positional move must complete close-enough");
@@ -556,7 +556,7 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
     // Phase 2: every pass the poller's callbacks still run leaves the axis
     // idle.
     let jogged = wait_until(Duration::from_millis(300), || {
-        motor_record(&|r| r.stat().phase == MotionPhase::Jog)
+        motor_record(&|r| r.stat().mip.intersects(MipFlags::JOGF | MipFlags::JOGR))
     })
     .await;
     assert!(!jogged, "a callback pass started the stranded jog");
@@ -567,7 +567,10 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
 
     // Phase 3: a fresh press on the idle record arms and starts the jog.
     put("JOGF", EpicsValue::Short(1)).await;
-    assert!(motor_record(&|r| r.stat().phase == MotionPhase::Jog));
+    assert!(motor_record(&|r| r
+        .stat()
+        .mip
+        .intersects(MipFlags::JOGF | MipFlags::JOGR)));
 
     let _ = setup.poll_cmd_tx.send(PollCommand::Shutdown).await;
     let _ = poll_handle.await;

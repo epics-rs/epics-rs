@@ -67,7 +67,6 @@ which fans out `Unsubscribe` for each child subscription, then
 ```rust
 let mut channels:        HashMap<u32, ChannelInner> = HashMap::new();
 let mut subscriptions:   SubscriptionRegistry      = ...;
-let mut server_channels: HashMap<SocketAddr, HashSet<u32>> = ...;
 let mut flow_control:    HashMap<SocketAddr, FlowControlState> = ...;
 let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = ...;
 let mut pending_found:   HashMap<u32, SocketAddr> = ...;
@@ -93,13 +92,16 @@ A single `tokio::select!` multiplexes three input streams:
 | `Shutdown` | `CaClient::drop`-time helper | Send ClearChannel for all live channels, exit loop |
 | `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel; echo-probe live circuits |
 
-### Reverse server index
+### Which circuit a channel rides
 
-`server_channels: HashMap<SocketAddr, HashSet<u32>>` is updated on
-every state transition involving an address (Found, ChannelCreated,
-TcpClosed, Drop, ServerDisconn). It exists so that
-`handle_disconnect` can quickly enumerate which channels belong to the
-dead server without scanning every entry.
+A channel belongs to one circuit from the moment its `CreateChannel` is
+routed: the transport manager sends `TransportEvent::CreateQueued { cid,
+circuit }` before the CREATE_CHAN frame, and the channel moves from
+`Link::Creating` to `Link::Connecting(circuit)` (libca
+`tcpiiu::installChannel`). A close, a create reply or a create failure
+acts on a channel only through that circuit's identity, never through
+its address, so the close of an old circuit at the same address leaves a
+channel creating on the new one alone.
 
 ### Disconnect handling
 
@@ -109,7 +111,14 @@ On `TransportEvent::TcpClosed { server_addr, priority, circuit }`:
 0. Close the circuit's IO table (`CircuitIo::close`): every get and
    put-callback pending on it fails with `CaError::Disconnected`, and one
    that reaches it later fails at once (libca `tcpiiu::disconnectAllIO`)
-1. For every channel with `server_addr == this server`:
+1. Raise ECA_DISCONN if any channel is installed or creating on
+   `circuit` (libca `cac::destroyIIU` gates it on `channelCount`), before
+   any channel callback. A repeat report of the same close finds none.
+2. Every channel creating on `circuit` goes back to search with no
+   callback (libca `tcpiiu::disconnectAllChannels` hands it to
+   `installDisconnectedChannel` alone).
+3. For every channel installed on `circuit` (libca `cac::destroyIIU`
+   takes only the dying iiu's channels):
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
    - Compute `reconnect_count` (incremented when previous connection
@@ -117,10 +126,16 @@ On `TransportEvent::TcpClosed { server_addr, priority, circuit }`:
    - Schedule a `SearchRequest::Schedule` with `initial_lane =
      min(reconnect_count, 8)` so the search engine applies a backoff +
      jitter
-2. Mark all subscriptions for the affected cids as `needs_restore = true`
-3. Remove the address from `server_channels`
+4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
-On reconnection (`TransportEvent::ChannelCreated`):
+A failed dial reports its close first, then a `ChannelCreateFailed`
+per queued create, which only puts the server in the penalty box.
+
+On reconnection (`TransportEvent::ChannelCreated`), a reply whose
+circuit is already closed is ignored: the close sent the channel back
+to search, and nothing installs on a dead circuit. A reply from a
+circuit that does not carry the channel's create is ignored as a
+duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 1. Update sid, native_type, element_count, server_addr,
    access_rights, last_connected_at

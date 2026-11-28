@@ -1354,15 +1354,34 @@ impl Drop for ServerConnection {
 /// arrives (its search is blocked on the also-down name-service circuit), so
 /// the dead circuit — socket and all — leaked for the whole outage.
 struct CircuitDeathGuard {
-    dead_tx: mpsc::UnboundedSender<CircuitKey>,
+    dead_tx: mpsc::UnboundedSender<DeadCircuit>,
     circuit: CircuitKey,
+    io: std::sync::Arc<CircuitIo>,
 }
+
+/// A dead pump's circuit: its key, and the circuit itself, since the key may
+/// have passed to a newer circuit by the time the manager reads the report.
+type DeadCircuit = (CircuitKey, std::sync::Arc<CircuitIo>);
 
 impl Drop for CircuitDeathGuard {
     fn drop(&mut self) {
         // The manager may already be gone (shutdown); a failed send is then
         // the correct no-op — there is no circuit registry left to retire.
-        let _ = self.dead_tx.send(self.circuit);
+        let _ = self.dead_tx.send((self.circuit, self.io.clone()));
+    }
+}
+
+/// Retire the circuit a pump reported dead. Both pumps report, and the
+/// second report can come after the key was dialed again, so only the
+/// reporting circuit is removed.
+fn retire(
+    connections: &mut HashMap<CircuitKey, ServerConnection>,
+    server_writers: &DirectServerWriters,
+    (key, io): DeadCircuit,
+) {
+    if rides(connections, key, &io) {
+        connections.remove(&key);
+        server_writers.remove(&key);
     }
 }
 
@@ -1371,15 +1390,20 @@ impl Drop for CircuitDeathGuard {
 /// for both the read and write pumps of every established circuit.
 fn spawn_guarded_pump<F>(
     reactor: &epics_base_rs::runtime::task::Reactor,
-    dead_tx: mpsc::UnboundedSender<CircuitKey>,
+    dead_tx: mpsc::UnboundedSender<DeadCircuit>,
     circuit: CircuitKey,
+    io: std::sync::Arc<CircuitIo>,
     fut: F,
 ) -> epics_base_rs::runtime::task::TaskHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     reactor.spawn(async move {
-        let _death = CircuitDeathGuard { dead_tx, circuit };
+        let _death = CircuitDeathGuard {
+            dead_tx,
+            circuit,
+            io,
+        };
         fut.await;
     })
 }
@@ -1445,8 +1469,11 @@ pub(crate) async fn run_transport_manager(
     // a connect to start; subsequent CreateChannels for the same
     // circuit (and any non-CreateChannel commands that happen to
     // arrive before connect completes) all queue here and get drained
-    // when the connect resolves.
-    let mut queued_per_server: HashMap<CircuitKey, Vec<TransportCommand>> = HashMap::new();
+    // when the connect resolves, on the circuit the dial is for.
+    let mut queued_per_server: HashMap<
+        CircuitKey,
+        (std::sync::Arc<CircuitIo>, Vec<TransportCommand>),
+    > = HashMap::new();
 
     // Circuit death funnel: every established circuit's pumps hold a
     // `CircuitDeathGuard` that fires this channel on exit (return, `?`, panic,
@@ -1456,7 +1483,7 @@ pub(crate) async fn run_transport_manager(
     // `TransportEvent::TcpClosed` to the coordinator for the redial decision;
     // the two are independent, and the manager owns retirement while the
     // coordinator owns reconnect.
-    let (circuit_dead_tx, mut circuit_dead_rx) = mpsc::unbounded_channel::<CircuitKey>();
+    let (circuit_dead_tx, mut circuit_dead_rx) = mpsc::unbounded_channel::<DeadCircuit>();
 
     // Helper: resolve the right SNI / cert-verification name for a
     // particular target address. Lookup order (`SniOverrides::lookup`):
@@ -1494,11 +1521,9 @@ pub(crate) async fn run_transport_manager(
                 // If a connect to this circuit is already in flight,
                 // queue. Per-circuit FIFO is preserved because we push
                 // at the tail and drain at completion.
-                if queued_per_server.contains_key(&circuit) {
-                    queued_per_server
-                        .get_mut(&circuit)
-                        .expect("just checked contains_key")
-                        .push(cmd);
+                if let Some((io, queued)) = queued_per_server.get_mut(&circuit) {
+                    note_create_queued(&event_tx, &cmd, io);
+                    queued.push(cmd);
                     continue;
                 }
 
@@ -1532,6 +1557,8 @@ pub(crate) async fn run_transport_manager(
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
                         let io = CircuitIo::new();
+                        note_create_queued(&event_tx, &cmd, &io);
+                        let queued_io = io.clone();
                         let exception_slot_clone = exception_slot.clone();
                         let identity_clone = client_identity.clone();
                         let circuit_dead_clone = circuit_dead_tx.clone();
@@ -1571,11 +1598,12 @@ pub(crate) async fn run_transport_manager(
                         // CREATE_CHAN frame goes out once the
                         // connection is up. Subsequent commands
                         // for this circuit will hit the
-                        // `queued_per_server.contains_key` guard
-                        // above and join the same queue.
-                        queued_per_server.insert(circuit, vec![cmd]);
+                        // `queued_per_server` guard above and join
+                        // the same queue.
+                        queued_per_server.insert(circuit, (queued_io, vec![cmd]));
                         continue;
                     }
+                    note_create_queued(&event_tx, &cmd, &connections[&circuit].io);
                 }
 
                 process_command(cmd, &mut connections, &server_writers, &event_tx);
@@ -1590,7 +1618,10 @@ pub(crate) async fn run_transport_manager(
                     Err(_) => continue,
                 };
                 let (server_addr, priority) = circuit;
-                let queued = queued_per_server.remove(&circuit).unwrap_or_default();
+                let queued = queued_per_server
+                    .remove(&circuit)
+                    .map(|(_, queued)| queued)
+                    .unwrap_or_default();
                 match result {
                     Some(conn) => {
                         server_writers.insert(
@@ -1621,19 +1652,25 @@ pub(crate) async fn run_transport_manager(
                     }
                     None => {
                         server_writers.remove(&circuit);
-                        // Connect failed. Surface
-                        // ChannelCreateFailed for each queued
-                        // CreateChannel so the coordinator knows
-                        // the channel can't progress on this
-                        // circuit, and a single TcpClosed so the
-                        // coordinator can clear any other state
-                        // it kept on this circuit.
+                        // Connect failed. The close comes first, while the
+                        // queued creates still ride the circuit, as C's
+                        // receive thread runs `cac::destroyIIU` on a failed
+                        // connect (`tcpiiu.cpp:436-450`); then a
+                        // ChannelCreateFailed per queued CreateChannel puts
+                        // the server in the search penalty box.
+                        let _ = event_tx.send(TransportEvent::TcpClosed {
+                            server_addr,
+                            priority,
+                            circuit: io.clone(),
+                        });
                         for queued_cmd in queued {
                             if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
-                                let _ = event_tx.send(TransportEvent::ChannelCreateFailed { cid });
+                                let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
+                                    cid,
+                                    circuit: io.clone(),
+                                });
                             }
                         }
-                        let _ = event_tx.send(TransportEvent::TcpClosed { server_addr, priority, circuit: io });
                     }
                 }
             }
@@ -1650,15 +1687,28 @@ pub(crate) async fn run_transport_manager(
                 // `shutdown(Both)` the socket, which is the only thing that
                 // frees a reader pump still parked in a blocking `read` that
                 // the RST never woke (RTEMS libbsd). Idempotent: the sibling
-                // pump's guard fires a second `dead` for the same key, and the
-                // `remove` then finds nothing — so exactly one retirement runs
-                // per circuit. `server_writers` is cleared in lockstep so no
-                // command is framed onto a socket that is being torn down.
-                if connections.remove(&dead).is_some() {
-                    server_writers.remove(&dead);
-                }
+                // pump's guard fires a second `dead`, which finds the key
+                // empty or held by a newer circuit — so exactly one retirement
+                // runs per circuit. `server_writers` is cleared in lockstep so
+                // no command is framed onto a socket that is being torn down.
+                retire(&mut connections, &server_writers, dead);
             }
         }
+    }
+}
+
+/// Name the circuit a CreateChannel rides, ahead of its CREATE_CHAN frame, so
+/// the coordinator reads it before any reply to it.
+fn note_create_queued(
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    cmd: &TransportCommand,
+    io: &std::sync::Arc<CircuitIo>,
+) {
+    if let TransportCommand::CreateChannel { cid, .. } = cmd {
+        let _ = event_tx.send(TransportEvent::CreateQueued {
+            cid: *cid,
+            circuit: io.clone(),
+        });
     }
 }
 
@@ -2068,7 +2118,7 @@ async fn connect_server(
     // pump exits, so the manager — the single owner of the `connections` map —
     // retires the dead circuit at once rather than waiting for the next
     // `CreateChannel`. See [`CircuitDeathGuard`].
-    circuit_dead: mpsc::UnboundedSender<CircuitKey>,
+    circuit_dead: mpsc::UnboundedSender<DeadCircuit>,
     #[cfg(feature = "experimental-rust-tls")] tls: Option<&ClientTlsConfig>,
     #[cfg(feature = "experimental-rust-tls")] tls_server_name: Option<&str>,
 ) -> Option<ServerConnection> {
@@ -2177,6 +2227,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             write_loop(
                 writer,
                 write_rx,
@@ -2191,6 +2242,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             read_loop(
                 reader,
                 server_addr,
@@ -2216,6 +2268,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             write_loop(
                 writer,
                 write_rx,
@@ -2230,6 +2283,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             read_loop(
                 reader,
                 server_addr,
@@ -2258,6 +2312,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             write_loop(
                 writer,
                 write_rx,
@@ -2272,6 +2327,7 @@ async fn connect_server(
             reactor,
             circuit_dead.clone(),
             circuit,
+            io.clone(),
             read_loop(
                 reader,
                 server_addr,
@@ -3146,7 +3202,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // create a tight ping-pong loop.
                 }
                 CA_PROTO_CREATE_CH_FAIL => {
-                    let _ = event_tx.send(TransportEvent::ChannelCreateFailed { cid: hdr.cid });
+                    let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
+                        cid: hdr.cid,
+                        circuit: writer.io.clone(),
+                    });
                 }
                 CA_PROTO_ERROR => {
                     // CA_PROTO_ERROR wire layout per C `vsend_err`
@@ -3476,7 +3535,7 @@ mod read_barrier {
     }
 
     pub(super) fn is_answer(ev: &TransportEvent) -> bool {
-        matches!(ev, TransportEvent::ChannelCreateFailed { cid: CID })
+        matches!(ev, TransportEvent::ChannelCreateFailed { cid: CID, .. })
     }
 }
 
@@ -3908,6 +3967,25 @@ mod circuit_bound_command_tests {
             ],
             "B's own commands go out on B"
         );
+    }
+
+    /// Both pumps of a circuit report its death, and the second report can be
+    /// read after the key was dialed again. Retiring the successor on it would
+    /// abort B's pumps with no close of B ever reaching the coordinator.
+    #[tokio::test]
+    async fn a_late_death_report_of_a_leaves_its_successor_installed() {
+        let (b, _frames_b) = established();
+        let b_io = b.io.clone();
+        let mut connections = HashMap::from([(key(), b)]);
+        let writers = DirectServerWriters::default();
+
+        retire(&mut connections, &writers, (key(), CircuitIo::new()));
+        assert!(
+            rides(&connections, key(), &b_io),
+            "A's late death report retired B"
+        );
+        retire(&mut connections, &writers, (key(), b_io));
+        assert!(connections.is_empty(), "B's own report retires it");
     }
 }
 

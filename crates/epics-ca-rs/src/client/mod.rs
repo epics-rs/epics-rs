@@ -3451,12 +3451,6 @@ async fn run_coordinator(
     let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
     let mut pending_found: HashMap<u32, SocketAddr> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
-    // Reverse index: circuit `(server_addr, priority)` -> set of cids
-    // last seen on that circuit. Keep disconnected channels indexed so
-    // beacon anomalies can trigger immediate re-search for the affected
-    // IOC. keyed by circuit so tearing down one priority
-    // circuit only re-searches its own channels.
-    let mut server_channels: HashMap<types::CircuitKey, HashSet<u32>> = HashMap::new();
     // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
     // CA message, so the outstanding-event count and the on/off gate
     // are tracked per `(server_addr, priority)`.
@@ -3489,9 +3483,8 @@ async fn run_coordinator(
                         // Process any Found response that arrived before registration.
                         if let Some(server_addr) = pending_found.remove(&cid) {
                             let ch = channels.get_mut(&cid).unwrap();
-                            ch.link = Link::Connecting;
+                            ch.link = Link::Creating;
                             ch.server_addr = Some(server_addr);
-                            server_channels.entry((server_addr, priority)).or_default().insert(cid);
                             let _ = transport_tx.send(TransportCommand::CreateChannel {
                                 cid,
                                 pv_name,
@@ -3638,9 +3631,6 @@ async fn run_coordinator(
                                     let _ = search_tx.send(SearchRequest::Cancel { cid });
                                 }
                                 _ => {}
-                            }
-                            if let Some(addr) = ch.server_addr {
-                                remove_server_channel(&mut server_channels, (addr, ch.priority), cid);
                             }
                         }
                         let removed = channels.remove(&cid);
@@ -3818,12 +3808,8 @@ async fn run_coordinator(
                         if let Some(ch) = channels.get_mut(&cid) {
                             if ch.state() == ChannelState::Searching || ch.state() == ChannelState::Disconnected {
                                 let priority = ch.priority;
-                                if let Some(old_addr) = ch.server_addr {
-                                    remove_server_channel(&mut server_channels, (old_addr, priority), cid);
-                                }
-                                ch.link = Link::Connecting;
+                                ch.link = Link::Creating;
                                 ch.server_addr = Some(server_addr);
-                                server_channels.entry((server_addr, priority)).or_default().insert(cid);
                                 let _ = transport_tx.send(TransportCommand::CreateChannel {
                                     cid,
                                     pv_name: ch.pv_name.clone(),
@@ -3858,6 +3844,36 @@ async fn run_coordinator(
             evt = transport_rx.recv() => {
                 let Some(evt) = evt else { return };
                 match evt {
+                    // The circuit carrying the create closed before this
+                    // was read: C's `disconnectAllChannels` would find the
+                    // channel on that iiu's create-pending list and send it
+                    // back to search (`tcpiiu.cpp:1822-1833`).
+                    TransportEvent::CreateQueued { cid, circuit } => {
+                        if let Some(ch) = channels.get_mut(&cid)
+                            && matches!(ch.link, Link::Creating)
+                        {
+                            if circuit.is_open() {
+                                ch.link = Link::Connecting(circuit);
+                            } else {
+                                requeue_create(ch, &search_tx, std::time::Instant::now());
+                            }
+                        }
+                    }
+                    // Read before its circuit's close but handled after it:
+                    // the close already sent the channel back to search, and
+                    // nothing installs on a closed circuit (`cac::destroyIIU`
+                    // is the receive thread's last act).
+                    TransportEvent::ChannelCreated(ev) if !ev.writer.io.is_open() => {}
+                    // C ignores a reply for a channel that is not on the
+                    // replying iiu's create-pending list as a duplicate
+                    // (`tcpiiu::connectNotify`, `cac.cpp:1145-1149`).
+                    TransportEvent::ChannelCreated(ev)
+                        if channels
+                            .get(&ev.cid)
+                            .is_some_and(|ch| !ch.link.awaits_reply_on(&ev.writer.io)) =>
+                    {
+                        tracing::debug!(cid = ev.cid, "ignored duplicate CREATE_CHAN response");
+                    }
                     TransportEvent::ChannelCreated(ev) => {
                         let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, writer } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
@@ -4025,6 +4041,9 @@ async fn run_coordinator(
                     // searches again on the search engine's disconnect
                     // governor tick.
                     TransportEvent::ChannelRefused { cid, sid, data_type, server_addr, priority, circuit } => {
+                        let answers = channels
+                            .get(&cid)
+                            .is_some_and(|ch| ch.link.awaits_reply_on(&circuit));
                         let _ = transport_tx.send(TransportCommand::ClearChannel {
                             cid,
                             sid,
@@ -4032,12 +4051,11 @@ async fn run_coordinator(
                             priority,
                             circuit,
                         });
-                        if let Some(ch) = channels.get_mut(&cid) {
+                        if let Some(ch) = channels.get_mut(&cid).filter(|_| answers) {
                             epics_libcom_rs::stderr_println!(
                                 "CA client library: Ignored conn resp with bad native data type {data_type} for \"{}\"",
                                 ch.pv_name
                             );
-                            remove_server_channel(&mut server_channels, (server_addr, priority), cid);
                             ch.link = if ch.last_connected_at.is_some() {
                                 Link::Disconnected
                             } else {
@@ -4130,20 +4148,24 @@ async fn run_coordinator(
                             );
                         }
                     }
-                    TransportEvent::ChannelCreateFailed { cid } => {
+                    TransportEvent::ChannelCreateFailed { cid, circuit } => {
                         if let Some(ch) = channels.get_mut(&cid) {
                             let server_addr = ch.server_addr;
                             // Keep connect waiters pending. ChannelCreateFailed
                             // only means this specific attempt/server failed;
                             // the channel will immediately re-search and may
-                            // still connect before the caller's timeout.
-                            ch.link = Link::Disconnected;
-                            ch.announce(&snapshots, ConnectionEvent::Disconnected);
-                            let _ = search_tx.send(SearchRequest::Schedule {
-                                cid,
-                                pv_name: ch.pv_name.clone(),
-                                reason: SearchReason::Reconnect,
-                            });
+                            // still connect before the caller's timeout. A
+                            // failed dial's close already sent it back to
+                            // search, so only the penalty remains.
+                            if ch.link.awaits_reply_on(&circuit) {
+                                ch.link = Link::Disconnected;
+                                ch.announce(&snapshots, ConnectionEvent::Disconnected);
+                                let _ = search_tx.send(SearchRequest::Schedule {
+                                    cid,
+                                    pv_name: ch.pv_name.clone(),
+                                    reason: SearchReason::Reconnect,
+                                });
+                            }
                             // Notify search engine of failed connect (penalty box).
                             if let Some(addr) = server_addr {
                                 let _ = search_tx.send(SearchRequest::ConnectResult {
@@ -4156,13 +4178,8 @@ async fn run_coordinator(
                     }
                     TransportEvent::TcpClosed { server_addr, priority, circuit: io } => {
                         let circuit = (server_addr, priority);
-                        let n_affected = server_channels
-                            .get(&circuit)
-                            .map(|s| s.len())
-                            .unwrap_or(0);
-                        tracing::warn!(server = %server_addr, priority, channels = n_affected, "TCP circuit closed");
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        handle_disconnect(&mut channels, &mut subscriptions, &mut server_channels, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
+                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr } => {
                         handle_server_disconnect(
@@ -4533,14 +4550,57 @@ fn handle_server_disconnect(
     );
 }
 
+/// Back to search with no callback, as C's `tcpiiu::disconnectAllChannels`
+/// hands a channel still waiting on its create reply to
+/// `installDisconnectedChannel` alone (`tcpiiu.cpp:1822-1833`).
+fn requeue_create(
+    ch: &mut ChannelInner,
+    search_tx: &mpsc::UnboundedSender<SearchRequest>,
+    now: std::time::Instant,
+) {
+    ch.link = if ch.last_connected_at.is_some() {
+        Link::Disconnected
+    } else {
+        Link::Searching
+    };
+    schedule_reconnect(ch, search_tx, now);
+}
+
+fn schedule_reconnect(
+    ch: &mut ChannelInner,
+    search_tx: &mpsc::UnboundedSender<SearchRequest>,
+    now: std::time::Instant,
+) {
+    // Reconnection backoff: if the connection was short-lived (<30s),
+    // increment reconnect_count for exponential backoff. Sustained
+    // connections reset the counter.
+    let sustained = ch
+        .last_connected_at
+        .map(|t| now.duration_since(t).as_secs() > 30)
+        .unwrap_or(false);
+    if sustained {
+        ch.reconnect_count = 0;
+    } else {
+        ch.reconnect_count = ch.reconnect_count.saturating_add(1);
+    }
+    // Bucket scheduler distributes Reconnect searches by cid hash
+    // across all 30 buckets — naturally prevents the reconnection
+    // storm the legacy lane scheduler had to dampen by setting
+    // `initial_lane = reconnect_count.clamp(1, 8)`.
+    let _ = search_tx.send(SearchRequest::Schedule {
+        cid: ch.cid,
+        pv_name: ch.pv_name.clone(),
+        reason: SearchReason::Reconnect,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_disconnect(
     channels: &mut HashMap<u32, ChannelInner>,
     subscriptions: &mut SubscriptionRegistry,
-    server_channels: &mut HashMap<types::CircuitKey, HashSet<u32>>,
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     circuit: types::CircuitKey,
-    io: &CircuitIo,
+    io: &Arc<CircuitIo>,
     diag: &CaDiagnostics,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
@@ -4548,16 +4608,23 @@ fn handle_disconnect(
     let (server_addr, priority) = circuit;
     let now = std::time::Instant::now();
 
+    // Only this circuit's channels are touched, as `destroyIIU` takes only
+    // the dying iiu's: a channel rides a circuit from the CreateChannel
+    // routed onto it, so another circuit at the same address never selects
+    // it. A second report of the same close finds the channels gone.
+    let carried = channels
+        .values()
+        .filter(|ch| ch.link.carrier().is_some_and(|on| Arc::ptr_eq(on, io)))
+        .count();
+    tracing::warn!(server = %server_addr, priority, channels = carried, "TCP circuit closed");
+
     // C `cac::destroyIIU` (`cac.cpp:1236-1240`): a circuit that still carried
     // channels when it died raises ECA_DISCONN on the global exception hook —
     // and raises it *before* `disconnectAllChannels` (`cac.cpp:1250`), so a
     // handler learns the circuit is gone ahead of the per-channel callbacks.
     // It belongs here, in the circuit-gone owner, not at one call site: every
     // path that destroys a circuit is a path C raises this on.
-    if server_channels
-        .get(&circuit)
-        .is_some_and(|cids| !cids.is_empty())
-    {
+    if carried > 0 {
         types::dispatch_exception(
             exception_slot,
             types::circuit_disconnect_exception(server_addr),
@@ -4569,42 +4636,18 @@ fn handle_disconnect(
     // under `cac::destroyIIU`).
     io.close();
 
-    // only channels on THIS circuit `(server_addr, priority)`
-    // are torn down — a sibling circuit to the same server at another
-    // priority keeps its channels connected.
+    for ch in channels.values_mut() {
+        if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
+            requeue_create(ch, search_tx, now);
+        }
+    }
     let affected_cids = disconnect_channels(
         channels,
         subscriptions,
         snapshots,
         DisconnectKind::CircuitGone,
-        |ch| {
-            ch.server_addr == Some(server_addr)
-                && ch.priority == priority
-                && (ch.state().is_operational() || ch.state() == ChannelState::Connecting)
-        },
-        |ch| {
-            // Reconnection backoff: if the connection was short-lived (<30s),
-            // increment reconnect_count for exponential backoff. Sustained
-            // connections reset the counter.
-            let sustained = ch
-                .last_connected_at
-                .map(|t| now.duration_since(t).as_secs() > 30)
-                .unwrap_or(false);
-            if sustained {
-                ch.reconnect_count = 0;
-            } else {
-                ch.reconnect_count = ch.reconnect_count.saturating_add(1);
-            }
-            // Bucket scheduler distributes Reconnect searches by cid hash
-            // across all 30 buckets — naturally prevents the reconnection
-            // storm the legacy lane scheduler had to dampen by setting
-            // `initial_lane = reconnect_count.clamp(1, 8)`.
-            let _ = search_tx.send(SearchRequest::Schedule {
-                cid: ch.cid,
-                pv_name: ch.pv_name.clone(),
-                reason: SearchReason::Reconnect,
-            });
-        },
+        |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
+        |ch| schedule_reconnect(ch, search_tx, now),
     );
     if !affected_cids.is_empty() {
         diag.disconnections.fetch_add(1, Ordering::Relaxed);
@@ -4621,9 +4664,6 @@ fn handle_disconnect(
             .increment(1);
         metrics::gauge!("ca_client_channels_connected").decrement(affected_cids.len() as f64);
     }
-    // Clean up stale server_channels entries so beacon anomaly
-    // lookups don't reference disconnected channels.
-    server_channels.remove(&circuit);
 }
 
 /// Decide which operational circuits should receive a
@@ -4712,19 +4752,6 @@ where
         circuits.insert((addr, priority));
     }
     circuits.len()
-}
-
-fn remove_server_channel(
-    server_channels: &mut HashMap<types::CircuitKey, HashSet<u32>>,
-    circuit: types::CircuitKey,
-    cid: u32,
-) {
-    if let Some(set) = server_channels.get_mut(&circuit) {
-        set.remove(&cid);
-        if set.is_empty() {
-            server_channels.remove(&circuit);
-        }
-    }
 }
 
 /// Forget a subscription and send its EVENT_CANCEL. A later event for
@@ -6340,11 +6367,9 @@ mod disconnect_transition_tests {
     async fn r18_19_circuit_death_raises_eca_disconn() {
         for (channels_on_circuit, want) in [(1usize, 1usize), (0, 0)] {
             let mut channels = HashMap::new();
-            let mut server_channels: HashMap<types::CircuitKey, HashSet<u32>> = HashMap::new();
             if channels_on_circuit > 0 {
                 let (ch, _rx) = connected_channel(42, 0);
                 channels.insert(42u32, ch);
-                server_channels.insert((addr(), 0), HashSet::from([42u32]));
             }
             let mut subscriptions = SubscriptionRegistry::new();
             let (search_tx, _search_rx) = mpsc::unbounded_channel();
@@ -6360,14 +6385,18 @@ mod disconnect_transition_tests {
                         .push((exc.status.unwrap_or(0), exc.message.clone(), exc.source));
                 },
             ))));
+            // The close names the circuit the channel is on.
+            let circuit = channels
+                .get(&42)
+                .and_then(|ch| ch.link.circuit().cloned())
+                .unwrap_or_else(types::CircuitIo::new);
 
             handle_disconnect(
                 &mut channels,
                 &mut subscriptions,
-                &mut server_channels,
                 &search_tx,
                 (addr(), 0),
-                &types::CircuitIo::new(),
+                &circuit,
                 &diag,
                 &snapshots,
                 &slot,
@@ -6403,9 +6432,9 @@ mod disconnect_transition_tests {
     async fn r8_17_tcp_close_drops_the_channel_to_no_rights() {
         let mut channels = HashMap::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
+        let circuit = ch.link.circuit().cloned().expect("connected");
         channels.insert(42u32, ch);
         let mut subscriptions = SubscriptionRegistry::new();
-        let mut server_channels: HashMap<types::CircuitKey, HashSet<u32>> = HashMap::new();
         let (search_tx, _search_rx) = mpsc::unbounded_channel();
         let diag = CaDiagnostics::default();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -6413,10 +6442,9 @@ mod disconnect_transition_tests {
         handle_disconnect(
             &mut channels,
             &mut subscriptions,
-            &mut server_channels,
             &search_tx,
             (addr(), 0),
-            &types::CircuitIo::new(),
+            &circuit,
             &diag,
             &snapshots,
             &types::CaExceptionSlot::default(),
@@ -6438,6 +6466,191 @@ mod disconnect_transition_tests {
                 },
             ],
             "C fires disconnectNotify then accessRightsNotify(noRights)"
+        );
+    }
+
+    /// C `cac::destroyIIU` acts on the dying tcpiiu itself
+    /// (`cac.cpp:1232-1263`). Both pumps of a circuit can report its close,
+    /// so a report of A can be read after the server's address passed to B;
+    /// it must leave B's channels, its creates and IO, and the exception
+    /// hook alone.
+    #[test]
+    fn a_late_close_of_a_leaves_the_address_to_b() {
+        let a = types::CircuitIo::new();
+        let b = types::CircuitIo::new();
+        let mut channels = HashMap::new();
+        let (mut on_b, _rx_b) = connected_channel(42, 0);
+        on_b.link = Link::Connected(DbFieldType::Double, b.clone());
+        channels.insert(42u32, on_b);
+        let (mut creating, _rx_c) = connected_channel(43, 0);
+        creating.link = Link::Connecting(b.clone());
+        channels.insert(43u32, creating);
+        let (tx, mut rx) = oneshot::channel();
+        b.register_read(
+            &types::InFlightOps::new(),
+            ReadWaiter::OneShot {
+                cid: 42,
+                mode: ReadReplyMode::Plain,
+                reply_tx: tx,
+            },
+        )
+        .unwrap();
+        let raised = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = raised.clone();
+        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
+            move |_: &types::CaException| {
+                sink.fetch_add(1, Ordering::Relaxed);
+            },
+        ))));
+        let mut subscriptions = SubscriptionRegistry::new();
+        let (search_tx, _search_rx) = mpsc::unbounded_channel();
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+
+        // A's first report, read before 42 and 43 moved to B, closed it.
+        a.close();
+        handle_disconnect(
+            &mut channels,
+            &mut subscriptions,
+            &search_tx,
+            (addr(), 0),
+            &a,
+            &CaDiagnostics::default(),
+            &snapshots,
+            &slot,
+        );
+
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "A's late close failed a get pending on B"
+        );
+        assert_eq!(channels[&42].state(), ChannelState::Connected);
+        assert!(channels[&43].link.awaits_reply_on(&b));
+        assert_eq!(raised.load(Ordering::Relaxed), 0, "spurious ECA_DISCONN");
+    }
+
+    /// Both pumps of circuit A feed one event queue, so A's CREATE_CHAN reply
+    /// can be read after A's close sent the channel back to search. It must
+    /// not connect the channel on dead A, where no later report of A would
+    /// find it; the channel connects once, on B.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_reply_read_after_its_circuits_close_connects_nothing() {
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (found_tx, found_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (search_tx, mut search_rx) = mpsc::unbounded_channel();
+        let (transport_tx, mut commands) = mpsc::unbounded_channel();
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        #[cfg(ca_beacon_monitor)]
+        let (beacon_ctrl_tx, _beacon_ctrl_rx) = mpsc::unbounded_channel();
+        let _coordinator = tokio::spawn(run_coordinator(
+            coord_rx,
+            found_rx,
+            event_rx,
+            search_tx,
+            transport_tx,
+            types::InFlightOps::new(),
+            types::CidAllocator::new(),
+            snapshots.clone(),
+            Arc::new(CaDiagnostics::default()),
+            types::CaExceptionSlot::default(),
+            Arc::new(dashmap::DashMap::new()),
+            #[cfg(ca_beacon_monitor)]
+            beacon_ctrl_tx,
+        ));
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: 1,
+                pv_name: "XR:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(TransportCommand::CreateChannel { .. })
+        ));
+
+        let created = |io: &Arc<CircuitIo>| {
+            TransportEvent::ChannelCreated(Box::new(types::ChannelCreated {
+                cid: 1,
+                sid: 9,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                access: AccessRights::from_u32(3),
+                server_addr: addr(),
+                priority: 0,
+                writer: DirectServerWriter {
+                    write_tx: mpsc::unbounded_channel().0,
+                    pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    io: io.clone(),
+                },
+            }))
+        };
+        let a = types::CircuitIo::new();
+        let b = types::CircuitIo::new();
+        event_tx
+            .send(TransportEvent::CreateQueued {
+                cid: 1,
+                circuit: a.clone(),
+            })
+            .unwrap();
+        event_tx
+            .send(TransportEvent::TcpClosed {
+                server_addr: addr(),
+                priority: 0,
+                circuit: a.clone(),
+            })
+            .unwrap();
+        event_tx.send(created(&a)).unwrap();
+        while !matches!(
+            search_rx.recv().await,
+            Some(SearchRequest::Schedule {
+                cid: 1,
+                reason: SearchReason::Reconnect,
+                ..
+            })
+        ) {}
+        found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(TransportCommand::CreateChannel { .. })
+        ));
+        event_tx
+            .send(TransportEvent::CreateQueued {
+                cid: 1,
+                circuit: b.clone(),
+            })
+            .unwrap();
+        event_tx.send(created(&b)).unwrap();
+
+        // The queue is handled in order: once the channel is on B, A's reply
+        // has been handled too.
+        while !snapshots
+            .get(&1)
+            .is_some_and(|s| Arc::ptr_eq(&s.writer.io, &b))
+        {
+            tokio::task::yield_now().await;
+        }
+        let connects = drain_events(&mut conn_rx)
+            .into_iter()
+            .filter(|ev| *ev == ConnectionEvent::Connected)
+            .count();
+        assert_eq!(
+            connects, 1,
+            "A's late CREATE_CHAN reply connected the channel"
         );
     }
 
@@ -7370,5 +7583,388 @@ mod refused_before_queueing_tests {
             .await
             .expect("39 bytes leave room for the NUL");
         assert!(wire.direct.try_recv().is_ok(), "the 39-byte put is sent");
+    }
+}
+
+#[cfg(test)]
+mod review_race_tests {
+    // A dead circuit A's close is read after the channel's CreateChannel
+    // went to a new circuit B at the same address, and B's CREATE_CHAN reply
+    // after it; then the boundaries of the circuit a create rides.
+    use super::*;
+
+    fn addr() -> SocketAddr {
+        "127.0.0.1:5064".parse().unwrap()
+    }
+
+    struct Rig {
+        coord_tx: mpsc::UnboundedSender<CoordRequest>,
+        found_tx: mpsc::UnboundedSender<SearchResponse>,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        commands: mpsc::UnboundedReceiver<TransportCommand>,
+        snapshots: ChannelSnapshots,
+        raised: Arc<parking_lot::Mutex<Vec<u32>>>,
+        search_rx: mpsc::UnboundedReceiver<SearchRequest>,
+        _coordinator: Box<dyn std::any::Any>,
+    }
+
+    fn rig() -> Rig {
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (found_tx, found_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (search_tx, search_rx) = mpsc::unbounded_channel();
+        let (transport_tx, commands) = mpsc::unbounded_channel();
+        let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
+        let raised: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
+        let sink = raised.clone();
+        let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
+            move |exc: &types::CaException| sink.lock().push(exc.status.unwrap_or(0)),
+        ))));
+        #[cfg(ca_beacon_monitor)]
+        let (beacon_ctrl_tx, beacon_ctrl_rx) = mpsc::unbounded_channel();
+        #[cfg(ca_beacon_monitor)]
+        std::mem::forget(beacon_ctrl_rx);
+        let coordinator = epics_base_rs::runtime::task::Reactor::current()
+            .expect("reactor")
+            .spawn(run_coordinator(
+                coord_rx,
+                found_rx,
+                event_rx,
+                search_tx,
+                transport_tx,
+                types::InFlightOps::new(),
+                types::CidAllocator::new(),
+                snapshots.clone(),
+                Arc::new(CaDiagnostics::default()),
+                slot,
+                Arc::new(dashmap::DashMap::new()),
+                #[cfg(ca_beacon_monitor)]
+                beacon_ctrl_tx,
+            ));
+        Rig {
+            coord_tx,
+            found_tx,
+            event_tx,
+            commands,
+            snapshots,
+            raised,
+            search_rx,
+            _coordinator: Box::new(coordinator),
+        }
+    }
+
+    fn created(io: &Arc<CircuitIo>, sid: u32) -> TransportEvent {
+        TransportEvent::ChannelCreated(Box::new(types::ChannelCreated {
+            cid: 1,
+            sid,
+            native_type: DbFieldType::Double,
+            element_count: 1,
+            access: AccessRights::from_u32(3),
+            server_addr: addr(),
+            priority: 0,
+            writer: DirectServerWriter {
+                write_tx: mpsc::unbounded_channel().0,
+                pending_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                io: io.clone(),
+            },
+        }))
+    }
+
+    fn closed(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::TcpClosed {
+            server_addr: addr(),
+            priority: 0,
+            circuit: io.clone(),
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..64 {
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
+    }
+
+    async fn register_and_find(r: &mut Rig) {
+        let (conn_tx, _conn_rx) = state::ConnEvents::new(16);
+        std::mem::forget(_conn_rx);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: 1,
+                pv_name: "RACE:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        assert!(matches!(
+            r.commands.recv().await,
+            Some(TransportCommand::CreateChannel { cid: 1, .. })
+        ));
+    }
+
+    /// C `cac::destroyIIU` raises ECA_DISCONN for a circuit that dies with a
+    /// channel on it (`cac.cpp:1238-1242`). The channel here connected on B,
+    /// so B's close must raise it.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_connected_on_b_after_as_close_raises_eca_disconn_when_b_dies() {
+        let mut r = rig();
+        register_and_find(&mut r).await;
+        let a = types::CircuitIo::new();
+        let b = types::CircuitIo::new();
+        r.event_tx.send(closed(&a)).unwrap();
+        r.event_tx.send(created(&b, 9)).unwrap();
+        settle().await;
+        assert!(
+            r.snapshots
+                .get(&1)
+                .is_some_and(|s| Arc::ptr_eq(&s.writer.io, &b)),
+            "the channel connected on B"
+        );
+        r.raised.lock().clear();
+        r.event_tx.send(closed(&b)).unwrap();
+        settle().await;
+        assert_eq!(
+            r.raised.lock().clone(),
+            vec![crate::protocol::ECA_DISCONN],
+            "B died with the channel on it"
+        );
+    }
+
+    /// One create per channel at a time: C installs a channel on one iiu
+    /// (`cac::transferChanToVirtCircuit`), and a second search reply while it
+    /// is there is a duplicate (`cac.cpp:620-641`).
+    #[epics_macros_rs::epics_test]
+    async fn as_close_does_not_put_a_second_create_on_the_circuit_carrying_the_first() {
+        let mut r = rig();
+        register_and_find(&mut r).await;
+        let a = types::CircuitIo::new();
+        r.event_tx.send(closed(&a)).unwrap();
+        settle().await;
+        // The reconnect search A's close scheduled answers before B's
+        // CREATE_CHAN reply does.
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        settle().await;
+        let mut creates = 0;
+        while let Ok(cmd) = r.commands.try_recv() {
+            if matches!(cmd, TransportCommand::CreateChannel { cid: 1, .. }) {
+                creates += 1;
+            }
+        }
+        assert_eq!(
+            creates, 0,
+            "a second CreateChannel went out while the first is in flight on B"
+        );
+    }
+
+    /// C hands a channel still waiting on its create reply back to search
+    /// with no callback (`tcpiiu::disconnectAllChannels`, `tcpiiu.cpp:1822-
+    /// 1833`: `installDisconnectedChannel` only); a channel that never
+    /// connected hears no disconnect.
+    #[epics_macros_rs::epics_test]
+    async fn as_close_tells_a_channel_that_never_connected_nothing() {
+        let mut r = rig();
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: 1,
+                pv_name: "RACE:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        assert!(matches!(
+            r.commands.recv().await,
+            Some(TransportCommand::CreateChannel { cid: 1, .. })
+        ));
+        while conn_rx.try_recv().is_ok() {}
+        let a = types::CircuitIo::new();
+        r.event_tx.send(closed(&a)).unwrap();
+        settle().await;
+        let mut heard = Vec::new();
+        while let Ok(ev) = conn_rx.try_recv() {
+            heard.push(format!("{ev:?}"));
+        }
+        assert!(
+            heard.is_empty(),
+            "a never-connected channel heard {heard:?}"
+        );
+    }
+
+    fn queued(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::CreateQueued {
+            cid: 1,
+            circuit: io.clone(),
+        }
+    }
+
+    fn failed(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::ChannelCreateFailed {
+            cid: 1,
+            circuit: io.clone(),
+        }
+    }
+
+    async fn register_found(r: &mut Rig) -> broadcast::Receiver<ConnectionEvent> {
+        let (conn_tx, mut conn_rx) = state::ConnEvents::new(16);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid: 1,
+                pv_name: "RACE:PV".into(),
+                priority: 0,
+                conn_tx,
+            })
+            .unwrap();
+        find_again(r).await;
+        while conn_rx.try_recv().is_ok() {}
+        conn_rx
+    }
+
+    /// A search reply that sends a fresh create: the channel was searching.
+    async fn find_again(r: &mut Rig) {
+        r.found_tx
+            .send(SearchResponse::Found {
+                cid: 1,
+                server_addr: addr(),
+            })
+            .unwrap();
+        assert!(matches!(
+            r.commands.recv().await,
+            Some(TransportCommand::CreateChannel { cid: 1, .. })
+        ));
+    }
+
+    fn heard(conn_rx: &mut broadcast::Receiver<ConnectionEvent>) -> Vec<ConnectionEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = conn_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// `(reconnect searches, failed-connect penalties)` sent for cid 1.
+    fn searches(r: &mut Rig) -> (usize, usize) {
+        let (mut reconnects, mut penalties) = (0, 0);
+        while let Ok(req) = r.search_rx.try_recv() {
+            match req {
+                SearchRequest::Schedule {
+                    cid: 1,
+                    reason: SearchReason::Reconnect,
+                    ..
+                } => reconnects += 1,
+                SearchRequest::ConnectResult {
+                    cid: 1,
+                    success: false,
+                    ..
+                } => penalties += 1,
+                _ => {}
+            }
+        }
+        (reconnects, penalties)
+    }
+
+    /// C counts a create-pending channel in `tcpiiu::channelCount`, so
+    /// `cac::destroyIIU` raises ECA_DISCONN for it (`cac.cpp:1238-1242`), and
+    /// `disconnectAllChannels` sends it back to search with no callback
+    /// (`tcpiiu.cpp:1822-1833`).
+    #[epics_macros_rs::epics_test]
+    async fn the_close_of_the_circuit_carrying_a_create_searches_again_silently() {
+        let mut r = rig();
+        let mut conn_rx = register_found(&mut r).await;
+        let b = types::CircuitIo::new();
+        r.event_tx.send(queued(&b)).unwrap();
+        r.event_tx.send(closed(&b)).unwrap();
+        settle().await;
+        assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
+        assert_eq!(heard(&mut conn_rx), vec![]);
+        assert_eq!(searches(&mut r), (1, 0));
+        find_again(&mut r).await;
+    }
+
+    /// The circuit a create was routed onto closed before the coordinator
+    /// read the routing: the create is lost with it, so the channel searches
+    /// again.
+    #[epics_macros_rs::epics_test]
+    async fn a_create_routed_onto_a_closed_circuit_searches_again() {
+        let mut r = rig();
+        let mut conn_rx = register_found(&mut r).await;
+        let a = types::CircuitIo::new();
+        r.event_tx.send(closed(&a)).unwrap();
+        r.event_tx.send(queued(&a)).unwrap();
+        settle().await;
+        assert!(
+            r.raised.lock().is_empty(),
+            "A carried nothing when it closed"
+        );
+        assert_eq!(heard(&mut conn_rx), vec![]);
+        assert_eq!(searches(&mut r), (1, 0));
+        find_again(&mut r).await;
+    }
+
+    /// A failed dial is a circuit death (`tcpiiu.cpp:436-450` runs
+    /// `cac::destroyIIU`); the create failure after it only puts the server
+    /// in the penalty box.
+    #[epics_macros_rs::epics_test]
+    async fn a_failed_dial_raises_eca_disconn_and_penalises_the_server_once() {
+        let mut r = rig();
+        let mut conn_rx = register_found(&mut r).await;
+        let a = types::CircuitIo::new();
+        r.event_tx.send(queued(&a)).unwrap();
+        r.event_tx.send(closed(&a)).unwrap();
+        r.event_tx.send(failed(&a)).unwrap();
+        settle().await;
+        assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
+        assert_eq!(heard(&mut conn_rx), vec![]);
+        assert_eq!(searches(&mut r), (1, 1));
+    }
+
+    /// Only the circuit carrying the create answers it (C
+    /// `tcpiiu::connectNotify`): a reply, refusal or failure read on another
+    /// open circuit leaves the channel waiting for its own.
+    #[epics_macros_rs::epics_test]
+    async fn only_the_circuit_carrying_a_create_answers_it() {
+        let mut r = rig();
+        let mut conn_rx = register_found(&mut r).await;
+        let (a, b) = (types::CircuitIo::new(), types::CircuitIo::new());
+        r.event_tx.send(queued(&b)).unwrap();
+        r.event_tx.send(failed(&a)).unwrap();
+        r.event_tx
+            .send(TransportEvent::ChannelRefused {
+                cid: 1,
+                sid: 5,
+                data_type: 0xffff,
+                server_addr: addr(),
+                priority: 0,
+                circuit: a.clone(),
+            })
+            .unwrap();
+        r.event_tx.send(created(&a, 5)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), vec![]);
+        assert_eq!(searches(&mut r), (0, 1));
+        assert!(r.snapshots.get(&1).is_none(), "connected on A");
+        r.event_tx.send(created(&b, 9)).unwrap();
+        settle().await;
+        assert!(
+            r.snapshots
+                .get(&1)
+                .is_some_and(|s| Arc::ptr_eq(&s.writer.io, &b))
+        );
     }
 }

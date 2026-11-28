@@ -20,9 +20,8 @@ use crate::protocol::{ECA_NORDACCESS, ECA_NOWTACCESS};
 /// `(sockaddr_in, ca_uint8_t pri)` — so two channels to the same IOC at
 /// different priorities open independent TCP circuits. The Rust client
 /// mirrors that: every map that used to be keyed by `SocketAddr`
-/// (`connections`, `DirectServerWriters`, the
-/// coordinator's `server_channels`, the per-circuit flow-control state)
-/// is keyed by `CircuitKey`, and every `TransportCommand` carries the
+/// (`connections`, `DirectServerWriters`, the per-circuit flow-control
+/// state) is keyed by `CircuitKey`, and every `TransportCommand` carries the
 /// `priority` so the transport manager can route to the right circuit.
 ///
 /// `priority` is the libca CA priority (`0..=99`, `cacChannel::priorityMax`);
@@ -1170,6 +1169,11 @@ impl CircuitIo {
         OpenIo::fail(reads, writes);
     }
 
+    /// Whether [`close`](Self::close) has not run yet.
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(*self.table.lock(), IoTable::Open(_))
+    }
+
     /// The circuit is gone: fail every IO it holds and refuse new ones.
     /// Idempotent.
     pub(crate) fn close(&self) {
@@ -1852,6 +1856,12 @@ pub(crate) struct ChannelCreated {
 }
 
 pub(crate) enum TransportEvent {
+    /// The CreateChannel for `cid` rides `circuit`. Sent before its
+    /// CREATE_CHAN frame, so ahead of any reply to it.
+    CreateQueued {
+        cid: u32,
+        circuit: Arc<CircuitIo>,
+    },
     ChannelCreated(Box<ChannelCreated>),
     /// A CREATE_CH_RESP whose native type is no DBF type: the channel is
     /// not created, though the server allocated `sid` for it.
@@ -1891,6 +1901,9 @@ pub(crate) enum TransportEvent {
     },
     ChannelCreateFailed {
         cid: u32,
+        /// The circuit the create was on: one that refused it, or one whose
+        /// dial failed.
+        circuit: Arc<CircuitIo>,
     },
     TcpClosed {
         server_addr: SocketAddr,

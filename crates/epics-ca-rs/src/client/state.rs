@@ -54,7 +54,13 @@ impl fmt::Display for ChannelState {
 #[derive(Clone)]
 pub(crate) enum Link {
     Searching,
-    Connecting,
+    /// Its CreateChannel went to the transport, which has not yet said
+    /// which circuit carries it.
+    Creating,
+    /// Its CREATE_CHAN rides this circuit, as C's `tcpiiu::installChannel`
+    /// puts it on that iiu's create-pending list. The circuit's close sends
+    /// the channel back to search, so the circuit is open.
+    Connecting(Arc<CircuitIo>),
     Connected(DbFieldType, Arc<CircuitIo>),
     Unresponsive(DbFieldType, Arc<CircuitIo>),
     Disconnected,
@@ -64,7 +70,7 @@ impl Link {
     pub fn state(&self) -> ChannelState {
         match self {
             Self::Searching => ChannelState::Searching,
-            Self::Connecting => ChannelState::Connecting,
+            Self::Creating | Self::Connecting(_) => ChannelState::Connecting,
             Self::Connected(..) => ChannelState::Connected,
             Self::Unresponsive(..) => ChannelState::Unresponsive,
             Self::Disconnected => ChannelState::Disconnected,
@@ -82,7 +88,30 @@ impl Link {
             Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
                 Some((*native, circuit))
             }
-            Self::Searching | Self::Connecting | Self::Disconnected => None,
+            Self::Searching | Self::Creating | Self::Connecting(_) | Self::Disconnected => None,
+        }
+    }
+
+    /// The circuit whose close takes this channel down: the one it is
+    /// installed on, or the one carrying its CREATE_CHAN (C counts both in
+    /// `tcpiiu::channelCount`).
+    pub fn carrier(&self) -> Option<&Arc<CircuitIo>> {
+        match self {
+            Self::Connecting(circuit) => Some(circuit),
+            _ => self.circuit(),
+        }
+    }
+
+    /// Whether a create reply read on `io` answers this channel, as C's
+    /// `tcpiiu::connectNotify` accepts only a channel on that iiu's
+    /// create-pending list. A channel still `Creating` has no circuit to
+    /// compare and takes the reply of any open one, whose server did
+    /// allocate the channel.
+    pub fn awaits_reply_on(&self, io: &Arc<CircuitIo>) -> bool {
+        match self {
+            Self::Creating => io.is_open(),
+            Self::Connecting(on) => Arc::ptr_eq(on, io),
+            _ => false,
         }
     }
 }

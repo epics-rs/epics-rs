@@ -155,8 +155,8 @@ use crate::server::outbox::{self, OutboxDrain};
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
-    AdmittedPut, Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl,
-    LockedClient, ReadStep, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
+    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, LockedClient,
+    ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
     is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
     print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
     start_reply_owner,
@@ -1475,18 +1475,15 @@ fn lock_client<'a>(
 /// `casClientMutex` go when `processMsg` returns with the request held, then
 /// have the event thread retire what a destroy left before the request runs
 /// again: a destroy signals the postponing PV before its wake-up reaches the
-/// event thread. Returns the lock taken again, and the admitted put to resume
-/// ([`Blocked::into_resume`]); `None` runs the request again from the top.
+/// event thread. Returns the lock taken again, and where the request picks up
+/// ([`Blocked::into_resume`]).
 fn resume_after<'a>(
     guard: tokio::sync::MutexGuard<'a, BlockingClient>,
     client: &'a tokio::sync::Mutex<BlockingClient>,
     mut blocked: Blocked,
     ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
     park: &ParkToken,
-) -> (
-    tokio::sync::MutexGuard<'a, BlockingClient>,
-    Option<AdmittedPut>,
-) {
+) -> (tokio::sync::MutexGuard<'a, BlockingClient>, Resume) {
     drop(guard);
     park.block_on(blocked.signalled());
     let (ack, swept) = tokio::sync::oneshot::channel();
@@ -1849,7 +1846,17 @@ fn handle_client_blocking(
                     loop {
                         let mut resume = None;
                         if let Some(blocked) = postponed.take() {
-                            (guard, resume) = resume_after(guard, &client, blocked, &ev_tx, &park);
+                            let picked_up;
+                            (guard, picked_up) =
+                                resume_after(guard, &client, blocked, &ev_tx, &park);
+                            match picked_up {
+                                Resume::Dispatch => {}
+                                Resume::Put(put) => resume = Some(put),
+                                Resume::Reply(frame) => {
+                                    outbox.push(frame);
+                                    break Ok(());
+                                }
+                            }
                         }
                         let c = &mut *guard;
                         let delivery = SubscriptionDelivery::HandOff(&ev_tx);

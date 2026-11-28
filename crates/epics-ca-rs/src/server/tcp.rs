@@ -666,22 +666,36 @@ pub(crate) enum Blocked {
     /// The channel's previous put-callback is unanswered (C `blockSem`). The
     /// put resumes at that wait with what its gates admitted.
     PutNotify(PutNotifyWait, AdmittedPut),
+    /// A cleared channel's answered put-callback reply is not staged yet
+    /// ([`PutNotifySlot::flush`]). The CLEAR_CHANNEL is served; its reply,
+    /// held here, is written once that one is.
+    Flush(PutNotifyWait, Vec<u8>),
+}
+
+/// Where a postponed request picks up once its [`Blocked`] signals.
+pub(crate) enum Resume {
+    /// From the top, gates included: a request just read, or one a PV
+    /// postponed.
+    Dispatch,
+    /// At its channel's put-callback wait, with what its gates admitted.
+    Put(AdmittedPut),
+    /// Nowhere: the request is served, and this is the reply it still owes.
+    Reply(Vec<u8>),
 }
 
 impl Blocked {
     pub(crate) async fn signalled(&mut self) {
         match self {
             Self::Pv(blocked) => blocked.signalled().await,
-            Self::PutNotify(wait, _) => wait.signalled().await,
+            Self::PutNotify(wait, _) | Self::Flush(wait, _) => wait.signalled().await,
         }
     }
 
-    /// The admitted put a [`Self::PutNotify`] resumes with; `None` runs the
-    /// request again from the top.
-    pub(crate) fn into_resume(self) -> Option<AdmittedPut> {
+    pub(crate) fn into_resume(self) -> Resume {
         match self {
-            Self::Pv(_) => None,
-            Self::PutNotify(_, put) => Some(put),
+            Self::Pv(_) => Resume::Dispatch,
+            Self::PutNotify(_, put) => Resume::Put(put),
+            Self::Flush(_, reply) => Resume::Reply(reply),
         }
     }
 }
@@ -738,7 +752,7 @@ enum AdmittedKind {
 /// performs the registration, so neither can serialise on its own terms.
 #[derive(Clone, Default)]
 pub(crate) struct PutNotifySlot {
-    inner: Arc<std::sync::Mutex<Option<InFlightPutNotify>>>,
+    inner: Arc<parking_lot::Mutex<Option<InFlightPutNotify>>>,
 }
 
 impl PutNotifySlot {
@@ -746,7 +760,24 @@ impl PutNotifySlot {
     /// replacing whatever the slot held — C overwrites the single
     /// `pciu->pPutNotify` the same way.
     fn install(&self, inflight: InFlightPutNotify) {
-        *self.inner.lock().expect("put-notify slot poisoned") = Some(inflight);
+        *self.inner.lock() = Some(inflight);
+    }
+
+    /// C `db_flush_extra_labor_event` for a channel being cleared
+    /// (`camessage.c:1960`): the wait for a reply its put-callback was
+    /// answered with that the circuit's event consumer has not staged yet,
+    /// which the CLEAR_CHANNEL reply must not overtake. `None` once it is
+    /// staged, or while the put-callback is unanswered: C's flush waits only
+    /// on labor already queued (`dbEvent.c:647`).
+    fn flush(&self) -> Option<PutNotifyWait> {
+        let slot = self.inner.lock();
+        let reg = slot.as_ref()?;
+        let owed =
+            reg.completion.replied.load(Ordering::Acquire) && reg.settled.has_changed().is_ok();
+        owed.then(|| PutNotifyWait {
+            settled: reg.settled.clone(),
+            deadline: deadline_after(reg.busy_since, PUT_NOTIFY_BLOCK_TIMEOUT),
+        })
     }
 
     /// C `write_notify_action`'s serialisation block (`camessage.c:1660-1706`),
@@ -773,7 +804,7 @@ impl PutNotifySlot {
         client_minor: u16,
     ) -> CaResult<Option<PutNotifyWait>> {
         let reg = {
-            let mut slot = self.inner.lock().expect("put-notify slot poisoned");
+            let mut slot = self.inner.lock();
             match slot.take() {
                 // Nothing registered — C's `else` arm, which allocates a fresh
                 // `pPutNotify` and sends nothing.
@@ -2869,7 +2900,7 @@ where
                     Some(held) => (held.hdr, held.payload, held.blocked.into_resume()),
                     None => match accumulated.next_message(state.client_minor_version()) {
                         Gate::NeedMore => break,
-                        Gate::Deliver { hdr, payload } => (hdr, payload, None),
+                        Gate::Deliver { hdr, payload } => (hdr, payload, Resume::Dispatch),
                         Gate::Refuse(err) => {
                             // C `RSRV_OK`: the peer keeps every channel and
                             // subscription it holds; only this message is lost.
@@ -2907,11 +2938,15 @@ where
 
                 let delivery = SubscriptionDelivery::AsyncSpawn(conn_reactor.clone());
                 let dispatched = match resume {
-                    Some(put) => {
+                    Resume::Put(put) => {
                         resume_dispatch(&hdr, &payload, put, &mut state, &db, &outbox, delivery)
                             .await
                     }
-                    None => {
+                    Resume::Reply(frame) => {
+                        outbox.push(frame);
+                        Ok(Dispatched::Done)
+                    }
+                    Resume::Dispatch => {
                         dispatch_message(
                             &hdr,
                             &payload,
@@ -3171,9 +3206,9 @@ fn server_disconn_frame(cid: u32) -> Vec<u8> {
 pub(crate) enum Dispatched {
     /// Served; any reply is queued to the outbox.
     Done,
-    /// Postponed ([`WriteHeadOutcome::Postponed`]): the caller holds it, and
-    /// every request after it, until [`Blocked`] signals, then dispatches it
-    /// again.
+    /// Postponed: the caller holds it, and every request after it, until
+    /// [`Blocked`] signals, then picks it up where [`Blocked::into_resume`]
+    /// says.
     Postponed(Blocked),
 }
 
@@ -4139,7 +4174,7 @@ pub(crate) async fn dispatch_message(
                     sid
                 )));
             }
-            if destroy_channel(state, sid, peer, conn_events).is_some() {
+            if let Some(entry) = destroy_channel(state, sid, peer, conn_events) {
                 let Ok(frame) = copy_in_header(
                     CA_PROTO_CLEAR_CHANNEL,
                     hdr.data_type,
@@ -4157,6 +4192,14 @@ pub(crate) async fn dispatch_message(
                         hdr.actual_count()
                     )));
                 };
+                // C frees the put-callback, flushes the event task's extra
+                // labor and only then commits this, on the receive thread
+                // (`camessage.c:1943`, `:1960`, `:1965`): a WRITE_NOTIFY
+                // answered first goes out first, and nothing read after the
+                // CLEAR_CHANNEL is answered ahead of it.
+                if let Some(wait) = entry.put_notify_slot.flush() {
+                    return Ok(Dispatched::Postponed(Blocked::Flush(wait, frame)));
+                }
                 writer.push(frame);
             }
         }
@@ -10020,7 +10063,7 @@ mod put_notify_serialize_tests {
             "nor run again while it stays busy"
         );
         assert!(
-            slot.inner.lock().unwrap().is_some(),
+            slot.inner.lock().is_some(),
             "it stays registered for the re-run to test again"
         );
         assert!(
@@ -10116,7 +10159,7 @@ mod put_notify_serialize_tests {
             "the timed-out predecessor's ioid hears ECA_PUTCBINPROG"
         );
         assert!(
-            slot.inner.lock().unwrap().is_none(),
+            slot.inner.lock().is_none(),
             "and it is deregistered, so it cannot be answered twice"
         );
     }
@@ -10160,7 +10203,7 @@ mod put_notify_serialize_tests {
             settled,
         });
         serialize(&slot, &outbox);
-        assert!(slot.inner.lock().unwrap().is_none());
+        assert!(slot.inner.lock().is_none());
     }
 
     /// `claim` hands out the reply and the put-log bracket together, once —

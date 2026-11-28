@@ -787,11 +787,6 @@ const STATUS_AT: [u32; 2] = [1, 46];
 const OPTIONS_AT: u32 = 31;
 const EOS_AT: u32 = 43;
 
-const MONITOR_CLAIMED: [&str; 14] = [
-    "AINP", "BINP", "TINP", "NRRD", "NORD", "NOWT", "NAWT", "SPR", "UCMD", "ACMD", "EOMR",
-    "I32INP", "UI32INP", "F64INP",
-];
-
 /// C `POST_IF_NEW` (asynRecord.c:210-214): whether `cur` moved off `old`, with
 /// `old` advanced to it.
 fn post_if_new<T: PartialEq + Copy>(cur: T, old: &mut T) -> bool {
@@ -5376,7 +5371,7 @@ impl Record for AsynRecord {
         );
         if !went_async {
             self.io_intr.clear_sample();
-            self.monitor();
+            self.mark_monitor();
         }
         outcome
     }
@@ -5456,6 +5451,14 @@ impl Record for AsynRecord {
         CycleMarks::of(&ASYN_POSTS, std::mem::take(&mut self.post_marks))
     }
 
+    /// C `monitor()` posts only what `AsynRecord::mark_monitor` marked:
+    /// VAL never posts.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let marks = self.take_cycle_posted_fields();
+        let mask = m.alarm_mask();
+        m.post_marks(marks, mask);
+    }
+
     /// The marks `process()` made itself, drained as it returns: ahead of the
     /// cycle's alarm commit and stamp, as C's posts from inside `process()`.
     fn take_process_posted_fields(&mut self) -> CycleMarks {
@@ -5463,25 +5466,6 @@ impl Record for AsynRecord {
         self.post_marks &= !HELD_MARKS;
         self.post_cursor = 0;
         CycleMarks::of(&ASYN_POSTS, held)
-    }
-
-    /// A process cycle posts only what `monitor()` names: ERRS and the
-    /// `monitorStatus` set post from their marks (`mark`), and VAL
-    /// never posts.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        static CLAIMED: [epics_base_rs::server::record::FieldIx; 14] =
-            epics_base_rs::server::record::declared_set(
-                epics_base_rs::server::record::dbd_generated::ASYN_FIELDS,
-                MONITOR_CLAIMED,
-            );
-        Some(&CLAIMED)
-    }
-
-    /// `monitor()` decides these from its own old copies, never from a
-    /// published one: a put posts NRRD itself, and C's next cycle re-posts it
-    /// when `REMEMBER_STATE` did not run.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &MONITOR_CLAIMED
     }
 
     /// The `SPC_DBADDR` octet buffers: C `cvt_dbaddr` (asynRecord.c:948-955)
@@ -5519,7 +5503,7 @@ impl AsynRecord {
     /// C `monitor()` (asynRecord.c:1006-1031), run from `done:`: the input
     /// buffer the IFMT selects (`:1014-1017`) and TINP on every reading cycle,
     /// unconditionally, then the `POST_IF_NEW` block against `old`.
-    fn monitor(&mut self) {
+    fn mark_monitor(&mut self) {
         let mut bits = 0u128;
         if matches!(
             TransferMode::from_u16(self.tmod as u16),

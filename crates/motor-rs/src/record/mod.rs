@@ -16,9 +16,9 @@ mod scenario_tests;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, MonitorValueClasses,
-    MonitorValueGate, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome, Record,
-    ResolvedInputLinks, load_constant_link_scalar, parse_link_v2,
+    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, ParsedLink, ProcessAction,
+    ProcessActions, ProcessOutcome, Record, ResolvedInputLinks, load_constant_link_scalar,
+    parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -83,13 +83,13 @@ enum ProcReason {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 57] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 64] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 57] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -149,39 +149,86 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 57] = {
         ("CNEN", M),
         ("HLM", L),
         ("LLM", L),
+        ("RMP", L),
+        ("REP", L),
+        ("RVEL", L),
+        ("TWF", L),
+        ("TWR", L),
+        ("SYNC", L),
+        ("RDBD", L),
     ]
 };
 
-/// C `monitor()`'s fields in its order, RBV aside: the five above its short
-/// circuit (3509-3549), then the rest (3553-3643), then CNEN, which posts only
-/// when the MSTA block derives a change.
-static MONITOR_FIELDS: [&str; 44] = [
-    "RRBV", "DRBV", "DIFF", "RDIF", "MSTA", "VAL", "DVAL", "RVAL", "TDIR", "MIP", "HLM", "LLM",
-    "SPMG", "RCNT", "RLV", "OFF", "DHLM", "DLLM", "HLS", "RHLS", "RLLS", "LLS", "ATHM", "MRES",
-    "ERES", "UEIP", "LVIO", "STOP", "SBAS", "SREV", "UREV", "VELO", "VBAS", "MISS", "MOVN", "DMOV",
-    "STUP", "JOGF", "JOGR", "HOMF", "HOMR", "RHLM", "RLLM", "CNEN",
+/// C `monitor()`'s fields past RBV in its order, each with its mark: the
+/// five above its short circuit (3509-3549), then the rest (3553-3643). The
+/// raw switch beside HLS and LLS stands in both blocks' place.
+const MONITOR_ORDER_NAMED: [(&str, u64); 43] = [
+    ("RRBV", m::RRBV),
+    ("DRBV", m::DRBV),
+    ("DIFF", m::DIFF),
+    ("RDIF", m::RDIF),
+    ("MSTA", m::MSTA),
+    ("VAL", m::VAL),
+    ("DVAL", m::DVAL),
+    ("RVAL", m::RVAL),
+    ("TDIR", m::TDIR),
+    ("MIP", m::MIP),
+    ("HLM", m::HLM),
+    ("LLM", m::LLM),
+    ("SPMG", m::SPMG),
+    ("RCNT", m::RCNT),
+    ("RLV", m::RLV),
+    ("OFF", m::OFF),
+    ("DHLM", m::DHLM),
+    ("DLLM", m::DLLM),
+    ("HLS", m::HLS),
+    ("RHLS", m::RHLS),
+    ("RLLS", m::RLLS),
+    ("LLS", m::LLS),
+    ("ATHM", m::ATHM),
+    ("MRES", m::MRES),
+    ("ERES", m::ERES),
+    ("UEIP", m::UEIP),
+    ("LVIO", m::LVIO),
+    ("STOP", m::STOP),
+    ("SBAS", m::SBAS),
+    ("SREV", m::SREV),
+    ("UREV", m::UREV),
+    ("VELO", m::VELO),
+    ("VBAS", m::VBAS),
+    ("MISS", m::MISS),
+    ("MOVN", m::MOVN),
+    ("DMOV", m::DMOV),
+    ("STUP", m::STUP),
+    ("JOGF", m::JOGF),
+    ("JOGR", m::JOGR),
+    ("HOMF", m::HOMF),
+    ("HOMR", m::HOMR),
+    ("RHLM", m::RHLM),
+    ("RLLM", m::RLLM),
 ];
+/// How many of [`MONITOR_ORDER_NAMED`] sit above the short circuit.
+const MONITOR_UPPER: usize = 5;
 
-/// The fields C posts outside `monitor()`: devMotorAsyn's RMP/REP/RVEL
-/// (devMotorAsyn.c:456-473), `range_check` and the PID clamp
-/// (motorRecord.cc:4377, 3025), and the literal posts of `special()` and
-/// `process()`. C posts no other field from a process.
-const CHANGE_POSTED: [&str; 25] = [
-    "ACCL", "ACCS", "BACC", "BVEL", "DCOF", "FOFF", "FRAC", "HVEL", "ICOF", "JVEL", "NTMF", "PCOF",
-    "RDBD", "REP", "RMP", "RVEL", "S", "SBAK", "SET", "SMAX", "SYNC", "TWF", "TWR", "URIP", "VMAX",
-];
+static MONITOR_ORDER: [(FieldIx, u64); 43] = {
+    let mut names = [""; 43];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = MONITOR_ORDER_NAMED[i].0;
+        i += 1;
+    }
+    let ix = epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, names);
+    let mut order = [(ix[0], 0); 43];
+    let mut i = 0;
+    while i < order.len() {
+        order[i] = (ix[i], MONITOR_ORDER_NAMED[i].1);
+        i += 1;
+    }
+    order
+};
 
-/// [`MONITOR_FIELDS`] in their post order, then every other motor field but
-/// RBV, the deadband field, and [`CHANGE_POSTED`]: CDIR, LVAL and the other
-/// fields C never posts stay silent however a process changes them.
-static POSTED_ONLY_WHEN_MARKED: std::sync::LazyLock<Vec<&'static str>> =
-    std::sync::LazyLock::new(|| {
-        let never = dbd_generated::MOTOR_FIELDS.iter().map(|field| field.name);
-        let never = never.filter(|name| {
-            *name != "RBV" && !CHANGE_POSTED.contains(name) && !MONITOR_FIELDS.contains(name)
-        });
-        MONITOR_FIELDS.iter().copied().chain(never).collect()
-    });
+static RBV_CNEN: [FieldIx; 2] =
+    epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, ["RBV", "CNEN"]);
 
 impl Default for MotorRecord {
     fn default() -> Self {
@@ -690,13 +737,14 @@ impl MotorRecord {
 
     /// The marks `monitor()` posts from, cleared as its `UNMARK_ALL` does
     /// (motorRecord.cc:3645), with each switch mark carrying the raw switch
-    /// `monitor()` posts beside it (3576-3589).
-    fn take_monitor_marks(&mut self) -> u64 {
+    /// `monitor()` posts beside it (3576-3589). Returns the marks and whether
+    /// the short circuit (3552) lets the group below it post.
+    fn take_monitor_marks(&mut self) -> (u64, bool) {
         let mmap = std::mem::take(&mut self.internal.mmap);
         let nmap = std::mem::take(&mut self.internal.nmap);
-        // The short circuit (3552) reads both whole words, past the upper
-        // block's UNMARKs (3509-3549).
-        self.internal.monitor_lower_marked = mmap & !((m::UPPER | m::RBV) as u32) != 0 || nmap != 0;
+        // The short circuit reads both whole words, past the upper block's
+        // UNMARKs (3509-3549).
+        let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
         if std::mem::take(&mut self.internal.ueip_posted) {
             bits |= m::UEIP_POSTED;
@@ -716,7 +764,65 @@ impl MotorRecord {
                 bits |= m::CNEN;
             }
         }
-        bits
+        (bits, lower)
+    }
+
+    /// C `monitor()` (motorRecord.cc:3456-3646) under the `monitor_mask`
+    /// `alarm`, after the literal posts `process()` made on the way.
+    fn monitor_posts(&mut self, alarm: EventMask, mut post: impl FnMut(FieldIx, EventMask)) {
+        let value_log = EventMask::VALUE | EventMask::LOG;
+        let deadband_off = self.disp.mdel == 0.0 && self.disp.adel == 0.0;
+        let rbv_marked = self.internal.mmap & m::RBV as u32 != 0;
+        let (value, archive) = self.rbv_deadband();
+        let (marks, lower) = self.take_monitor_marks();
+        let literal = std::mem::take(&mut self.internal.put_posted) | marks & m::UEIP_POSTED;
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
+            debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
+            post(ix, value_log);
+        }
+        // C posts an unmarked RBV only with both deadbands off (3468-3476).
+        if deadband_off || rbv_marked {
+            let mut mask = alarm;
+            if value {
+                mask |= EventMask::VALUE;
+            }
+            if archive {
+                mask |= EventMask::LOG;
+            }
+            if !mask.is_empty() {
+                post(RBV_CNEN[0], mask);
+            }
+        }
+        let posted = if lower {
+            MONITOR_ORDER.len()
+        } else {
+            MONITOR_UPPER
+        };
+        for (i, &(ix, bit)) in MONITOR_ORDER[..posted].iter().enumerate() {
+            let mask = if marks & bit != 0 {
+                alarm | value_log
+            } else {
+                alarm
+            };
+            if !mask.is_empty() {
+                post(ix, mask);
+            }
+            // The MSTA block's CNEN (3541-3548).
+            if i + 1 == MONITOR_UPPER && marks & m::CNEN != 0 {
+                post(RBV_CNEN[1], alarm | value_log);
+            }
+        }
+    }
+
+    /// What [`Self::monitor_posts`] posts, by field name.
+    #[cfg(test)]
+    pub(crate) fn test_monitor(&mut self, alarm: EventMask) -> Vec<(&'static str, EventMask)> {
+        let mut posts = Vec::new();
+        self.monitor_posts(alarm, |ix, mask| {
+            let desc = epics_base_rs::server::record::field_at(dbd_generated::MOTOR_FIELDS, ix);
+            posts.push((desc.expect("declared").name, mask));
+        });
+        posts
     }
 
     /// Fire the readback output link (RLNK) with the current RBV.
@@ -809,7 +915,6 @@ impl Record for MotorRecord {
         // (motorRecord.cc:1503-1510): alarm_sub and monitor()'s
         // recGblResetAlarms run whatever DMOV is; only recGblFwdLink, and with
         // it put-notify completion, waits for DMOV (should_fire_forward_link).
-        self.internal.monitor_due = true;
         let mut outcome = ProcessOutcome::complete();
         if !effects.process_exit {
             self.push_readback_link_write(&mut outcome.actions);
@@ -1015,50 +1120,15 @@ impl Record for MotorRecord {
         "VAL"
     }
 
-    /// MDEL/ADEL monitor deadband applies to the readback (RBV), not the
-    /// VAL setpoint. C `monitor()` gates RBV value/archive monitors on
-    /// MDEL/ADEL; VAL is a setpoint that only changes on a move command.
-    fn monitor_deadband_value(&self) -> Option<epics_base_rs::server::record::AlarmLimit> {
-        Some(epics_base_rs::server::record::AlarmLimit::Double(
-            self.pos.rbv,
-        ))
+    fn monitor(&mut self, mon: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let alarm = mon.alarm_mask();
+        self.monitor_posts(alarm, |ix, mask| mon.post_ix(ix, mask));
     }
 
-    /// The deadband gates RBV's monitor delivery (C motorRecord.cc
-    /// 3468-3507), not VAL's.
-    fn monitor_deadband_field(&self) -> &'static str {
-        "RBV"
-    }
-
-    /// C `monitor()` posts every field it lists with `monitor_mask` on an
-    /// alarm move, marked or not, but the group below its short circuit
-    /// only when one of them is marked (motorRecord.cc:3550-3551). RBV is
-    /// the deadband field and CNEN posts only when the MSTA block derives it.
-    fn alarm_cycle_monitored_fields(&self) -> epics_base_rs::server::record::DeclaredFields {
-        static MONITORED: [FieldIx; 44] = epics_base_rs::server::record::declared_set(
-            dbd_generated::MOTOR_FIELDS,
-            MONITOR_FIELDS,
-        );
-        if self.internal.monitor_lower_marked {
-            &MONITORED[..43]
-        } else {
-            &MONITORED[..5]
-        }
-    }
-
-    /// C `monitor()` posts from `mmap`/`nmap`, never on a value change.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &POSTED_ONLY_WHEN_MARKED
-    }
-
-    /// The cycle's `monitor()` drains the marks; a put drains the literal
-    /// posts its `special()` made.
+    /// A put drains the literal posts its `special()` made; the marks wait
+    /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        let bits = if std::mem::take(&mut self.internal.monitor_due) {
-            self.take_monitor_marks()
-        } else {
-            std::mem::take(&mut self.internal.put_posted)
-        };
+        let bits = std::mem::take(&mut self.internal.put_posted);
         CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
     }
 
@@ -1067,23 +1137,6 @@ impl Record for MotorRecord {
         let [ix] =
             epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, [post.field]);
         Some((ix, post.mask, post.value))
-    }
-
-    /// C `monitor()`'s RBV (motorRecord.cc:3468-3507): posted only when
-    /// marked, through MDEL/ADEL unless both are zero.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> MonitorValueClasses {
-        let (value, archive) = self.rbv_deadband();
-        *last_posted = [self.disp.mlst, self.disp.alst];
-        MonitorValueClasses {
-            value,
-            archive,
-            hash_changed: false,
-            marked: false,
-        }
     }
 
     /// C `special()` STUP after-write (motorRecord.cc:3084-3090): a STUP put
@@ -1219,7 +1272,7 @@ impl MotorRecord {
 
 #[cfg(test)]
 mod tests {
-    use epics_base_rs::server::record::{FieldDeclaration, field_at};
+    use epics_base_rs::server::record::FieldDeclaration;
 
     use super::*;
 
@@ -1365,11 +1418,9 @@ mod tests {
         rec.process().unwrap();
         assert!(rec.stat.dmov == 0, "the pass started the move");
         let fields: Vec<(&str, EpicsValue)> = rec
-            .take_cycle_posted_fields()
-            .map(|(ix, _)| {
-                let name = field_at(dbd_generated::MOTOR_FIELDS, ix).unwrap().name;
-                (name, rec.get_field(name).unwrap())
-            })
+            .test_monitor(EventMask::NONE)
+            .into_iter()
+            .map(|(name, _)| (name, rec.get_field(name).unwrap()))
             .collect();
         let mip = rec.stat.mip.bits();
         assert!(
@@ -1383,20 +1434,6 @@ mod tests {
                 .iter()
                 .any(|(n, v)| *n == "RCNT" && *v == EpicsValue::Short(rec.retry.rcnt)),
             "move-start notify must carry RCNT: {fields:?}"
-        );
-    }
-
-    // C monitor() (motorRecord.cc:3468-3507): the MDEL/ADEL deadband
-    // gates the RBV post. The framework keys delivery off this hook
-    // pair — both must track RBV.
-    #[test]
-    fn monitor_deadband_hooks_track_rbv() {
-        let mut rec = MotorRecord::new();
-        rec.pos.rbv = 7.25;
-        assert_eq!(rec.monitor_deadband_field(), "RBV");
-        assert_eq!(
-            rec.monitor_deadband_value(),
-            Some(epics_base_rs::server::record::AlarmLimit::Double(7.25))
         );
     }
 

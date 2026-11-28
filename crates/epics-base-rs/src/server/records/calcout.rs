@@ -183,10 +183,6 @@ pub struct CalcoutRecord {
     pub s: f64,
     pub t: f64,
     pub u: f64,
-    // The inputs this cycle's `advance_prev_all` found apart from LA..LU,
-    // bit i for input i; zero on a cycle that ran no advance (the ODLY
-    // delaying cycle, which C leaves before `monitor()`).
-    input_changes: u32,
     // Previous values LA..LU
     pub la: f64,
     pub lb: f64,
@@ -353,7 +349,6 @@ impl Default for CalcoutRecord {
             s: 0.0,
             t: 0.0,
             u: 0.0,
-            input_changes: 0,
             la: 0.0,
             lb: 0.0,
             lc: 0.0,
@@ -450,46 +445,30 @@ impl CalcoutRecord {
         }
     }
 
-    /// The 21 `LX` advances as one step. C reaches them in `monitor`
-    /// (`calcoutRecord.c:679-685`), which `process` calls at `:306` — below
-    /// the ODLY early return at `:282`, so both the immediate cycle and the
-    /// delayed continuation run them and the delaying cycle does not.
-    fn advance_prev_all(&mut self) {
-        let prev = [
-            &mut self.la,
-            &mut self.lb,
-            &mut self.lc,
-            &mut self.ld,
-            &mut self.le,
-            &mut self.lf,
-            &mut self.lg,
-            &mut self.lh,
-            &mut self.li,
-            &mut self.lj,
-            &mut self.lk,
-            &mut self.ll,
-            &mut self.lm,
-            &mut self.ln,
-            &mut self.lo,
-            &mut self.lp,
-            &mut self.lq,
-            &mut self.lr,
-            &mut self.ls,
-            &mut self.lt,
-            &mut self.lu,
-        ];
+    /// C `calcoutRecord.c:679-685`: each input against its LA..LU copy.
+    fn post_moved_inputs(
+        &mut self,
+        m: &mut crate::server::record::Monitor<'_>,
+        alarm: bool,
+        mask: crate::server::recgbl::EventMask,
+    ) {
+        use crate::server::record::dbd_generated::slots::calcout;
         let new = [
             self.a, self.b, self.c, self.d, self.e, self.f, self.g, self.h, self.i, self.j, self.k,
             self.l, self.m, self.n, self.o, self.p, self.q, self.r, self.s, self.t, self.u,
         ];
-        let mut changes = 0;
-        for (i, (new, prev)) in new.into_iter().zip(prev).enumerate() {
-            if new != *prev {
-                *prev = new;
-                changes |= 1 << i;
-            }
+        let mut prev = [
+            self.la, self.lb, self.lc, self.ld, self.le, self.lf, self.lg, self.lh, self.li,
+            self.lj, self.lk, self.ll, self.lm, self.ln, self.lo, self.lp, self.lq, self.lr,
+            self.ls, self.lt, self.lu,
+        ];
+        if m.post_moved(calcout::A, &new, &mut prev, alarm, mask) {
+            [
+                self.la, self.lb, self.lc, self.ld, self.le, self.lf, self.lg, self.lh, self.li,
+                self.lj, self.lk, self.ll, self.lm, self.ln, self.lo, self.lp, self.lq, self.lr,
+                self.ls, self.lt, self.lu,
+            ] = prev;
         }
-        self.input_changes = changes;
     }
 
     /// C `calcoutRecord.c::execOutput` (613-627), the "Determine output data"
@@ -700,12 +679,6 @@ const CALCOUT_OOPT_CHOICES: &[&str] = &[
 /// C `menu(calcoutDOPT)` (`calcoutRecord.dbd.pod:41-43`).
 const CALCOUT_DOPT_CHOICES: &[&str] = &["Use CALC", "Use OCAL"];
 
-/// VAL, A..U and OVAL: what `calcoutRecord.c::monitor` posts.
-const CALCOUT_PROCESS_POSTED: [&str; 23] = [
-    "VAL", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
-    "R", "S", "T", "U", "OVAL",
-];
-
 impl Record for CalcoutRecord {
     // The menus are `i16` served as ENUM, so they map no slot.
     crate::slot_map!(crate::server::record::dbd_generated::slots::calcout;
@@ -779,15 +752,6 @@ impl Record for CalcoutRecord {
         crate::server::record::StampPoint::AfterAlarms
     }
 
-    /// C posts these only from `checkLinks` (`calcoutRecord.c:404`, `:752`,
-    /// `:757`), which the port's link-status refresh owns.
-    fn event_posted_fields(&self) -> &'static [&'static str] {
-        &[
-            "INAV", "INBV", "INCV", "INDV", "INEV", "INFV", "INGV", "INHV", "INIV", "INJV", "INKV",
-            "INLV", "INMV", "INNV", "INOV", "INPV", "INQV", "INRV", "INSV", "INTV", "INUV", "OUTV",
-        ]
-    }
-
     /// What `put_field` stores for `A`..`U`, without the by-name lookups
     /// that precede it on the default path.
     fn put_multi_input_f64(&mut self, field: &'static str, value: f64) -> CaResult<()> {
@@ -819,29 +783,6 @@ impl Record for CalcoutRecord {
         Ok(())
     }
 
-    /// C `monitor()` posts every input A..U when the alarm moved, changed or
-    /// not: `if (*pnew != *pprev || monitor_mask & DBE_ALARM)` with
-    /// `monitor_mask | DBE_VALUE | DBE_LOG` (calcoutRecord.c:681-682).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::CALCOUT_FIELDS,
-                crate::server::records::calc::CALC_INPUT_FIELDS,
-            )
-        }
-    }
-
-    fn prev_compared_inputs(&self) -> (&'static [&'static str], u32) {
-        (
-            &crate::server::records::calc::CALC_INPUT_FIELDS,
-            self.input_changes,
-        )
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
     fn acts_before_process(&self) -> bool {
         false
     }
@@ -852,7 +793,6 @@ impl Record for CalcoutRecord {
             .union(crate::server::record::CycleHooks::PROCESS_POSTED)
             .union(crate::server::record::CycleHooks::INPUT_FETCH)
             .union(crate::server::record::CycleHooks::CONTINUATION)
-            .union(crate::server::record::CycleHooks::MONITOR_SETS)
             .union(crate::server::record::CycleHooks::OUTPUT_HOOKS)
             .union(crate::server::record::CycleHooks::LINK_CHECK)
     }
@@ -871,52 +811,10 @@ impl Record for CalcoutRecord {
         self.put_report.take()
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
-    }
-
     /// `calcoutRecord.c:124-126` discards the dset status and seeds.
     fn seed_deadband_tracking(&mut self, _dset_init: crate::server::device_support::DsetInit) {
         crate::server::record::seed_trackers_from_val(self);
         self.povl = self.oval;
-    }
-
-    /// `monitor()` posts VAL, A..U and OVAL alone (`calcoutRecord.c:660-691`);
-    /// DLYA posts from `process()` through [`Self::take_process_posted_fields`].
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::CALCOUT_FIELDS,
-                    CALCOUT_PROCESS_POSTED,
-                )
-            },
-        )
-    }
-
-    /// C `calcoutRecord.c:687-690` posts OVAL with `monitor_mask | DBE_VALUE |
-    /// DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("OVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// C `if (prec->povl != prec->oval) { ...; prec->povl = prec->oval; }`
-    /// (`calcoutRecord.c:687-690`), minus the post. Outside init, `monitor()`
-    /// is the only writer of `povl`, so an OVAL put posts again from its cycle
-    /// unless the cycle sets back the value `povl` holds.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.povl, self.oval),
-        ))
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["OVAL"]
     }
 
     fn take_process_posted_fields(&mut self) -> crate::server::record::CycleMarks {
@@ -930,6 +828,36 @@ impl Record for CalcoutRecord {
             DLYA_POST_NAMED,
         );
         CycleMarks::of(&DLYA_POST, u128::from(std::mem::take(&mut self.dlya_moved)))
+    }
+
+    /// C `calcoutRecord.c:658-692`, which the ODLY delaying cycle never
+    /// reaches (`:277-282`).
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::calcout;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(calcout::VAL, mask);
+        let alarm = mask.intersects(EventMask::ALARM);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        self.post_moved_inputs(m, alarm, mask);
+        if self.povl != self.oval {
+            m.post(calcout::OVAL, mask);
+            self.povl = self.oval;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -1039,7 +967,6 @@ impl Record for CalcoutRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        self.input_changes = 0;
         // ODLY continuation: this is the delayed re-process scheduled by a
         // previous cycle (C `calcoutRecord.c::process` `pact==TRUE` + `dlya`
         // branch, `:294-301`). No input fetch and no CALC pass — C's `pact`
@@ -1052,7 +979,6 @@ impl Record for CalcoutRecord {
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
             self.exec_output_data();
-            self.advance_prev_all();
             return Ok(ProcessOutcome::complete());
         }
 
@@ -1142,7 +1068,6 @@ impl Record for CalcoutRecord {
             // C `:283`, the immediate arm of `if (doOutput)`.
             self.exec_output_data();
         }
-        self.advance_prev_all();
         Ok(ProcessOutcome::complete())
     }
 
@@ -1183,10 +1108,6 @@ impl Record for CalcoutRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -1195,8 +1116,6 @@ impl Record for CalcoutRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
@@ -1901,11 +1820,6 @@ impl Record for CalcoutRecord {
             PUT_POSTS_NAMED,
         );
         CycleMarks::of(&PUT_POSTS, u128::from(std::mem::take(&mut self.put_posts)))
-    }
-
-    /// C's post carries a literal `DBE_VALUE`, not `DBE_VALUE | DBE_LOG`.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        &["CLCV", "OCLV"]
     }
 
     /// C `calcoutRecord.c:237-242`, ahead of `checkAlarms`. A cycle whose

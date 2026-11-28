@@ -7316,6 +7316,14 @@ impl PvDatabase {
             }
         }
 
+        if !PLAIN
+            && plan
+                .hooks
+                .has(crate::server::record::CycleHooks::PROCESS_ENTRY)
+        {
+            guard.hold().record.process_entry();
+        }
+
         // 0.5. An input's `readValue()`: C reads SIML and simulates at the top
         // of `process()`, before the body, so `Simulated` does the SIOL read
         // here and short-circuits to the forward-link / CP / RPRO tail, which
@@ -8242,7 +8250,7 @@ impl PvDatabase {
                     if rec.process_plan().hooks.has(CycleHooks::HAND_POSTED) {
                         super::field_io::emit_cycle_posts(&mut instance);
                     }
-                    let changed_fields = instance.collect_notify_posts(fields);
+                    let posts = instance.collect_notify_posts(fields);
                     // C parity (calcoutRecord.c:277-282, sCalcoutRecord.c:400-404):
                     // a record that defers its output by ODLY via a timer
                     // (`callbackRequestProcessCallbackDelayed`) keeps `pact=TRUE`
@@ -8265,7 +8273,7 @@ impl PvDatabase {
                     if holds_pact_until_continuation {
                         instance.enter_pact();
                     }
-                    changed_fields
+                    posts
                 };
                 // Partition exactly as the synchronous Complete path: link
                 // writes fire here (C `dbPutLink` precedes `monitor()`);
@@ -8793,7 +8801,7 @@ impl PvDatabase {
                     }
 
                     // OUT stage: soft channel -> link put, non-soft -> device.write()
-                    // Must run BEFORE check_deadband_ext so MLST is not prematurely
+                    // Must run BEFORE monitor() so MLST is not prematurely
                     // updated for async writes that return early.
                     let out_value = if sim_output.is_some() {
                         // Simulated OUTPUT record: C `writeValue` redirects the output

@@ -8,38 +8,73 @@
 //! leaves MLST alone (recGbl.c:345-370). A `.1 second` record therefore sends
 //! one update, not ten a second into every connected archiver.
 
-use epics_base_rs::server::record::RecordInstance;
-use epics_base_rs::server::records::calc::CalcRecord;
-use epics_base_rs::types::EpicsValue;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-fn parked_at_nan() -> RecordInstance {
-    let mut inst = RecordInstance::new("R5:NAN", CalcRecord::default());
-    inst.record
-        .put_field("MDEL", EpicsValue::Double(0.0))
+use epics_base_rs::server::database::{ProcStack, PvDatabase};
+use epics_base_rs::server::event_queue::EventReader;
+use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::recgbl::EventMask;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
+
+const NAME: &str = "R5:NAN";
+
+/// The record and a VALUE|LOG monitor on its VAL.
+async fn parked_at_nan() -> (Arc<PvDatabase>, EventReader) {
+    let (db, _) = IocBuilder::new()
+        .db_string(
+            r#"record(calc, "R5:NAN") { field(CALC, "0/0") }"#,
+            &HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
         .unwrap();
-    inst.record
-        .put_field("ADEL", EpicsValue::Double(0.0))
+    let reader = db
+        .get_record(NAME)
+        .unwrap()
+        .write()
+        .add_subscriber(
+            "VAL",
+            1,
+            DbFieldType::Double,
+            (EventMask::VALUE | EventMask::LOG).bits(),
+        )
         .unwrap();
-    inst.record
-        .put_field("VAL", EpicsValue::Double(f64::NAN))
-        .unwrap();
-    inst
+    (db, reader)
 }
 
-#[test]
-fn a_calc_parked_at_nan_posts_on_the_first_cycle_only() {
-    let mut inst = parked_at_nan();
+/// Whether VAL was posted with DBE_VALUE and with DBE_LOG since the last call.
+fn posted(reader: &mut EventReader) -> (bool, bool) {
+    let mask = std::iter::from_fn(|| reader.try_recv().ok())
+        .fold(EventMask::NONE, |mask, ev| mask | ev.mask());
+    (
+        mask.contains(EventMask::VALUE),
+        mask.contains(EventMask::LOG),
+    )
+}
+
+async fn cycle(db: &PvDatabase, reader: &mut EventReader) -> (bool, bool) {
+    db.process_record_with_links(NAME, &mut ProcStack::new())
+        .await
+        .unwrap();
+    posted(reader)
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_calc_parked_at_nan_posts_on_the_first_cycle_only() {
+    let (db, mut reader) = parked_at_nan().await;
 
     assert_eq!(
-        inst.check_deadband_ext(),
+        cycle(&db, &mut reader).await,
         (true, true),
         "0 -> NaN crosses the finite/NaN boundary, so C's delta is +inf"
     );
-    for cycle in 2..=5 {
+    for cycle_no in 2..=5 {
         assert_eq!(
-            inst.check_deadband_ext(),
+            cycle(&db, &mut reader).await,
             (false, false),
-            "cycle {cycle}: NaN has already been posted and the value has not moved"
+            "cycle {cycle_no}: NaN has already been posted and the value has not moved"
         );
     }
 }
@@ -48,11 +83,13 @@ fn a_calc_parked_at_nan_posts_on_the_first_cycle_only() {
 /// when the comparison fires (`if (delta > deadband) { ...; *poldval = newval; }`).
 /// A NaN that reached MLST must stay there, or every later cycle re-crosses the
 /// same boundary.
-#[test]
-fn the_posted_nan_is_retained_in_mlst_and_alst() {
-    let mut inst = parked_at_nan();
-    let _ = inst.check_deadband_ext();
+#[epics_macros_rs::epics_test]
+async fn the_posted_nan_is_retained_in_mlst_and_alst() {
+    let (db, mut reader) = parked_at_nan().await;
+    let _ = cycle(&db, &mut reader).await;
 
+    let rec = db.get_record(NAME).unwrap();
+    let inst = rec.read();
     for field in ["MLST", "ALST"] {
         match inst.record.get_field(field) {
             Some(EpicsValue::Double(v)) => {
@@ -65,22 +102,22 @@ fn the_posted_nan_is_retained_in_mlst_and_alst() {
 
 /// A finite value still leaves NaN behind once, and only once: the record
 /// recovering from NaN posts, and the cycle after that does not.
-#[test]
-fn recovery_from_nan_posts_once_too() {
-    let mut inst = parked_at_nan();
-    let _ = inst.check_deadband_ext();
-    let _ = inst.check_deadband_ext();
+#[epics_macros_rs::epics_test]
+async fn recovery_from_nan_posts_once_too() {
+    let (db, mut reader) = parked_at_nan().await;
+    let _ = cycle(&db, &mut reader).await;
+    let _ = cycle(&db, &mut reader).await;
 
-    inst.record
-        .put_field("VAL", EpicsValue::Double(4.0))
+    db.put_record_field_from_ca(NAME, "CALC", EpicsValue::String("4".into()))
+        .await
         .unwrap();
     assert_eq!(
-        inst.check_deadband_ext(),
+        posted(&mut reader),
         (true, true),
         "NaN -> finite crosses the boundary the other way"
     );
     assert_eq!(
-        inst.check_deadband_ext(),
+        cycle(&db, &mut reader).await,
         (false, false),
         "4.0 -> 4.0 with MDEL 0 is not a change"
     );

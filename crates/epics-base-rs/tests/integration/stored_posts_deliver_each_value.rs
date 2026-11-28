@@ -47,9 +47,6 @@ impl Record for StoredPostRecord {
             )
         })
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["F0"]
-    }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         (name == "F0").then_some(EpicsValue::Double(self.f0))
     }

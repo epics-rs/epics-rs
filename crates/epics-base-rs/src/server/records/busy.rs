@@ -141,48 +141,6 @@ impl Record for BusyRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// C `busyRecord.c:371-380` posts RVAL and RBV with `monitor_mask |
-    /// DBE_VALUE | DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL and RBV from the record's own `oraw` and
-    /// `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL", "RBV"]
-    }
-
-    /// `monitor()` posts VAL, RVAL and RBV alone (`busyRecord.c:357-383`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::BUSY_FIELDS,
-                    ["VAL", "RVAL", "RBV"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw!=prec->rval) { ...; prec->oraw = prec->rval; }` and
-    /// its RBV twin (`busyRecord.c:371-380`), minus the post. Outside init,
-    /// `monitor()` is the only writer of `oraw`/`orbv`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
     /// C `busyRecord.c:277-284` `get_precision`: `HIGH` — busy's only
     /// `DBF_DOUBLE` field, so the only one past `dbAccess.c:388-389`'s
     /// float/double gate — takes 2, everything else `recGblGetPrec`'s
@@ -196,6 +154,27 @@ impl Record for BusyRecord {
                 precision: Some(BUSY_HIGH_PRECISION),
                 ..Default::default()
             })
+    }
+
+    /// C `busyRecord.c:359-385`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::busy;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(busy::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(busy::RVAL, mask);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(busy::RBV, mask);
+            self.orbv = self.rbv;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -492,7 +471,6 @@ impl Record for BusyRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::ULong(self.oval)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -748,27 +726,14 @@ impl Record for BusyRecord {
             &self.znam, &self.onam,
         ]))
     }
-
-    /// C `busyRecord.c:365-369` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
     use crate::server::record::dbd_generated;
+    use crate::server::record::monitor::monitor_posts;
     use crate::types::DbFieldType;
 
     #[test]
@@ -1165,24 +1130,26 @@ mod tests {
 
     #[test]
     fn test_monitor_mlst() {
-        // `mlst` is committed by `monitor_value_changed`, which is C's
-        // `monitor()` — so a cycle here is `process()` then that hook.
+        // `mlst` is committed by C's `monitor()`, so a cycle here is
+        // `process()` then `monitor()`, and says whether VAL posted.
         let cycle = |rec: &mut BusyRecord| {
             rec.process().unwrap();
-            rec.monitor_value_changed()
+            monitor_posts(rec, EventMask::NONE)
+                .iter()
+                .any(|(name, _)| name == "VAL")
         };
 
         let mut rec = BusyRecord::new();
         rec.val = 1;
-        assert_eq!(cycle(&mut rec), Some(true));
+        assert!(cycle(&mut rec));
         assert_eq!(rec.mlst, 1);
 
         // Same val — mlst stays
-        assert_eq!(cycle(&mut rec), Some(false));
+        assert!(!cycle(&mut rec));
         assert_eq!(rec.mlst, 1);
 
         rec.val = 0;
-        assert_eq!(cycle(&mut rec), Some(true));
+        assert!(cycle(&mut rec));
         assert_eq!(rec.mlst, 0);
     }
 
@@ -1366,12 +1333,11 @@ mod tests {
 
     #[test]
     fn test_state_transition_cycle() {
-        // `mlst` is C `monitor()`'s tracker, committed by
-        // `monitor_value_changed`; `oval` is the record's own, committed by
-        // `process()`. A cycle runs both.
+        // `mlst` is C `monitor()`'s tracker; `oval` is the record's own,
+        // committed by `process()`. A cycle runs both.
         let cycle = |rec: &mut BusyRecord| {
             rec.process().unwrap();
-            rec.monitor_value_changed();
+            monitor_posts(rec, EventMask::NONE);
         };
 
         let mut rec = BusyRecord::new();

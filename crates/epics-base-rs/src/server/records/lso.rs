@@ -102,6 +102,26 @@ impl Record for LsoRecord {
         crate::server::record::CycleHooks::WRITE_POSTED
     }
 
+    /// C `lsoRecord.c:244-266`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::lso;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            if self.oval.copy_from(&self.val) {
+                m.post(lso::LEN, EventMask::VALUE | EventMask::LOG);
+            }
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(lso::VAL, mask);
+    }
+
     fn record_type(&self) -> &'static str {
         "lso"
     }
@@ -220,48 +240,6 @@ impl Record for LsoRecord {
         ))
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `lsoRecord.c:248-252` `monitor()`: `if (prec->len != prec->olen ||
-    /// memcmp(prec->oval, prec->val, prec->len)) { events |= DBE_VALUE |
-    /// DBE_LOG; memcpy(prec->oval, prec->val, prec->len); }` — compared and
-    /// committed HERE, at C's position. (`olen` follows from the separate
-    /// `if (prec->len != prec->olen)` two lines down, which also posts LEN.)
-    ///
-    /// For `lso` this is what makes the IVOA = Set_output_to_IVOV write post
-    /// on its OWN cycle: the framework's IVOA owner runs after
-    /// `process()` returns, so a flag captured in `process()` would be the
-    /// verdict on the PRE-arm value.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            // Unchanged bytes have an unchanged length, and the take that
-            // `marked` guarantees has already cleared the mark.
-            self.len_marked = self.oval.copy_from(&self.val);
-        }
-        Some(changed)
-    }
-
-    /// C `lsoRecord.c:254-256`: `if (len != olen) { olen = len; db_post_events(&len,
-    /// DBE_VALUE | DBE_LOG); }`, marked by `monitor_value_changed` as it
-    /// commits OVAL, whose length is OLEN.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        let (val_always, archive_always) = self.monitor_always_post();
-        crate::server::record::MonitorValueClasses {
-            value: changed || val_always,
-            archive: changed || archive_always,
-            hash_changed: false,
-            marked: self.len_marked,
-        }
-    }
-
     /// C `special()` sets `len` and posts it on every VAL put (lsoRecord.c:239),
     /// changed or not; `monitor()` posts it again only when `len != olen`.
     fn special(
@@ -287,25 +265,6 @@ impl Record for LsoRecord {
             LEN_POST_NAMED,
         );
         CycleMarks::of(&LEN_POST, std::mem::take(&mut self.len_marked) as u128)
-    }
-
-    /// LEN posts from `special()` and from `monitor()`'s `olen` compare, never
-    /// against what a subscriber was last sent.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["LEN"]
-    }
-
-    /// C `monitor()` posts VAL and LEN alone (lsoRecord.c:246-265); the
-    /// OVAL/OLEN copy it makes is never posted.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LSO_FIELDS,
-                    ["VAL", "LEN"],
-                )
-            },
-        )
     }
 
     /// `lsoRecord.c:154`, after `writeValue` and its SIML read.
@@ -337,12 +296,6 @@ impl Record for LsoRecord {
     /// (`stringoutRecord.c:147`), so this is not a long-string or an output rule.
     fn udf_alarm_severity(&self) -> Option<crate::server::record::AlarmSeverity> {
         Some(crate::server::record::AlarmSeverity::Invalid)
-    }
-
-    fn monitor_always_post(&self) -> (bool, bool) {
-        // C `lsoRecord.c` monitor: `if (mpst == menuPost_Always) events |=
-        // DBE_VALUE; if (apst == menuPost_Always) events |= DBE_LOG;`.
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
     }
 
     /// C `lsoRecord.c:82` — `dbLoadLinkLS(&prec->dol, prec->val, prec->sizv,

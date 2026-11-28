@@ -317,10 +317,10 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   `Record::init_record` delegating to the named free function
 ///   (`fn(&mut Self, u8) -> CaResult<()>`), for a record type whose C
 ///   `init_record` does real work; omitted, the trait's no-op applies
-/// - `#[record(type = "fanout", no_value_monitor)]` — emit
-///   `Record::process_posts_value_monitor` returning `false`, for a "trigger"
-///   record (fanout/seq) whose C `process()` posts VAL only with alarm events;
-///   omitted, the trait default `true` applies
+/// - `#[record(type = "longin", monitor = longin_monitor)]` — emit
+///   `Record::monitor` delegating to the named free function
+///   (`fn(&mut Self, &mut Monitor<'_>)`), the record's C `monitor()`;
+///   omitted, the trait's VAL deadband applies
 /// - `#[record(type = "longin", dset_owns_udf_on_computed)]` — emit
 ///   `Record::rederives_udf_on_computed_read` returning `false`, for a record
 ///   whose C `process()` keeps `prec->udf = FALSE` inside `if (status == 0)`
@@ -350,16 +350,9 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `#[record(type = "fanout", link_read_as(SELL = UShort))]` — emit
 ///   `Record::input_link_request` answering each named link's `LinkReadAs`
 ///   variant (C's `dbGetLink` `dbrType` for it) and `Native` for the rest
-/// - `#[record(type = "seq", take_cycle_posted_fields = seq_take_posts,
-///   fields_posted_only_when_marked = SEQ_CLAIMED)]` — the record's C
-///   `monitor()` posts: `Record::take_cycle_posted_fields` delegates to the
-///   named `fn(&mut Self) -> CycleMarks`, taken every cycle
-///   (`CycleHooks::CYCLE_POSTED`), and `Record::fields_posted_only_when_marked`
-///   answers the named `&'static [&'static str]`
-/// - `#[record(type = "longin", process_posted_fields = LONGIN_POSTED)]` —
-///   the closed set the record's C `process()` + `monitor()` post:
-///   `Record::process_posted_fields` answers `Some` of the named
-///   `[FieldIx; N]`, e.g. a `declared_set`
+/// - `#[record(type = "seq", take_cycle_posted_fields = seq_take_posts)]` —
+///   `Record::take_cycle_posted_fields` delegates to the named
+///   `fn(&mut Self) -> CycleMarks` (`CycleHooks::CYCLE_POSTED`)
 /// - `#[record(type = "longin", process_status = LONGIN_STATUS)]` —
 ///   `Record::process_status_rule` answers the named `ProcessStatusRule`
 /// - `#[record(type = "longin", spill(INP, HIHI))]` — the declared fields the
@@ -379,12 +372,14 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   `DBF_FWDLINK` field, lent through `Record::link_text_ref`. The `type`
 ///   cannot say this: link fields and `DBF_STRING` fields share `"PvStr"`
 ///   storage, and the `.dbd` class is not visible to the derive.
+/// - `#[state]` — a member the record keeps that is no field of its `.dbd`
+///   (a C `process()` local that `monitor()` reads); the derive skips it
 ///
 /// Field names are converted from snake_case to UPPER_CASE for EPICS field names.
 ///
-/// A member named after a scan-cycle cell (`MDEL`, `ADEL`, `MLST`, `ALST`,
-/// `HYST`, `LALM`, `AFTC`, `AFVL`, and a numeric `VAL`/`OVAL`) is read by the
-/// cycle as a number, so any other storage type is refused:
+/// A member named after a scan-cycle cell (`HYST`, `LALM`, `AFTC`, `AFVL`,
+/// and a numeric `VAL`/`OVAL`) is read by the cycle as a number, so any other
+/// storage type is refused:
 ///
 /// ```compile_fail
 /// use epics_macros_rs::EpicsRecord;
@@ -393,7 +388,7 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[record(type = "longin", crate_path = "epics_base_rs")]
 /// struct Bad {
 ///     #[field(type = "String")]
-///     mdel: String,
+///     hyst: String,
 /// }
 /// ```
 ///
@@ -411,7 +406,7 @@ pub fn epics_test(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     no_such_field: i32,
 /// }
 /// ```
-#[proc_macro_derive(EpicsRecord, attributes(record, field))]
+#[proc_macro_derive(EpicsRecord, attributes(record, field, state))]
 pub fn derive_epics_record(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match impl_epics_record(&input) {
@@ -461,18 +456,10 @@ struct RecordAttrs {
     /// delegating to it. Same free-function shape as
     /// [`RecordAttrs::metadata_override`].
     link_metadata_field: Option<syn::Path>,
-    /// `#[record(no_value_monitor)]` — the record's process cycle posts no VAL
-    /// value monitor (`Record::process_posts_value_monitor` → `false`). Set for
-    /// the "trigger" records `fanout`/`seq`, whose C `process()` posts VAL only
-    /// with alarm events, never `DBE_VALUE`/`DBE_LOG`. Default `false` (the
-    /// trait default `true` applies), so ordinary value records are unaffected.
-    no_value_monitor: bool,
+    /// `#[record(monitor = some_fn)]` — the record's C `monitor()`.
+    monitor: Option<syn::Path>,
     /// `#[record(take_cycle_posted_fields = some_fn)]`.
     take_cycle_posted_fields: Option<syn::Path>,
-    /// `#[record(fields_posted_only_when_marked = SOME_SET)]`.
-    fields_posted_only_when_marked: Option<syn::Path>,
-    /// `#[record(process_posted_fields = SOME_SET)]`.
-    process_posted_fields: Option<syn::Path>,
     /// `#[record(dset_owns_udf_on_computed)]` — the record's C `process()` does
     /// NOT re-derive `udf` after a device read that wrote VAL directly (C
     /// `return 2`), because the `else if (status == 2) status = 0;` fold sits
@@ -544,7 +531,11 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     };
 
     let mut field_infos = Vec::new();
-    for f in &fields.named {
+    for f in fields
+        .named
+        .iter()
+        .filter(|f| !f.attrs.iter().any(|a| a.path().is_ident("state")))
+    {
         let ident = f.ident.as_ref().unwrap().clone();
         let (dbf_type, read_only, menu_choices, link) = parse_field_attrs(f)?;
         let epics_name = ident.to_string().to_uppercase();
@@ -852,34 +843,13 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         ),
         None => (quote! {}, quote! { NONE }),
     };
-    let posted_only_when_marked_method = match &attrs.fields_posted_only_when_marked {
+    let monitor_method = match &attrs.monitor {
         Some(path) => quote! {
-            fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-                &#path
+            fn monitor(&mut self, m: &mut #krate::server::record::Monitor<'_>) {
+                #path(self, m)
             }
         },
         None => quote! {},
-    };
-    let process_posted_method = match &attrs.process_posted_fields {
-        Some(path) => quote! {
-            fn process_posted_fields(&self) -> Option<#krate::server::record::DeclaredFields> {
-                Some(&#path)
-            }
-        },
-        None => quote! {},
-    };
-
-    // `#[record(no_value_monitor)]` — emit `Record::process_posts_value_monitor`
-    // returning `false` (fanout/seq trigger-VAL). Omitted when the flag is
-    // absent, so the trait default (`true`) applies to every value record.
-    let value_monitor_method = if attrs.no_value_monitor {
-        quote! {
-            fn process_posts_value_monitor(&self) -> bool {
-                false
-            }
-        }
-    } else {
-        quote! {}
     };
 
     // `#[record(dset_owns_udf_on_computed)]` — emit
@@ -945,10 +915,6 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let cycle_cells: Vec<_> = [
         ("VAL", "Val"),
         ("OVAL", "Oval"),
-        ("MDEL", "Mdel"),
-        ("ADEL", "Adel"),
-        ("MLST", "Mlst"),
-        ("ALST", "Alst"),
         ("HYST", "Hyst"),
         ("LALM", "Lalm"),
         ("AFTC", "Aftc"),
@@ -1072,7 +1038,7 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
             #constant_init_method
             #link_request_method
             #init_method
-            #value_monitor_method
+            #monitor_method
             #computed_udf_method
             #seed_trackers_method
             #soft_input_request_method
@@ -1081,8 +1047,6 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
             #metadata_override_method
             #link_metadata_field_method
             #take_cycle_posted_method
-            #posted_only_when_marked_method
-            #process_posted_method
 
             // The derive emits no `pre_process_actions`.
             fn acts_before_process(&self) -> bool {
@@ -1091,11 +1055,6 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
 
             fn cycle_hooks(&self) -> #krate::server::record::CycleHooks {
                 #krate::server::record::CycleHooks::#hooks
-            }
-
-            // Nor an `array_monitor_post`.
-            fn has_array_monitor_post(&self) -> bool {
-                false
             }
 
             fn record_type(&self) -> &'static str {
@@ -1146,10 +1105,8 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
     let mut init: Option<syn::Path> = None;
     let mut metadata_override: Option<syn::Path> = None;
     let mut link_metadata_field: Option<syn::Path> = None;
-    let mut no_value_monitor = false;
+    let mut monitor: Option<syn::Path> = None;
     let mut take_cycle_posted_fields: Option<syn::Path> = None;
-    let mut fields_posted_only_when_marked: Option<syn::Path> = None;
-    let mut process_posted_fields: Option<syn::Path> = None;
     let mut dset_owns_udf_on_computed = false;
     let mut seeds_trackers = false;
     let mut soft_input_read_as: Option<syn::Ident> = None;
@@ -1207,18 +1164,11 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
                 } else if meta.path.is_ident("link_metadata_field") {
                     link_metadata_field = Some(meta.value()?.parse()?);
                     Ok(())
-                } else if meta.path.is_ident("no_value_monitor") {
-                    // Bare flag, like a field's `read_only`: no `= value`.
-                    no_value_monitor = true;
+                } else if meta.path.is_ident("monitor") {
+                    monitor = Some(meta.value()?.parse()?);
                     Ok(())
                 } else if meta.path.is_ident("take_cycle_posted_fields") {
                     take_cycle_posted_fields = Some(meta.value()?.parse()?);
-                    Ok(())
-                } else if meta.path.is_ident("fields_posted_only_when_marked") {
-                    fields_posted_only_when_marked = Some(meta.value()?.parse()?);
-                    Ok(())
-                } else if meta.path.is_ident("process_posted_fields") {
-                    process_posted_fields = Some(meta.value()?.parse()?);
                     Ok(())
                 } else if meta.path.is_ident("dset_owns_udf_on_computed") {
                     // Bare flag.
@@ -1246,8 +1196,7 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
                     Err(meta.error(
                         "expected `type`, `crate_path`, `constant_init`, `link_read_as`, `init`, \
                          `metadata_override`, `link_metadata_field`, \
-                         `no_value_monitor`, `take_cycle_posted_fields`, \
-                         `fields_posted_only_when_marked`, `process_posted_fields`, \
+                         `monitor`, `take_cycle_posted_fields`, \
                          `dset_owns_udf_on_computed`, `seeds_trackers`, `soft_input_read_as`, \
                          `process_status` or `spill`",
                     ))
@@ -1267,10 +1216,8 @@ fn parse_record_attrs(input: &DeriveInput) -> syn::Result<RecordAttrs> {
         init,
         metadata_override,
         link_metadata_field,
-        no_value_monitor,
+        monitor,
         take_cycle_posted_fields,
-        fields_posted_only_when_marked,
-        process_posted_fields,
         dset_owns_udf_on_computed,
         seeds_trackers,
         soft_input_read_as,

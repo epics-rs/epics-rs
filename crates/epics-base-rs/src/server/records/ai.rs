@@ -1,7 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
     CycleCell, CycleRead, CycleValue, FieldMetadataOverride, MENU_SIMM, ProcessOutcome,
-    RawSoftEntry, Record, SimmCells, ValuePostGate,
+    RawSoftEntry, Record, SimmCells,
 };
 use crate::types::{EpicsValue, PvString};
 
@@ -173,8 +173,32 @@ impl Record for AiRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `aiRecord.c:448-467`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::ai;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        if !mask.is_empty() {
+            m.post(ai::VAL, mask);
+            if self.oraw != self.rval {
+                m.post(ai::RVAL, mask);
+                self.oraw = self.rval;
+            }
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -343,10 +367,6 @@ impl Record for AiRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
             CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
@@ -357,8 +377,6 @@ impl Record for AiRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (CycleCell::Afvl, CycleValue::Double(v)) => self.afvl = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
@@ -809,56 +827,6 @@ impl Record for AiRecord {
             Err(e) => return Some(Err(e)),
         };
         Some(Ok(()))
-    }
-
-    /// C `aiRecord.c:460-465` posts `RVAL` with VAL's own `monitor_mask`,
-    /// nested in `if (monitor_mask)`: RVAL is posted only when VAL is
-    /// posted this cycle (alarm change or MDEL/ADEL crossing) and RVAL
-    /// changed — never with a forced `DBE_VALUE | DBE_LOG`. Under a
-    /// non-default MDEL the raw count can change while VAL stays inside the
-    /// deadband, so RVAL must NOT post on the default aux path.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        // C re-tests the raw value inside the guard (`if (prec->oraw !=
-        // prec->rval)`, aiRecord.c:462), so an unchanged RVAL is not re-posted.
-        &[("RVAL", ValuePostGate::OnChange)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`aiRecord.c:448-467`); INIT,
-    /// which `process()` clears (`:170`), posts nothing.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::AI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// inside `if (monitor_mask)` (aiRecord.c:461-464): ORAW advances only
-    /// on a cycle that posts VAL.
-    fn take_secondary_value_changes(
-        &mut self,
-        value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if value_mask.is_empty() {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        crate::server::record::SecondaryTake::new(
-            u64::from(crate::server::record::SecondaryTake::advance(
-                &mut self.oraw,
-                self.rval,
-            )),
-            false,
-        )
     }
 }
 

@@ -1,7 +1,7 @@
 //! C's autocount block (`scalerRecord.c:508-535`) runs after the `:470`
 //! epilogue — `monitor()` (`:473`) and its `recGblResetAlarms`, VAL (`:478`),
 //! the FLNK (`:480`) — so the FREQ it posts when the driver changed the clock
-//! (`:530`) carries the committed alarm and follows SEVR, VAL and the FLNK
+//! (`:530`) carries the committed alarm and follows SEVR, any VAL and the FLNK
 //! target's post; on a WAITING restart, which skips the epilogue, it still
 //! posts. The order is read where it is decided: a filter on every subscriber
 //! appends each event to one stream as it is posted.
@@ -161,8 +161,9 @@ async fn process(db: &PvDatabase) {
         .unwrap();
 }
 
-/// The first idle cycle (DLY1 0): monitor() clears the init UDF INVALID, VAL
-/// posts, the FLNK processes SCF, then the autocount start posts the clock.
+/// The first idle cycle (DLY1 0): monitor() clears the init UDF INVALID, the
+/// FLNK processes SCF, then the autocount start posts the clock. VAL is not
+/// posted: C posts it only when a count completes (`:476-478`).
 #[tokio::test]
 async fn an_autocount_freq_post_follows_the_epilogue_with_its_alarm() {
     let (db, lines, _readers) = boot(
@@ -186,9 +187,13 @@ async fn an_autocount_freq_post_follows_the_epilogue_with_its_alarm() {
     };
     let freq = at("SC.FREQ");
     assert_eq!(lines[freq], "SC.FREQ 12500000 0", "NO_ALARM: {lines:?}");
-    for pv in ["SC.SEVR", "SC.VAL", "SCF"] {
+    for pv in ["SC.SEVR", "SCF"] {
         assert!(at(pv) < freq, "{pv} precedes FREQ: {lines:?}");
     }
+    assert!(
+        !lines.iter().any(|l| l.starts_with("SC.VAL ")),
+        "no count completed: {lines:?}"
+    );
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("SC.FREQ ")).count(),
         1

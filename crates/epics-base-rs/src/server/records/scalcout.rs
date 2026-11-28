@@ -73,9 +73,7 @@ pub struct ScalcoutRecord {
     // MDEL / ADEL (C `sCalcoutRecord.dbd:541-550`, both DBF_DOUBLE). MDEL is
     // read on two paths: the OOPT="On Change" test
     // (`sCalcoutRecord.c:379`, `fabs(pval - val) > mdel`) and `monitor()`
-    // (:821-826), which is the framework's MDEL/ADEL deadband path here
-    // (`uses_monitor_deadband` defaults to true, and it reads the deadbands
-    // through `get_field("MDEL")`/`("ADEL")`). Neither field existed, so the
+    // (:821-826). Neither field existed, so the
     // deadbands read back as the framework's 0.0 default, a client put to
     // either was rejected with `FieldNotFound`, and the On-Change test had no
     // deadband to consult.
@@ -225,11 +223,6 @@ pub struct ScalcoutRecord {
     /// POVL — C `prec->povl`: the OVAL `monitor()` last compared and posted
     /// (`sCalcoutRecord.c:866-869`). `init_record` leaves it 0.
     povl: f64,
-    /// SVAL (bit 0), OSV (bit 1) and AA..LL (bits 2..) posts the last
-    /// `monitor()` made, each against the record's own previous copy.
-    string_posts: u64,
-    /// This cycle's `monitor()` A..L posts against PA..PL, a bit per input.
-    input_changes: u32,
 }
 
 impl Default for ScalcoutRecord {
@@ -267,8 +260,6 @@ impl Default for ScalcoutRecord {
             calc_posts: 0,
             posv: PvString::new(),
             povl: 0.0,
-            string_posts: 0,
-            input_changes: 0,
             num_vals: [0.0; 12],
             str_vals: Default::default(),
             pa: [0.0; 12],
@@ -469,38 +460,6 @@ impl ScalcoutRecord {
             6 => false,                                    // Never
             _ => false,                                    // C's `doOutput = 0` init
         }
-    }
-
-    /// C `monitor()`'s comparisons (`sCalcoutRecord.c:842-863`): SVAL against
-    /// PSVL and OSV against POSV, each copy then advanced, and A..L / AA..LL
-    /// against PA..PL / PAA..PLL, which `process` snapshotted. Decided here, at the end of every
-    /// cycle that reaches `monitor()`, and posted by the framework from
-    /// [`Record::take_cycle_posted_fields`]. The ODLY-scheduling cycle is not
-    /// one of them: C `return(0)`s at `:407`, so PSVL lags SVAL for the length
-    /// of the delay.
-    fn monitor_copies(&mut self) {
-        let mut posts = 0;
-        if c_str(self.sval.as_bytes()) != c_str(self.psvl.as_bytes()) {
-            posts |= 1;
-            self.psvl.clone_from(&self.sval);
-        }
-        if c_str(self.osv.as_bytes()) != c_str(self.posv.as_bytes()) {
-            posts |= 1 << 1;
-            self.posv.clone_from(&self.osv);
-        }
-        for (i, (new, prev)) in self.str_vals.iter().zip(&self.prev_str_vals).enumerate() {
-            if c_str(new.as_bytes()) != c_str(prev) {
-                posts |= 1 << (2 + i);
-            }
-        }
-        self.string_posts = posts;
-        let mut changes = 0;
-        for (i, (new, prev)) in self.num_vals.iter().zip(&self.pa).enumerate() {
-            if new != prev {
-                changes |= 1 << i;
-            }
-        }
-        self.input_changes = changes;
     }
 
     /// C `sCalcoutRecord.c::special:463-471` (and the same two lines in
@@ -833,8 +792,53 @@ impl Record for ScalcoutRecord {
         Some(&[])
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `sCalcoutRecord.c:812-870`. The ODLY-scheduling pass and a pass whose
+    /// output went asynchronous return before it (`:407`, `:413-416`), so
+    /// PSVL lags SVAL until the pass that completes.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::scalcout;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(scalcout::VAL, mask);
+        let posts = mask | EventMask::VALUE | EventMask::LOG;
+        if c_str(self.sval.as_bytes()) != c_str(self.psvl.as_bytes()) {
+            m.post(scalcout::SVAL, posts);
+            self.psvl.clone_from(&self.sval);
+        }
+        if c_str(self.osv.as_bytes()) != c_str(self.posv.as_bytes()) {
+            m.post(scalcout::OSV, posts);
+            self.posv.clone_from(&self.osv);
+        }
+        let alarm = mask.intersects(EventMask::ALARM);
+        for (i, (new, prev)) in (0u16..).zip(self.num_vals.iter().zip(&self.pa)) {
+            if new != prev || alarm {
+                m.post(FieldSlot(scalcout::A.0 + i), posts);
+            }
+        }
+        for (i, (new, prev)) in (0u16..).zip(self.str_vals.iter().zip(&self.prev_str_vals)) {
+            if c_str(new.as_bytes()) != c_str(prev) {
+                m.post(FieldSlot(scalcout::AA.0 + i), posts);
+            }
+        }
+        if self.povl != self.oval {
+            m.post(scalcout::OVAL, posts);
+            self.povl = self.oval;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -959,121 +963,18 @@ impl Record for ScalcoutRecord {
 
     fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
         use crate::server::record::{CycleMarks, CyclePostMask};
-        // `monitor()`'s string posts carry `monitor_mask|DBE_VALUE|DBE_LOG`.
-        const S: CyclePostMask = CyclePostMask::MonitorValueLog;
-        const POSTS_NAMED: [(&str, CyclePostMask); 16] = [
+        const POSTS_NAMED: [(&str, CyclePostMask); 2] = [
             ("CLCV", CyclePostMask::Value),
             ("OCLV", CyclePostMask::Value),
-            ("SVAL", S),
-            ("OSV", S),
-            ("AA", S),
-            ("BB", S),
-            ("CC", S),
-            ("DD", S),
-            ("EE", S),
-            ("FF", S),
-            ("GG", S),
-            ("HH", S),
-            ("II", S),
-            ("JJ", S),
-            ("KK", S),
-            ("LL", S),
         ];
-        let strings = std::mem::take(&mut self.string_posts);
         static POSTS: [(
             crate::server::record::FieldIx,
             crate::server::record::CyclePostMask,
-        ); 16] = crate::server::record::declared_post_table(
+        ); 2] = crate::server::record::declared_post_table(
             crate::server::record::dbd_generated::SCALCOUT_FIELDS,
             POSTS_NAMED,
         );
-        CycleMarks::of(
-            &POSTS,
-            u128::from(std::mem::take(&mut self.calc_posts) | strings << 2),
-        )
-    }
-
-    /// C `monitor()` posts every input A..L when the alarm moved, changed or
-    /// not: `if ((*pnew != *pprev) || (monitor_mask&DBE_ALARM))` with
-    /// `monitor_mask|DBE_VALUE|DBE_LOG` (`sCalcoutRecord.c:855-856`).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::SCALCOUT_FIELDS,
-                ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"],
-            )
-        }
-    }
-
-    fn prev_compared_inputs(&self) -> (&'static [&'static str], u32) {
-        (
-            &crate::server::records::calc::CALC_INPUT_FIELDS[..12],
-            self.input_changes,
-        )
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
-    /// C posts these only from `monitor()`'s comparisons with the record's own
-    /// copies, never from a change the framework sees.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &[
-            "SVAL", "OSV", "OVAL", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ",
-            "KK", "LL",
-        ]
-    }
-
-    /// C `sCalcoutRecord.c:866-869` posts OVAL with `monitor_mask | DBE_VALUE |
-    /// DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("OVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// C `if (pcalc->povl != pcalc->oval) { ...; pcalc->povl = pcalc->oval; }`
-    /// (`sCalcoutRecord.c:866-869`), minus the post. Outside a POVL put this
-    /// is the only writer of `povl`, so an OVAL put posts again from its cycle
-    /// unless the cycle sets back the value `povl` holds.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.povl, self.oval),
-        ))
-    }
-
-    /// C's post carries a literal `DBE_VALUE`, not `DBE_VALUE | DBE_LOG`.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        &["CLCV", "OCLV"]
-    }
-
-    /// Every `db_post_events` C's scalcout makes from a process cycle:
-    /// `VAL` (`sCalcoutRecord.c:840`), `SVAL` (`:843`), `OSV` (`:848`),
-    /// `A`..`L` (`:856`), `AA`..`LL` (`:862`), `OVAL` (`:867`) — all of
-    /// `monitor()`. DLYA (`:402`, `:426`) posts as a process mark.
-    ///
-    /// PVAL and PSVL are the reason this list exists: C's `monitor()` posts
-    /// NEITHER (they are the cells it compares against), so exposing them as
-    /// fields must not hand a subscriber events C does not send. Declaring C's
-    /// set — rather than blacklisting the two — keeps that true for any field
-    /// added later.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::SCALCOUT_FIELDS,
-                    [
-                        "VAL", "SVAL", "OVAL", "OSV", "A", "B", "C", "D", "E", "F", "G", "H", "I",
-                        "J", "K", "L", "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ",
-                        "KK", "LL",
-                    ],
-                )
-            },
-        )
+        CycleMarks::of(&POSTS, u128::from(std::mem::take(&mut self.calc_posts)))
     }
 
     // C recScalcout.c IVOA=set_to_IVOV: oval = ivov (and osv = isvv
@@ -1101,7 +1002,6 @@ impl Record for ScalcoutRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        self.input_changes = 0;
         // ODLY continuation: this is the delayed re-process scheduled by a
         // previous cycle (C `sCalcoutRecord.c::process` `pact==TRUE` + `dlya`
         // branch, lines 421-432). No input fetch and no CALC pass — C's `pact`
@@ -1126,7 +1026,6 @@ impl Record for ScalcoutRecord {
         if self.awaiting_out {
             self.awaiting_out = false;
             self.cached_should_output = false;
-            self.monitor_copies();
             return Ok(ProcessOutcome::complete());
         }
 
@@ -1136,7 +1035,6 @@ impl Record for ScalcoutRecord {
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
             self.exec_output_data();
-            self.monitor_copies();
             // C `:429-431` — the delayed `execOutput` reaches the same
             // `writeValue`, so the continuation can itself go async.
             if let Some(outcome) = self.issue_wait_put() {
@@ -1268,7 +1166,6 @@ impl Record for ScalcoutRecord {
             // the write, not the DOPT switch that precedes it.
             self.exec_output_data();
         }
-        self.monitor_copies();
         if let Some(outcome) = self.issue_wait_put() {
             return Ok(outcome);
         }
@@ -1297,10 +1194,6 @@ impl Record for ScalcoutRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -1309,8 +1202,6 @@ impl Record for ScalcoutRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
@@ -1926,13 +1817,6 @@ impl Record for ScalcoutRecord {
 mod tests {
     use super::*;
 
-    /// The declared name a post table entry `ix` stands for.
-    fn name(ix: crate::server::record::FieldIx) -> &'static str {
-        crate::server::record::field_at(crate::server::record::dbd_generated::SCALCOUT_FIELDS, ix)
-            .expect("declared")
-            .name
-    }
-
     #[test]
     fn link_status_fields_read_derived_constant_and_reject_put() {
         use crate::server::record::RecordInstance;
@@ -2131,24 +2015,27 @@ mod tests {
     /// (`sCalcoutRecord.c:842-846`), with `monitor_mask|DBE_VALUE|DBE_LOG`.
     #[test]
     fn sval_is_posted_from_its_own_previous_copy() {
-        use crate::server::record::CyclePostMask;
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::monitor::monitor_posts;
         let mut rec = ScalcoutRecord::new();
         rec.put_field("CALC", EpicsValue::String("AA".into()))
             .unwrap();
         rec.special("CALC", true, &Default::default()).unwrap();
-        rec.take_cycle_posted_fields();
         rec.put_field("AA", EpicsValue::String("first".into()))
             .unwrap();
         let sval_posts = |rec: &mut ScalcoutRecord| {
-            rec.take_cycle_posted_fields()
-                .filter(|&(f, _)| name(f) == "SVAL")
-                .map(|(f, m)| (name(f), m))
+            monitor_posts(rec, EventMask::ALARM)
+                .into_iter()
+                .filter(|(name, _)| name == "SVAL")
                 .collect::<Vec<_>>()
         };
         rec.process().unwrap();
         assert_eq!(
             sval_posts(&mut rec),
-            [("SVAL", CyclePostMask::MonitorValueLog)]
+            [(
+                "SVAL".to_string(),
+                EventMask::ALARM | EventMask::VALUE | EventMask::LOG
+            )]
         );
         rec.process().unwrap();
         assert_eq!(sval_posts(&mut rec), [], "SVAL equals PSVL");

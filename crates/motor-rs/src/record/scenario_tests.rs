@@ -1169,16 +1169,9 @@ fn move_start_notify_posts_diff_and_rdif() {
     assert!(rec.stat.dmov == 0);
     // The pass's monitor() names its fields; the record holds what they post.
     let fields: Vec<(&str, EpicsValue)> = rec
-        .take_cycle_posted_fields()
-        .map(|(ix, _)| {
-            let name = epics_base_rs::server::record::field_at(
-                crate::record::dbd_generated::MOTOR_FIELDS,
-                ix,
-            )
-            .expect("declared")
-            .name;
-            (name, rec.get_field(name).expect("readable"))
-        })
+        .test_monitor(epics_base_rs::server::record::EventMask::NONE)
+        .into_iter()
+        .map(|(name, _)| (name, rec.get_field(name).expect("readable")))
         .collect();
     // diff = dval - drbv = 10 - 0 = 10; rdif = NINT(diff/mres) = 10/0.001 = 10000.
     let diff = fields.iter().find(|(n, _)| *n == "DIFF").map(|(_, v)| v);

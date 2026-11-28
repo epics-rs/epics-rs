@@ -1,7 +1,5 @@
-//! `collect_subscriber_posts` returns before asking the record anything when
-//! C's `monitor_mask` is shut, nothing is subscribed or published, and the
-//! type holds no one-shot post state. These are the two boundaries where the
-//! type DOES hold such state on an unwatched cycle: the state must still be
+//! Two boundaries where a type holds one-shot post state on a cycle with
+//! nothing subscribed and C's `monitor_mask` shut: the state must still be
 //! consumed on that cycle, as C's `monitor()` consumes it with or without a
 //! subscriber.
 

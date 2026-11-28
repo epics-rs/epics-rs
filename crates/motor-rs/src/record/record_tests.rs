@@ -8726,15 +8726,20 @@ fn test_accs_roundtrip_via_pv() {
 
 #[test]
 fn test_monitor_deadband_value_is_rbv_not_val() {
-    // The harness applies MDEL/ADEL to monitor_deadband_value(). For a motor
-    // record that must be the readback (RBV), not the VAL setpoint.
+    // C monitor() (motorRecord.cc:3476-3506) deadbands the readback (RBV)
+    // against MDEL/ADEL, not the VAL setpoint.
+    use epics_base_rs::server::record::EventMask;
     let mut rec = MotorRecord::new();
+    rec.disp.mdel = 1.0;
     rec.pos.rbv = 42.0;
     rec.pos.val = 10.0; // setpoint differs from readback
-    assert_eq!(
-        rec.monitor_deadband_value(),
-        Some(epics_base_rs::server::record::AlarmLimit::Double(42.0))
-    );
+    rec.mark(crate::fields::m::RBV);
+    let posts = rec.test_monitor(EventMask::NONE);
+    assert_eq!(posts, [("RBV", EventMask::VALUE | EventMask::LOG)]);
+    assert_eq!(rec.disp.mlst, 42.0);
+    rec.pos.rbv = 42.5;
+    rec.mark(crate::fields::m::RBV);
+    assert_eq!(rec.test_monitor(EventMask::NONE), [("RBV", EventMask::LOG)]);
 }
 
 // --- Pause/Go resume semantics (C pp + maybeRetry, motorRecord.cc
@@ -10695,13 +10700,11 @@ fn test_special_sends_at_put_time_not_on_the_pass() {
 }
 
 #[test]
-fn test_mlst_alst_writable_by_framework_deadband_owner() {
+fn test_mlst_alst_accept_put_field() {
     // C monitor() 3485-3501 anchors the MDEL/ADEL deadbands at the
-    // last POSTED readback by writing MLST/ALST. The framework's
-    // deadband owner performs that write through put_field
-    // (`store_monitor_last_posted`); the arms must accept it even though
-    // the fields stay SPC_NOMOD toward CA. Pre-fix the write was FieldNotFound
-    // (silently swallowed) and the anchor read 0.0 forever.
+    // last POSTED readback by writing MLST/ALST. The arms accept a
+    // put_field write of both even though the fields stay SPC_NOMOD toward
+    // CA. Pre-fix the write was FieldNotFound (silently swallowed).
     let mut rec = MotorRecord::new();
     rec.put_field("MLST", EpicsValue::Double(3.5)).unwrap();
     rec.put_field("ALST", EpicsValue::Double(4.5)).unwrap();

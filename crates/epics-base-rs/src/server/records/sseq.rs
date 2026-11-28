@@ -209,33 +209,6 @@ impl LinkCheckTail for [SseqStep; NUM_STEPS] {
     }
 }
 
-/// Both halves of every step's value pair — the fields whose ONLY post path is
-/// the record's own mark ([`Record::fields_posted_only_when_marked`]).
-///
-/// C never change-detects `DOn`/`STRn`: every post of either is an explicit
-/// `db_post_events` made by the code that WROTE it, with that call site's mask
-/// and that call site's own comparison (`special()` :1108-1116/:1129-1137,
-/// `processCallback` :657-661/:676-680). Change detection cannot reproduce
-/// them — it knows neither which of the two views was written (so it cannot
-/// tell `DBE_VALUE|DBE_LOG` from a bare `DBE_VALUE`) nor that a client `caput`
-/// to `DOn` already posted `DOn` on the put path. So the record marks both, and
-/// the framework's change loop must not see them at all.
-///
-/// `ABORT` and `ABORTING` follow: `asyncFinish` posts both whenever `abort`
-/// is set (`:477-482`), so a refusal that never raised `aborting` still posts
-/// it, which no change test can see.
-static MARK_POSTED_FIELDS: [&str; 2 * NUM_STEPS + 2] = [
-    "DO1", "DO2", "DO3", "DO4", "DO5", "DO6", "DO7", "DO8", "DO9", "DOA", "STR1", "STR2", "STR3",
-    "STR4", "STR5", "STR6", "STR7", "STR8", "STR9", "STRA", "ABORT", "ABORTING",
-];
-
-/// The fields a process cycle may post; see `process_posted_fields`.
-static PROCESS_POSTED_FIELDS: [&str; 4 + 3 * NUM_STEPS] = [
-    "VAL", "BUSY", "ABORT", "ABORTING", "DO1", "DO2", "DO3", "DO4", "DO5", "DO6", "DO7", "DO8",
-    "DO9", "DOA", "STR1", "STR2", "STR3", "STR4", "STR5", "STR6", "STR7", "STR8", "STR9", "STRA",
-    "WTG1", "WTG2", "WTG3", "WTG4", "WTG5", "WTG6", "WTG7", "WTG8", "WTG9", "WTGA",
-];
-
 /// Which half of a step's value pair a write came FROM — the other half is
 /// DERIVED from it, and the two post with different masks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1374,8 +1347,17 @@ impl Record for SseqRecord {
             LTA, WAITA, WERRA, WTGA, IXA, DOLAV, LNKAV;
         spill:);
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `asyncFinish` (`sseqRecord.c:471-482`): `MonitorMask` is
+    /// `DBE_VALUE` with no change test and no `DBE_LOG`, so a run of
+    /// `caput VAL 1;2;2;3` posts four times. `DOn`/`STRn`, which C never
+    /// change-detects, and `ABORT`/`ABORTING` post from their writers' marks.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::sseq;
+        let mask = m.alarm_mask() | EventMask::VALUE;
+        m.post(sseq::VAL, mask);
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -1454,50 +1436,6 @@ impl Record for SseqRecord {
             &VALUE_WRITE_POSTS,
             u128::from(std::mem::take(&mut self.pending_posts)),
         )
-    }
-
-    /// See `MARK_POSTED_FIELDS`.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &MARK_POSTED_FIELDS
-    }
-
-    /// C's process path posts these and nothing else (`asyncFinish` :474-505,
-    /// `processCallback` :654-699, WTGn :343/:559/:728); `DTn`/`LTn`, which
-    /// `checkLinks` writes silently, never post.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::SSEQ_FIELDS,
-                    PROCESS_POSTED_FIELDS,
-                )
-            },
-        )
-    }
-
-    /// C `sseqRecord.c::asyncFinish` (474) posts `VAL` on EVERY process:
-    ///
-    /// ```c
-    /// MonitorMask = DBE_VALUE | recGblResetAlarms(pR);
-    /// if (MonitorMask) db_post_events(pR, &pR->val, MonitorMask);
-    /// ```
-    ///
-    /// `DBE_VALUE` is set unconditionally, so a run of `caput VAL 1;2;2;3` posts
-    /// FOUR value events — the repeated `2` posts again — where the framework
-    /// default MDEL/deadband path dedupes the unchanged repeat to three. There
-    /// is no value-change gate and no `DBE_LOG`: the mask is `DBE_VALUE` plus the
-    /// alarm bits alone. Encode that as "value class always, archive class
-    /// never": the change gate contributes nothing ([`Self::monitor_value_changed`]
-    /// `= Some(false)`), and [`Self::monitor_always_post`] forces `DBE_VALUE`
-    /// on while leaving `DBE_LOG` off. The alarm bits still reach `VAL` through
-    /// the deadband post's `alarm_bits`, so an alarm transition posts it exactly
-    /// as C's `recGblResetAlarms` term does.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        Some(false)
-    }
-
-    fn monitor_always_post(&self) -> (bool, bool) {
-        (true, false)
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {

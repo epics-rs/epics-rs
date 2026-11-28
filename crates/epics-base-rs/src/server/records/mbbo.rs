@@ -465,6 +465,27 @@ impl Record for MbboRecord {
         crate::server::record::CycleHooks::WRITE_POSTED
     }
 
+    /// C `mbboRecord.c:396-416`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::mbbo;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(mbbo::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(mbbo::RVAL, mask);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(mbbo::RBV, mask);
+            self.orbv = self.rbv;
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "mbbo"
     }
@@ -657,21 +678,6 @@ impl Record for MbboRecord {
         Ok(())
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `mbboRecord.c:400-403` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
             self.init_common();
@@ -762,48 +768,6 @@ impl Record for MbboRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C `mbboRecord.c:407-415` posts RVAL and RBV with `events |
-    /// DBE_VALUE | DBE_LOG` outside the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL and RBV from the record's own `oraw` and
-    /// `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL", "RBV"]
-    }
-
-    /// `monitor()` posts VAL, RVAL and RBV alone (`mbboRecord.c:394-416`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::MBBO_FIELDS,
-                    ["VAL", "RVAL", "RBV"],
-                )
-            },
-        )
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbboRecord.c:408-415`) and its RBV twin, minus the post. Outside
-    /// init, `monitor()` is the only writer of `oraw`/`orbv`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
     fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
         match link_field {
             "DOL" => Some(self.dol.as_bytes()),
@@ -828,7 +792,6 @@ impl Record for MbboRecord {
             } else {
                 CycleValue::UShort(self.val)
             }),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
             _ => CycleRead::Absent,
         }

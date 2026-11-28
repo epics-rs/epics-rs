@@ -94,8 +94,6 @@ pub struct CompressRecord {
     /// The posts of the `monitor()` an SPC_RESET `special()` ran, a bit per
     /// `RESET_POSTS` entry, until the put drains them.
     reset_posts: u64,
-    /// This cycle's `monitor()` found `nuse != ouse` (`compressRecord.c:105`).
-    nuse_moved: bool,
 }
 
 impl Default for CompressRecord {
@@ -132,7 +130,6 @@ impl Default for CompressRecord {
             inpn: 0,
             wptr: None,
             reset_posts: 0,
-            nuse_moved: false,
         }
     }
 }
@@ -215,11 +212,12 @@ impl CompressRecord {
     /// C calls `monitor()` from exactly two places, and so does the port: the
     /// SPC_RESET `special()` ([`Record::special`]) and the publication epilogue
     /// of `process()` (`:365-371`, skipped on an accumulate-only cycle — which
-    /// is why an accumulating compress does not re-post NUSE).
+    /// is why an accumulating compress does not re-post NUSE), the port's
+    /// [`Record::monitor`].
     ///
     /// Returns whether NUSE moved against the OUSE latch, the record's half
-    /// of C's NUSE condition; `alarm_mask` is the framework's.
-    fn monitor(&mut self) -> bool {
+    /// of C's NUSE condition.
+    fn latch_ouse(&mut self) -> bool {
         let moved = self.nuse != self.ouse;
         self.ouse = self.nuse;
         moved
@@ -559,14 +557,9 @@ const COMPRESS_BALG_CHOICES: &[&str] = &["FIFO Buffer", "LIFO Buffer"];
 /// so this list is the [`Record::special`] trigger set.
 const COMPRESS_SPC_RESET_FIELDS: &[&str] = &["RES", "ALG", "PBUF", "BALG", "N"];
 
-/// C `monitor()`'s posts (`compressRecord.c:105-110`): NUSE when it moved,
-/// NUSE when only the alarm did, then VAL.
-/// `monitor()` from a cycle: NUSE with `monitor_mask | DBE_VALUE | DBE_LOG`.
-const CYCLE_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 1] = [(
-    "NUSE",
-    crate::server::record::CyclePostMask::MonitorValueLog,
-)];
-
+/// The posts of the `monitor()` an SPC_RESET `special()` runs
+/// (`compressRecord.c:105-110`): NUSE when it moved, NUSE when only the alarm
+/// did, then VAL.
 const RESET_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 3] = [
     ("NUSE", crate::server::record::CyclePostMask::ResetValueLog),
     (
@@ -598,8 +591,16 @@ impl Record for CompressRecord {
             .union(crate::server::record::CycleHooks::INP_NELEMENTS)
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `compressRecord.c:101-111`, on a publishing cycle only (`:365`).
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::compress;
+        let alarm = m.alarm_mask();
+        let mask = alarm | EventMask::LOG | EventMask::VALUE;
+        if self.latch_ouse() || !alarm.is_empty() {
+            m.post(compress::NUSE, mask);
+        }
+        m.post(compress::VAL, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -666,23 +667,13 @@ impl Record for CompressRecord {
     ) -> CaResult<()> {
         if after && COMPRESS_SPC_RESET_FIELDS.contains(&field) {
             self.reset();
-            self.reset_posts = if self.monitor() { 0b101 } else { 0b110 };
+            self.reset_posts = if self.latch_ouse() { 0b101 } else { 0b110 };
         }
         Ok(())
     }
 
-    /// A put's drain takes the `special()` posts; a cycle takes NUSE's mark.
+    /// A put's drain takes the `special()` posts.
     fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
-        if std::mem::take(&mut self.nuse_moved) {
-            static CYCLE_POSTS: [(
-                crate::server::record::FieldIx,
-                crate::server::record::CyclePostMask,
-            ); 1] = crate::server::record::declared_post_table(
-                crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                CYCLE_POSTS_NAMED,
-            );
-            return crate::server::record::CycleMarks::of(&CYCLE_POSTS, 1);
-        }
         static RESET_POSTS: [(
             crate::server::record::FieldIx,
             crate::server::record::CyclePostMask,
@@ -694,52 +685,6 @@ impl Record for CompressRecord {
             &RESET_POSTS,
             u128::from(std::mem::take(&mut self.reset_posts)),
         )
-    }
-
-    /// `monitor()` posts VAL and NUSE alone (`compressRecord.c:101-111`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                    ["VAL", "NUSE"],
-                )
-            },
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["NUSE"]
-    }
-
-    /// The `alarm_mask ||` half of NUSE's test (`compressRecord.c:105`).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                ["NUSE"],
-            )
-        }
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
-    /// The deadband classes, with the walk told to take NUSE's mark only on a
-    /// cycle that moved it.
-    fn monitor_value_classes(
-        &mut self,
-        gate: crate::server::record::MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let mut classes = crate::server::record::monitor_deadband_classes(
-            self,
-            gate.array_monitor_post,
-            last_posted,
-        );
-        classes.marked = self.nuse_moved;
-        classes
     }
 
     /// The `recGblResetAlarms` half of C's SPC_RESET `special()`. C's `monitor()`
@@ -784,9 +729,8 @@ impl Record for CompressRecord {
             // included — so OUSE does NOT latch and NUSE is not posted.
             return Ok(ProcessOutcome::complete_no_emit());
         }
-        // C `compressRecord.c:365-371`: the epilogue calls `monitor(prec)`,
-        // which is where OUSE latches on a publishing cycle.
-        self.nuse_moved = self.monitor();
+        // C `compressRecord.c:365-371`: the epilogue's `monitor(prec)` is
+        // `Record::monitor`, which latches OUSE.
         Ok(ProcessOutcome::complete())
     }
 
@@ -1056,10 +1000,6 @@ impl Record for CompressRecord {
         false
     }
 
-    fn monitor_deadband_value(&self) -> Option<crate::server::record::AlarmLimit> {
-        None
-    }
-
     /// C `compressRecord.c:327-343` — the INP ingest, and the one gate on it:
     ///
     /// ```c
@@ -1200,7 +1140,6 @@ mod pbuf_tests {
         for fill in [0.0, f64::NAN, 2.0, 3.0] {
             assert!(matches!(rec.val(), Some(EpicsValue::DoubleArray(_))));
             assert!(!rec.value_is_undefined());
-            assert_eq!(rec.monitor_deadband_value(), None);
             rec.push_value(fill);
         }
     }

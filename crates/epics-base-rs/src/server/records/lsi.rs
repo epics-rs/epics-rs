@@ -310,6 +310,26 @@ impl Record for LsiRecord {
         crate::server::record::CycleHooks::WRITE_POSTED
     }
 
+    /// C `lsiRecord.c:202-224`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::lsi;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            if self.oval.copy_from(&self.val) {
+                m.post(lsi::LEN, EventMask::VALUE | EventMask::LOG);
+            }
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(lsi::VAL, mask);
+    }
+
     fn record_type(&self) -> &'static str {
         "lsi"
     }
@@ -383,10 +403,6 @@ impl Record for LsiRecord {
         self.field_is_long_string(field).then_some(self.sizv)
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     /// `lsiRecord.c::process` has no unconditional UDF re-derive; UDF is
     /// cleared only by the init-time `dbLoadLinkLS` when it loads a value
     /// (`lsiRecord.c:85-89`, applied by the init-seed owner) and by the
@@ -440,44 +456,6 @@ impl Record for LsiRecord {
         self.val.len()
     }
 
-    /// C `lsiRecord.c:206-210` `monitor()`: `if (prec->len != prec->olen ||
-    /// memcmp(prec->oval, prec->val, prec->len)) { events |= DBE_VALUE |
-    /// DBE_LOG; memcpy(prec->oval, prec->val, prec->len); }` — compared and
-    /// committed HERE, at C's position. (`olen` follows from the separate
-    /// `if (prec->len != prec->olen)` two lines down, which also posts LEN.)
-    ///
-    /// For `lso` this is what makes the IVOA = Set_output_to_IVOV write post
-    /// on its OWN cycle: the framework's IVOA owner runs after
-    /// `process()` returns, so a flag captured in `process()` would be the
-    /// verdict on the PRE-arm value.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            // Unchanged bytes have an unchanged length, and the take that
-            // `marked` guarantees has already cleared the mark.
-            self.len_marked = self.oval.copy_from(&self.val);
-        }
-        Some(changed)
-    }
-
-    /// C `lsiRecord.c:212-214`: `if (len != olen) { olen = len; db_post_events(&len,
-    /// DBE_VALUE | DBE_LOG); }`, marked by `monitor_value_changed` as it
-    /// commits OVAL, whose length is OLEN.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        let (val_always, archive_always) = self.monitor_always_post();
-        crate::server::record::MonitorValueClasses {
-            value: changed || val_always,
-            archive: changed || archive_always,
-            hash_changed: false,
-            marked: self.len_marked,
-        }
-    }
-
     /// C `special()` sets `len` and posts it on every VAL put (lsiRecord.c:197),
     /// changed or not; `monitor()` posts it again only when `len != olen`.
     fn special(
@@ -503,31 +481,6 @@ impl Record for LsiRecord {
             LEN_POST_NAMED,
         );
         CycleMarks::of(&LEN_POST, std::mem::take(&mut self.len_marked) as u128)
-    }
-
-    /// LEN posts from `special()` and from `monitor()`'s `olen` compare, never
-    /// against what a subscriber was last sent.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["LEN"]
-    }
-
-    /// C `monitor()` posts VAL and LEN alone (lsiRecord.c:204-223); the
-    /// OVAL/OLEN copy it makes is never posted.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LSI_FIELDS,
-                    ["VAL", "LEN"],
-                )
-            },
-        )
-    }
-
-    fn monitor_always_post(&self) -> (bool, bool) {
-        // C `lsiRecord.c` monitor: `if (mpst == menuPost_Always) events |=
-        // DBE_VALUE; if (apst == menuPost_Always) events |= DBE_LOG;`.
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {

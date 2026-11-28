@@ -11,6 +11,7 @@ use std::f64::consts::PI;
 use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::AsyncDbHandle;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::{
     CycleMarks, CyclePostMask, FieldDeclaration, FieldDesc, FieldMetadataOverride,
@@ -539,9 +540,15 @@ pub struct TableRecord {
     // --- Internal: previous yaw angle (for the YANG offset rotation) ---
     curr_yang: f64,
 
-    /// `special()`'s posts owed by a put, a bit per [`SPECIAL_POSTS`] row; the
-    /// put drains them.
+    /// The literal posts `special()` and `process()` made, a bit per
+    /// [`SPECIAL_POSTS`] row; the put or the `monitor()` that follows drains
+    /// them.
     special_posts: u64,
+
+    /// [`TableRecord::monitored`] and LVIO as `process()` found them, C's
+    /// `SaveRecordValues` (tableRecord.c:440).
+    entry: [[f64; 6]; 13],
+    entry_lvio: i16,
 
     // --- Internal: where the cycle resumes after its link-stage read ---
     resume: Resume,
@@ -787,6 +794,8 @@ impl Default for TableRecord {
             curr_aunit: AngleUnit::Degrees,
             curr_yang: 0.0,
             special_posts: 0,
+            entry: [[0.0; 6]; 13],
+            entry_lvio: 0,
             resume: Resume::default(),
             init_at: InitAt::default(),
         }
@@ -895,6 +904,40 @@ impl TableRecord {
 
     fn encoder_motor(&self) -> [f64; 6] {
         [self.e0x, self.e0y, self.e1y, self.e2x, self.e2y, self.e2z]
+    }
+
+    /// C `monitor()`'s compares against the saved record, in its order.
+    fn moved_since_entry(&self, mut post: impl FnMut(epics_base_rs::server::record::FieldIx)) {
+        let now = self.monitored();
+        for i in 0..6 {
+            for (group, (entry, now)) in self.entry.iter().zip(&now).enumerate() {
+                if entry[i] != now[i] {
+                    post(MONITORED[group * 6 + i]);
+                }
+            }
+        }
+        if self.entry_lvio != self.lvio {
+            post(MONITORED[78]);
+        }
+    }
+
+    /// The arrays C `monitor()` compares, in [`MONITOR_FIELDS`] order.
+    fn monitored(&self) -> [[f64; 6]; 13] {
+        [
+            self.user_drive(),
+            self.user_readback(),
+            self.calc_hi_limit(),
+            self.calc_lo_limit(),
+            self.motor_drive(),
+            self.encoder_motor(),
+            self.encoder_user(),
+            self.user_offset(),
+            self.user_last(),
+            self.user_hi_abs(),
+            self.user_hi_rel(),
+            self.user_lo_abs(),
+            self.user_lo_rel(),
+        ]
     }
 
     fn set_encoder_motor(&mut self, e: &[f64; 6]) {
@@ -2203,6 +2246,7 @@ impl TableRecord {
         self.set_motor_drive(&m0x);
         self.set_user_last(&axl);
         self.sync = 0;
+        self.special_posts |= 1 << 1;
     }
 
     /// INIT's branch (`tableRecord.c:480-503`): offsets zeroed, the drive
@@ -2237,6 +2281,7 @@ impl TableRecord {
         self.set_motor_drive(&m0x);
         self.set_user_last(&axl);
         self.init = 0;
+        self.special_posts |= 1 << 2;
     }
 
     /// The move after `SaveMotorSpeeds` (`tableRecord.c:537-574`): speeds
@@ -2632,7 +2677,8 @@ impl TableRecord {
 // Record trait implementation
 // ===========================================================================
 
-/// `special()`'s literal-`DBE_VALUE` posts, in [`TableRecord::special_posts`] bit order.
+/// `special()`'s and `process()`'s literal-`DBE_VALUE` posts, in
+/// [`TableRecord::special_posts`] bit order.
 static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 5] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::TABLE_FIELDS,
@@ -2645,58 +2691,19 @@ static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 
         ],
     );
 
-/// Record-internal monitor posts that C `tableRecord.c` emits with a
-/// literal `DBE_VALUE` — never `DBE_LOG`. `monitor()` posts the thirteen
-/// six-element arrays plus `LVIO` with `monitor_mask = recGblResetAlarms |
-/// DBE_VALUE` (tableRecord.c:882-915), and `special()` posts
-/// `SET`/`SYNC`/`INIT`/`ZERO`/`READ`/`AEGU` with `DBE_VALUE`
-/// (tableRecord.c:659,663,667,671,675,679,690); `DBE_LOG` appears nowhere in
-/// the C record. Naming these fields makes the framework strip the LOG bit
-/// from their change-detected posts, so an archiver / `DBE_LOG` subscriber
-/// no longer sees a spurious archive event on every readback / limit /
-/// offset change — matching C. This is exactly the scaler SCAL-2 contract.
-/// Client puts are unaffected (the generic put path still posts `VALUE|LOG`,
-/// matching C's `dbPutField`); this governs only the record-internal change
-/// path. Field names follow the C arrays in `monitor()` order.
-const TABLE_VALUE_ONLY_FIELDS: &[&str] = &[
-    // ax — user drive / coordinates
-    "AX", "AY", "AZ", "X", "Y", "Z", // axrb — readback
-    "AXRB", "AYRB", "AZRB", "XRB", "YRB", "ZRB", // hlax — high limit
-    "HLAX", "HLAY", "HLAZ", "HLX", "HLY", "HLZ", // llax — low limit
-    "LLAX", "LLAY", "LLAZ", "LLX", "LLY", "LLZ", // m0x — motor drive
-    "M0X", "M0Y", "M1Y", "M2X", "M2Y", "M2Z", // e0x — encoder readback
-    "E0X", "E0Y", "E1Y", "E2X", "E2Y", "E2Z", // eax — encoder user coordinates
-    "EAX", "EAY", "EAZ", "EX", "EY", "EZ", // ax0 — user-coordinate offset
-    "AX0", "AY0", "AZ0", "X0", "Y0", "Z0", // axl — lab-frame angle/coordinate
-    "AXL", "AYL", "AZL", "XL", "YL", "ZL", // uhax — absolute high user limit
-    "UHAX", "UHAY", "UHAZ", "UHX", "UHY", "UHZ", // uhaxr — relative high user limit
-    "UHAXR", "UHAYR", "UHAZR", "UHXR", "UHYR", "UHZR",
-    // ulax — absolute low user limit
-    "ULAX", "ULAY", "ULAZ", "ULX", "ULY", "ULZ", // ulaxr — relative low user limit
-    "ULAXR", "ULAYR", "ULAZR", "ULXR", "ULYR", "ULZR",
-    // scalar limit-violation flag + special()-posted command/unit fields
-    "LVIO", "SYNC", "INIT", "ZERO", "READ", "SET", "AEGU",
+/// The fields C `monitor()` posts when they moved since `process()` saved
+/// them (tableRecord.c:882-915), the thirteen six-element arrays in their
+/// declared order, then LVIO.
+const MONITOR_FIELDS: [&str; 79] = [
+    "AX", "AY", "AZ", "X", "Y", "Z", "AXRB", "AYRB", "AZRB", "XRB", "YRB", "ZRB", "HLAX", "HLAY",
+    "HLAZ", "HLX", "HLY", "HLZ", "LLAX", "LLAY", "LLAZ", "LLX", "LLY", "LLZ", "M0X", "M0Y", "M1Y",
+    "M2X", "M2Y", "M2Z", "E0X", "E0Y", "E1Y", "E2X", "E2Y", "E2Z", "EAX", "EAY", "EAZ", "EX", "EY",
+    "EZ", "AX0", "AY0", "AZ0", "X0", "Y0", "Z0", "AXL", "AYL", "AZL", "XL", "YL", "ZL", "UHAX",
+    "UHAY", "UHAZ", "UHX", "UHY", "UHZ", "UHAXR", "UHAYR", "UHAZR", "UHXR", "UHYR", "UHZR", "ULAX",
+    "ULAY", "ULAZ", "ULX", "ULY", "ULZ", "ULAXR", "ULAYR", "ULAZR", "ULXR", "ULYR", "ULZR", "LVIO",
 ];
-
-/// What a process cycle posts: `monitor()`'s arrays and LVIO, and the SYNC,
-/// INIT, ZERO or READ `process()` clears (tableRecord.c:449-503, :882-915).
-/// SET and AEGU, last above, post only from `special()`.
-const TABLE_PROCESS_POSTED: &[&str] = TABLE_VALUE_ONLY_FIELDS
-    .split_at(TABLE_VALUE_ONLY_FIELDS.len() - 2)
-    .0;
-static TABLE_PROCESS_POSTED_SET: [epics_base_rs::server::record::FieldIx;
-    TABLE_PROCESS_POSTED.len()] = {
-    let mut set = [epics_base_rs::server::record::FieldIx::UNDECLARED; TABLE_PROCESS_POSTED.len()];
-    let mut i = 0;
-    while i < set.len() {
-        set[i] = epics_base_rs::server::record::declared_field_ix(
-            dbd_generated::TABLE_FIELDS,
-            TABLE_PROCESS_POSTED[i],
-        );
-        i += 1;
-    }
-    set
-};
+static MONITORED: [epics_base_rs::server::record::FieldIx; 79] =
+    epics_base_rs::server::record::declared_set(dbd_generated::TABLE_FIELDS, MONITOR_FIELDS);
 
 /// Angle-class fields for which C `tableRecord.c::get_units` reports the
 /// angular engineering units `aegu` (tableRecord.c:758-768); every other
@@ -2733,6 +2740,8 @@ impl Record for TableRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         let mut actions = Vec::new();
         self.check_links();
+        self.entry = self.monitored();
+        self.entry_lvio = self.lvio;
         self.lvio = 0;
         self.resume = Resume::default();
 
@@ -2755,9 +2764,11 @@ impl Record for TableRecord {
             self.set_user_hi_rel(&uhaxr);
             self.set_user_lo_rel(&ulaxr);
             self.zero = 0;
+            self.special_posts |= 1 << 3;
         } else if self.read != 0 {
             // --- Read motors (readback done below) ---
             self.read = 0;
+            self.special_posts |= 1 << 4;
         } else if self.sync != 0 {
             self.resume.stage = Stage::Branch { init: false };
         } else if self.init != 0 {
@@ -3518,21 +3529,19 @@ impl Record for TableRecord {
         Some(dbd_generated::TABLE_DBADDR)
     }
 
-    /// C `tableRecord.c` posts every record-internal change with a literal
-    /// `DBE_VALUE` (no `DBE_LOG`); see `TABLE_VALUE_ONLY_FIELDS`.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        TABLE_VALUE_ONLY_FIELDS
-    }
-
-    /// C writes VAL, UDF and the motor readbacks, speeds and limits without
-    /// posting them.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(&TABLE_PROCESS_POSTED_SET)
+    /// C `monitor()` (tableRecord.c:882-915): each field that moved since
+    /// `process()` saved it, with `recGblResetAlarms | DBE_VALUE`.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask() | EventMask::VALUE;
+        self.moved_since_entry(|ix| m.post_ix(ix, mask));
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, mask);
     }
 
     /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, and
     /// SYNC, INIT, ZERO or READ on its own write, each with a literal
-    /// `DBE_VALUE` (tableRecord.c:658-679).
+    /// `DBE_VALUE` (tableRecord.c:658-679); `process()` posts the one it
+    /// clears (449-503).
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(
             &SPECIAL_POSTS,
@@ -4495,33 +4504,23 @@ mod tests {
     }
 
     #[test]
-    fn test_value_only_change_fields_match_c_dbe_value_posts() {
-        let t = TableRecord::new();
-        let value_only = t.value_only_change_fields();
-
-        // C posts the 13 six-element arrays + LVIO + the six special()-posted
-        // command/unit fields with a literal DBE_VALUE (tableRecord.c:882-915,
-        // :659-690): 13*6 + 1 + 6 = 85 fields.
-        assert_eq!(value_only.len(), 85, "value-only field count");
-
-        // Representatives across every array group + the scalar/special set.
-        for f in [
-            "AX", "Z", "AXRB", "ZRB", "HLAX", "LLZ", "M1Y", "E1Y", "EAX", "EZ", "AX0", "Z0", "AXL",
-            "ZL", "UHAX", "UHZR", "ULAX", "ULZR", "LVIO", "SYNC", "INIT", "ZERO", "READ", "SET",
-            "AEGU",
-        ] {
-            assert!(value_only.contains(&f), "{f} must be value-only");
-        }
-
-        // Every named field must be a real record field — guards against a
-        // typo silently failing to strip the LOG bit.
-        let names: Vec<&str> = t.field_list().iter().map(|fd| fd.name).collect();
-        for f in value_only {
-            assert!(
-                names.contains(f),
-                "value-only field {f} absent from field_list"
-            );
-        }
+    fn test_monitor_posts_what_moved_since_process_entry() {
+        // C monitor() posts each array element and LVIO that differs from
+        // SaveRecordValues' copy, element index outermost
+        // (tableRecord.c:886-915); a NaN never equals its copy.
+        let mut t = TableRecord::new();
+        t.zl = f64::NAN;
+        t.entry = t.monitored();
+        t.entry_lvio = t.lvio;
+        t.ax = 1.0;
+        t.e2z = 2.0;
+        t.lvio = 1;
+        let mut posted = Vec::new();
+        t.moved_since_entry(|ix| {
+            let desc = epics_base_rs::server::record::field_at(dbd_generated::TABLE_FIELDS, ix);
+            posted.push(desc.expect("declared").name);
+        });
+        assert_eq!(posted, ["AX", "E2Z", "ZL", "LVIO"]);
     }
 
     #[test]

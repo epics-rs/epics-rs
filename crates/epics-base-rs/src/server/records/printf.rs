@@ -56,8 +56,6 @@ pub struct PrintfRecord {
     /// [`Record::input_links_generation`]: moved on by every write of an
     /// `INPn` text or of the `FMT` that [`Record::input_link_request`] reads.
     links_generation: u64,
-    /// The cycle ran to `printfRecord.c:399-401`, which posts LEN unchanged.
-    len_posted: bool,
     /// `prec->pact` as this pass entered `process()`.
     pact: bool,
     /// This pass reached the `recGblGetTimeStamp` at `printfRecord.c:382`.
@@ -83,7 +81,6 @@ impl Default for PrintfRecord {
             requests: [InputLinkRequest::NotRead; 10],
             links_generation: 0,
             fmt_buf: Vec::new(),
-            len_posted: false,
             pact: false,
             stamp_asked: false,
         }
@@ -748,6 +745,15 @@ impl Record for PrintfRecord {
         std::mem::take(&mut self.stamp_asked)
     }
 
+    /// C `printfRecord.c:398-401`: VAL and LEN, on every pass that reaches it.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::printf;
+        let events = m.alarm_mask() | EventMask::VALUE | EventMask::LOG;
+        m.post(printf::VAL, events);
+        m.post(printf::LEN, events);
+    }
+
     fn record_type(&self) -> &'static str {
         "printf"
     }
@@ -791,10 +797,6 @@ impl Record for PrintfRecord {
         self.field_is_long_string(field).then_some(self.sizv)
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         if !self.pact {
             let mut out = std::mem::take(&mut self.fmt_buf);
@@ -806,51 +808,7 @@ impl Record for PrintfRecord {
             self.fmt_buf = out;
             self.stamp_asked = true;
         }
-        self.len_posted = true;
         Ok(ProcessOutcome::complete())
-    }
-
-    /// `printfRecord.c:399-401` posts VAL and LEN, both unconditionally.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::PRINTF_FIELDS,
-                    ["VAL", "LEN"],
-                )
-            },
-        )
-    }
-
-    /// VAL posts on every cycle, and LEN rides the walk's marks.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        crate::server::record::MonitorValueClasses {
-            marked: self.len_posted,
-            ..crate::server::record::MonitorValueClasses::ALWAYS
-        }
-    }
-
-    /// `db_post_events(prec, &prec->len, events | DBE_VALUE | DBE_LOG)`.
-    fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
-        use crate::server::record::{CycleMarks, CyclePostMask};
-        const LEN_POST_NAMED: [(&str, CyclePostMask); 1] =
-            [("LEN", CyclePostMask::MonitorValueLog)];
-        static LEN_POST: [(
-            crate::server::record::FieldIx,
-            crate::server::record::CyclePostMask,
-        ); 1] = crate::server::record::declared_post_table(
-            crate::server::record::dbd_generated::PRINTF_FIELDS,
-            LEN_POST_NAMED,
-        );
-        CycleMarks::of(&LEN_POST, u128::from(std::mem::take(&mut self.len_posted)))
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["LEN"]
     }
 
     fn val(&self) -> Option<EpicsValue> {

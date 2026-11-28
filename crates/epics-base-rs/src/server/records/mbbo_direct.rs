@@ -1,8 +1,6 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
-use crate::server::record::{
-    CycleHooks, CycleMarks, CyclePostMask, MENU_SIMM, ProcessOutcome, Record, uniform_post_table,
-};
+use crate::server::record::{CycleHooks, MENU_SIMM, ProcessOutcome, Record};
 use crate::types::EpicsValue;
 use crate::types::PvString;
 
@@ -31,9 +29,6 @@ pub struct MbboDirectRecord {
     /// OBIT: the bits `monitor()` last posted, moved with VAL by a bit put's
     /// `special` because `dbPut` posts that bit itself.
     pub obit: u32,
-    /// `obit ^ val` as of this cycle's `monitor()`, drained by
-    /// `take_cycle_posted_fields`.
-    bits_changed: u32,
     pub ivoa: i16,
     pub ivov: u32,
     pub omsl: i16,
@@ -66,7 +61,6 @@ impl Default for MbboDirectRecord {
             nobt: 0,
             mlst: 0,
             obit: 0,
-            bits_changed: 0,
             ivoa: 0,
             ivov: 0,
             omsl: 0,
@@ -149,7 +143,44 @@ impl Record for MbboDirectRecord {
     }
 
     fn cycle_hooks(&self) -> CycleHooks {
-        CycleHooks::CYCLE_POSTED
+        CycleHooks::NONE
+    }
+
+    /// C `mbboDirectRecord.c:240-242` and `:307-340`: the bits are re-derived
+    /// for any VAL the dset changed, then posted on `obit ^ val` or an alarm
+    /// event.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::mbboDirect;
+        self.val_to_bits();
+        let mut events = m.alarm_mask();
+        if self.mlst != self.val {
+            events |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(mbboDirect::VAL, events);
+        let alarm = events.bits() & !(EventMask::VALUE | EventMask::LOG).bits() != 0;
+        let vl_events = events | EventMask::VALUE | EventMask::LOG;
+        let mut posts = if alarm {
+            u32::MAX
+        } else {
+            self.obit ^ self.val
+        };
+        while posts != 0 {
+            let i = posts.trailing_zeros() as u16;
+            posts &= posts - 1;
+            m.post(FieldSlot(mbboDirect::B0.0 + i), vl_events);
+        }
+        self.obit = self.val;
+        if self.oraw != self.rval {
+            m.post(mbboDirect::RVAL, vl_events);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(mbboDirect::RBV, vl_events);
+            self.orbv = self.rbv;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -279,7 +310,7 @@ impl Record for MbboDirectRecord {
     /// 1058-1065). RVAL is the unshifted value the dset stores; VAL is the shifted
     /// value (no state table — Direct is the raw value). B0..B1F are derived
     /// by C's own `bitsFromVAL` sites, `init_record_tail` and
-    /// `monitor_value_changed`. Returns `true` so the store reports
+    /// `monitor`. Returns `true` so the store reports
     /// `computed` and the framework skips the forward convert (via
     /// `set_device_did_compute`).
     fn apply_raw_readback(&mut self, raw: i32) -> bool {
@@ -318,10 +349,6 @@ impl Record for MbboDirectRecord {
         Ok(())
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     /// C `mbboDirectRecord.c:190-195`: `process()` clears `udf` to FALSE only
     /// when a value SOURCE ran this cycle — a successful closed-loop DOL
     /// fetch. With no DOL (or a constant one), the `else if (prec->udf)` arm
@@ -356,58 +383,6 @@ impl Record for MbboDirectRecord {
     /// same way a VAL put does.
     fn is_udf_defining_put(&self, field: &str) -> bool {
         field == self.primary_field() || BIT_NAMES.contains(&field)
-    }
-
-    /// C `mbboDirectRecord.c:311-314` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    /// `:240` re-derives the bits first, for any VAL the dset changed.
-    /// `:320-328` then posts the bits in `obit ^ val` and commits `obit = val`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        self.val_to_bits();
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        self.bits_changed = self.obit ^ self.val;
-        self.obit = self.val;
-        Some(changed)
-    }
-
-    fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        static BIT_POSTS: [(crate::server::record::FieldIx, CyclePostMask); 32] =
-            uniform_post_table(
-                crate::server::record::dbd_generated::MBBO_DIRECT_FIELDS,
-                &BIT_NAMES,
-                CyclePostMask::MonitorValueLog,
-            );
-        CycleMarks::of(&BIT_POSTS, std::mem::take(&mut self.bits_changed) as u128)
-    }
-
-    /// C `:323` posts a bit on `bitsChanged` or an alarm event, never on a
-    /// compare against what a client was last sent: a bit put is posted by
-    /// `dbPut` and must not post again from the next `monitor()`. RVAL and
-    /// RBV likewise answer from the record's own `oraw`/`orbv`.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        static CLAIMED: [&str; 34] = [
-            "RVAL", "RBV", "B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "BA", "BB",
-            "BC", "BD", "BE", "BF", "B10", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B18",
-            "B19", "B1A", "B1B", "B1C", "B1D", "B1E", "B1F",
-        ];
-        &CLAIMED
-    }
-
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::MBBO_DIRECT_FIELDS,
-                BIT_NAMES,
-            )
-        }
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
     }
 
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
@@ -506,44 +481,6 @@ impl Record for MbboDirectRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C `mbboDirectRecord.c:331-339` posts RVAL and RBV with `events |
-    /// DBE_VALUE | DBE_LOG` outside the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` posts VAL, B0-B1F, RVAL and RBV alone
-    /// (`mbboDirectRecord.c:305-340`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        static POSTED: [crate::server::record::FieldIx; 35] = crate::server::record::declared_set(
-            crate::server::record::dbd_generated::MBBO_DIRECT_FIELDS,
-            [
-                "VAL", "RVAL", "RBV", "B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9",
-                "BA", "BB", "BC", "BD", "BE", "BF", "B10", "B11", "B12", "B13", "B14", "B15",
-                "B16", "B17", "B18", "B19", "B1A", "B1B", "B1C", "B1D", "B1E", "B1F",
-            ],
-        );
-        Some(&POSTED)
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbboDirectRecord.c:332-339`) and its RBV twin, minus the post.
-    /// Outside init, `monitor()` is the only writer of `oraw`/`orbv`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
     fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
         match link_field {
             "DOL" => Some(self.dol.as_bytes()),
@@ -564,7 +501,6 @@ impl Record for MbboDirectRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val as i32)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Long(self.mlst as i32)),
             _ => CycleRead::Absent,
         }
     }
@@ -749,8 +685,23 @@ impl Record for MbboDirectRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::recgbl::{alarm_status, rec_gbl_check_udf};
+    use crate::server::recgbl::{EventMask, alarm_status, rec_gbl_check_udf};
+    use crate::server::record::monitor::monitor_posts;
     use crate::server::record::{AlarmSeverity, CommonFields};
+
+    /// C `bitsFromVAL` ahead of `monitor()`'s posts (`mbboDirectRecord.c:240`):
+    /// the bits follow VAL, and the ones that moved post with VAL.
+    #[test]
+    fn monitor_derives_the_bits_from_val() {
+        let mut rec = MbboDirectRecord::default();
+        rec.val = 3;
+        let posted: Vec<String> = monitor_posts(&mut rec, EventMask::NONE)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(rec.bits[..3], [1, 1, 0]);
+        assert_eq!(posted, ["VAL", "B0", "B1"]);
+    }
 
     /// C `mbboDirectRecord.c:191` — the one base record that raises UDF with a
     /// bespoke message. The trait seam must carry it so the framework's central

@@ -117,6 +117,23 @@ impl Record for BiRecord {
         false
     }
 
+    /// C `biRecord.c:282-305`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::bi;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(bi::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(bi::RVAL, mask);
+            self.oraw = self.rval;
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "bi"
     }
@@ -150,45 +167,6 @@ impl Record for BiRecord {
         }
         self.skip_convert = false; // reset for next cycle
         Ok(ProcessOutcome::complete())
-    }
-
-    /// C `biRecord.c:298-299` posts RVAL with `monitor_mask | DBE_VALUE |
-    /// DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("RVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`biRecord.c:283-305`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::BI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw!=prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`biRecord.c:297-303`), minus the post. Outside init, `monitor()` is
-    /// the only writer of `oraw`, so an RVAL put posts again from its cycle
-    /// unless the cycle reads back the value `oraw` already holds.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval),
-        ))
     }
 
     fn set_device_did_compute(&mut self, did_compute: bool) {
@@ -386,7 +364,6 @@ impl Record for BiRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
             CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
             CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
@@ -398,7 +375,6 @@ impl Record for BiRecord {
         match (cell, value) {
             (CycleCell::Afvl, CycleValue::Double(v)) => self.afvl = v,
             (CycleCell::Lalm, CycleValue::UShort(v)) => self.lalm = v,
-            (CycleCell::Mlst, CycleValue::UShort(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
@@ -613,20 +589,5 @@ impl Record for BiRecord {
             "SIMM" => Some(MENU_SIMM),
             _ => None,
         }
-    }
-
-    /// C `biRecord.c:251-256` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
     }
 }

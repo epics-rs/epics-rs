@@ -31,10 +31,23 @@ fn int64in_metadata_override(
 // Alarm threshold fields (HIHI/HIGH/LOW/LOLO/HHSV/HSV/LSV/LLSV) are intentionally absent
 // from the field list so they route to RecordInstance::common.analog_alarm via
 // put_common_field, matching the path used by longin/ao/ai.
-static INT64IN_POSTED: [crate::server::record::FieldIx; 1] = crate::server::record::declared_set(
-    crate::server::record::dbd_generated::INT64IN_FIELDS,
-    ["VAL"],
-);
+/// C `int64inRecord.c:366-389`.
+fn int64in_monitor(rec: &mut Int64inRecord, m: &mut crate::server::record::Monitor<'_>) {
+    use crate::server::recgbl::{EventMask, check_delta};
+    let mut mask = m.alarm_mask();
+    check_delta(
+        &mut rec.mlst,
+        rec.val,
+        rec.mdel,
+        &mut mask,
+        EventMask::VALUE,
+    );
+    check_delta(&mut rec.alst, rec.val, rec.adel, &mut mask, EventMask::LOG);
+    m.post(
+        crate::server::record::dbd_generated::slots::int64in::VAL,
+        mask,
+    );
+}
 
 /// devI64inSoft.c returns `dbGetLink`'s status.
 const INT64IN_STATUS: crate::server::record::ProcessStatusRule =
@@ -51,12 +64,10 @@ const INT64IN_STATUS: crate::server::record::ProcessStatusRule =
 // never 2.
 // `soft_input_read_as`: devI64inSoft and devI64inSoftCallback read INP as
 // `DBR_INT64` (`devI64inSoft.c:40`, `devI64inSoftCallback.c:62`).
-// `process_posted_fields`: `monitor()` posts VAL alone (`int64inRecord.c:366-389`);
-// the SVAL and SIMM a cycle reads from SIOL/SIML stay silent.
 #[record(
     type = "int64in",
     metadata_override = int64in_metadata_override,
-    process_posted_fields = INT64IN_POSTED,
+    monitor = int64in_monitor,
     dset_owns_udf_on_computed,
     seeds_trackers,
     process_status = INT64IN_STATUS,

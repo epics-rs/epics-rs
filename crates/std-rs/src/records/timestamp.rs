@@ -1,11 +1,15 @@
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
-    EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, ProcessContext, ProcessOutcome, Record, ValuePostGate,
+    EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, FieldIx, Monitor, ProcessContext, ProcessOutcome,
+    Record, declared_field_ix,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
 use super::dbd_generated;
 use chrono::{Local, TimeZone};
+
+const RVAL: FieldIx = declared_field_ix(dbd_generated::TIMESTAMP_FIELDS, "RVAL");
 
 /// EPICS epoch: 1990-01-01 00:00:00 UTC
 const EPICS_EPOCH_OFFSET: i64 = 631152000;
@@ -200,7 +204,7 @@ impl Record for TimestampRecord {
         // RVAL is refreshed on every process (`timestampRecord.c:94`) — a caget
         // of RVAL between posts reads the current second — so only the
         // *posting* is gated, never the value. The OVAL compare and copy are
-        // C's `monitor()`'s, and live in `monitor_value_changed`.
+        // C's `monitor()`'s, and live in `Record::monitor`.
         self.val = formatted;
         self.rval = sec_past_epoch;
         Ok(ProcessOutcome::complete())
@@ -273,56 +277,21 @@ impl Record for TimestampRecord {
         self.tse = ctx.tse;
     }
 
-    /// C `monitor()` posts VAL only inside its `strncmp(oval, val)` gate
-    /// (`timestampRecord.c:158`), so an alarm alone posts nothing.
-    fn alarm_alone_posts_value(&self) -> bool {
-        false
-    }
-
-    /// C `monitor()`'s single gate: the `strncmp(oval, val)` string change
-    /// (`timestampRecord.c:158`). Reported here so the framework's VAL monitor
-    /// mask is live only on a cycle that re-rendered a different string — which
-    /// is also the gate `RVAL` hangs off (see
-    /// [`Self::fields_posted_with_value_mask`]).
-    /// C `timestampRecord.c:158-162` `monitor()`: the `strncmp(oval, val)`
-    /// mismatch posts VAL *and* RVAL and then copies VAL into OVAL. Compared
-    /// and committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
+    /// C `monitor()` (`timestampRecord.c:152-164`): VAL and RVAL, with the
+    /// alarm mask and `DBE_VALUE|DBE_LOG`, only when the rendered string moved
+    /// (`strncmp(oval, val)`), then OVAL takes VAL. An alarm alone posts
+    /// nothing, and RVAL, refreshed every process, posts only with VAL.
+    fn monitor(&mut self, m: &mut Monitor<'_>) {
+        if self.oval != self.val {
+            let mask = m.alarm_mask() | EventMask::VALUE | EventMask::LOG;
+            m.post_val(mask);
+            m.post_ix(RVAL, mask);
             self.oval.clone_from(&self.val);
         }
-        Some(changed)
-    }
-
-    /// C posts `RVAL` from *inside* the VAL-string-change guard, with VAL's own
-    /// monitor mask and with no test of RVAL's own value
-    /// (`db_post_events(&ptimestamp->rval, monitor_mask)`,
-    /// `timestampRecord.c:160`) — so the seconds count reaches monitors exactly
-    /// when the rendered string moves, and no more often.
-    ///
-    /// Left to the generic change-detection loop instead, `RVAL` posts on every
-    /// process that crosses a second — ~59 spurious `DBE_VALUE|DBE_LOG` events a
-    /// minute per subscriber under a coarse TST such as `HH:MM`, whose VAL only
-    /// changes once a minute.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        &[("RVAL", ValuePostGate::WithValue)]
     }
 
     fn clears_udf(&self) -> bool {
         true
-    }
-
-    /// C `monitor()` posts VAL and RVAL alone (`timestampRecord.c:158-162`).
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(
-            &const {
-                epics_base_rs::server::record::declared_set(
-                    dbd_generated::TIMESTAMP_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
     }
 }
 

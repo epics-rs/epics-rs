@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::device_support::Dpvt;
-use epics_base_rs::server::recgbl::{self, alarm_status};
+use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleCell, CycleHooks, CycleMarks, CyclePostMask, CycleRead,
     CycleValue, FieldDesc, FieldMetadataOverride, LinkType, OutTarget, ProcessAction,
@@ -473,17 +473,9 @@ impl EpidRecord {
             }
         }
 
-        // VAL deadband baselines (MLST/ALST) are NOT advanced here. C
-        // `epidRecord.c:346-374` `monitor()` computes `delta = mlst - val`,
-        // posts VAL when `delta > mdel`, and only THEN sets `mlst = val`
-        // — the post and the advance are one owner. In Rust that owner is
-        // the framework's `check_deadband_ext`: it reads MLST, fires the
-        // VAL monitor, then advances `mlst`/`alst` through
-        // `Record::put_cycle_cell`. Advancing
-        // them here (before that runs) made the framework see a zero delta
-        // and silently suppress every VAL post. `update_monitors` owns only
-        // the epid-specific previous-value fields above (`pp`/`ip`/`dp`/
-        // `cvlp`/...), not the MLST/ALST deadband state.
+        // VAL deadband baselines (MLST/ALST) are NOT advanced here: C
+        // `epidRecord.c:346-374` posts VAL and advances them in one place,
+        // `monitor()`, and advancing them first suppressed every VAL post.
     }
 }
 
@@ -501,41 +493,22 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 7] = [
     ("CVAL", CyclePostMask::ValueLog),
 ];
 
-const PROCESS_POSTED: [&str; 8] = ["VAL", "OVAL", "P", "I", "D", "DT", "ERR", "CVAL"];
 static MONITOR_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 7] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::EPID_FIELDS,
         MONITOR_POSTS_NAMED,
     );
-static PROCESS_POSTED_SET: [epics_base_rs::server::record::FieldIx; 8] =
-    epics_base_rs::server::record::declared_set(dbd_generated::EPID_FIELDS, PROCESS_POSTED);
 
 impl Record for EpidRecord {
     fn record_type(&self) -> &'static str {
         "epid"
     }
 
-    /// MLST and ALST are `SPC_NOMOD` to a client, so `put_field` refuses them;
-    /// the deadband's advance comes through here instead. Without it MLST
-    /// stayed 0 and a held VAL posted on every cycle.
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             _ => CycleRead::ByName,
         }
-    }
-
-    fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
-        match (cell, value) {
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (cell, value) => return self.put_field(cell.name(), value.into()),
-        }
-        Ok(())
     }
 
     /// `epidRecord.c:238-261` and `:263-286` are one switch with TWO windows,
@@ -725,15 +698,26 @@ impl Record for EpidRecord {
         CycleMarks::of(&MONITOR_POSTS, std::mem::take(&mut self.monitor_marks))
     }
 
-    /// `monitor()` posts VAL and its secondaries alone.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(&PROCESS_POSTED_SET)
-    }
-
-    /// The secondaries post from their own old copies, so a put that moved one
-    /// must not make the next cycle's walk post it again.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &PROCESS_POSTED[1..]
+    /// C `monitor()` (`epidRecord.c:340-410`): VAL against MDEL/ADEL with the
+    /// alarm mask, then the secondaries `update_monitors` marked.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mut mask = m.alarm_mask();
+        recgbl::check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        recgbl::check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post_val(mask);
+        m.post_marks(self.take_cycle_posted_fields(), mask);
     }
 
     fn get_field(&self, name: &str) -> Option<EpicsValue> {

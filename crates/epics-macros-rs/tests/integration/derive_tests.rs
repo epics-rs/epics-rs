@@ -682,9 +682,7 @@ fn soft_input_read_as_names_every_soft_dsets_request() {
 #[record(
     type = "seq",
     crate_path = "epics_base_rs",
-    take_cycle_posted_fields = take_marks,
-    fields_posted_only_when_marked = MARKED_ONLY,
-    process_posted_fields = POSTED
+    take_cycle_posted_fields = take_marks
 )]
 struct MarkingRecord {
     /// The marks, as bits: a derive member is a field.
@@ -705,38 +703,25 @@ static POSTS: [(
         ("DO0", epics_base_rs::server::record::CyclePostMask::Value),
     ],
 );
-const MARKED_ONLY: [&str; 2] = ["SELN", "DO0"];
-static POSTED: [epics_base_rs::server::record::FieldIx; 3] =
-    epics_base_rs::server::record::declared_set(
-        epics_base_rs::server::record::dbd_generated::SEQ_FIELDS,
-        ["VAL", "SELN", "DO0"],
-    );
 
 fn take_marks(rec: &mut MarkingRecord) -> epics_base_rs::server::record::CycleMarks {
     epics_base_rs::server::record::CycleMarks::of(&POSTS, std::mem::take(&mut rec.val) as u128)
 }
 
-/// The post attributes reach the named function and sets, and make the cycle
-/// take the marks; a type without them keeps the trait's empty answers.
+/// The post attribute reaches the named function and makes the cycle take the
+/// marks; a type without it keeps the trait's empty answer.
 #[test]
-fn post_attributes_forward_the_marks_and_the_claimed_set() {
+fn post_attribute_forwards_the_marks() {
     use epics_base_rs::server::record::CycleHooks;
 
     let mut rec = MarkingRecord { val: 0b10 };
     assert!(rec.cycle_hooks().has(CycleHooks::CYCLE_POSTED));
-    assert_eq!(rec.fields_posted_only_when_marked(), &MARKED_ONLY);
-    assert!(
-        rec.process_posted_fields()
-            .is_some_and(|set| std::ptr::eq(set, &POSTED[..]))
-    );
     let taken: Vec<_> = rec.take_cycle_posted_fields().collect();
     assert_eq!(taken, [POSTS[1]]);
     assert!(rec.take_cycle_posted_fields().is_empty());
 
     let mut plain = SoftLonginRecord { val: 0 };
     assert_eq!(plain.cycle_hooks(), CycleHooks::NONE);
-    assert!(plain.fields_posted_only_when_marked().is_empty());
-    assert!(plain.process_posted_fields().is_none());
     assert!(plain.take_cycle_posted_fields().is_empty());
 }
 

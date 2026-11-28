@@ -15,9 +15,8 @@
 //! `db_post_events` are NORD at `waveformRecord.c:148` and `:213`, HASH at
 //! `:319`, VAL at `:324`), so this is the whole of C's BUSY posting.
 //!
-//! The port reaches BUSY through the generic change-detecting subscriber walk,
-//! whose default aux mask is `alarm_bits | DBE_VALUE | DBE_LOG`
-//! (`record_instance.rs::collect_subscriber_posts`). On any cycle that also
+//! The port reached BUSY through a generic change-detecting subscriber walk,
+//! whose default aux mask was `alarm_bits | DBE_VALUE | DBE_LOG`. On any cycle that also
 //! moves the alarm — the very first process of a record does, born-UDF to
 //! NO_ALARM — that default adds a `DBE_ALARM` bit C does not send. A
 //! DBE_ALARM-only subscriber to `.BUSY` therefore woke up on arming, where the

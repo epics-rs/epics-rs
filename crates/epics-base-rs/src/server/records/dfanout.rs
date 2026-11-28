@@ -211,20 +211,28 @@ impl Record for DfanoutRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`dfanoutRecord.c:283-298`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::DFANOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `dfanoutRecord.c:283-299`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::dfanout::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -259,10 +267,6 @@ impl Record for DfanoutRecord {
             "SELM" => Some(DFANOUT_SELM_CHOICES),
             _ => None,
         }
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        true
     }
 
     /// C `dfanoutRecord.c:102-105`:
@@ -376,10 +380,6 @@ impl Record for DfanoutRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Hyst => CycleRead::Value(CycleValue::Double(self.hyst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             _ => CycleRead::Absent,
@@ -389,8 +389,6 @@ impl Record for DfanoutRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())

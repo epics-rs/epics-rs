@@ -1,7 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
-    CycleMarks, CyclePostMask, FieldMetadataOverride, Ftype, InputFetchPolicy, InputLinkRequest,
-    LinkReadAs, MonitorValueClasses, ProcessOutcome, Record,
+    FieldMetadataOverride, Ftype, InputFetchPolicy, InputLinkRequest, LinkReadAs, ProcessOutcome,
+    Record,
 };
 use crate::types::{EpicsValue, PvString};
 
@@ -13,9 +13,9 @@ const NUM_ARGS: usize = 21;
 /// `FTx`/`FTVx` to `DOUBLE`.
 const FTYPE_DOUBLE: i16 = 10;
 
-/// `EFLG` (`menu(aSubEFLG)`) — when the record posts output-array DB events.
+/// `EFLG` (`menu(aSubEFLG)`) — when the record posts output-array DB events;
+/// 0 is NEVER.
 /// C `aSubRecord.c::monitor` (the `switch (prec->eflg)`).
-const EFLG_NEVER: i16 = 0;
 const EFLG_ON_CHANGE: i16 = 1;
 const EFLG_ALWAYS: i16 = 2;
 
@@ -33,52 +33,6 @@ const ASUB_LFLG_CHOICES: &[&str] = &["IGNORE", "READ"];
 /// special` run `registryFunctionFind(prec->snam)` and refuse an unregistered
 /// name; in READ mode a SNAM put is not validated.
 const LFLG_IGNORE: i16 = 0;
-
-/// The output-array fields whose monitor posting `EFLG` gates: `VALA..VALU`
-/// (the output values) and `NEVA..NEVU` (their element counts). C
-/// `aSubRecord.c::monitor` posts `vala[i]` and `neva[i]` together inside the
-/// `EFLG` switch. Channel `i` is entries `2i` (`VALx`) and `2i + 1` (`NEVx`).
-const OUTPUT_EVENT_FIELDS: [&str; 2 * NUM_ARGS] = [
-    "VALA", "NEVA", "VALB", "NEVB", "VALC", "NEVC", "VALD", "NEVD", "VALE", "NEVE", "VALF", "NEVF",
-    "VALG", "NEVG", "VALH", "NEVH", "VALI", "NEVI", "VALJ", "NEVJ", "VALK", "NEVK", "VALL", "NEVL",
-    "VALM", "NEVM", "VALN", "NEVN", "VALO", "NEVO", "VALP", "NEVP", "VALQ", "NEVQ", "VALR", "NEVR",
-    "VALS", "NEVS", "VALT", "NEVT", "VALU", "NEVU",
-];
-
-/// `monitor()`'s output posts, `monitor_mask|DBE_VALUE|DBE_LOG` each.
-static OUTPUT_EVENT_POSTS: [(crate::server::record::FieldIx, CyclePostMask); 2 * NUM_ARGS] =
-    crate::server::record::uniform_post_table(
-        crate::server::record::dbd_generated::A_SUB_FIELDS,
-        &OUTPUT_EVENT_FIELDS,
-        CyclePostMask::MonitorValueLog,
-    );
-
-fn asub_output_event_fields() -> &'static [&'static str] {
-    &OUTPUT_EVENT_FIELDS
-}
-
-/// The CLOSED set of fields a process cycle of an aSub may post, under
-/// `EFLG != NEVER`: `VAL` plus [`asub_output_event_fields`]. `VAL` belongs in
-/// it because the deadband post is a post and the framework routes it through
-/// the same gate; the `EFLG == NEVER` arm is `VAL` alone.
-fn asub_posted_fields() -> crate::server::record::DeclaredFields {
-    static POSTED: [crate::server::record::FieldIx; 1 + 2 * NUM_ARGS] =
-        crate::server::record::declared_set(
-            crate::server::record::dbd_generated::A_SUB_FIELDS,
-            POSTED_FIELDS,
-        );
-    &POSTED
-}
-
-const POSTED_FIELDS: [&str; 1 + 2 * NUM_ARGS] = {
-    let mut t = ["VAL"; 1 + 2 * NUM_ARGS];
-    let mut i = 0;
-    while i < 2 * NUM_ARGS {
-        t[i + 1] = OUTPUT_EVENT_FIELDS[i];
-        i += 1;
-    }
-    t
-};
 
 /// aSub (array subroutine) record.
 ///
@@ -118,10 +72,6 @@ pub struct ASubRecord {
     /// posted (`aSubRecord.c:422-438`), seeded from them by the init tail.
     ovla: [EpicsValue; NUM_ARGS],
     onva: [i32; NUM_ARGS],
-    /// Bit `i`: `monitor()` posts `VALx` (`val_marks`) / `NEVx` (`nev_marks`)
-    /// this cycle, drained by [`Record::take_cycle_posted_fields`].
-    val_marks: u32,
-    nev_marks: u32,
     /// Bit `i`: `vala[i]`/`neva[i]` written since the last ON CHANGE
     /// `monitor()`, which left every clean channel equal to its `OVLx`.
     out_dirty: u32,
@@ -251,8 +201,6 @@ impl Default for ASubRecord {
             vala: std::array::from_fn(|_| channel_default(FTYPE_DOUBLE, 1)),
             ovla: std::array::from_fn(|_| channel_default(FTYPE_DOUBLE, 1)),
             onva: [1; NUM_ARGS],
-            val_marks: 0,
-            nev_marks: 0,
             out_dirty: 0,
             out: std::array::from_fn(|_| PvString::new()),
             wired_outs: Vec::new(),
@@ -482,18 +430,17 @@ fn copy_output(dst: &mut EpicsValue, src: &EpicsValue) {
 }
 
 impl ASubRecord {
-    /// [`Record::monitor_value_classes`] on a cycle with a `VALx`/`NEVx`
-    /// written since the last one: out of line, so a clean cycle takes no
-    /// frame.
-    #[inline(never)]
-    fn monitor_outputs(&mut self, changed: bool) -> MonitorValueClasses {
-        let marked = self.eflg == EFLG_ON_CHANGE && self.mark_changed_outputs();
-        monitor_classes(changed, marked)
-    }
-
     /// The ON CHANGE arm of C `monitor()` (`aSubRecord.c:422-438`) over the
-    /// channels written since it last ran; true when it marked any.
-    fn mark_changed_outputs(&mut self) -> bool {
+    /// channels written since it last ran: a clean one still equals its
+    /// `OVLx`/`ONVx`.
+    #[inline(never)]
+    fn post_changed_outputs(
+        &mut self,
+        m: &mut crate::server::record::Monitor<'_>,
+        mask: crate::server::recgbl::EventMask,
+    ) {
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::aSub;
         let mut dirty = std::mem::take(&mut self.out_dirty);
         while dirty != 0 {
             let i = dirty.trailing_zeros() as usize;
@@ -501,35 +448,13 @@ impl ASubRecord {
             let nev = self.neva[i];
             if nev != self.onva[i] || !same_prefix(&self.ovla[i], &self.vala[i], nev) {
                 copy_output(&mut self.ovla[i], &self.vala[i]);
-                self.val_marks |= 1 << i;
+                m.post(FieldSlot(aSub::VALA.0 + i as u16), mask);
                 if nev != self.onva[i] {
                     self.onva[i] = nev;
-                    self.nev_marks |= 1 << i;
+                    m.post(FieldSlot(aSub::NEVA.0 + i as u16), mask);
                 }
             }
         }
-        self.val_marks != 0
-    }
-
-    #[inline(never)]
-    fn take_output_marks(&mut self) -> CycleMarks {
-        let val_marks = std::mem::take(&mut self.val_marks);
-        let nev_marks = std::mem::take(&mut self.nev_marks);
-        let mut bits = 0u64;
-        for i in 0..NUM_ARGS {
-            bits |= u64::from(val_marks >> i & 1) << (2 * i);
-            bits |= u64::from(nev_marks >> i & 1) << (2 * i + 1);
-        }
-        CycleMarks::of(&OUTPUT_EVENT_POSTS, u128::from(bits))
-    }
-}
-
-fn monitor_classes(changed: bool, marked: bool) -> MonitorValueClasses {
-    MonitorValueClasses {
-        value: changed,
-        archive: changed,
-        hash_changed: false,
-        marked,
     }
 }
 
@@ -600,51 +525,7 @@ impl Record for ASubRecord {
     }
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
-        crate::server::record::CycleHooks::MONITOR_SETS
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
-    }
-
-    /// C `monitor()` (`aSubRecord.c:405-451`), entered once per cycle: VAL
-    /// against OVAL (`:414-417`), then under `EFLG=ON CHANGE` each `VALx`
-    /// against the `OVLx` it last posted, not against the cycle's start
-    /// (`:422-438`): a client put to `VALx` moves neither copy, so the next
-    /// cycle posts it again. The marks are made here and reported as
-    /// `marked`, so the cycle that made them takes them.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        if self.out_dirty == 0 {
-            return monitor_classes(changed, false);
-        }
-        self.monitor_outputs(changed)
-    }
-
-    /// `aSubRecord.c:414-417`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.val != self.oval;
-        if changed {
-            self.oval = self.val;
-        }
-        Some(changed)
-    }
-
-    fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        if self.val_marks == 0 {
-            return CycleMarks::NONE;
-        }
-        self.take_output_marks()
-    }
-
-    /// `VALx`/`NEVx` post from `monitor()`'s own `OVLx` test (or EFLG=ALWAYS),
-    /// never from the framework's change detection.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        asub_output_event_fields()
+        crate::server::record::CycleHooks::NONE
     }
 
     /// C `initFields` (`aSubRecord.c:118-121`, `:176-206`): pass 0 runs before
@@ -665,8 +546,26 @@ impl Record for ASubRecord {
         self.out_dirty = 0;
     }
 
-    fn alarm_alone_posts_value(&self) -> bool {
-        false
+    /// C `aSubRecord.c:406-451`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::aSub;
+        let mask = m.alarm_mask() | EventMask::VALUE | EventMask::LOG;
+        if self.val != self.oval {
+            m.post(aSub::VAL, mask);
+            self.oval = self.val;
+        }
+        match self.eflg {
+            EFLG_ON_CHANGE if self.out_dirty != 0 => self.post_changed_outputs(m, mask),
+            EFLG_ALWAYS => {
+                for i in 0..NUM_ARGS as u16 {
+                    m.post(FieldSlot(aSub::VALA.0 + i), mask);
+                    m.post(FieldSlot(aSub::NEVA.0 + i), mask);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -996,49 +895,6 @@ impl Record for ASubRecord {
         }
     }
 
-    fn force_posted_fields(&self) -> crate::server::record::DeclaredFields {
-        // EFLG=ALWAYS: C `monitor()` posts every `vala[i]`/`neva[i]` each
-        // process regardless of change — the framework's force-post path.
-        static OUTPUT_EVENTS: [crate::server::record::FieldIx; 2 * NUM_ARGS] =
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::A_SUB_FIELDS,
-                OUTPUT_EVENT_FIELDS,
-            );
-        if self.eflg == EFLG_ALWAYS {
-            &OUTPUT_EVENTS
-        } else {
-            &[]
-        }
-    }
-
-    /// C `aSubRecord.c` holds exactly five `db_post_events` calls, all inside
-    /// `monitor()` (`:405-451`): `VAL` on `val != oval`, and the
-    /// `vala[i]`/`neva[i]` pairs inside `switch (prec->eflg)`. There is none
-    /// for `a[i]`, `nea[i]`, `snam`/`onam`, `FTx`, `NOx` or `INPx` — yet
-    /// `fetch_values` (`:250-289`) writes `a[i]` and `nea[i]` on every cycle,
-    /// and under `LFLG=READ` rewrites `snam`/`onam` too. Naming the set C
-    /// posts is what keeps those writes silent; the blacklist this replaces
-    /// would have had to name every field the record may ever write, and the
-    /// ones `fetch_values` touches were missing from it, so an `INPA` that
-    /// moved emitted `.A` and `.NEA` events C cannot produce.
-    ///
-    /// The three-way `EFLG` switch is here, in one place: `NEVER` admits
-    /// `VAL` alone, the other two arms also admit the output pairs. They
-    /// differ only in whether an UNCHANGED pair still posts, which is
-    /// [`Record::force_posted_fields`].
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(if self.eflg == EFLG_NEVER {
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::A_SUB_FIELDS,
-                    ["VAL"],
-                )
-            }
-        } else {
-            asub_posted_fields()
-        })
-    }
-
     fn field_metadata_override(&self, field: &str) -> Option<FieldMetadataOverride> {
         // C `aSubRecord.c::get_precision` reports `prec->prec` as VAL's display
         // precision. (The per-channel value fields use their link's precision
@@ -1181,6 +1037,8 @@ impl Record for ASubRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
+    use crate::server::record::monitor::monitor_posts;
 
     /// Only wired OUTx pairs are driven, rewired by a put to OUTx and
     /// withheld while the cycle status is non-zero.
@@ -1219,13 +1077,18 @@ mod tests {
             EpicsValue::String(s) => s.as_bytes().as_ptr(),
             other => panic!("OVLA is {other:?}"),
         };
+        let posts_vala = |rec: &mut ASubRecord| {
+            monitor_posts(rec, EventMask::NONE)
+                .iter()
+                .any(|(name, _)| name == "VALA")
+        };
         rec.put_field("VALA", EpicsValue::String("first".into()))
             .unwrap();
-        assert!(rec.mark_changed_outputs());
+        assert!(posts_vala(&mut rec));
         let first = ovl_ptr(&rec);
         rec.put_field("VALA", EpicsValue::String("other".into()))
             .unwrap();
-        assert!(rec.mark_changed_outputs());
+        assert!(posts_vala(&mut rec));
         assert_eq!(ovl_ptr(&rec), first);
         assert_eq!(rec.ovla[0], EpicsValue::String("other".into()));
     }
@@ -1547,53 +1410,35 @@ mod tests {
         assert!(rec.field_metadata_override("SNAM").is_none());
     }
 
-    /// EFLG gates output-array posting. C `aSubRecord.c::monitor`:
-    /// NEVER posts no `VALx`/`NEVx`; ON CHANGE (default) leaves them to the
-    /// framework's change-detection; ALWAYS force-posts them every process.
+    /// EFLG gates output-array posting (`aSubRecord.c:418-451`): NEVER posts
+    /// no `VALx`/`NEVx`, ON CHANGE (default) the ones that moved, ALWAYS all
+    /// of them every cycle.
     #[test]
     fn eflg_drives_output_event_posting_policy() {
         let mut rec = ASubRecord::default();
-        // Default ON CHANGE: neither force-post nor suppress.
-        assert_eq!(rec.eflg, EFLG_ON_CHANGE);
-        assert!(rec.force_posted_fields().is_empty());
-        let names = |set: &[crate::server::record::FieldIx]| {
-            set.iter()
-                .map(|&ix| {
-                    crate::server::record::field_at(
-                        crate::server::record::dbd_generated::A_SUB_FIELDS,
-                        ix,
-                    )
-                    .expect("declared")
-                    .name
-                })
-                .collect::<Vec<_>>()
+        let posted = |rec: &mut ASubRecord| -> Vec<String> {
+            monitor_posts(rec, EventMask::NONE)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
         };
-        let posted = names(rec.process_posted_fields().expect("aSub closes the set"));
-        assert_eq!(posted.len(), NUM_ARGS * 2 + 1);
-        assert!(posted.contains(&"VAL"));
-        assert!(posted.contains(&"VALA"));
-        assert!(posted.contains(&"NEVU"));
-        // The input side is outside the set in every arm.
-        assert!(!posted.contains(&"A"));
-        assert!(!posted.contains(&"NEA"));
+        assert_eq!(rec.eflg, EFLG_ON_CHANGE);
+        rec.put_field("VALA", EpicsValue::Double(1.0)).unwrap();
+        assert_eq!(posted(&mut rec), ["VALA"]);
+        assert!(posted(&mut rec).is_empty());
 
-        // ALWAYS: VALx/NEVx force-posted every cycle (21 + 21 = 42 fields).
         rec.put_field("EFLG", EpicsValue::Short(EFLG_ALWAYS))
             .unwrap();
         assert_eq!(rec.get_field("EFLG"), Some(EpicsValue::Short(2)));
-        assert_eq!(rec.force_posted_fields().len(), NUM_ARGS * 2);
-        assert!(names(rec.force_posted_fields()).contains(&"VALA"));
-        assert!(names(rec.force_posted_fields()).contains(&"NEVU"));
-        assert_eq!(
-            rec.process_posted_fields().map(<[_]>::len),
-            Some(NUM_ARGS * 2 + 1)
-        );
+        let all = posted(&mut rec);
+        assert_eq!(all.len(), NUM_ARGS * 2);
+        assert!(all.iter().any(|name| name == "VALA"));
+        assert!(all.iter().any(|name| name == "NEVU"));
 
-        // NEVER: the set narrows to VAL, which C posts outside the switch.
-        rec.put_field("EFLG", EpicsValue::Short(EFLG_NEVER))
-            .unwrap();
-        assert!(rec.force_posted_fields().is_empty());
-        assert_eq!(rec.process_posted_fields().map(names), Some(vec!["VAL"]));
+        // NEVER (0).
+        rec.put_field("EFLG", EpicsValue::Short(0)).unwrap();
+        rec.put_field("VALA", EpicsValue::Double(2.0)).unwrap();
+        assert!(posted(&mut rec).is_empty());
     }
 
     /// EFLG loads from a `.db` menu label (C `field(EFLG,"ALWAYS")`).

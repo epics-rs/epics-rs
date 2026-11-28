@@ -162,6 +162,27 @@ impl Record for BoRecord {
         crate::server::record::CycleHooks::NONE
     }
 
+    /// C `boRecord.c:394-422`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::bo;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(bo::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(bo::RVAL, mask);
+            self.oraw = self.rval;
+        }
+        if self.orbv != self.rbv {
+            m.post(bo::RBV, mask);
+            self.orbv = self.rbv;
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "bo"
     }
@@ -338,55 +359,6 @@ impl Record for BoRecord {
         self.lalm = self.val;
     }
 
-    /// C `boRecord.c:411-420` posts RVAL and RBV with `monitor_mask |
-    /// DBE_VALUE | DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        use crate::server::record::ValuePostGate::OnChangeForced;
-        &[("RVAL", OnChangeForced), ("RBV", OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL and RBV from the record's own `oraw` and
-    /// `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL", "RBV"]
-    }
-
-    /// `monitor()` posts VAL, RVAL and RBV alone (`boRecord.c:398-421`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::BO_FIELDS,
-                    ["VAL", "RVAL", "RBV"],
-                )
-            },
-        )
-    }
-
-    /// VAL is the deadband field and RVAL/RBV are decided from `oraw`/`orbv`.
-    fn answers_own_posts(&self) -> bool {
-        true
-    }
-
-    /// C `if(prec->oraw!=prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`boRecord.c:411-415`) and its RBV twin, minus the post. Outside init,
-    /// `monitor()` is the only writer of `oraw`/`orbv`: a client that put
-    /// RVAL is left holding its own value when the cycle converts back to
-    /// the old one.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        if self.oraw == self.rval && self.orbv == self.rbv {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::unguarded(u64::from(rval) | u64::from(rbv) << 1)
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // DOL/OMSL: a real (DB/CA/PVA) link is fetched and applied to VAL
         // by the framework before process(). A *constant* DOL is applied
@@ -538,7 +510,6 @@ impl Record for BoRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -547,7 +518,6 @@ impl Record for BoRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::UShort(v)) => self.lalm = v,
-            (CycleCell::Mlst, CycleValue::UShort(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
@@ -802,20 +772,5 @@ impl Record for BoRecord {
         Some(crate::server::record::EnumSlots::Binary([
             &self.znam, &self.onam,
         ]))
-    }
-
-    /// C `boRecord.c:395-400` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
     }
 }

@@ -16,12 +16,15 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
 
-/// Each `process()` bumps N, writes it through COUT, marks X and changes Y
-/// without marking it. EMIT selects `Complete` over `CompleteNoEmit`.
+/// Each `process()` bumps N, writes it through COUT, marks X and changes Y,
+/// which only `monitor()` posts. EMIT selects `Complete` over
+/// `CompleteNoEmit`.
 #[derive(Default)]
 struct NoEmitRecord {
     n: f64,
     y: f64,
+    /// The Y `monitor()` last posted.
+    posted_y: f64,
     emit: bool,
     cout: String,
     marked: bool,
@@ -66,8 +69,11 @@ impl Record for NoEmitRecord {
             );
         CycleMarks::of(&X_POST, u128::from(std::mem::take(&mut self.marked)))
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["X"]
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        if self.y != self.posted_y {
+            m.post_named("Y", EventMask::VALUE | EventMask::LOG);
+            self.posted_y = self.y;
+        }
     }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         match name {

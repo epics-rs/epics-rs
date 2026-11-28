@@ -469,8 +469,8 @@ impl Record for ThrottleRecord {
             }
         }
 
-        // OVAL end-of-process update (C :297-302), whose VAL post is
-        // `monitor_value_changed`'s answer. `prec->oval` (the OVAL field) is
+        // OVAL end-of-process update (C :299-303), whose VAL post is
+        // `monitor()`'s. `prec->oval` (the OVAL field) is
         // distinct from the `prpvt->oval` that `valuePut` hands to
         // `dbPutLink`.
         self.val_moved = self.oval != self.val;
@@ -842,32 +842,20 @@ impl Record for ThrottleRecord {
         )
     }
 
-    /// C posts VAL, WAIT, SENT, STS and DRVLS from a process cycle, the last
-    /// four only where it calls `db_post_events` on them.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(
-            &const {
-                epics_base_rs::server::record::declared_set(
-                    dbd_generated::THROTTLE_FIELDS,
-                    ["VAL", "WAIT", "SENT", "STS", "DRVLS"],
-                )
-            },
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["WAIT", "SENT", "STS", "DRVLS"]
-    }
-
     /// C `checkAlarms` tests `udf == TRUE` (`throttleRecord.c:479`): a UDF
     /// of 2 written through an NPP link raises nothing at the next cooldown.
     fn udf_alarm_on_exact_one(&self) -> bool {
         true
     }
 
-    /// C `process()`'s closing VAL post (`throttleRecord.c:296-302`).
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        Some(std::mem::take(&mut self.val_moved))
+    /// C `process()`'s closing VAL post (`throttleRecord.c:298-305`): the
+    /// alarm mask, and `DBE_VALUE|DBE_LOG` when VAL moved off OVAL.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mut mask = m.alarm_mask();
+        if std::mem::take(&mut self.val_moved) {
+            mask |= EventMask::VALUE | EventMask::LOG;
+        }
+        m.post_val(mask);
     }
 
     /// C `valuePut`'s `dbPutLink` result branch (throttleRecord.c:564-575):

@@ -211,8 +211,28 @@ impl Record for LongoutRecord {
         crate::server::record::CycleHooks::OUTPUT_HOOKS
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `longoutRecord.c:372-395`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_delta};
+        let mut mask = m.alarm_mask();
+        check_delta(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_delta(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::longout::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -285,18 +305,6 @@ impl Record for LongoutRecord {
         }
     }
 
-    /// `monitor()` posts VAL alone (`longoutRecord.c:371-395`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LONGOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         if !self.skip_convert && self.drvh > self.drvl {
             self.val = self.val.clamp(self.drvl, self.drvh);
@@ -347,10 +355,6 @@ impl Record for LongoutRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Long(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Long(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Long(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Long(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Long(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -362,16 +366,6 @@ impl Record for LongoutRecord {
                 self.validate_put("LALM", &CycleValue::Long(v).lend())?;
                 self.lalm = v;
                 self.on_put("LALM");
-            }
-            (CycleCell::Alst, CycleValue::Long(v)) => {
-                self.validate_put("ALST", &CycleValue::Long(v).lend())?;
-                self.alst = v;
-                self.on_put("ALST");
-            }
-            (CycleCell::Mlst, CycleValue::Long(v)) => {
-                self.validate_put("MLST", &CycleValue::Long(v).lend())?;
-                self.mlst = v;
-                self.on_put("MLST");
             }
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }

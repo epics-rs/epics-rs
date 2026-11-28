@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 
+use epics_base_rs::server::database::ProcStack;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::server::recgbl::EventMask;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 #[epics_macros_rs::epics_test]
 async fn the_first_monitor_posts_the_loaded_val() {
@@ -18,12 +20,27 @@ async fn the_first_monitor_posts_the_loaded_val() {
         .await
         .unwrap();
     let rec = db.get_record("C").unwrap();
-    let mut inst = rec.write();
-    let trackers = ["MLST", "ALST", "LALM"].map(|f| inst.record.get_field(f));
-    assert_eq!(
-        inst.check_deadband_ext(),
-        (true, true),
-        "value and archive post"
-    );
+    let (trackers, mut reader) = {
+        let mut inst = rec.write();
+        (
+            ["MLST", "ALST", "LALM"].map(|f| inst.record.get_field(f)),
+            inst.add_subscriber(
+                "VAL",
+                1,
+                DbFieldType::Double,
+                (EventMask::VALUE | EventMask::LOG).bits(),
+            )
+            .unwrap(),
+        )
+    };
     assert_eq!(trackers, [const { Some(EpicsValue::Double(0.0)) }; 3]);
+    db.process_record_with_links("C", &mut ProcStack::new())
+        .await
+        .unwrap();
+    let mask = std::iter::from_fn(|| reader.try_recv().ok())
+        .fold(EventMask::NONE, |mask, ev| mask | ev.mask());
+    assert!(
+        mask.contains(EventMask::VALUE | EventMask::LOG),
+        "value and archive post: {mask:?}"
+    );
 }

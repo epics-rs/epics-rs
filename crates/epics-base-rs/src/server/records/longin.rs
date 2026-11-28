@@ -19,10 +19,23 @@ fn longin_metadata_override(
         })
 }
 
-static LONGIN_POSTED: [crate::server::record::FieldIx; 1] = crate::server::record::declared_set(
-    crate::server::record::dbd_generated::LONGIN_FIELDS,
-    ["VAL"],
-);
+/// C `longinRecord.c:373-396`.
+fn longin_monitor(rec: &mut LonginRecord, m: &mut crate::server::record::Monitor<'_>) {
+    use crate::server::recgbl::{EventMask, check_delta};
+    let mut mask = m.alarm_mask();
+    check_delta(
+        &mut rec.mlst,
+        rec.val,
+        rec.mdel,
+        &mut mask,
+        EventMask::VALUE,
+    );
+    check_delta(&mut rec.alst, rec.val, rec.adel, &mut mask, EventMask::LOG);
+    m.post(
+        crate::server::record::dbd_generated::slots::longin::VAL,
+        mask,
+    );
+}
 
 /// devLiSoft.c returns `dbGetLink`'s status.
 const LONGIN_STATUS: crate::server::record::ProcessStatusRule =
@@ -41,12 +54,10 @@ const LONGIN_STATUS: crate::server::record::ProcessStatusRule =
 // `processLi:1057-1060` writes `pr->udf = 0` itself before returning 0.
 // `soft_input_read_as`: devLiSoft and devLiSoftCallback read INP as
 // `DBR_LONG` (`devLiSoft.c:51`, `devLiSoftCallback.c:62`).
-// `process_posted_fields`: `monitor()` posts VAL alone (`longinRecord.c:373-396`);
-// the SVAL and SIMM a cycle reads from SIOL/SIML stay silent.
 #[record(
     type = "longin",
     metadata_override = longin_metadata_override,
-    process_posted_fields = LONGIN_POSTED,
+    monitor = longin_monitor,
     dset_owns_udf_on_computed,
     seeds_trackers,
     process_status = LONGIN_STATUS,

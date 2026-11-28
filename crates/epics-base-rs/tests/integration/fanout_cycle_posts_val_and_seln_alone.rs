@@ -18,8 +18,7 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::database::filters::{FilteredMonitorEvent, SubscriptionFilter};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::{EventMask, alarm_condition_string};
-use epics_base_rs::server::record::{MENU_ALARM_SEVR, Record};
-use epics_base_rs::server::records::fanout::FanoutRecord;
+use epics_base_rs::server::record::MENU_ALARM_SEVR;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 const DB: &str = r#"
@@ -158,19 +157,4 @@ async fn fanout_cycle_posts_val_and_seln_alone_as_softioc_does() {
     assert_eq!(got[0], VALUE, "DBE_VALUE");
     assert_eq!(got[1], ALARM, "DBE_ALARM");
     assert_eq!(got[2], LOG, "DBE_LOG");
-}
-
-/// No field outside VAL and SELN is written by a fanout cycle today, so the
-/// stream above cannot see the closed set; this holds the declaration itself.
-#[test]
-fn fanout_closes_its_cycle_posts_to_val_and_seln() {
-    assert_eq!(
-        FanoutRecord::default().process_posted_fields(),
-        Some(
-            &epics_base_rs::server::record::declared_set(
-                epics_base_rs::server::record::dbd_generated::FANOUT_FIELDS,
-                ["VAL", "SELN"],
-            )[..]
-        )
-    );
 }

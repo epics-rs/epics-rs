@@ -132,15 +132,6 @@ struct CalcPass {
     inputs: ArrayInputs,
 }
 
-/// C `monitor()`'s AVAL/OAV post masks (`aCalcoutRecord.c:996-1000`):
-/// `monitor_mask` plus `DBE_VALUE` for an MDEL crossing, `DBE_LOG` for an
-/// ADEL crossing, in [`AcalcoutRecord::monitor_array`]'s row order.
-const AVAL_OAV_MASKS: [CyclePostMask; 3] = [
-    CyclePostMask::MonitorValue,
-    CyclePostMask::MonitorLog,
-    CyclePostMask::MonitorValueLog,
-];
-
 const ARR_NAMES: [&str; 12] = [
     "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ", "KK", "LL",
 ];
@@ -551,12 +542,9 @@ pub struct AcalcoutRecord {
     /// alone (`aCalcoutRecord.c:341`, `:424`), TAKEN with `amask_posts`.
     dlya_moved: bool,
     /// C `pavl`/`poav` — `monitor()`'s previous AVAL/OAV, `nelm` long, written
-    /// only by [`Self::complete_cycle`].
+    /// only by [`Record::monitor`].
     pavl: Vec<f64>,
     poav: Vec<f64>,
-    /// AVAL (bit 0) and OAV (bit 1) posts `monitor()` made, taken by
-    /// `take_cycle_posted_fields`.
-    aval_oav_posts: u8,
     /// AMEM + PMEM, and the ledger of which array buffers C would have
     /// `calloc`'d by now. The ONE thing allowed to add to AMEM — see
     /// [`array_mem`].
@@ -653,7 +641,6 @@ impl Default for AcalcoutRecord {
             dlya_moved: false,
             pavl: Vec::new(),
             poav: Vec::new(),
-            aval_oav_posts: 0,
             mem: ArrayMem::default(),
             newm: 0,
             calc_posts: 0,
@@ -703,54 +690,12 @@ impl AcalcoutRecord {
         false
     }
 
-    /// Current array element count (C `acalcGetNumElements`,
-    /// `aCalcoutRecord.c:160-168`): `NUSE` when `0 < NUSE < NELM`, else
-    /// `NELM`. At least 1 (C always `calloc(nelm)` with `nelm >= 1`).
-    /// C `monitor()`'s array-memory half, and the ONLY way `process()` may say
-    /// "this cycle completed".
-    ///
-    /// `monitor()` allocates the two previous-value buffers before it uses them
-    /// and then closes the cycle's AMEM accounting:
-    ///
-    /// ```c
-    /// if (pcalc->pavl == NULL) { pcalc->pavl = calloc(...); pcalc->amem += ...; }
-    /// if (pcalc->poav == NULL) { pcalc->poav = calloc(...); pcalc->amem += ...; }
-    /// ...
-    /// if (pcalc->amem != pcalc->pmem) { db_post_events(...); pcalc->pmem = pcalc->amem; }
-    /// ```
-    ///
-    /// C reaches it from `process()`'s tail (`:442`) — so from every path that
-    /// does NOT `return(ASYNC)` first. That is exactly the set of paths here
-    /// that return [`ProcessOutcome::complete`]: the ODLY continuation (C's
-    /// `pcalc->dlya` branch falls through to the tail), the failed fetch gate
-    /// (C skips `doCalc`/`afterCalc` and falls through), and the normal tail.
-    /// The ODLY *delaying* cycle is the one C returns ASYNC from before
-    /// `monitor()`, and it returns `AsyncPendingNotify` here — it must not come
-    /// through this owner, and cannot, because it does not build a `complete()`.
-    ///
-    /// Returning the outcome rather than being a plain side-effect call is the
-    /// point: a completing return that skipped the previous-value charges would
-    /// have to write `ProcessOutcome::complete()` itself, and there is now no
-    /// reason to.
-    fn complete_cycle(&mut self) -> ProcessOutcome {
-        self.mem.allocate(ArrayBuf::Pavl, self.nelm);
-        self.mem.allocate(ArrayBuf::Poav, self.nelm);
-        let (n, nelm) = (self.num_elements(), self.nelm as usize);
-        let (mdel, adel) = (self.mdel, self.adel);
-        let aval = Self::monitor_array(&mut self.pavl, &self.aval, n, nelm, mdel, adel);
-        let oav = Self::monitor_array(&mut self.poav, &self.oav, n, nelm, mdel, adel);
-        self.aval_oav_posts = aval | oav << 3;
-        self.mem.sync();
-        ProcessOutcome::complete()
-    }
-
     /// C `monitor()`'s AVAL/OAV test (`aCalcoutRecord.c:985-1021`): a post when
     /// any of the first `numElements` elements moved past MDEL or ADEL against
     /// the previous copy, which only a post advances. Elements past NUSE are
     /// neither compared nor copied, so a NUSE change alone posts nothing.
     ///
-    /// Returns the post's bit in its field's three [`AVAL_OAV_MASKS`] rows,
-    /// 0 for no post.
+    /// Returns the events the post adds to `monitor_mask`, empty for none.
     fn monitor_array(
         prev: &mut Vec<f64>,
         cur: &[f64],
@@ -758,7 +703,8 @@ impl AcalcoutRecord {
         nelm: usize,
         mdel: f64,
         adel: f64,
-    ) -> u8 {
+    ) -> crate::server::recgbl::EventMask {
+        use crate::server::recgbl::EventMask;
         if prev.len() < nelm {
             prev.resize(nelm, 0.0);
         }
@@ -770,16 +716,20 @@ impl AcalcoutRecord {
             diff_mdel |= delta > mdel;
             diff_adel |= delta > adel;
         }
-        let row = match (diff_mdel, diff_adel) {
-            (false, false) => return 0,
-            (true, false) => 0,
-            (false, true) => 1,
-            (true, true) => 2,
-        };
+        if !(diff_mdel || diff_adel) {
+            return EventMask::NONE;
+        }
         for (i, p) in prev[..n].iter_mut().enumerate() {
             *p = at(i);
         }
-        1 << row
+        let mut events = EventMask::NONE;
+        if diff_mdel {
+            events |= EventMask::VALUE;
+        }
+        if diff_adel {
+            events |= EventMask::LOG;
+        }
+        events
     }
 
     /// The `SPC_DBADDR` field name → the buffer C's `cvt_dbaddr` /
@@ -1249,6 +1199,22 @@ impl Record for AcalcoutRecord {
             .union(crate::server::record::CycleHooks::CONTINUATION)
             .union(crate::server::record::CycleHooks::OUTPUT_HOOKS)
             .union(crate::server::record::CycleHooks::LINK_CHECK)
+            .union(crate::server::record::CycleHooks::PRE_INPUT)
+    }
+
+    /// C `process()`'s `!pact` arm copies A..L into PA..PL before
+    /// `fetch_values` (`aCalcoutRecord.c:393-395`), so `monitor()` posts an
+    /// input this cycle's fetch moved. The ODLY continuation (DLYA 1) is the
+    /// `pact` arm, which copies nothing.
+    fn pre_input_link_actions(
+        &mut self,
+        _dol_is_constant: bool,
+        _dpvt: &mut crate::server::device_support::Dpvt,
+    ) -> crate::server::record::ProcessActions {
+        if self.dlya != 1 {
+            self.pa = self.num_vals;
+        }
+        crate::server::record::ProcessActions::new()
     }
 
     fn link_check(&mut self) -> Option<LinkCheck<'_>> {
@@ -1265,8 +1231,59 @@ impl Record for AcalcoutRecord {
         self.put_report.take()
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `aCalcoutRecord.c:938-1050`, reached from every pass that does not
+    /// `return(ASYNC)` first (`:443`). AA..LL post from NEWM alone, the arrays
+    /// whose INAA..INLL link delivered a change (`fetch_values`, `:1104-1106`):
+    /// C keeps no previous copy of an array. The NUSE clamp and AMEM post
+    /// through their marks.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::acalcout;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(acalcout::VAL, mask);
+        self.mem.allocate(ArrayBuf::Pavl, self.nelm);
+        self.mem.allocate(ArrayBuf::Poav, self.nelm);
+        let (n, nelm) = (self.num_elements(), self.nelm as usize);
+        let (mdel, adel) = (self.mdel, self.adel);
+        let aval = Self::monitor_array(&mut self.pavl, &self.aval, n, nelm, mdel, adel);
+        if !aval.is_empty() {
+            m.post(acalcout::AVAL, mask | aval);
+        }
+        let oav = Self::monitor_array(&mut self.poav, &self.oav, n, nelm, mdel, adel);
+        if !oav.is_empty() {
+            m.post(acalcout::OAV, mask | oav);
+        }
+        let posts = mask | EventMask::VALUE | EventMask::LOG;
+        let alarm = mask.intersects(EventMask::ALARM);
+        m.post_moved(acalcout::A, &self.num_vals, &mut self.pa, alarm, posts);
+        let mut newm = std::mem::take(&mut self.newm) & ((1 << ARR_NAMES.len()) - 1);
+        while newm != 0 {
+            let i = newm.trailing_zeros() as u16;
+            newm &= newm - 1;
+            m.post(FieldSlot(acalcout::AA.0 + i), posts);
+        }
+        if self.povl != self.oval {
+            m.post(acalcout::OVAL, posts);
+            self.povl = self.oval;
+        }
+        self.mem.sync();
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -1399,7 +1416,7 @@ impl Record for AcalcoutRecord {
             self.dlya_moved = true;
             self.cached_should_output = self.pending_output;
             self.pending_output = false;
-            return Ok(self.complete_cycle());
+            return Ok(ProcessOutcome::complete());
         }
 
         let n = self.num_elements();
@@ -1416,12 +1433,6 @@ impl Record for AcalcoutRecord {
         self.mem.allocate(ArrayBuf::Aval, self.nelm);
         self.mem.allocate(ArrayBuf::Oav, self.nelm);
 
-        // C `process` line 393-395: snapshot scalar inputs (so PA..PL track
-        // the values used in this calc). The framework fetches inputs before
-        // `process()`, so these equal the current A..L. Runs BEFORE the fetch
-        // gate below — C does it before calling `fetch_values`.
-        self.pa = self.num_vals;
-
         // C `aCalcoutRecord.c::process` (399-414) wraps BOTH `doCalc` and
         // `afterCalc` in `if (fetch_values(pcalc)==0)`, and `fetch_values`
         // (1066-1067) returns at the first failing `dbGetLink`. So a failed
@@ -1434,7 +1445,7 @@ impl Record for AcalcoutRecord {
         // link — still runs, and the framework owns that.
         if self.fetch_gate_failed {
             self.cached_should_output = false;
-            return Ok(self.complete_cycle());
+            return Ok(ProcessOutcome::complete());
         }
 
         self.calc_alarm = false;
@@ -1560,11 +1571,6 @@ impl Record for AcalcoutRecord {
         // of VAL/OVAL during the ODLY window observed IVOV ODLY-seconds early;
         // it was also redundant with the hook. The hook is the single owner.
 
-        // POVL tracks OVAL (C monitor line 1039-1042) AFTER execOutput; the
-        // framework posts OVAL on change, so this is the exposed previous-OVAL
-        // value only.
-        self.povl = self.oval;
-
         // ODLY (C `aCalcoutRecord.c::process`/`afterCalc` lines 338-346): when
         // an output should fire and ODLY > 0, defer the OUT-link write by ODLY
         // seconds. The delaying cycle sets DLYA=1, posts it (DBE_VALUE),
@@ -1591,7 +1597,7 @@ impl Record for AcalcoutRecord {
             });
         }
 
-        Ok(self.complete_cycle())
+        Ok(ProcessOutcome::complete())
     }
 
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
@@ -1808,10 +1814,6 @@ impl Record for AcalcoutRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Hyst => CycleRead::Value(CycleValue::Double(self.hyst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             _ => CycleRead::Absent,
@@ -1821,8 +1823,6 @@ impl Record for AcalcoutRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
@@ -2226,9 +2226,8 @@ impl Record for AcalcoutRecord {
                     .ok_or_else(|| CaError::TypeMismatch("MDEL".into()))?;
                 Ok(())
             }
-            // SPC_NOMOD trackers — accept the framework's internal deadband/
-            // alarm writes (`store_monitor_last_posted` "MLST"/"ALST",
-            // `store_analog_lalm` "LALM").
+            // SPC_NOMOD trackers — accept the framework's internal alarm
+            // write (`store_analog_lalm` "LALM").
             "LALM" => {
                 self.lalm = value
                     .to_f64()
@@ -2574,132 +2573,26 @@ impl Record for AcalcoutRecord {
         }
     }
 
-    /// C's process-cycle `db_post_events` set (`afterCalc`, `monitor()`, the
-    /// NUSE clamp); DLYA posts as a process mark. AMASK, NEWM and CACT are written every
-    /// cycle and only ever read, so the set is closed rather than blacklisted.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::ACALCOUT_FIELDS,
-                    [
-                        "VAL", "AVAL", "OAV", "OVAL", "AMEM", "NUSE", "A", "B", "C", "D", "E", "F",
-                        "G", "H", "I", "J", "K", "L", "AA", "BB", "CC", "DD", "EE", "FF", "GG",
-                        "HH", "II", "JJ", "KK", "LL",
-                    ],
-                )
-            },
-        )
-    }
-
-    /// Scalar inputs `A..L` are re-posted on a cycle whose
-    /// alarm transition fired, even when their value did not change: C
-    /// `monitor()` posts each with `monitor_mask|DBE_VALUE|DBE_LOG` when
-    /// `(*pnew != *pprev) || (monitor_mask & DBE_ALARM)`
-    /// (aCalcoutRecord.c:1024-1029). The array inputs (`newm`-gated) and `OVAL`
-    /// (change-gated) are NOT in this set, so they are omitted.
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::ACALCOUT_FIELDS,
-                ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"],
-            )
-        }
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
-    /// SPC_NOMOD / internal trackers that this record mutates in `process()` /
-    /// `check_alarms` but C `monitor()` never posts. Listing them keeps the
-    /// framework's generic change-detection from over-posting their monitors
-    /// (cf. permissive/state OVAL).
-    /// PMEM is here for the reason the list exists: `aCalcoutRecord.c` posts
-    /// `&pcalc->amem` at all nine of its post sites and `&pcalc->pmem` at none
-    /// of them. PMEM is AMEM's last-posted copy — the guard in `monitor()`'s
-    /// `if (pcalc->amem != pcalc->pmem)` — so it moves on every cycle that
-    /// charges memory, and change detection would turn each of those into a
-    /// `.PMEM` event C never sends.
-    fn event_posted_fields(&self) -> &'static [&'static str] {
-        &[
-            "PVAL", "POVL", "LALM", "ALST", "MLST", "CSTAT", "PMEM", "PA", "PB", "PC", "PD", "PE",
-            "PF", "PG", "PH", "PI", "PJ", "PK", "PL",
-        ]
-    }
-
-    /// C posts an aCalcout array field from a per-cycle BIT MASK, and neither
-    /// mask consults the value — a store that writes the value the field already
-    /// held still posts.
-    ///
-    /// `afterCalc` (`aCalcoutRecord.c:294-298`), the AMASK half:
-    ///
-    /// ```c
-    /// /* post array fields that aCalcPerform wrote to. */
-    /// for (j=0, panew=&pcalc->aa; j<ARRAY_MAX_FIELDS; j++, panew++) {
-    ///     if (*panew && (pcalc->amask & (1<<j))) {
-    ///         db_post_events(pcalc, *panew, DBE_VALUE|DBE_LOG);
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// AMASK is the mask of arrays the EXPRESSION stored into: aCalcPerform
-    /// zeroes it at the top of every run (`aCalcPerform.c:326`) and sets bit i
-    /// in `STORE_AA..STORE_LL` (`:485-487`), so it is exactly this cycle's
-    /// stores. `AA := AA` sets the bit, changes nothing, and still posts AA —
-    /// the case the framework's change-detection loop drops.
-    ///
-    /// The other mask is NEWM — the arrays whose INAA..INLL LINK delivered a
-    /// changed value this cycle (`fetch_values`, see
-    /// [`AcalcoutRecord::put_field_internal`]). `monitor()` (`:1031-1036`) posts
-    /// those the same way and then clears the mask:
-    ///
-    /// ```c
-    /// for (i=0, panew=&pcalc->aa; i<ARRAY_MAX_FIELDS; i++, panew++) {
-    ///     if (*panew && (pcalc->newm & (1<<i))) {
-    ///         db_post_events(pcalc, *panew, monitor_mask|DBE_VALUE|DBE_LOG);
-    ///     }
-    /// }
-    /// pcalc->newm = 0;
-    /// ```
-    ///
-    /// A link-delivered change is usually also a value change, so the framework's
-    /// change detection covers most of it — but not when the field was moved
-    /// under the subscriber by a client caput, which posts the put's value and
-    /// does NOT advance `last_posted`. The link then re-delivering the ORIGINAL
-    /// value is a no-op to change detection and a NEWM post in C: without this
-    /// the caput value is the last thing the subscriber ever hears, and it is
-    /// wrong.
-    ///
-    /// AMASK's posts are `afterCalc`'s, made inside `process()`, so they are
-    /// taken by [`Record::take_process_posted_fields`]; this take holds NEWM,
-    /// which accumulates across `fetch_values` calls until `monitor()` zeroes it.
+    /// The posts made outside `monitor()` that wait for a drain: the NUSE
+    /// clamp's, with the mask of the C site that made it, AMEM's from a
+    /// `dbGet`/`dbPut` charge or `monitor()`'s tail (the one cell both share,
+    /// see `array_mem`), and `special()`'s CLCV/OCLV (`aCalcoutRecord.c:478`,
+    /// `:490`), a literal DBE_VALUE.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         /// NUSE then AMEM, one entry per mask (`CyclePostMask` order), then
-        /// each array's NEWM post, then `monitor()`'s AVAL and OAV, one entry
-        /// per [`AVAL_OAV_MASKS`] row, then `special()`'s CLCV and OCLV.
-        const POSTS_NAMED: [(&str, CyclePostMask); 14 + ARR_NAMES.len()] = {
+        /// CLCV and OCLV.
+        const POSTS_NAMED: [(&str, CyclePostMask); 8] = {
             use CyclePostMask::{MonitorValueLog, Value, ValueLog};
-            let mut table = [("NUSE", Value); 14 + ARR_NAMES.len()];
-            table[1] = ("NUSE", ValueLog);
-            table[2] = ("NUSE", MonitorValueLog);
-            table[3] = ("AMEM", Value);
-            table[4] = ("AMEM", ValueLog);
-            table[5] = ("AMEM", MonitorValueLog);
-            let mut i = 0;
-            while i < ARR_NAMES.len() {
-                table[6 + i] = (ARR_NAMES[i], MonitorValueLog);
-                i += 1;
-            }
-            let mut j = 0;
-            while j < AVAL_OAV_MASKS.len() {
-                table[6 + ARR_NAMES.len() + j] = ("AVAL", AVAL_OAV_MASKS[j]);
-                table[9 + ARR_NAMES.len() + j] = ("OAV", AVAL_OAV_MASKS[j]);
-                j += 1;
-            }
-            table[12 + ARR_NAMES.len()] = ("CLCV", Value);
-            table[13 + ARR_NAMES.len()] = ("OCLV", Value);
-            table
+            [
+                ("NUSE", Value),
+                ("NUSE", ValueLog),
+                ("NUSE", MonitorValueLog),
+                ("AMEM", Value),
+                ("AMEM", ValueLog),
+                ("AMEM", MonitorValueLog),
+                ("CLCV", Value),
+                ("OCLV", Value),
+            ]
         };
         fn slot(mask: CyclePostMask) -> u32 {
             match mask {
@@ -2715,37 +2608,19 @@ impl Record for AcalcoutRecord {
                 }
             }
         }
-        let newm = std::mem::take(&mut self.newm);
         let mut bits = 0u64;
-        // C's NUSE clamp post, with the mask of whichever C site made it. Marked
-        // by `clamp_nuse`, the only site that can clamp.
         if let Some(mask) = self.nuse_post_pending.take() {
             bits |= 1 << slot(mask);
         }
-        // C's `db_post_events(pcalc, &pcalc->amem, ...)`, marked by whichever
-        // `ArrayMem` operation made it — `monitor()`'s tail with the cycle's
-        // `monitor_mask`, or a `put_array_info` charge with a literal
-        // DBE_VALUE|DBE_LOG. The put path has no process cycle behind it, so
-        // without the mark that post has no carrier at all.
         if let Some(mask) = self.mem.take_post() {
             bits |= 1 << (3 + slot(mask));
         }
-        // C `monitor()` (`:1034`), with `monitor_mask` folded in. An array the
-        // expression STORED into and whose input link ALSO delivered a change
-        // is posted from both `afterCalc` and here — two events, two masks.
-        // C reads only bits `0..ARRAY_MAX_FIELDS`; a put can set the rest.
-        bits |= u64::from(newm & ((1 << ARR_NAMES.len()) - 1)) << 6;
-        // C `monitor()` (`:1000`, `:1017`), marked by `complete_cycle`.
-        bits |= u64::from(std::mem::take(&mut self.aval_oav_posts)) << (6 + ARR_NAMES.len());
-        // C `special()` (`aCalcoutRecord.c:478`, `:490`), a literal DBE_VALUE.
-        bits |= std::mem::take(&mut self.calc_posts) << (12 + ARR_NAMES.len());
-        static POSTS: [(
-            crate::server::record::FieldIx,
-            crate::server::record::CyclePostMask,
-        ); 14 + ARR_NAMES.len()] = crate::server::record::declared_post_table(
-            crate::server::record::dbd_generated::ACALCOUT_FIELDS,
-            POSTS_NAMED,
-        );
+        bits |= std::mem::take(&mut self.calc_posts) << 6;
+        static POSTS: [(crate::server::record::FieldIx, CyclePostMask); 8] =
+            crate::server::record::declared_post_table(
+                crate::server::record::dbd_generated::ACALCOUT_FIELDS,
+                POSTS_NAMED,
+            );
         CycleMarks::of(&POSTS, u128::from(bits))
     }
 
@@ -2775,25 +2650,6 @@ impl Record for AcalcoutRecord {
             u128::from(std::mem::take(&mut self.amask_posts)) | dlya,
         )
     }
-
-    /// AA..LL post from AMASK/NEWM and from nothing else. C `monitor()` keeps a
-    /// previous copy of every SCALAR input (PA..PL, `aCalcoutRecord.c:1024-1029`)
-    /// and of OVAL (POVL, `:1039`) and compares them — but it keeps NO previous
-    /// copy of an array and compares no array anywhere. The only array
-    /// comparison in the record is inside `fetch_values` (`:1104-1106`), against
-    /// the link's own previous delivery, and its result IS the NEWM bit.
-    ///
-    /// (PAA exists, but it is `fetch_values`' scratch buffer for exactly that
-    /// comparison — one buffer reused for every link, not a per-field previous
-    /// value.)
-    ///
-    /// AVAL and OAV post from `monitor()`'s own PAVL/POAV test, marked by
-    /// `AcalcoutRecord::complete_cycle`.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &[
-            "AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH", "II", "JJ", "KK", "LL", "AVAL", "OAV",
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -2806,28 +2662,37 @@ mod tests {
             .expect("declared")
             .name
     }
+    use crate::server::recgbl::EventMask;
     use crate::server::record::FieldDeclaration;
+    use crate::server::record::monitor::monitor_posts;
 
-    /// NEWM bits past LL mark nothing: a put of any value posts only the
-    /// arrays C's `monitor()` loop reads (`i < ARRAY_MAX_FIELDS`).
+    /// One completing C `process()`: the record's half, then `monitor()` at
+    /// its tail (`aCalcoutRecord.c:442`), returning what `monitor()` posted.
+    fn cycle(rec: &mut AcalcoutRecord) -> Vec<(String, EventMask)> {
+        rec.process().unwrap();
+        monitor_posts(rec, EventMask::NONE)
+    }
+
+    /// NEWM bits past LL post nothing: `monitor()`'s loop reads only
+    /// `i < ARRAY_MAX_FIELDS`.
     #[test]
     fn newm_bits_past_ll_mark_no_post() {
         for newm in [0x1000, 0x2000, 0x4000, u32::MAX] {
             let mut rec = AcalcoutRecord::new();
             rec.put_field("NEWM", EpicsValue::ULong(newm)).unwrap();
-            let marked: Vec<_> = rec
-                .take_cycle_posted_fields()
-                .map(|(f, m)| (name(f), m))
+            let posted: Vec<_> = monitor_posts(&mut rec, EventMask::NONE)
+                .into_iter()
+                .filter(|(name, _)| ARR_NAMES.contains(&name.as_str()))
                 .collect();
             let want: Vec<_> = if newm == u32::MAX {
                 ARR_NAMES
                     .iter()
-                    .map(|&f| (f, CyclePostMask::MonitorValueLog))
+                    .map(|&f| (f.to_string(), EventMask::VALUE | EventMask::LOG))
                     .collect()
             } else {
                 Vec::new()
             };
-            assert_eq!(marked, want, "NEWM={newm:#x}");
+            assert_eq!(posted, want, "NEWM={newm:#x}");
         }
     }
 
@@ -3197,7 +3062,7 @@ mod tests {
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(0)));
         assert_eq!(rec.get_field("PMEM"), Some(EpicsValue::Long(0)));
 
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(
             rec.get_field("AMEM"),
             Some(EpicsValue::Long(32)),
@@ -3216,15 +3081,13 @@ mod tests {
     #[test]
     fn a_buffer_is_charged_once_however_many_cycles_run() {
         let mut rec = AcalcoutRecord::new();
-        rec.process().unwrap();
-        let _ = rec.take_cycle_posted_fields();
+        cycle(&mut rec);
 
-        rec.process().unwrap();
+        let posted = cycle(&mut rec);
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(32)));
         assert_eq!(rec.get_field("PMEM"), Some(EpicsValue::Long(32)));
         assert!(
-            !rec.take_cycle_posted_fields()
-                .any(|(f, _)| name(f) == "AMEM"),
+            !posted.iter().any(|(name, _)| name == "AMEM"),
             "amem == pmem, so monitor() posts nothing (:1044)"
         );
     }
@@ -3235,7 +3098,7 @@ mod tests {
     fn the_charge_per_buffer_is_nelm_doubles() {
         let mut rec = AcalcoutRecord::new();
         rec.put_field("NELM", EpicsValue::ULong(4)).unwrap();
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(128)));
     }
 
@@ -3247,7 +3110,7 @@ mod tests {
     fn a_failed_fetch_gate_still_charges_and_commits() {
         let mut rec = AcalcoutRecord::new();
         rec.set_fetch_gate_failed(true);
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(32)));
         assert_eq!(rec.get_field("PMEM"), Some(EpicsValue::Long(32)));
     }
@@ -3281,7 +3144,7 @@ mod tests {
         let pact = std::sync::atomic::AtomicBool::new(true);
         let held = crate::server::record::Pact::new(&pact);
         rec.set_process_continuation(true, held);
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(32)));
         assert_eq!(rec.get_field("PMEM"), Some(EpicsValue::Long(32)));
     }
@@ -3297,7 +3160,7 @@ mod tests {
             .put_field("CALC", EpicsValue::String("AA:=3;SUM(AA)".into()))
             .unwrap();
         stored.special("CALC", true, &Default::default()).unwrap();
-        stored.process().unwrap();
+        cycle(&mut stored);
         assert_ne!(stored.amask & 1, 0, "STORE_AA set the mask bit");
         assert_eq!(
             stored.get_field("AMEM"),
@@ -3309,7 +3172,7 @@ mod tests {
         read.put_field("CALC", EpicsValue::String("AA+1".into()))
             .unwrap();
         read.special("CALC", true, &Default::default()).unwrap();
-        read.process().unwrap();
+        cycle(&mut read);
         assert_eq!(
             read.get_field("AMEM"),
             Some(EpicsValue::Long(32)),
@@ -3394,8 +3257,10 @@ mod tests {
     /// `&pcalc->pmem` at none, so PMEM must never reach a subscriber.
     #[test]
     fn pmem_is_never_posted() {
-        let rec = AcalcoutRecord::new();
-        assert!(rec.event_posted_fields().contains(&"PMEM"));
+        let mut rec = AcalcoutRecord::new();
+        let posted = cycle(&mut rec);
+        assert!(posted.iter().any(|(name, _)| name == "AMEM"));
+        assert!(!posted.iter().any(|(name, _)| name == "PMEM"));
     }
 
     /// C `cvt_dbaddr` (`aCalcoutRecord.c:589-617`) allocates the buffer it is
@@ -3428,21 +3293,19 @@ mod tests {
         assert_eq!(rec.get_field("AMEM"), Some(EpicsValue::Long(16)));
     }
 
-    /// The reason the charge is at `cvt_dbaddr` and not at `get_field`.
-    /// The framework reads EVERY field through `get_field` on every cycle to
-    /// change-detect it; C's `dbGet` does nothing of the kind. A process cycle
-    /// must therefore charge its four buffers and no more — not the fourteen
+    /// The reason the charge is at `cvt_dbaddr` and not at `get_field`: a
+    /// process cycle charges its four buffers and no more — not the fourteen
     /// `SPC_DBADDR` ones — however many times the record is read.
     #[test]
     fn an_internal_process_cycle_does_not_charge_the_dbaddr_buffers() {
         let mut rec = AcalcoutRecord::new();
-        rec.process().unwrap();
+        cycle(&mut rec);
 
-        // The change-detection walk, in full.
+        // A read of every field, as `dbpr` makes.
         for desc in rec.field_list() {
             let _ = rec.get_field(desc.name);
         }
-        rec.process().unwrap();
+        cycle(&mut rec);
         for desc in rec.field_list() {
             let _ = rec.get_field(desc.name);
         }

@@ -180,7 +180,7 @@ pub struct SwaitRecord {
     // read back as the framework's 0.0 default and every VAL change crossed
     // both deadbands — and a client could not set them at all
     // (`FieldNotFound`). The A..L input posts inherit this mask, which is what
-    // makes their DBE_LOG bit conditional (see `fields_posted_with_monitor_mask`).
+    // makes their DBE_LOG bit conditional.
     pub mdel: f64,
     pub adel: f64,
     /// MLST / ALST — C `swaitRecord.dbd`, both `DBF_DOUBLE`
@@ -199,8 +199,8 @@ pub struct SwaitRecord {
     // no SPC_NOMOD so a client may write them). C `monitor()`
     // (swaitRecord.c:647-654) is the single writer during processing: for each
     // input it changed, it posts the input, advances `*pprev = *pnew`, and
-    // posts the previous-value field too — both with `monitor_mask | DBE_VALUE`
-    // (see `fields_posted_with_monitor_mask`). The record had no LA..LL at all,
+    // posts the previous-value field too — both with `monitor_mask | DBE_VALUE`.
+    // The record had no LA..LL at all,
     // so the change history C publishes was unreadable and a put was rejected
     // with `FieldNotFound`.
     pub prev_vals: [f64; 12],
@@ -287,6 +287,8 @@ pub struct SwaitRecord {
     calc_post: bool,
     /// This cycle's `monitor()` posts of A..L and LA..LL, a bit per input.
     input_changes: u16,
+    /// `execOutput`'s read moved DOLD (`swaitRecord.c:769-770`).
+    dold_post: bool,
 }
 
 impl Default for SwaitRecord {
@@ -342,6 +344,7 @@ impl Default for SwaitRecord {
             pending_output: false,
             calc_post: false,
             input_changes: 0,
+            dold_post: false,
         }
     }
 }
@@ -648,6 +651,7 @@ impl SwaitRecord {
                 if self.pv_status[DOL_INDEX] == SWAIT_PV_OK
                     && let Some(&[v]) = self.links[DOL_INDEX].get(1)
                 {
+                    self.dold_post |= v != self.dold;
                     self.dold = v;
                 }
                 self.dold
@@ -716,41 +720,19 @@ const SWAIT_LINK_NAME_FIELDS: [&str; 14] = [
     "DOLN", "OUTN",
 ];
 
-/// VAL, then each input beside its LA..LL, in `monitor()`'s post order.
-const SWAIT_MONITORED: [&str; 25] = [
-    "VAL", "A", "LA", "B", "LB", "C", "LC", "D", "LD", "E", "LE", "F", "LF", "G", "LG", "H", "LH",
-    "I", "LI", "J", "LJ", "K", "LK", "L", "LL",
-];
-
-/// What a process cycle may post: `monitor()`'s fields and the DOLD
-/// `execOutput` posts when its read moved it (swaitRecord.c:769-770).
-const SWAIT_PROCESS_POSTED: [&str; 26] = {
-    let mut t = ["DOLD"; 26];
-    let mut i = 0;
-    while i < 25 {
-        t[i] = SWAIT_MONITORED[i];
-        i += 1;
-    }
-    t
-};
-
-/// `special()`'s CALC posts, the input pairs `monitor()` marks, then each
-/// link's status and name, all of them a literal `DBE_VALUE` in C.
-const SWAIT_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 55] = {
-    use crate::server::record::CyclePostMask::{MonitorValue, Value};
-    let mut t = [("", MonitorValue); 55];
+/// `special()`'s CALC posts, `execOutput`'s DOLD, then each link's status
+/// and name, all of them a literal `DBE_VALUE` in C.
+const SWAIT_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 32] = {
+    use crate::server::record::CyclePostMask::Value;
+    let mut t = [("", Value); 32];
     t[0] = ("CLCV", Value);
     t[1] = ("CALC", Value);
     t[2] = ("CLCV", Value);
-    let mut i = 0;
-    while i < 24 {
-        t[3 + i] = (SWAIT_MONITORED[1 + i], MonitorValue);
-        i += 1;
-    }
+    t[3] = ("DOLD", Value);
     let mut i = 0;
     while i < 14 {
-        t[27 + i] = (SWAIT_PV_STATUS_FIELDS[i], Value);
-        t[41 + i] = (SWAIT_LINK_NAME_FIELDS[i], Value);
+        t[4 + i] = (SWAIT_PV_STATUS_FIELDS[i], Value);
+        t[18 + i] = (SWAIT_LINK_NAME_FIELDS[i], Value);
         i += 1;
     }
     t
@@ -818,8 +800,39 @@ impl Record for SwaitRecord {
             })
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `swaitRecord.c:614-656`. The delay-end pass returns before it
+    /// (`:394-397`), so only its marks post there: [`Self::process`] keeps the
+    /// input compare on the passes that reach `monitor()`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::swait;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(swait::VAL, mask);
+        let posts = mask | EventMask::VALUE;
+        let mut changes = std::mem::take(&mut self.input_changes);
+        while changes != 0 {
+            let i = changes.trailing_zeros() as u16;
+            changes &= changes - 1;
+            m.post(FieldSlot(swait::A.0 + i), posts);
+            m.post(FieldSlot(swait::LA.0 + i), posts);
+        }
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -847,10 +860,6 @@ impl Record for SwaitRecord {
             _ if Self::pv_status_index(field).is_some() => Some(SWAIT_PV_STATUS_CHOICES),
             _ => None,
         }
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        true
     }
 
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
@@ -936,9 +945,7 @@ impl Record for SwaitRecord {
     }
 
     /// C `special(SPC_CALC)` posts CLCV, CALC, CLCV, each a literal
-    /// `DBE_VALUE` (swaitRecord.c:566-568), and does not process; `monitor()`
-    /// posts each moved input then its LA..LL with `monitor_mask | DBE_VALUE`
-    /// (`:647-654`).
+    /// `DBE_VALUE` (swaitRecord.c:566-568), and does not process.
     fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
         use crate::server::record::CycleMarks;
         let calc = if std::mem::take(&mut self.calc_post) {
@@ -946,56 +953,17 @@ impl Record for SwaitRecord {
         } else {
             0
         };
-        let mut inputs = 0u64;
-        for i in 0..12 {
-            if self.input_changes & (1 << i) != 0 {
-                inputs |= 0b11 << (2 * i);
-            }
-        }
-        self.input_changes = 0;
-        let links = u128::from(std::mem::take(&mut self.status_posts)) << 27
-            | u128::from(std::mem::take(&mut self.name_posts)) << 41;
+        let dold = u32::from(std::mem::take(&mut self.dold_post)) << 3;
+        let links = u64::from(std::mem::take(&mut self.status_posts)) << 4
+            | u64::from(std::mem::take(&mut self.name_posts)) << 18;
         static SWAIT_POSTS: [(
             crate::server::record::FieldIx,
             crate::server::record::CyclePostMask,
-        ); 55] = crate::server::record::declared_post_table(
+        ); 32] = crate::server::record::declared_post_table(
             crate::server::record::dbd_generated::SWAIT_FIELDS,
             SWAIT_POSTS_NAMED,
         );
-        CycleMarks::of(&SWAIT_POSTS, u128::from(calc | inputs << 3) | links)
-    }
-
-    /// `monitor()` posts VAL and the A..L / LA..LL pairs alone, and
-    /// `execOutput` DOLD.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::SWAIT_FIELDS,
-                    SWAIT_PROCESS_POSTED,
-                )
-            },
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &SWAIT_MONITORED[1..]
-    }
-
-    /// The deadband classes, with the walk told to take this cycle's input
-    /// marks only when there are any.
-    fn monitor_value_classes(
-        &mut self,
-        gate: crate::server::record::MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let mut classes = crate::server::record::monitor_deadband_classes(
-            self,
-            gate.array_monitor_post,
-            last_posted,
-        );
-        classes.marked = self.input_changes != 0;
-        classes
+        CycleMarks::of(&SWAIT_POSTS, u128::from(u64::from(calc | dold) | links))
     }
 
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
@@ -1203,13 +1171,6 @@ impl Record for SwaitRecord {
         self.cached_should_output
     }
 
-    /// C `execOutput` posts the refreshed DOLD with `DBE_VALUE` alone
-    /// (swaitRecord.c:770), not the framework default `DBE_VALUE | DBE_LOG`;
-    /// CLCV's post (`:309`, `:566`) carries a literal `DBE_VALUE` too.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        &["DOLD", "CLCV"]
-    }
-
     /// `OEVT` ("Output Event"): post the numeric output event when output
     /// fires. C `swaitRecord.c` `execOutput` runs `if (pwait->oevt > 0)
     /// post_event((int)pwait->oevt);` (swaitRecord.c:797) right after the OUT
@@ -1252,21 +1213,8 @@ impl Record for SwaitRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             _ => CycleRead::Absent,
         }
-    }
-
-    fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
-        match (cell, value) {
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
-            (cell, value) => return self.put_field(cell.name(), value.into()),
-        }
-        Ok(())
     }
 
     fn get_field(&self, name: &str) -> Option<EpicsValue> {

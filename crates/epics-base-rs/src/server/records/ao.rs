@@ -1,8 +1,6 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{CycleCell, CycleRead, CycleValue, OutView};
-use crate::server::record::{
-    FieldMetadataOverride, MENU_SIMM, ProcessOutcome, Record, ValuePostGate,
-};
+use crate::server::record::{FieldMetadataOverride, MENU_SIMM, ProcessOutcome, Record};
 use crate::types::{EpicsValue, PvString};
 
 /// Choice labels for the output-increment-format menu, in index order.
@@ -402,8 +400,42 @@ impl Record for AoRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `aoRecord.c:520-551`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::ao;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(ao::VAL, mask);
+        if self.omod != 0 {
+            mask |= EventMask::VALUE | EventMask::LOG;
+        }
+        if !mask.is_empty() {
+            self.omod = 0;
+            m.post(ao::OVAL, mask);
+            let raw = mask | EventMask::VALUE | EventMask::LOG;
+            if self.oraw != self.rval {
+                m.post(ao::RVAL, raw);
+                self.oraw = self.rval;
+            }
+            if self.orbv != self.rbv {
+                m.post(ao::RBV, raw);
+                self.orbv = self.rbv;
+            }
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -563,55 +595,6 @@ impl Record for AoRecord {
         Ok(())
     }
 
-    /// C `aoRecord.c::monitor` (`:535-548`): OVAL whenever the guard
-    /// `omod` widens fires, with that guard as its mask; RVAL and RBV inside
-    /// it, each behind its own `oraw != rval` / `orbv != rbv` test, with
-    /// `monitor_mask|DBE_VALUE|DBE_LOG`. Measured on softIoc R7.0.10: an
-    /// alarm-only cycle posts OVAL with `DBE_ALARM` alone, and a cycle that
-    /// moves nothing posts none of the three.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        &[
-            ("OVAL", ValuePostGate::Guarded),
-            ("RVAL", ValuePostGate::OnChangeForced),
-            ("RBV", ValuePostGate::OnChangeForced),
-        ]
-    }
-
-    /// `monitor()` decides all three from the record's own `omod`, `oraw`
-    /// and `orbv`, so the framework keeps no published copy of them.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["OVAL", "RVAL", "RBV"]
-    }
-
-    /// C `aoRecord.c:535` — `omod` opens the block above without opening VAL's
-    /// own post, which is the case OROC creates: VAL sits at the target while
-    /// OVAL steps toward it, so VAL crosses no deadband and the output still
-    /// has to reach its monitors.
-    ///
-    /// C `if(prec->oraw != prec->rval) { db_post_events(...); prec->oraw =
-    /// prec->rval; }` (`aoRecord.c:541-543`) and its RBV twin (`:545-548`),
-    /// minus the post. `oraw`/`orbv` are written NOWHERE else — `convert()`
-    /// used to assign `oraw = rval` eagerly, which made this comparison
-    /// unable to ever be true.
-    fn take_secondary_value_changes(
-        &mut self,
-        value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        // C clears `omod` only inside `if (monitor_mask)`, so the shut block
-        // leaves it untouched and the idle cycle stores nothing. One OR, so
-        // the idle exit is one branch.
-        if value_mask.bits() | u16::from(self.omod) == 0 {
-            return crate::server::record::SecondaryTake::NONE;
-        }
-        let widened = std::mem::take(&mut self.omod) != 0;
-        let rval = crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval);
-        let rbv = crate::server::record::SecondaryTake::advance(&mut self.orbv, self.rbv);
-        crate::server::record::SecondaryTake::new(
-            1 | u64::from(rval) << 1 | u64::from(rbv) << 2,
-            widened,
-        )
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // DOL/OMSL handling is done by the framework (processing.rs):
         // - A real (DB/CA/PVA) link is fetched and applied to VAL before
@@ -724,10 +707,6 @@ impl Record for AoRecord {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
             CycleCell::Oval => CycleRead::Value(CycleValue::Double(self.oval)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             _ => CycleRead::Absent,
         }
@@ -736,8 +715,6 @@ impl Record for AoRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())

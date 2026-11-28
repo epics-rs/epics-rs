@@ -299,32 +299,11 @@ fn test_process_idle_no_change() {
     assert_eq!(rec.us, 0);
 }
 
-// C `scalerRecord.c:770-772` — `monitor()` sweeps the active channels
-// S1..Snch with DBE_LOG. Whether a cycle reaches `monitor()` at all is the
-// `:470` outcome `process()` returns, so the set does not depend on `ss`.
-fn swept(rec: &ScalerRecord) -> Vec<&'static str> {
-    rec.log_swept_fields().iter().map(|&ix| name(ix)).collect()
-}
-
 /// The scaler field a declared set or post table entry `ix` stands for.
 fn name(ix: epics_base_rs::server::record::FieldIx) -> &'static str {
     epics_base_rs::server::record::field_at(scaler_rs::records::dbd_generated::SCALER_FIELDS, ix)
         .expect("declared")
         .name
-}
-
-#[test]
-fn test_log_swept_fields_active_channels_only() {
-    let mut rec = ScalerRecord::default();
-    rec.nch = 3;
-    for ss in [0, 1, 2] {
-        rec.ss = ss;
-        assert_eq!(swept(&rec), ["S1", "S2", "S3"], "ss {ss}");
-    }
-
-    // nch is clamped to the channel cap, never out of bounds.
-    rec.nch = (MAX_SCALER_CHANNELS as i16) + 5;
-    assert_eq!(rec.log_swept_fields().len(), MAX_SCALER_CHANNELS);
 }
 
 fn emits(outcome: &ProcessOutcome) -> bool {
@@ -396,48 +375,6 @@ fn test_idle_cycle_that_starts_autocount_emits_and_sweeps() {
     let outcome = rec.process().unwrap();
     assert_eq!(rec.ss, 2, "the auto-count block re-armed ss after :470");
     assert!(emits(&outcome), "ss IDLE at :470");
-    assert_eq!(swept(&rec), ["S1", "S2"]);
-}
-
-#[test]
-fn test_value_only_change_fields_scalars_plus_active_channels() {
-    let mut rec = ScalerRecord::default();
-    rec.nch = 3;
-
-    // Counting, waiting, or idle: the value-only set is identical (C's posts are
-    // DBE_VALUE regardless of the record's state).
-    for ss in [0i16, 1, 2] {
-        rec.ss = ss;
-        let set = rec.value_only_change_fields();
-        for f in [
-            "CNT", "T", "VAL", "PR1", "TP", "FREQ", // the six scalars
-            "S1", "S2", "S3", // active channels
-            "PR2", "PR3", // remaining presets (PR1 is a scalar above)
-            "G1", "G2", "G3", "D1", "D2", "D3", // gates + directions
-        ] {
-            assert!(set.contains(&f), "{f} must be value-only (ss={ss})");
-        }
-        // Inactive channels contribute nothing.
-        for f in ["S4", "PR4", "G4", "D4"] {
-            assert!(!set.contains(&f), "{f} is beyond nch=3");
-        }
-        assert_eq!(set.len(), 17, "6 scalars + 3 Sn + 2 PRn + 3 Gn + 3 Dn");
-    }
-
-    // Zero active channels → just the six fixed scalar fields.
-    rec.nch = 0;
-    assert_eq!(
-        rec.value_only_change_fields(),
-        &["CNT", "T", "VAL", "PR1", "TP", "FREQ"]
-    );
-
-    // nch clamped to the channel cap; never out of bounds.
-    rec.nch = (MAX_SCALER_CHANNELS as i16) + 5;
-    assert_eq!(
-        rec.value_only_change_fields().len(),
-        6 + 4 * MAX_SCALER_CHANNELS - 1,
-        "6 scalars + (Sn + Gn + Dn) per channel + PRn for every channel but PR1"
-    );
 }
 
 #[test]

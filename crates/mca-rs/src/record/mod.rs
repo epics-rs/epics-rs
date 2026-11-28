@@ -341,16 +341,14 @@ const PROCESS_POSTED: [&str; 81] = [
     "R23N", "R24", "R24N", "R25", "R25N", "R26", "R26N", "R27", "R27N", "R28", "R28N", "R29",
     "R29N", "R30", "R30N", "R31", "R31N", "ACQG",
 ];
-/// `PROCESS_POSTED` past VAL, each a mark; VAL goes through
-/// `monitor_value_changed`.
+/// `PROCESS_POSTED` past VAL, each a mark; VAL posts from `monitor()` on its
+/// own mark.
 static MONITOR_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 80] =
     uniform_post_table(
         dbd_generated::MCA_FIELDS,
         PROCESS_POSTED.split_at(1).1,
         CyclePostMask::MonitorValueLog,
     );
-static PROCESS_POSTED_SET: [epics_base_rs::server::record::FieldIx; 81] =
-    epics_base_rs::server::record::declared_set(dbd_generated::MCA_FIELDS, PROCESS_POSTED);
 /// The MMAP bit of each `MONITOR_POSTS` entry ahead of the regions.
 const MONITOR_BITS: [u32; 15] = [
     cycle::M_BG,
@@ -1060,13 +1058,16 @@ impl Record for McaRecord {
         }
     }
 
-    /// C posts VAL only when it was marked, alarm transition or not (`:1013`).
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        Some(self.mmap & cycle::M_VAL != 0)
-    }
-
-    fn alarm_alone_posts_value(&self) -> bool {
-        false
+    /// C `monitor()` (`mcaRecord.c:1005-1042`): every marked field with
+    /// `recGblResetAlarms | DBE_VALUE | DBE_LOG`, VAL first.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        use epics_base_rs::server::recgbl::EventMask;
+        if self.mmap & cycle::M_VAL != 0 {
+            m.post_val(m.alarm_mask() | EventMask::VALUE | EventMask::LOG);
+        }
+        let marks = self.take_cycle_posted_fields();
+        let mask = m.alarm_mask();
+        m.post_marks(marks, mask);
     }
 
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
@@ -1088,14 +1089,6 @@ impl Record for McaRecord {
             bits |= 1 << (MONITOR_POSTS.len() - 1);
         }
         CycleMarks::of(&MONITOR_POSTS, bits)
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        PROCESS_POSTED.split_at(1).1
-    }
-
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(&PROCESS_POSTED_SET)
     }
 
     /// C `mcaAlarm` `if (pmca->udf == TRUE)` (`mcaRecord.c:968`).

@@ -391,6 +391,23 @@ impl Record for MbbiRecord {
         false
     }
 
+    /// C `mbbiRecord.c:351-367`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::mbbi;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(mbbi::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(mbbi::RVAL, mask);
+            self.oraw = self.rval;
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "mbbi"
     }
@@ -572,21 +589,6 @@ impl Record for MbbiRecord {
         ]))
     }
 
-    /// C `mbbiRecord.c:355-358` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 1 {
             // C `mbbiRecord.c:129-130`, after the pass-0 return.
@@ -614,44 +616,6 @@ impl Record for MbbiRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C `mbbiRecord.c:363-366` posts RVAL with `events | DBE_VALUE |
-    /// DBE_LOG` outside the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("RVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`mbbiRecord.c:349-367`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::MBBI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbbiRecord.c:363-366`), minus the post. Outside init, `monitor()` is
-    /// the only writer of `oraw`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval),
-        ))
-    }
-
     fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
         match link_field {
             "SIML" => Some(self.siml.as_bytes()),
@@ -671,7 +635,6 @@ impl Record for MbbiRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
             CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
             CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),

@@ -5,12 +5,6 @@ use crate::server::record::{
 };
 use crate::types::{EpicsValue, PvString};
 
-/// The calc-family input fields `A..U`, in `LA..LU` order.
-pub(crate) const CALC_INPUT_FIELDS: [&str; crate::calc::CALC_NARGS] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
-    "T", "U",
-];
-
 /// Calc record — evaluates CALC expression with inputs A-U.
 ///
 /// Matches epics-base PR #655 (12 → 21 inputs, A-L → A-U).
@@ -62,9 +56,6 @@ pub struct CalcRecord {
     pub vars: [f64; crate::calc::CALC_NARGS],
     // Previous values LA-LU (saved after each process)
     pub prev: [f64; crate::calc::CALC_NARGS],
-    // The inputs this cycle's `advance_prev_inputs` found apart from LA..LU,
-    // bit i for input i; zero on a cycle that ran no advance.
-    input_changes: u32,
     // This cycle's `calcPerform` outcome (C `calcRecord.c:121-123`). A per-cycle
     // fact, not record state: `check_alarms` — the owner of this record's alarm
     // transitions — consumes it, so it cannot outlive the cycle that set it.
@@ -142,7 +133,6 @@ impl Default for CalcRecord {
             inp_generation: 0,
             vars: [0.0; crate::calc::CALC_NARGS],
             prev: [0.0; crate::calc::CALC_NARGS],
-            input_changes: 0,
             calc_alarm: false,
             fetch_gate_failed: false,
             value_computed: false,
@@ -182,27 +172,6 @@ impl CalcRecord {
             .as_ref()
             .map_or("Unknown".into(), |n| n.to_str_lossy());
         compiled.report_in_expression(&name, pmessage, "CALC", &self.calc);
-    }
-
-    /// Advance LA..LU to A..U. C `calcRecord.c::monitor` (lines 417-423) does
-    /// it inside the per-field change test
-    /// (`if (*pnew != *pprev || monitor_mask & DBE_ALARM)`), i.e. only for
-    /// inputs that actually changed — so LA..LU means "value of the input as of
-    /// the last time a monitor was posted for it".
-    ///
-    /// `monitor()` runs on EVERY cycle, including one where `fetch_values()`
-    /// failed and the calc was skipped (C gates only the `calcPerform` block,
-    /// calcRecord.c:119-125), so both paths through `process()` come through
-    /// here.
-    fn advance_prev_inputs(&mut self) {
-        let mut changes = 0;
-        for (i, (new, prev)) in self.vars.iter().zip(self.prev.iter_mut()).enumerate() {
-            if *new != *prev {
-                *prev = *new;
-                changes |= 1 << i;
-            }
-        }
-        self.input_changes = changes;
     }
 
     pub fn get_inp_link(&self, idx: usize) -> &[u8] {
@@ -336,57 +305,6 @@ fn prev_index(name: &str) -> Option<usize> {
 }
 
 impl Record for CalcRecord {
-    /// C `monitor()` posts every input A..U when the alarm moved, changed or
-    /// not: `if (*pnew != *pprev || monitor_mask & DBE_ALARM)` with
-    /// `monitor_mask | DBE_VALUE | DBE_LOG` (calcRecord.c:418-420).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::CALC_FIELDS,
-                CALC_INPUT_FIELDS,
-            )
-        }
-    }
-
-    /// C `monitor()` posts A..U against LA..LU, the record's own copies
-    /// (calcRecord.c:415-423); `advance_prev_inputs` made the comparison.
-    fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
-        use crate::server::record::{CycleMarks, CyclePostMask, uniform_post_table};
-        static POSTS: [(crate::server::record::FieldIx, CyclePostMask); crate::calc::CALC_NARGS] =
-            uniform_post_table(
-                crate::server::record::dbd_generated::CALC_FIELDS,
-                &CALC_INPUT_FIELDS,
-                CyclePostMask::MonitorValueLog,
-            );
-        CycleMarks::of(&POSTS, u128::from(std::mem::take(&mut self.input_changes)))
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &CALC_INPUT_FIELDS
-    }
-
-    /// `monitor()` posts VAL and A..U alone; LA..LU are written, never
-    /// posted (calcRecord.c:415-423).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        static POSTED: [crate::server::record::FieldIx; 22] = crate::server::record::declared_set(
-            crate::server::record::dbd_generated::CALC_FIELDS,
-            [
-                "VAL", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
-                "P", "Q", "R", "S", "T", "U",
-            ],
-        );
-        Some(&POSTED)
-    }
-
-    /// The walk takes this cycle's A..U marks only when there are any.
-    fn cycle_marked_fields(&self) -> bool {
-        self.input_changes != 0
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
     fn acts_before_process(&self) -> bool {
         false
     }
@@ -395,8 +313,29 @@ impl Record for CalcRecord {
         crate::server::record::CycleHooks::INPUT_FETCH
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `calcRecord.c:395-425`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::calc;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(calc::VAL, mask);
+        let alarm = mask.intersects(EventMask::ALARM);
+        let inputs = mask | EventMask::VALUE | EventMask::LOG;
+        m.post_moved(calc::A, &self.vars, &mut self.prev, alarm, inputs);
     }
 
     fn record_type(&self) -> &'static str {
@@ -466,7 +405,6 @@ impl Record for CalcRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        self.input_changes = 0;
         // C `calcRecord.c::process` (119-125):
         //
         // ```c
@@ -480,11 +418,10 @@ impl Record for CalcRecord {
         //
         // A failed input link skips the whole calc: VAL and UDF freeze at the
         // previous cycle's values and CALC_ALARM is neither raised nor cleared.
-        // The rest of the cycle is NOT skipped — the LA..LU advance below, the
-        // alarm check, the monitors and the forward link all still run, and the
-        // inputs that did read still refresh (C's fetch loop does not abort).
+        // The rest of the cycle is NOT skipped — the alarm check, the monitors
+        // and the forward link all still run, and the inputs that did read
+        // still refresh (C's fetch loop does not abort).
         if self.fetch_gate_failed {
-            self.advance_prev_inputs();
             return Ok(ProcessOutcome::complete());
         }
 
@@ -495,7 +432,7 @@ impl Record for CalcRecord {
         // engine fails it every cycle.
         // C `calcPerform(&prec->a, &prec->val, rpcl)`: the engine runs on the
         // record's own A..U, so a store opcode IS the field write and lands
-        // before the result and before LA..LU advance — `monitor()` sees the
+        // before the result and before `monitor()` advances LA..LU — it sees the
         // stored A against the old LA and posts it, as for an input that
         // changed. `presult = &val` makes the `VAL` token (`FETCH_VAL`,
         // calcPerform.c:73-74) push the *previous* VAL, seeded here from
@@ -511,7 +448,6 @@ impl Record for CalcRecord {
             }
             Err(_) => self.calc_alarm = true,
         }
-        self.advance_prev_inputs();
 
         // AFVL housekeeping — C `calcRecord.c::checkAlarms` always drives
         // AFVL to 0 when the alarm-range filter is inactive: on UDF
@@ -568,10 +504,6 @@ impl Record for CalcRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
             CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
             CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
@@ -582,8 +514,6 @@ impl Record for CalcRecord {
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (CycleCell::Afvl, CycleValue::Double(v)) => self.afvl = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }

@@ -69,13 +69,8 @@ static TRANSFORM_LINK_CHECK: LinkCheckSpec = LinkCheckSpec {
 /// `transformRecord.c:208` `POSTFIX_SIZE`, `SCALC_INFIX_TO_POSTFIX_SIZE(120)`.
 const TRANSFORM_RPC_SIZE: usize = 2 + 120 * 21 / 6;
 
-/// The sixteen channel value fields, in `A..P` order — the set C's `monitor()`
-/// walks (`transformRecord.c:797-806`) and the only fields it posts.
-const CHANNEL_FIELDS: [&str; NUM_CHANNELS] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-];
-
-/// [`CHANNEL_FIELDS`], then the sixteen CLCx compile statuses `special()`
+/// The sixteen channel value fields C's `monitor()` posts
+/// (`transformRecord.c:797-806`), then the sixteen CLCx compile statuses `special()`
 /// posts (`transformRecord.c:691-693`): the post table, bit `i` per entry.
 const POSTED_FIELDS: &[&str] = &[
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "CAV", "CBV",
@@ -128,9 +123,7 @@ pub struct TransformRecord {
     /// record, or a record that has never processed — and that window is what a
     /// `caget .LA` is FOR.
     ///
-    /// Monitor posting stays on the framework's `last_posted`
-    /// (`collect_subscriber_posts`). These cells are C's OTHER use of `l*`:
-    /// they are the right-hand side of the `same` test that gates the
+    /// These cells are C's OTHER use of `l*`: they are the right-hand side of the `same` test that gates the
     /// conditional calc (`:575`, see `process`), so they must be read there and
     /// nowhere else derived.
     lvals: [f64; NUM_CHANNELS],
@@ -717,8 +710,13 @@ impl Record for TransformRecord {
             })
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `transformRecord.c:786-809` posts A..P alone, the changed ones and
+    /// all sixteen on the first post, with a literal `DBE_VALUE|DBE_LOG` over
+    /// `recGblResetAlarms`'s mask: no `DBE_ALARM`, and no VAL, the inert
+    /// dummy `init_record` zeroes (`:422`). `process()` marks them.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, crate::server::recgbl::EventMask::NONE);
     }
 
     fn record_type(&self) -> &'static str {
@@ -1258,37 +1256,6 @@ impl Record for TransformRecord {
         }
     }
 
-    /// C `transformRecord.c:793-794` throws away `recGblResetAlarms`'s mask —
-    /// it assigns `monitor_mask = DBE_VALUE|DBE_LOG` over it — and the A..P
-    /// change loop (:797-806) posts every one of the sixteen value fields with
-    /// that literal. No transform field ever carries an alarm bit, so a
-    /// `DBE_ALARM`-only subscriber on `.A` is notified on no cycle at all.
-    fn fields_posted_without_alarm_bits(&self) -> &'static [&'static str] {
-        &CHANNEL_FIELDS
-    }
-
-    /// C `transformRecord.c::monitor()` (`:786-809`) is the record's ONLY
-    /// `db_post_events` caller, and it posts exactly the sixteen channels
-    /// A..P — the changed ones (plus every one of them on the first post).
-    /// Nothing else. In particular it does NOT post `VAL`: transform's VAL is
-    /// an inert dummy that `init_record` zeroes once (`:422`, *"Gotta have a
-    /// .val field"*) and no other line of the record reads, writes or posts.
-    ///
-    /// Declaring the closed set is what stops the framework from inventing a
-    /// `.VAL` monitor: the deadband post fires whenever ANY class fired, and
-    /// on an alarm cycle the alarm bits alone are enough — so a transform
-    /// whose input went INVALID was posting `.VAL` where C posts nothing.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::TRANSFORM_FIELDS,
-                    CHANNEL_FIELDS,
-                )
-            },
-        )
-    }
-
     /// `monitor()`'s A..P posts, with C's literal `DBE_VALUE|DBE_LOG` (`:794`)
     /// overwriting `recGblResetAlarms`'s mask, and `special()`'s CAV..CPV post
     /// (`:693`), the same mask.
@@ -1300,11 +1267,6 @@ impl Record for TransformRecord {
                 CyclePostMask::ValueLog,
             );
         crate::server::record::CycleMarks::of(&POSTS, std::mem::take(&mut self.posts) as u128)
-    }
-
-    /// C keeps LA..LP and never compares against the published value.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &CHANNEL_FIELDS
     }
 
     /// Transform's UDF is C's `ptran->udf`: cleared at the top of every

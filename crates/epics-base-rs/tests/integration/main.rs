@@ -629,6 +629,7 @@ mod init_simm_guards_on_a_constant_siml;
 mod init_walks_record_types_like_initdatabase;
 mod initial_udf_severity;
 mod input_link_severity_inheritance;
+mod input_posts_reach_their_own_monitor;
 mod install_stage_refusals_say_where;
 mod int64_field_put_is_integer_parsed;
 mod int64_hyst_reaches_the_alarm_ladder;

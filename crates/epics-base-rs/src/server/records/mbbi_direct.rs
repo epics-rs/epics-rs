@@ -1,7 +1,5 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{
-    CycleCell, CycleHooks, CycleMarks, CyclePostMask, CycleRead, CycleValue, uniform_post_table,
-};
+use crate::server::record::{CycleCell, CycleHooks, CycleRead, CycleValue};
 use crate::server::record::{MENU_SIMM, ProcessOutcome, RawSoftEntry, Record};
 use crate::types::EpicsValue;
 use crate::types::PvString;
@@ -24,9 +22,6 @@ pub struct MbbiDirectRecord {
     pub nobt: i16,
     pub mlst: u32,
     pub bits: [u8; 32], // B0-B1F
-    /// The bits this cycle's `monitor()` changed, drained by
-    /// `take_cycle_posted_fields`.
-    bits_changed: u32,
     pub simm: i16,
     pub siml: PvString,
     pub siol: PvString,
@@ -53,7 +48,6 @@ impl Default for MbbiDirectRecord {
             nobt: 0,
             mlst: 0,
             bits: [0; 32],
-            bits_changed: 0,
             simm: 0,
             siml: PvString::new(),
             siol: PvString::new(),
@@ -101,7 +95,7 @@ impl Record for MbbiDirectRecord {
     }
 
     fn cycle_hooks(&self) -> CycleHooks {
-        CycleHooks::CYCLE_POSTED
+        CycleHooks::NONE
     }
 
     /// UDF belongs to the dset here, not to `process()`. C
@@ -139,6 +133,35 @@ impl Record for MbbiDirectRecord {
         self.oraw = self.rval;
     }
 
+    /// C `mbbiDirectRecord.c:209-240`: B0-B1F are derived from VAL here, each
+    /// posted when it moved or with the alarm events.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::FieldSlot;
+        use crate::server::record::dbd_generated::slots::mbbiDirect;
+        let mut events = m.alarm_mask();
+        let vl_events = events | EventMask::VALUE | EventMask::LOG;
+        for (i, b) in (0u16..).zip(self.bits.iter_mut()) {
+            let new = ((self.val >> i) & 1) as u8;
+            let slot = FieldSlot(mbbiDirect::B0.0 + i);
+            if *b != new {
+                *b = new;
+                m.post(slot, vl_events);
+            } else {
+                m.post(slot, events);
+            }
+        }
+        if self.mlst != self.val {
+            events = vl_events;
+            self.mlst = self.val;
+        }
+        m.post(mbbiDirect::VAL, events);
+        if self.oraw != self.rval {
+            m.post(mbbiDirect::RVAL, vl_events);
+            self.oraw = self.rval;
+        }
+    }
+
     fn record_type(&self) -> &'static str {
         "mbbiDirect"
     }
@@ -165,10 +188,6 @@ impl Record for MbbiDirectRecord {
             "SIMM" => Some(MENU_SIMM),
             _ => None,
         }
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
     }
 
     /// `devMbbiDirectSoft.c:51`, `devMbbiDirectSoftRaw.c:54` and
@@ -220,59 +239,6 @@ impl Record for MbbiDirectRecord {
             self.rval &= self.mask;
         }
         Some(Ok(()))
-    }
-
-    /// C `mbbiDirectRecord.c:228-231` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    /// `:218-226` first derives B0-B1F from VAL, against the bit each held.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let mut bits_changed = 0;
-        for (i, b) in self.bits.iter_mut().enumerate() {
-            let new = ((self.val >> i) & 1) as u8;
-            if *b != new {
-                *b = new;
-                bits_changed |= 1 << i;
-            }
-        }
-        self.bits_changed = bits_changed;
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn take_cycle_posted_fields(&mut self) -> CycleMarks {
-        static BIT_POSTS: [(crate::server::record::FieldIx, CyclePostMask); 32] =
-            uniform_post_table(
-                crate::server::record::dbd_generated::MBBI_DIRECT_FIELDS,
-                &BIT_NAMES,
-                CyclePostMask::MonitorValueLog,
-            );
-        CycleMarks::of(&BIT_POSTS, std::mem::take(&mut self.bits_changed) as u128)
-    }
-
-    /// C `:221-224` posts a bit on its own change against the record's bit or
-    /// with the alarm events, never on a compare against what a client was
-    /// last sent: a Bx put is posted by `dbPut` and monitor() then restores it.
-    /// RVAL likewise answers from the record's own `oraw`.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        static CLAIMED: [&str; 33] = [
-            "RVAL", "B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "BA", "BB", "BC",
-            "BD", "BE", "BF", "B10", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19",
-            "B1A", "B1B", "B1C", "B1D", "B1E", "B1F",
-        ];
-        &CLAIMED
-    }
-
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::MBBI_DIRECT_FIELDS,
-                BIT_NAMES,
-            )
-        }
     }
 
     /// C `mbbiDirectRecord.c:168-169` raises UDF with the literal `INVALID_ALARM`, not
@@ -344,40 +310,6 @@ impl Record for MbbiDirectRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C `mbbiDirectRecord.c:235-238` posts RVAL with `vl_events` outside
-    /// the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("RVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// `monitor()` posts VAL, RVAL and B0-B1F alone
-    /// (`mbbiDirectRecord.c:208-239`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        static POSTED: [crate::server::record::FieldIx; 34] = crate::server::record::declared_set(
-            crate::server::record::dbd_generated::MBBI_DIRECT_FIELDS,
-            [
-                "VAL", "RVAL", "B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "BA",
-                "BB", "BC", "BD", "BE", "BF", "B10", "B11", "B12", "B13", "B14", "B15", "B16",
-                "B17", "B18", "B19", "B1A", "B1B", "B1C", "B1D", "B1E", "B1F",
-            ],
-        );
-        Some(&POSTED)
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbbiDirectRecord.c:235-238`), minus the post. Outside init,
-    /// `monitor()` is the only writer of `oraw`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval),
-        ))
-    }
-
     fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
         match link_field {
             "SIML" => Some(self.siml.as_bytes()),
@@ -397,7 +329,6 @@ impl Record for MbbiDirectRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val as i32)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Long(self.mlst as i32)),
             _ => CycleRead::Absent,
         }
     }
@@ -575,5 +506,26 @@ impl Record for MbbiDirectRecord {
     /// `read_mbbiDirect` returns 2.
     fn soft_channel_skips_convert(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::recgbl::EventMask;
+    use crate::server::record::monitor::monitor_posts;
+
+    /// C `monitor()` derives B0..BF from VAL and posts the bits that moved
+    /// (`mbbiDirectRecord.c:218-226`).
+    #[test]
+    fn monitor_derives_the_bits_from_val() {
+        let mut rec = MbbiDirectRecord::default();
+        rec.val = 0x09;
+        let posted: Vec<String> = monitor_posts(&mut rec, EventMask::NONE)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(rec.bits[..5], [1, 0, 0, 1, 0]);
+        assert_eq!(posted, ["B0", "B3", "VAL"]);
     }
 }

@@ -85,6 +85,26 @@ impl Record for StringinRecord {
         crate::server::record::CycleHooks::NONE
     }
 
+    /// C `stringinRecord.c:172-188`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.oval.clone_from(&self.val);
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(
+            crate::server::record::dbd_generated::slots::stringin::VAL,
+            mask,
+        );
+    }
+
     fn record_type(&self) -> &'static str {
         "stringin"
     }
@@ -144,34 +164,6 @@ impl Record for StringinRecord {
         }
     }
 
-    /// C `stringinRecord.c::monitor` (:176-188) has no MDEL/ADEL deadband: the
-    /// VAL post is gated on `strncmp(oval, val)` plus the MPST/APST "Always"
-    /// override. Without this the record fell into the analog deadband owner,
-    /// which posts everything a `to_f64()` cannot measure — one VAL event per
-    /// subscriber per cycle on an unchanging string — and put a *numeric-looking*
-    /// string ("12") through the MDEL comparison, where C's `strncmp` sees
-    /// "12" → "12.0" as a change.
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `stringinRecord.c:176-179` `monitor()`: the `strncmp(oval, val)` mismatch both
-    /// raises `DBE_VALUE | DBE_LOG` and copies VAL into OVAL. Compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            self.oval.clone_from(&self.val);
-        }
-        Some(changed)
-    }
-
-    /// C: `if (mpst == stringinPOST_Always) monitor_mask |= DBE_VALUE;`
-    /// `if (apst == stringinPOST_Always) monitor_mask |= DBE_LOG;`
-    fn monitor_always_post(&self) -> (bool, bool) {
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
-    }
-
     /// `stringinRecord.c::process` has NO unconditional UDF re-derive — unlike
     /// `aiRecord.c:161` it never runs `prec->udf = isnan(prec->val)`. UDF is
     /// cleared ONLY inside `devSiSoft.c::read_stringin` on a real read:
@@ -205,19 +197,6 @@ impl Record for StringinRecord {
     /// false or `rec_gbl_check_udf` would invent an alarm C never raises.
     fn raises_udf_alarm(&self) -> bool {
         false
-    }
-
-    /// `monitor()` posts VAL alone (`stringinRecord.c:174-188`); OVAL is
-    /// its private copy.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::STRINGIN_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {

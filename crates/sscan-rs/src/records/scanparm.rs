@@ -11,10 +11,9 @@ use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::record::{
-    ConstantInitLink, CycleHooks, CycleMarks, CyclePostMask, CycleValue, DeclaredFields, FieldDesc,
-    FieldIx, FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, PostStage,
-    ProcessAction, ProcessActions, ProcessOutcome, ProcessStatusRule, Record, ReturnPact,
-    StampPoint,
+    ConstantInitLink, CycleHooks, CycleMarks, CyclePostMask, CycleValue, FieldDesc, FieldIx,
+    FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, PostStage, ProcessAction,
+    ProcessActions, ProcessOutcome, ProcessStatusRule, Record, ReturnPact, StampPoint,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
@@ -397,25 +396,11 @@ impl Record for ScanparmRecord {
         CycleMarks::of(&MONITOR_POSTS, std::mem::take(&mut self.monitor_posts))
     }
 
-    /// C posts NP, GO, LOAD and STEP from a process cycle, and nothing else.
-    fn process_posted_fields(&self) -> Option<DeclaredFields> {
-        Some(
-            &const {
-                epics_base_rs::server::record::declared_set(
-                    dbd_generated::SCANPARM_FIELDS,
-                    ["NP", "GO", "LOAD", "STEP"],
-                )
-            },
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["NP", "STEP"]
-    }
-
-    /// VAL is never posted: `monitor()` posts STEP alone.
-    fn process_posts_value_monitor(&self) -> bool {
-        false
+    /// C `monitor()` (`scanparmRecord.c:275-284`) posts STEP alone, and only
+    /// when it moved; VAL is never posted.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask();
+        m.post_marks(self.take_cycle_posted_fields(), mask);
     }
 
     /// `get_precision` answers 2 for VERS and PREC everywhere else

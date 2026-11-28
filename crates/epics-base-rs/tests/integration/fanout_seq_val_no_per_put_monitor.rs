@@ -23,9 +23,8 @@
 //! ```
 //!
 //! The port over-posted because its generic process cycle ran the VAL value
-//! post (MDEL=0 deadband → post on every change). `Record::process_posts_value_
-//! monitor() == false` (via `#[record(no_value_monitor)]`) suppresses the
-//! value/archive classes, leaving only the alarm-driven post — exactly C's
+//! post (MDEL=0 deadband → post on every change). Each record's own
+//! `monitor()` now posts VAL with the alarm mask alone — exactly C's
 //! `if (events)`. This test asserts ZERO value events across a put sequence
 //! (the in-process subscribe seam emits no connect snapshot, so every event
 //! here would be an over-post) while VAL still stores the last put.

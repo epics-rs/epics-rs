@@ -26,8 +26,8 @@
 //! delivered count moved) — a stream C cannot produce, which an archiver
 //! subscribed to `.A` would record.
 //!
-//! The fix states the C set as a WHITELIST (`process_posted_fields`), so a
-//! field is silent unless C names it. These cases are the boundaries of that
+//! aSub's own `monitor()` now posts the C set alone, so a field is silent
+//! unless C names it. These cases are the boundaries of that
 //! set: each `EFLG` arm crossed with the input side, the output side, and the
 //! deadband field.
 

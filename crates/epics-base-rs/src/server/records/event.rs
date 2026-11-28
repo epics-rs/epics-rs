@@ -21,7 +21,7 @@ const MAX_STRING_SIZE: usize = 40;
 /// record stays a pure state machine with no direct DB access.
 ///
 /// Manually implements [`Record`] rather than using `#[derive(EpicsRecord)]`
-/// so it can declare [`Record::fields_posted_with_monitor_mask`] — the derive
+/// so it can declare its own [`Record::monitor`] — the derive
 /// emits only the four mandatory methods (the same reason `longout` is hand
 /// written).
 pub struct EventRecord {
@@ -159,20 +159,13 @@ impl Record for EventRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`eventRecord.c:157-165`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::EVENT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `eventRecord.c:157-165`: VAL every cycle, never with `DBE_LOG`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask() | crate::server::recgbl::EventMask::VALUE;
+        m.post(
+            crate::server::record::dbd_generated::slots::event::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -219,35 +212,6 @@ impl Record for EventRecord {
     /// publishes NO_ALARM (softIoc: `record(event,"E2"){}` → UDF 1, SEVR
     /// NO_ALARM, even with the default `UDFS = INVALID`).
     fn raises_udf_alarm(&self) -> bool {
-        false
-    }
-
-    /// C `eventRecord.c::monitor` (157-165) is the whole of the record's
-    /// posting:
-    ///
-    /// ```c
-    /// monitor_mask = recGblResetAlarms(prec);
-    /// db_post_events(prec,&prec->val,monitor_mask|DBE_VALUE);
-    /// ```
-    ///
-    /// `monitor_mask` is `recGblResetAlarms`'s return — the alarm bits alone —
-    /// so VAL's post carries `DBE_VALUE` (plus `DBE_ALARM` on a cycle whose
-    /// alarm moved) and NEVER `DBE_LOG`. event has no MDEL/ADEL, and the post
-    /// is not guarded by `if (monitor_mask)`, so it fires on every process
-    /// whether or not the event name changed.
-    ///
-    /// The port's generic path gave VAL the framework default
-    /// `DBE_VALUE | DBE_LOG`, so a `DBE_LOG`-only archiver was sent the event
-    /// name on every process — updates C sends it on no cycle at all. Naming
-    /// VAL here routes it through the LOG-stripping arm of
-    /// `RecordInstance::deadband_post`, the single owner of that mask.
-    fn fields_posted_with_monitor_mask(&self) -> &'static [&'static str] {
-        &["VAL"]
-    }
-
-    /// event has no MDEL: the deadband parsed a numeric name ("1") and posted
-    /// VAL only when it moved, where C's post above is unconditional.
-    fn uses_monitor_deadband(&self) -> bool {
         false
     }
 

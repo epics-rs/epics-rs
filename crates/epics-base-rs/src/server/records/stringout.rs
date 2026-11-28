@@ -92,6 +92,26 @@ impl Record for StringoutRecord {
         crate::server::record::CycleHooks::NONE
     }
 
+    /// C `stringoutRecord.c:211-227`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.oval.clone_from(&self.val);
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(
+            crate::server::record::dbd_generated::slots::stringout::VAL,
+            mask,
+        );
+    }
+
     fn record_type(&self) -> &'static str {
         "stringout"
     }
@@ -160,25 +180,6 @@ impl Record for StringoutRecord {
         )]
     }
 
-    /// C `stringoutRecord.c::monitor` (:211-227) has no MDEL/ADEL deadband: the
-    /// VAL post is gated on `strncmp(oval, val)` plus the MPST/APST "Always"
-    /// override — identical to `stringin`. See `stringin.rs` for the analog
-    /// deadband owner this replaces.
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
-    /// C `stringoutRecord.c:215-218` `monitor()`: the `strncmp(oval, val)` mismatch both
-    /// raises `DBE_VALUE | DBE_LOG` and copies VAL into OVAL. Compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            self.oval.clone_from(&self.val);
-        }
-        Some(changed)
-    }
-
     /// SINGLE source of the value both of stringout's output paths carry: the
     /// real write `devSoSoft.c::write_stringout:41` (`dbPutLink(&prec->out,
     /// DBR_STRING, prec->val, 1)`) and the SIMM redirect
@@ -188,7 +189,7 @@ impl Record for StringoutRecord {
     /// The trait default is `OVAL.or(VAL)` — the ao/calcout convention, where
     /// OVAL is the record's computed output. stringout's OVAL is
     /// `monitor()`'s previous-value tracker, committed by
-    /// [`Self::monitor_value_changed`] AFTER the OUT stage has run, so the
+    /// [`Record::monitor`] AFTER the OUT stage has run, so the
     /// default would put the value this record published on the PREVIOUS
     /// cycle.
     fn output_link_value(&self) -> Option<EpicsValue> {
@@ -218,30 +219,6 @@ impl Record for StringoutRecord {
     /// so C raises NO UDF_ALARM — STAT/SEVR stay `NO_ALARM`. See
     /// [`Record::udf_alarm_on_exact_one`].
     fn udf_alarm_on_exact_one(&self) -> bool {
-        true
-    }
-
-    /// C: `if (mpst == stringoutPOST_Always) monitor_mask |= DBE_VALUE;`
-    /// `if (apst == stringoutPOST_Always) monitor_mask |= DBE_LOG;`
-    fn monitor_always_post(&self) -> (bool, bool) {
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
-    }
-
-    /// `monitor()` posts VAL alone (`stringoutRecord.c:212-227`); OVAL is
-    /// its private copy.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::STRINGOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    /// VAL, the deadband field, is the only post.
-    fn answers_own_posts(&self) -> bool {
         true
     }
 

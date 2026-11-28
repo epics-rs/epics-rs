@@ -485,6 +485,17 @@ pub mod m {
     /// the tail post every MRES put makes.
     pub const PUT_HLM_SWAP: u64 = 1 << 55;
     pub const PUT_LLM_SWAP: u64 = 1 << 56;
+    // The literal posts made on the way to `monitor()`: devMotorAsyn's
+    // update_values (devMotorAsyn.c:452-474), do_work's tweak and SYNC
+    // releases (motorRecord.cc:2171-2180, 2544) and enforceMinRetryDeadband
+    // (566).
+    pub const POST_RMP: u64 = 1 << 57;
+    pub const POST_REP: u64 = 1 << 58;
+    pub const POST_RVEL: u64 = 1 << 59;
+    pub const POST_TWF: u64 = 1 << 60;
+    pub const POST_TWR: u64 = 1 << 61;
+    pub const POST_SYNC: u64 = 1 << 62;
+    pub const POST_RDBD: u64 = 1 << 63;
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -505,17 +516,12 @@ pub struct InternalFields {
     pub nmap: u32,
     /// `process_motor_info`'s UEIP post, made without a mark (3671-3675).
     pub ueip_posted: bool,
-    /// The cycle that set this ran `process()`, so the next take of the
-    /// post marks is its `monitor()`; any other take is a put's.
-    pub monitor_due: bool,
     /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
     /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
     pub comm_alarm: bool,
-    /// `monitor()` found a mark below its short circuit this cycle
-    /// (motorRecord.cc:3550-3551), so an alarm move posts that group too.
-    pub monitor_lower_marked: bool,
-    /// The literal `DBE_VAL_LOG` posts `special()` makes itself, drained
-    /// by the put that ran it ([`m`]'s `PUT_*` bits).
+    /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
+    /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
+    /// the `monitor()` that follows.
     pub put_posted: u64,
     /// The posts a put's `special()` made with the value C's call copied:
     /// `motor_end_trans_com`'s DMOV, one per transaction, drained by the

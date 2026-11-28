@@ -118,13 +118,7 @@ pub(crate) fn set_seq_dly_limit(value: f64) {
     ),
     init = seq_init_record,
     take_cycle_posted_fields = seq_monitor_posts,
-    fields_posted_only_when_marked = SEQ_CLAIMED,
-    process_posted_fields = SEQ_POSTED_SET,
-    // seq's VAL is a `pp(TRUE)` "trigger" — C `process()` posts VAL only with
-    // alarm events (`if (events) db_post_events(&prec->val, events)`,
-    // seqRecord.c:227-229), never DBE_VALUE/DBE_LOG. So a run of `caput VAL`
-    // posts no per-put value monitor (only the connect-time snapshot).
-    no_value_monitor,
+    monitor = seq_monitor,
     spill(PREC)
 )]
 pub struct SeqRecord {
@@ -397,21 +391,16 @@ impl SeqRecord {
     }
 }
 
-/// VAL, posted with alarm events alone, SELN, posted by `asyncFinish`, and
-/// DO0..DOF, posted by `processCallback` (`seqRecord.c:227-232`, `:266-268`):
-/// all a cycle posts.
-const SEQ_POSTED: [&str; 18] = [
-    "VAL", "SELN", "DO0", "DO1", "DO2", "DO3", "DO4", "DO5", "DO6", "DO7", "DO8", "DO9", "DOA",
-    "DOB", "DOC", "DOD", "DOE", "DOF",
-];
-
-static SEQ_POSTED_SET: [crate::server::record::FieldIx; 18] = crate::server::record::declared_set(
-    crate::server::record::dbd_generated::SEQ_FIELDS,
-    SEQ_POSTED,
-);
-
-/// SELN and DO0..DOF, each decided against the record's own copy.
-const SEQ_CLAIMED: &[&str] = SEQ_POSTED.split_at(1).1;
+/// C `asyncFinish`'s posts (`seqRecord.c:227-232`); `processCallback` posts
+/// DO0..DOF itself (`:266-268`).
+fn seq_monitor(rec: &mut SeqRecord, m: &mut crate::server::record::Monitor<'_>) {
+    let events = m.alarm_mask();
+    m.post(
+        crate::server::record::dbd_generated::slots::seq::VAL,
+        events,
+    );
+    m.post_marks(seq_monitor_posts(rec), events);
+}
 
 /// C `asyncFinish`'s SELN post (`seqRecord.c:230-232`): `if (prec->seln !=
 /// prec->oldn)` post it with `events | DBE_VALUE | DBE_LOG`, then `oldn = seln`.

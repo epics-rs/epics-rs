@@ -51,15 +51,13 @@ pub struct BiRecord {
 | `link_read_as(LINK = Variant, ...)` | No | each named link's `LinkReadAs` (C `dbGetLink`'s `dbrType`), emitted as `input_link_request`; `Native` for the rest |
 | `soft_input_read_as = Variant` | No | one `LinkReadAs` for INP under every soft DTYP, emitted as `soft_input_request` |
 | `take_cycle_posted_fields = some_fn` | No | a `fn(&mut Self) -> CycleMarks` for what the record's C `monitor()` posts, taken every cycle |
-| `fields_posted_only_when_marked = SOME_CONST` | No | the `&'static [&'static str]` posted only when that function marks them |
-| `process_posted_fields = SOME_STATIC` | No | the closed `[FieldIx; N]` set C `process()` + `monitor()` post (e.g. a `declared_set`) |
 | `process_status = SOME_CONST` | No | the record's `ProcessStatusRule`, emitted as `process_status_rule` |
 | `spill(FIELD, ...)` | No | the declared fields the struct keeps no member for, stored by the framework; with it, a declared field neither a `#[field]` nor named here does not compile (`spill()` when there are none) |
-| `no_value_monitor` | No | the process cycle posts no VAL monitor (`fanout`, `seq`) |
+| `monitor = some_fn` | No | a `fn(&mut Self, &mut Monitor<'_>)` for the record's C `monitor()`; without it VAL is deadbanded against MDEL/ADEL |
 | `dset_owns_udf_on_computed` | No | the dset, not the framework, rederives UDF on a computed read |
 | `seeds_trackers` | No | seed MLST/ALST/LALM from VAL after a dset init that did not fail (`longin`, `int64in`) |
 
-Each of the four function-valued attributes takes a free function rather than
+Each of the five function-valued attributes takes a free function rather than
 an inherent method, so the derive never has to assume a method exists.
 
 ### Field: `#[field(...)]`
@@ -106,8 +104,8 @@ The macro generates a `Record` trait implementation with:
 A struct with such a member therefore needs a record type whose `.dbd`
 `epics-base-rs` vendors, and a member that `.dbd` does not declare does not
 compile; a record type defined elsewhere implements `Record` by hand. A member
-named after a scan-cycle cell (`MDEL`, `ADEL`, `MLST`, `ALST`, `HYST`, `LALM`,
-`AFTC`, `AFVL`, a numeric `VAL`/`OVAL`) must be numeric.
+named after a scan-cycle cell (`HYST`, `LALM`, `AFTC`, `AFVL`, a numeric
+`VAL`/`OVAL`) must be numeric.
 
 The field *declaration* is not generated. A record type's fields, their DBF
 types, menus and `special(SPC_NOMOD)` come from its `.dbd`: for a base record

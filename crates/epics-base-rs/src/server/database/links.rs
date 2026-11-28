@@ -5155,8 +5155,18 @@ impl PvDatabase {
         // fanout, dfanout and seq all read SELL at `DBR_USHORT`, so the read
         // delivers SELN's own type, converted as C's GET table converts it.
         if let Some(seln) = self.db_get_link_in(rec, "SELL", &parsed, visited).value() {
+            use crate::server::records::fanout::FanoutRecord;
             let mut instance = rec.write();
-            let _ = instance.record.put_field("SELN", seln);
+            if let EpicsValue::UShort(seln) = seln
+                && let Some(fanout) = instance
+                    .record
+                    .as_any_mut()
+                    .and_then(|r| r.downcast_mut::<FanoutRecord>())
+            {
+                fanout.read_sell(seln);
+            } else {
+                let _ = instance.record.put_field("SELN", seln);
+            }
         }
     }
 

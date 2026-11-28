@@ -121,20 +121,28 @@ impl Record for Int64outRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`int64outRecord.c:353-377`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::INT64OUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `int64outRecord.c:353-376`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_delta};
+        let mut mask = m.alarm_mask();
+        check_delta(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_delta(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::int64out::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -254,10 +262,6 @@ impl Record for Int64outRecord {
     fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
         match cell {
             CycleCell::Val => CycleRead::Value(CycleValue::Int64(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Int64(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Int64(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Int64(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Int64(self.alst)),
             CycleCell::Hyst => CycleRead::Value(CycleValue::Int64(self.hyst)),
             CycleCell::Lalm => CycleRead::Value(CycleValue::Int64(self.lalm)),
             _ => CycleRead::Absent,
@@ -270,16 +274,6 @@ impl Record for Int64outRecord {
                 self.validate_put("LALM", &CycleValue::Int64(v).lend())?;
                 self.lalm = v;
                 self.on_put("LALM");
-            }
-            (CycleCell::Alst, CycleValue::Int64(v)) => {
-                self.validate_put("ALST", &CycleValue::Int64(v).lend())?;
-                self.alst = v;
-                self.on_put("ALST");
-            }
-            (CycleCell::Mlst, CycleValue::Int64(v)) => {
-                self.validate_put("MLST", &CycleValue::Int64(v).lend())?;
-                self.mlst = v;
-                self.on_put("MLST");
             }
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }

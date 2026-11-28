@@ -31,19 +31,6 @@ impl Posts {
     pub(crate) fn posted(&self, field: &str) -> bool {
         self.mask(field).is_some()
     }
-
-    /// Every mask `field` posted with, in order.
-    pub(crate) fn masks(&self, field: &str) -> Vec<EventMask> {
-        self.0
-            .iter()
-            .filter(|(f, ..)| f == field)
-            .map(|(_, m, _)| *m)
-            .collect()
-    }
-
-    pub(crate) fn fields(&self) -> Vec<&str> {
-        self.0.iter().map(|(f, ..)| f.as_str()).collect()
-    }
 }
 
 impl Engine {

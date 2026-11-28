@@ -330,10 +330,6 @@ fn test_mbbo_direct_readback_maps_raw_and_skip_convert_preserves_low_bits() {
         rec.rval, 0x0F,
         "skip_convert preserves the readback RVAL with its sub-SHFT bits"
     );
-    // C `bitsFromVAL` before monitor() (mbboDirectRecord.c:240).
-    rec.monitor_value_changed();
-    assert_eq!(rec.bits[0], 1);
-    assert_eq!(rec.bits[1], 1);
     // One-shot: the next normal process forward-converts, which truncates the
     // low bits: (3 << 2) & 0x0F = 0x0C — proving the gate mattered.
     let _ = rec.process().unwrap();
@@ -393,11 +389,6 @@ fn test_mbbi_direct_readback_maps_raw_mask_shift_bits() {
     let _ = rec.process().unwrap();
     assert_eq!(rec.rval, 0x3C, "skip_convert preserves the readback RVAL");
     assert_eq!(rec.val, 0x0F);
-    // C derives the bits in monitor() (mbbiDirectRecord.c:218-226).
-    rec.monitor_value_changed();
-    assert_eq!(rec.bits[0], 1);
-    assert_eq!(rec.bits[3], 1);
-    assert_eq!(rec.bits[4], 0);
 }
 
 // Family boundary: longin's VAL *is* the raw (C processLi sets pr->val, no

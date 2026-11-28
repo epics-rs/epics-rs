@@ -658,6 +658,21 @@ impl ChannelSource for CompositeSource {
         }
     }
 
+    /// [`Self::read_checked`]'s owner-resolving forward, for the GET reply.
+    fn read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: crate::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<crate::server_native::source::FlatRead>> + Send
+    {
+        let name = checked.pv_name().clone();
+        let this = self.snapshot();
+        async move {
+            let (src, inner_checked) = Self::resolve_checked(this, &name, &ctx).await?;
+            src.read_flat_checked(inner_checked, ctx).await
+        }
+    }
+
     fn put_value_checked(
         &self,
         checked: AccessChecked,

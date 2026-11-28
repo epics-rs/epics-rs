@@ -15,6 +15,7 @@ mod value_check;
 
 pub mod convert;
 pub mod encode;
+pub mod flat;
 pub mod fmt;
 
 pub use convert::{Kind, NoConvert};

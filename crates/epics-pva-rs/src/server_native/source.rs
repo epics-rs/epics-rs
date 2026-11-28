@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::proto::{MessageType, Status};
+use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
@@ -1259,6 +1260,21 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
+    /// [`Self::read_checked`] for the GET reply, which frames a
+    /// [`FlatRead::Flat`] without building a tree. Only the GET reply takes
+    /// this; the PUT readback and the monitor seed take `read_checked`.
+    ///
+    /// The default is `read_checked`'s tree, so every gate a source puts on
+    /// that read still applies. A source overrides this only to serve flat
+    /// storage, and must then gate it as `read_checked` does.
+    fn read_flat_checked(
+        &self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Option<FlatRead>> + Send {
+        async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) }
+    }
+
     /// Re-check READ access for
     /// `(pv_name, ctx)` through the SOURCE-SPECIFIC ACL gate that
     /// served the original subscription. Returns `Some(token)` on
@@ -2216,6 +2232,32 @@ impl SourceRead {
     }
 }
 
+/// A GET read, from [`ChannelSource::read_flat_checked`].
+#[derive(Debug, Clone)]
+pub enum FlatRead {
+    /// Flat storage; its marks are the leaves the source assigned, and a
+    /// marked root is a wholly-assigned value.
+    Flat(FlatValue),
+    /// A tree read, as [`ChannelSource::read_checked`] returns it.
+    Tree(SourceRead),
+}
+
+impl FlatRead {
+    /// The same read as a tree.
+    pub(crate) fn into_tree(self) -> SourceRead {
+        match self {
+            Self::Tree(read) => read,
+            Self::Flat(v) => SourceRead {
+                value: v.to_tree(),
+                marked: (!v.marks().get(0)).then(|| ReadMarks::Bits {
+                    desc: v.ty().desc().clone(),
+                    bits: v.marks().clone(),
+                }),
+            },
+        }
+    }
+}
+
 impl From<PvField> for SourceRead {
     /// A wholly-assigned value: the server frames every leaf the request
     /// selected, which is what pvxs's fully-marked `Value` frames.
@@ -3019,6 +3061,14 @@ pub trait ChannelSourceObj: Send + Sync {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send + 'a>>;
+    /// The GET reply's read. Dyn forwarder; the default is the tree read.
+    fn read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
+        Box::pin(async move { self.read_checked(checked, ctx).await.map(FlatRead::Tree) })
+    }
     /// Per-source access gate. Dyn forwarder.
     fn access_gate(&self) -> &AccessGate;
     /// Source-registry beacon-change counter. Dyn forwarder.
@@ -3269,6 +3319,15 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SourceRead>> + Send + 'a>> {
         Box::pin(<Self as ChannelSource>::read_checked(self, checked, ctx))
+    }
+    fn read_flat_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FlatRead>> + Send + 'a>> {
+        Box::pin(<Self as ChannelSource>::read_flat_checked(
+            self, checked, ctx,
+        ))
     }
     fn access_gate(&self) -> &AccessGate {
         <Self as ChannelSource>::access(self)

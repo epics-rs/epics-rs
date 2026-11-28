@@ -8589,7 +8589,7 @@ async fn handle_op(
                 // a panic in the user GET handler becomes a
                 // data-phase error reply instead of skipping the reply below.
                 let op_log = ctx.log.clone();
-                let got = catch_handler_panic(src.read_checked(checked, ctx)).await;
+                let got = catch_handler_panic(src.read_flat_checked(checked, ctx)).await;
                 flush_remote_log(&op_log, ioid, order, &tx_clone).await;
                 let read = match got {
                     Ok(Some(v)) => v,
@@ -8620,8 +8620,21 @@ async fn handle_op(
                         return;
                     }
                 };
-                // source-side mismatch gate.
-                if let Err(e) = crate::pvdata::value_matches_descriptor(&read.value, &intro_t) {
+                // source-side mismatch gate. A flat read the opened type
+                // does not fit is refused as its tree would be, by the tree
+                // gate.
+                use crate::server_native::source::FlatRead;
+                let read = match read {
+                    FlatRead::Flat(v) if v.fits(&intro_t) => FlatRead::Flat(v),
+                    other => FlatRead::Tree(other.into_tree()),
+                };
+                let mismatch = match &read {
+                    FlatRead::Flat(_) => None,
+                    FlatRead::Tree(read) => {
+                        crate::pvdata::value_matches_descriptor(&read.value, &intro_t).err()
+                    }
+                };
+                if let Some(e) = mismatch {
                     exec_fin_guard
                         .reply_error(
                             &tx_clone,
@@ -8643,16 +8656,26 @@ async fn handle_op(
                 // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)`
                 // — the leaves the source assigned into the reply value, not
                 // every leaf the request selected.
-                let changed = source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
-                changed.write_into(order, &mut payload);
-                crate::pvdata::encode::encode_pv_field_with_bitset(
-                    &read.value,
-                    &intro_t,
-                    &changed,
-                    0,
-                    order,
-                    &mut payload,
-                );
+                match &read {
+                    FlatRead::Flat(v) => {
+                        let changed = v.wire_changed(&mask_t);
+                        changed.write_into(order, &mut payload);
+                        v.encode_with_bitset(&changed, order, &mut payload);
+                    }
+                    FlatRead::Tree(read) => {
+                        let changed =
+                            source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
+                        changed.write_into(order, &mut payload);
+                        crate::pvdata::encode::encode_pv_field_with_bitset(
+                            &read.value,
+                            &intro_t,
+                            &changed,
+                            0,
+                            order,
+                            &mut payload,
+                        );
+                    }
+                }
                 let buf = payload.seal(true, order, Command::Get.code());
                 // Successful GET data reply: a last_request op is cleaned up by
                 // the completion owner (pvxs serverget.cpp:112-114). Every
@@ -24022,6 +24045,202 @@ mod r14_tests {
             ran.load(std::sync::atomic::Ordering::SeqCst),
             "the GET response did not come from the slow source"
         );
+    }
+}
+
+#[cfg(test)]
+mod flat_get_tests {
+    //! The GET reply frames a flat read as it frames the same read as a
+    //! tree, and refuses a flat read its opened type does not fit as it
+    //! refuses the tree.
+
+    use super::*;
+    use crate::pvdata::flat::{FlatType, FlatValue};
+    use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+    use crate::server_native::source::{FlatRead, SourceRead};
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    /// Serves `tree` from `read_checked`, and `flat` from
+    /// `read_flat_checked` when it holds one.
+    struct FlatSource {
+        intro: FieldDesc,
+        tree: SourceRead,
+        flat: Option<FlatValue>,
+    }
+
+    impl crate::server_native::source::ChannelSource for FlatSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["flat".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"flat"
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            Some(self.intro.clone())
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            Some(self.tree.value.clone())
+        }
+        async fn read_checked(
+            &self,
+            _checked: crate::server_native::source::AccessChecked,
+            _ctx: crate::server_native::source::ChannelContext,
+        ) -> Option<SourceRead> {
+            Some(self.tree.clone())
+        }
+        async fn read_flat_checked(
+            &self,
+            _checked: crate::server_native::source::AccessChecked,
+            _ctx: crate::server_native::source::ChannelContext,
+        ) -> Option<FlatRead> {
+            Some(match &self.flat {
+                Some(v) => FlatRead::Flat(v.clone()),
+                None => FlatRead::Tree(self.tree.clone()),
+            })
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(
+            &self,
+            _name: &[u8],
+        ) -> Option<crate::server_native::MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    fn intro() -> FieldDesc {
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![
+                ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+                (
+                    "alarm".into(),
+                    FieldDesc::Structure {
+                        struct_id: "alarm_t".into(),
+                        fields: vec![
+                            ("severity".into(), FieldDesc::Scalar(ScalarType::Int)),
+                            ("message".into(), FieldDesc::Scalar(ScalarType::String)),
+                        ]
+                        .into(),
+                    },
+                ),
+            ]
+            .into(),
+        }
+    }
+
+    /// The reply frame one GET EXEC on `source` sends.
+    async fn get_reply(source: FlatSource) -> Vec<u8> {
+        let (order, sid, ioid) = (ByteOrder::Little, 1u32, 100u32);
+        let peer: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let intro = Arc::new(source.intro.clone());
+        let mask = crate::pv_request::request_to_mask(&intro, None).unwrap();
+        let source: DynSource = Arc::new(source);
+        let mut channels = ChannelTable::new();
+        let mut ops: HashMap<u32, OpState> = HashMap::new();
+        ops.insert(ioid, non_monitor_op_state(intro.clone(), OpKind::Get, mask));
+        channels.insert(
+            sid,
+            ChannelState::detached(ChannelOpen {
+                name: "flat".into(),
+                cid: 1,
+                sid,
+                introspection: Some(intro),
+                source,
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
+            })
+            .with_ops(ops),
+        );
+        let (tx, mut rx) = test_srv_tx(8);
+        let mut payload = Vec::new();
+        payload.put_u32(sid, order);
+        payload.put_u32(ioid, order);
+        payload.put_u8(0x00);
+        let frame = Frame {
+            header: PvaHeader::application(false, order, Command::Get.code(), payload.len() as u32),
+            payload: payload.into(),
+        };
+        let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+        let (exec_fin_tx, _exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
+        let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+        handle_op(
+            &crate::test_reactor(),
+            &frame,
+            &tx,
+            &mut channels,
+            order,
+            &fixed_out_order(order),
+            OpKind::Get,
+            &PvaServerConfig::default(),
+            &mut crate::pvdata::encode::EncodeTypeCache::new(),
+            &mut TypeCache::new(),
+            peer,
+            &cred,
+            &mon_fin_tx,
+            &exec_fin_tx,
+            &ParkCtx {
+                peer,
+                cred: &Arc::new(ClientCredentials::anonymous(peer)),
+                ready_tx: &mpsc::unbounded_channel().0,
+            },
+        )
+        .await
+        .expect("GET EXEC ok");
+        rx.recv().await.expect("GET reply").to_vec()
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_flat_get_reply_is_the_tree_get_reply() {
+        let mut flat = FlatValue::new(FlatType::new(Arc::new(intro())));
+        flat.set("value", PvField::Scalar(ScalarValue::Double(2.5)));
+        flat.set(
+            "alarm.message",
+            PvField::Scalar(ScalarValue::String("hi".into())),
+        );
+        let tree = SourceRead::marked(flat.to_tree(), vec!["value".into(), "alarm.message".into()]);
+        let tree_reply = get_reply(FlatSource {
+            intro: intro(),
+            tree: tree.clone(),
+            flat: None,
+        })
+        .await;
+        let flat_reply = get_reply(FlatSource {
+            intro: intro(),
+            tree,
+            flat: Some(flat),
+        })
+        .await;
+        assert_eq!(flat_reply, tree_reply);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_flat_read_off_its_type_is_refused_as_the_tree() {
+        let mut flat = FlatValue::new(FlatType::new(Arc::new(intro())));
+        flat.set("value", PvField::Scalar(ScalarValue::Int(2)));
+        let tree = SourceRead::from(flat.to_tree());
+        let refused = |reply: &[u8]| {
+            String::from_utf8_lossy(reply).contains("source value does not match opened descriptor")
+        };
+        let tree_reply = get_reply(FlatSource {
+            intro: intro(),
+            tree: tree.clone(),
+            flat: None,
+        })
+        .await;
+        let flat_reply = get_reply(FlatSource {
+            intro: intro(),
+            tree,
+            flat: Some(flat),
+        })
+        .await;
+        assert!(refused(&tree_reply), "{tree_reply:?}");
+        assert_eq!(flat_reply, tree_reply);
     }
 }
 

@@ -12,8 +12,9 @@ use tokio::sync::mpsc;
 
 use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
+use crate::pvdata::flat::{FlatType, FlatValue};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
-use crate::server_native::source::{PutOptions, RecordPutKind, SourceRead};
+use crate::server_native::source::{FlatRead, PutOptions, RecordPutKind, SourceRead};
 use crate::server_native::{ChannelSource, OpError};
 use epics_base_rs::server::database::char_view::{
     ChannelAddr, CharServed, DollarView, long_string_field_text,
@@ -138,6 +139,31 @@ pub struct PvDatabaseSource {
 }
 
 impl PvDatabaseSource {
+    /// The READ-gated snapshot both reads fill from: the token's gate, the
+    /// channel and its chain.
+    fn channel_read(
+        &self,
+        checked: epics_base_rs::server::access_security::AccessChecked,
+        peer: SocketAddr,
+    ) -> impl std::future::Future<Output = Option<(Arc<NativeChannel>, Snapshot, u64)>> + Send + 'static
+    {
+        let db = self.db.clone();
+        let cache = self.channels.clone();
+        async move {
+            if !checked.allows_read() {
+                return None;
+            }
+            let name = checked.pv_name().clone();
+            // The channel's own chain, not one minted for this GET: C runs
+            // the read through the same `dbChannel` the monitor uses, which
+            // is what lets a read move `dbnd`'s baseline (see
+            // [`NativeChannel`]).
+            let ch = channel_for(&db, &cache, &name, peer)?;
+            let (snap, nsec_mask) = channel_snapshot(&db, &ch.cn, &ch.value_filters).await?;
+            Some((ch, snap, nsec_mask))
+        }
+    }
+
     /// A record monitor's update stream and the STOP gate over the two
     /// subscriptions it owns; a mailbox SharedPV has no gate.
     async fn open_monitor(
@@ -416,6 +442,10 @@ fn snapshot_to_field_desc(snap: &Snapshot) -> FieldDesc {
 struct NtProto {
     layout: NtLayout,
     tree: PvField,
+    /// The flat form of `tree` with a read's marks set, laid out on the
+    /// first flat read: the marks are a function of the shape and of the
+    /// channel's field, and one channel owns this proto.
+    flat: std::sync::OnceLock<FlatValue>,
 }
 
 impl NtProto {
@@ -427,12 +457,36 @@ impl NtProto {
                 event: EventLeaves::of(&desc),
             },
             tree: crate::pvdata::encode::default_value_for(&desc),
+            flat: std::sync::OnceLock::new(),
         }
     }
 
     /// Every leaf `snap`, a snapshot of this shape, serves.
     fn fill(&self, snap: &Snapshot, nsec_mask: u64) -> PvField {
         let mut v = self.tree.clone();
+        fill_nt_meta(&mut v, self.layout.shape, snap);
+        fill_nt_event(
+            &mut v,
+            &self.layout.event,
+            &LogLeaves::of_snapshot(snap, nsec_mask),
+        );
+        v
+    }
+
+    /// [`Self::fill`] into flat storage, marked with [`read_leaves`].
+    fn fill_flat(&self, snap: &Snapshot, nsec_mask: u64, is_value_field: bool) -> FlatValue {
+        let mut v = self
+            .flat
+            .get_or_init(|| {
+                let mut v = FlatValue::new(FlatType::new(Arc::new(self.layout.shape.desc())));
+                // A path the NT does not carry marks nothing, as it matches
+                // nothing in `marked_wire_changed_bitset`.
+                for leaf in read_leaves(snap, is_value_field) {
+                    v.mark(&leaf);
+                }
+                v
+            })
+            .clone();
         fill_nt_meta(&mut v, self.layout.shape, snap);
         fill_nt_event(
             &mut v,
@@ -495,14 +549,15 @@ impl EventLeaves {
     }
 }
 
-/// A leaf one or two members below the root, by member index. Valid for a
-/// tree built from the descriptor it was resolved against:
+/// A leaf one or two members below the root, by member index and by wire
+/// bit. Valid for a tree built from the descriptor it was resolved against:
 /// [`default_value_for`](crate::pvdata::encode::default_value_for) keeps the
-/// descriptor's member order.
+/// descriptor's member order, and a [`FlatValue`] slot index is its bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LeafAt {
     top: usize,
     sub: Option<usize>,
+    bit: usize,
 }
 
 impl LeafAt {
@@ -526,7 +581,8 @@ impl LeafAt {
             Some(name) => Some(index(&child, name)?.0),
             None => None,
         };
-        Some(Self { top, sub })
+        let bit = desc.bit_for_path(path)?;
+        Some(Self { top, sub, bit })
     }
 
     fn get(self, v: &mut PvField) -> Option<&mut PvField> {
@@ -543,10 +599,39 @@ impl LeafAt {
         }
     }
 
-    fn set_scalar(at: Option<Self>, v: &mut PvField, val: ScalarValue) {
-        if let Some(PvField::Scalar(slot)) = at.and_then(|at| at.get(v)) {
+    fn set_scalar(at: Option<Self>, v: &mut impl NtSlots, val: ScalarValue) {
+        if let Some(PvField::Scalar(slot)) = at.and_then(|at| v.at(at)) {
             *slot = val;
         }
+    }
+}
+
+/// The storage an NT fill writes into: a [`PvField`] tree, or the slots of a
+/// [`FlatValue`] of the same descriptor.
+trait NtSlots {
+    /// The leaf at `at`.
+    fn at(&mut self, at: LeafAt) -> Option<&mut PvField>;
+    /// The leaf at a dotted path, or `None` when the shape does not carry it.
+    fn path(&mut self, path: &str) -> Option<&mut PvField>;
+}
+
+impl NtSlots for PvField {
+    fn at(&mut self, at: LeafAt) -> Option<&mut PvField> {
+        at.get(self)
+    }
+
+    fn path(&mut self, path: &str) -> Option<&mut PvField> {
+        leaf_mut(self, path)
+    }
+}
+
+impl NtSlots for FlatValue {
+    fn at(&mut self, at: LeafAt) -> Option<&mut PvField> {
+        self.slot_mut(at.bit)
+    }
+
+    fn path(&mut self, path: &str) -> Option<&mut PvField> {
+        self.leaf_mut(path)
     }
 }
 
@@ -597,13 +682,13 @@ impl<'a> LogLeaves<'a> {
 /// `UpdateType::Value | Alarm` (`iocsource.cpp:338-358`): value, alarm and
 /// timeStamp, nothing a metadata read supplies. Each is written into the
 /// leaf `v` already holds, so a scalar event allocates nothing.
-fn fill_nt_event(v: &mut PvField, at: &EventLeaves, log: &LogLeaves) {
+fn fill_nt_event(v: &mut impl NtSlots, at: &EventLeaves, log: &LogLeaves) {
     match log.value {
         EpicsValue::Enum(index) => {
             LeafAt::set_scalar(at.value, v, ScalarValue::Int(i32::from(*index)))
         }
         other => {
-            if let Some(slot) = at.value.and_then(|at| at.get(v)) {
+            if let Some(slot) = at.value.and_then(|at| v.at(at)) {
                 *slot = crate::leaf_convert::epics_value_to_pv_leaf(other);
             }
         }
@@ -615,7 +700,7 @@ fn fill_nt_event(v: &mut PvField, at: &EventLeaves, log: &LogLeaves) {
 /// The leaves a metadata read assigns — `getProperties` under
 /// `UpdateType::Property` (`iocsource.cpp:334-336`) plus the form menu
 /// `IOCSource::initialize` sets — from `meta`, into a tree of `shape`.
-fn fill_nt_meta(v: &mut PvField, shape: NtShape, meta: &Snapshot) {
+fn fill_nt_meta(v: &mut impl NtSlots, shape: NtShape, meta: &Snapshot) {
     match shape.value {
         NtValue::Enum => fill_nt_enum_meta(v, meta),
         NtValue::Scalar(_) | NtValue::Array(_) => fill_nt_scalar_meta(v, meta),
@@ -656,7 +741,7 @@ fn fill_nt_meta(v: &mut PvField, shape: NtShape, meta: &Snapshot) {
 /// `*Severity`, `hysteresis`. They are declared, and zero, and the GET reply
 /// leaves them unmarked (`read_checked`), so no client reads a zero as
 /// authoritative.
-fn fill_nt_scalar_meta(v: &mut PvField, snap: &Snapshot) {
+fn fill_nt_scalar_meta(v: &mut impl NtSlots, snap: &Snapshot) {
     let d = snap.display.clone().unwrap_or_default();
     let c = snap.control.clone().unwrap_or_default();
     for leaf in crate::nt::property_leaves(snap.properties) {
@@ -700,7 +785,7 @@ fn fill_nt_scalar_meta(v: &mut PvField, snap: &Snapshot) {
 /// from the snapshot's own enum block; it is recognised and skipped so that
 /// coverage assertion stays exact.
 fn write_property_leaf(
-    v: &mut PvField,
+    v: &mut impl NtSlots,
     leaf: &str,
     d: &epics_base_rs::server::snapshot::DisplayInfo,
     c: &epics_base_rs::server::snapshot::ControlInfo,
@@ -754,8 +839,8 @@ fn leaf_mut<'a>(v: &'a mut PvField, path: &str) -> Option<&'a mut PvField> {
 }
 
 /// Assign `val` at `path`. A path the shape does not carry is a no-op.
-fn set_leaf(v: &mut PvField, path: &str, val: PvField) {
-    if let Some(slot) = leaf_mut(v, path) {
+fn set_leaf(v: &mut impl NtSlots, path: &str, val: PvField) {
+    if let Some(slot) = v.path(path) {
         *slot = val;
     }
 }
@@ -768,8 +853,8 @@ fn set_leaf(v: &mut PvField, path: &str, val: PvField) {
 /// `double` ones. Coercing to the slot's existing variant — which
 /// `default_value_for` cut from the descriptor — keeps that typing decision
 /// where it belongs, in [`crate::nt::NTScalar`], and out of this function.
-fn set_numeric(v: &mut PvField, path: &str, val: f64) {
-    let Some(PvField::Scalar(slot)) = leaf_mut(v, path) else {
+fn set_numeric(v: &mut impl NtSlots, path: &str, val: f64) {
+    let Some(PvField::Scalar(slot)) = v.path(path) else {
         return;
     };
     // pvxs `Value::copyIn` (`data.cpp:551-578`) casts the double to the
@@ -840,7 +925,7 @@ fn nt_enum_desc() -> FieldDesc {
 /// pvxs NTEnum `display` is the anonymous `Struct("display", {description})`
 /// — description only, no limits/units/precision, narrower than the NTScalar
 /// display.
-fn fill_nt_enum_meta(v: &mut PvField, snap: &Snapshot) {
+fn fill_nt_enum_meta(v: &mut impl NtSlots, snap: &Snapshot) {
     // `value.choices` is `getProperties`' DBR_ENUM_STRS leaf
     // (`iocsource.cpp:277-285`), so the fill reads the same option bit
     // `property_leaves` reads to mark it rather than "do we happen to hold a
@@ -897,7 +982,7 @@ fn timestamp_desc() -> FieldDesc {
     }
 }
 
-fn fill_alarm(v: &mut PvField, at: &EventLeaves, stat: u16, sevr: u16, amsg: &str) {
+fn fill_alarm(v: &mut impl NtSlots, at: &EventLeaves, stat: u16, sevr: u16, amsg: &str) {
     LeafAt::set_scalar(at.severity, v, ScalarValue::Int(sevr as i32));
     // pvxs `iocsource.cpp:187-223`: PVA `alarm.status` carries the alarm
     // *class* (NONE/DEVICE/DRIVER/RECORD/DB/UNDEFINED, 0–6), not the raw
@@ -924,7 +1009,7 @@ fn fill_alarm(v: &mut PvField, at: &EventLeaves, stat: u16, sevr: u16, amsg: &st
     };
     // Into the leaf's own buffer, which keeps the longest message it held —
     // C's `amsg` is a fixed 40 bytes.
-    if let Some(PvField::Scalar(ScalarValue::String(s))) = at.message.and_then(|at| at.get(v)) {
+    if let Some(PvField::Scalar(ScalarValue::String(s))) = at.message.and_then(|at| v.at(at)) {
         let mut buf = std::mem::take(s).into_bytes();
         buf.clear();
         buf.extend_from_slice(message.as_bytes());
@@ -964,7 +1049,13 @@ fn alarm_status_class(condition: u16) -> i32 {
 /// The one place a served PVA `timeStamp` takes the `Q:time:tag` split:
 /// pvxs splits it while filling the reply (`iocsource.cpp:239-248`), after
 /// the chain read the whole nanoseconds.
-fn fill_timestamp(v: &mut PvField, at: &EventLeaves, time: WallTime, utag: i32, nsec_mask: u64) {
+fn fill_timestamp(
+    v: &mut impl NtSlots,
+    at: &EventLeaves,
+    time: WallTime,
+    utag: i32,
+    nsec_mask: u64,
+) {
     // pvxs `iocsource.cpp:240-248`: `timeStamp` carries the record's
     // acquisition time and userTag, NOT the serialization wall-clock.
     // `time` is the acquisition `WallTime` (POSIX epoch; the codec already
@@ -1404,7 +1495,8 @@ impl ChannelSource for PvDatabaseSource {
         }
     }
 
-    /// The one READ-gated read of this source; every wire path takes it.
+    /// The one READ-gated read of this source; every wire path takes it,
+    /// the GET reply through [`Self::read_flat_checked`].
     ///
     /// The token is the only ACF gate on the read path: the wire layer mints
     /// it and hands it over without inspecting it (`tcp.rs` `:5079` GET,
@@ -1436,20 +1528,9 @@ impl ChannelSource for PvDatabaseSource {
         checked: epics_base_rs::server::access_security::AccessChecked,
         ctx: crate::server_native::ChannelContext,
     ) -> impl std::future::Future<Output = Option<SourceRead>> + Send {
-        let db = self.db.clone();
-        let cache = self.channels.clone();
-        let peer = ctx.peer;
+        let read = self.channel_read(checked, ctx.peer);
         async move {
-            if !checked.allows_read() {
-                return None;
-            }
-            let name = checked.pv_name().clone();
-            // The channel's own chain, not one minted for this GET: C runs
-            // the read through the same `dbChannel` the monitor uses, which
-            // is what lets a read move `dbnd`'s baseline (see
-            // [`NativeChannel`]).
-            let ch = channel_for(&db, &cache, &name, peer)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &ch.cn, &ch.value_filters).await?;
+            let (ch, snap, nsec_mask) = read.await?;
             let value = ch.get_proto(NtShape::of(&snap)).fill(&snap, nsec_mask);
             Some(SourceRead::marked(
                 value,
@@ -1458,6 +1539,24 @@ impl ChannelSource for PvDatabaseSource {
                     epics_base_rs::server::database::is_value_field(&ch.cn.field),
                 ),
             ))
+        }
+    }
+
+    /// [`Self::read_checked`] into the channel's cached flat layout, which
+    /// the GET reply frames without building a tree.
+    fn read_flat_checked(
+        &self,
+        checked: epics_base_rs::server::access_security::AccessChecked,
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<FlatRead>> + Send {
+        let read = self.channel_read(checked, ctx.peer);
+        async move {
+            let (ch, snap, nsec_mask) = read.await?;
+            Some(FlatRead::Flat(ch.get_proto(NtShape::of(&snap)).fill_flat(
+                &snap,
+                nsec_mask,
+                epics_base_rs::server::database::is_value_field(&ch.cn.field),
+            )))
         }
     }
 
@@ -5716,6 +5815,153 @@ ASG(DEFAULT) {
             scalar(ts, "userTag"),
             ScalarValue::Int(t) if t as u32 == raw.subsec_nanos() & mask
         ));
+    }
+
+    /// The GET reply frames a flat read into the bytes it frames the tree
+    /// read into, for every NT shape and request mask, and the flat read
+    /// passes the type gate the tree read passes.
+    #[epics_macros_rs::epics_test]
+    async fn a_flat_read_frames_as_the_tree_read() {
+        use crate::proto::ByteOrder;
+        use crate::pvdata::encode::{encode_pv_field_with_bitset, marked_wire_changed_bitset};
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"
+record(ai, "FL:AI") {
+    field(PREC, "3") field(EGU, "mm") field(HOPR, "10") field(LOPR, "-10")
+    field(HIHI, "9") field(HIGH, "8") field(VAL, "1.5")
+}
+record(longin, "FL:LI") { field(VAL, "7") field(HOPR, "100") }
+record(stringin, "FL:SI") { field(VAL, "hello") }
+record(waveform, "FL:WF") { field(FTVL, "DOUBLE") field(NELM, "1000") }
+record(waveform, "FL:WF37") { field(FTVL, "DOUBLE") field(NELM, "37") }
+record(bo, "FL:BO") { field(ZNAM, "off") field(ONAM, "on") }
+record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
+"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        for (name, n) in [("FL:WF", 1000), ("FL:WF37", 37)] {
+            db.put_pv(
+                name,
+                EpicsValue::DoubleArray((0..n).map(f64::from).collect::<Vec<_>>().into()),
+            )
+            .await
+            .unwrap();
+        }
+        let source = PvDatabaseSource::new(db.clone());
+        let ctx = make_ctx("localhost", "op", "ca");
+        let check = |name: &'static str| {
+            let (source, ctx) = (&source, &ctx);
+            async move {
+                source
+                    .access()
+                    .check(
+                        name,
+                        &ctx.creds.host,
+                        &ctx.creds.account,
+                        &ctx.creds.method,
+                        "",
+                    )
+                    .await
+            }
+        };
+        let node = |children: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: children
+                .into_iter()
+                .map(|(n, d)| (n.to_string(), d))
+                .collect(),
+        };
+        let request = |fields: Vec<(&str, FieldDesc)>| node(vec![("field", node(fields))]);
+        let requests = [
+            None,
+            Some(request(vec![("value", node(vec![]))])),
+            Some(request(vec![
+                ("value", node(vec![])),
+                ("alarm", node(vec![("status", node(vec![]))])),
+                ("timeStamp", node(vec![])),
+            ])),
+            Some(request(vec![
+                ("alarm", node(vec![])),
+                ("display", node(vec![])),
+            ])),
+        ];
+        let frame = |bits: &crate::proto::BitSet, order: ByteOrder, body: &dyn Fn(&mut Vec<u8>)| {
+            let mut out = Vec::new();
+            bits.write_into(order, &mut out);
+            body(&mut out);
+            out
+        };
+        let mut framed = 0;
+        for name in [
+            "FL:AI",
+            "FL:AI.EGU",
+            "FL:LI",
+            "FL:SI",
+            "FL:WF",
+            "FL:WF37",
+            "FL:BO",
+            "FL:MB",
+        ] {
+            let desc = source.get_introspection(name.as_bytes()).await.expect(name);
+            let Some(FlatRead::Flat(flat)) = source
+                .read_flat_checked(check(name).await, ctx.clone())
+                .await
+            else {
+                panic!("{name}: a record read is flat");
+            };
+            assert!(flat.fits(&Arc::new(desc.clone())), "{name}");
+            let tree = source
+                .read_checked(check(name).await, ctx.clone())
+                .await
+                .expect(name);
+            // Bytes, not `==`: the unset alarm limits are NaN.
+            let whole = |v: &PvField| {
+                let mut out = Vec::new();
+                crate::pvdata::encode::encode_pv_field(v, &desc, ByteOrder::Little, &mut out);
+                out
+            };
+            assert_eq!(whole(&flat.to_tree()), whole(&tree.value), "{name}");
+            let back = FlatRead::Flat(flat.clone()).into_tree();
+            for req in &requests {
+                let mask = crate::pv_request::request_to_mask(&desc, req.as_ref()).expect(name);
+                for order in [ByteOrder::Little, ByteOrder::Big] {
+                    let marked = tree
+                        .marked
+                        .clone()
+                        .expect("a record read declares its marks")
+                        .into_paths();
+                    let want_bits = marked_wire_changed_bitset(&desc, &marked, &mask);
+                    let want = frame(&want_bits, order, &|out| {
+                        encode_pv_field_with_bitset(&tree.value, &desc, &want_bits, 0, order, out)
+                    });
+                    let got_bits = flat.wire_changed(&mask);
+                    let got = frame(&got_bits, order, &|out| {
+                        flat.encode_with_bitset(&got_bits, order, out)
+                    });
+                    assert_eq!(got, want, "{name} {req:?} {order:?}");
+                    let back_bits = marked_wire_changed_bitset(
+                        &desc,
+                        &back
+                            .marked
+                            .clone()
+                            .expect("a flat read marks no root")
+                            .into_paths(),
+                        &mask,
+                    );
+                    assert_eq!(
+                        back_bits, want_bits,
+                        "{name} {req:?}: tree of the flat read"
+                    );
+                    framed += 1;
+                }
+            }
+        }
+        assert_eq!(framed, 8 * 4 * 2);
     }
 
     /// The filter chain reads a `Q:time:tag` record's whole nanoseconds;

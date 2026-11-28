@@ -1,6 +1,7 @@
 pub(crate) mod breakpoint;
 mod ca_client;
 mod ca_link;
+mod ca_link_core;
 pub mod channel_io;
 pub mod char_view;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub use ca_client::{
     InProcessSubscription, IssuedGet, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
+pub use ca_link_core::{LinkStamp, LinkStampSlot};
 pub use field_io::{
     HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget, UnheldLinkPut,
 };

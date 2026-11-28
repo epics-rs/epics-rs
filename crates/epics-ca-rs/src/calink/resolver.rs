@@ -19,12 +19,12 @@ use epics_base_rs::error::CaOp;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics, LinkHolder, LinkMetadata,
-    LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, PvDatabase,
-    link_put_convert, report_put_not_issued,
+    LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet, LinkShape, LinkStamp, LinkStampSlot,
+    PutAdmission, PvDatabase, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
-use epics_base_rs::types::{EpicsValue, PvString, RecordName, WallTime};
+use epics_base_rs::types::{EpicsValue, PvString, RecordName};
 use parking_lot::RwLock;
 
 use epics_base_rs::server::database::CA_LINK_EVENT_MASK as CALINK_EVENT_MASK;
@@ -43,26 +43,6 @@ struct CachedSnapshot {
     native_count: u32,
 }
 
-/// C `pca->stat`, `sevr` and `timeStamp`: every event of either monitor
-/// overwrites them (`dbCa.c:1001-1003`), and `getAlarm` / `getTimeStamp`
-/// serve the last (`dbCa.c:672-693`).
-#[derive(Clone, Copy)]
-struct LinkStamp {
-    status: u16,
-    severity: u16,
-    time: WallTime,
-}
-
-impl LinkStamp {
-    fn of(snapshot: &Snapshot) -> Self {
-        Self {
-            status: snapshot.alarm.status,
-            severity: snapshot.alarm.severity,
-            time: snapshot.timestamp,
-        }
-    }
-}
-
 /// C `evidString` with its `pgetString`: the `DBR_STRING` monitor of an
 /// ENUM channel, valid only for the native description it was opened
 /// under. Flag, subscription and value are one generation, so dropping it is
@@ -79,7 +59,7 @@ struct LinkEvents {
     native: ArcSwap<Option<CachedSnapshot>>,
     /// `Some` is C `pvlOptInpString`.
     string: parking_lot::Mutex<Option<Arc<StringMonitor>>>,
-    stamp: ArcSwapOption<LinkStamp>,
+    stamp: LinkStampSlot,
 }
 
 impl LinkEvents {
@@ -87,7 +67,7 @@ impl LinkEvents {
         Self {
             native: ArcSwap::from_pointee(None),
             string: parking_lot::Mutex::new(None),
-            stamp: ArcSwapOption::empty(),
+            stamp: LinkStampSlot::default(),
         }
     }
 
@@ -150,11 +130,10 @@ impl LinkEvents {
         {
             return;
         }
-        let stamp = LinkStamp::of(&snapshot);
         let EpicsValue::String(s) = snapshot.value else {
             return;
         };
-        self.stamp.store(Some(Arc::new(stamp)));
+        self.stamp.store(&snapshot.alarm, snapshot.timestamp);
         monitor.value.store(Some(Arc::new(s)));
         connected.request_process();
     }
@@ -764,7 +743,7 @@ impl CaLink {
     /// is not connected. Mirrors C `dbCaGetAlarmLimits` reading the
     /// cached `pca->sevr` — gated on `pca->connected`.
     pub fn alarm_severity(&self) -> Option<i32> {
-        self.stamp().map(|s| s.severity as i32)
+        self.stamp().map(LinkStamp::severity)
     }
 
     /// Cached alarm *status* code (the EPICS `alarm_status` enum), or
@@ -773,7 +752,7 @@ impl CaLink {
     /// record instead of the generic `LINK_ALARM`. Gated on `connected`
     /// exactly like [`Self::alarm_severity`].
     pub fn alarm_status(&self) -> Option<i32> {
-        self.stamp().map(|s| s.status as i32)
+        self.stamp().map(LinkStamp::status)
     }
 
     /// Cached timestamp as `(seconds_past_epoch, nanoseconds, userTag)`,
@@ -781,10 +760,7 @@ impl CaLink {
     /// protocol's `DBR_TIME_*` payload carries no user tag, so the tag is
     /// always `0` — only PVA links can adopt a remote `timeStamp.userTag`.
     pub fn time_stamp(&self) -> Option<(i64, i32, u64)> {
-        self.stamp().map(|s| {
-            let dur = s.time.since_unix_epoch();
-            (dur.as_secs() as i64, dur.subsec_nanos() as i32, 0)
-        })
+        self.stamp().map(LinkStamp::time_stamp)
     }
 
     /// The last event's stamp, behind `pcaGetCheck`'s `isConnected` alone
@@ -793,7 +769,7 @@ impl CaLink {
         if !self.connected.is_set() {
             return None;
         }
-        self.events.stamp.load().as_deref().copied()
+        self.events.stamp.load()
     }
 
     /// Cached remote metadata (display/control/alarm limits, precision,
@@ -1107,7 +1083,7 @@ fn note_monitor_value(
     // (`dbCa.c:932-933`).
     let scan = !(matches!(snapshot.value, EpicsValue::Enum(_)) && events.string_wanted());
     // The stamp first, so a read that sees this value sees its stamp.
-    events.stamp.store(Some(Arc::new(LinkStamp::of(&snapshot))));
+    events.stamp.store(&snapshot.alarm, snapshot.timestamp);
     events.native.store(Arc::new(Some(CachedSnapshot {
         snapshot,
         native_count,

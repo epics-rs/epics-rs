@@ -26,14 +26,17 @@ use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
     LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission,
 };
-use super::{CaLinkInit, ExternalCpProcess, LinkHolder, PvDatabase, PvDatabaseInner};
+use super::{
+    CaLinkInit, ExternalCpProcess, LinkHolder, LinkStamp, LinkStampSlot, PvDatabase,
+    PvDatabaseInner,
+};
 use crate::runtime::sync::oneshot;
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::{MonitorEvent, PutStarted, SubscribeRefused, WriteContext, WriteEnd};
 use crate::server::record::{ProcessCompletion, RecordCell};
-use crate::server::snapshot::{AlarmInfo, Snapshot};
+use crate::server::snapshot::Snapshot;
 use crate::types::{
-    DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName, WallTime,
+    DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName,
     dbr_buffer_size, decode_dbr, encode_dbr_into, native_type_for_dbr,
 };
 
@@ -559,7 +562,7 @@ impl LinkSet for CaLinks {
     fn alarm_severity(&self, link: LinkRef<'_>) -> Option<i32> {
         self.answer(
             link,
-            |local| local.stamp().map(|s| s.severity as i32).filter(|&s| s > 0),
+            |local| local.stamp().map(LinkStamp::severity).filter(|&s| s > 0),
             |n| Some(n.alarm_severity(link)),
         )
         .flatten()
@@ -568,7 +571,7 @@ impl LinkSet for CaLinks {
     fn alarm_status(&self, link: LinkRef<'_>) -> Option<i32> {
         self.answer(
             link,
-            |local| local.stamp().map(|s| s.status as i32),
+            |local| local.stamp().map(LinkStamp::status),
             |n| Some(n.alarm_status(link)),
         )
         .flatten()
@@ -579,16 +582,10 @@ impl LinkSet for CaLinks {
             .flatten()
     }
 
-    /// CA's `DBR_TIME` carries no user tag.
     fn time_stamp(&self, link: LinkRef<'_>) -> Option<(i64, i32, u64)> {
         self.answer(
             link,
-            |local| {
-                local.stamp().map(|s| {
-                    let t = s.time.since_unix_epoch();
-                    (t.as_secs() as i64, t.subsec_nanos() as i32, 0)
-                })
-            },
+            |local| local.stamp().map(LinkStamp::time_stamp),
             |n| Some(n.time_stamp(link)),
         )
         .flatten()
@@ -641,32 +638,11 @@ impl LinkSet for CaLinks {
     }
 }
 
-/// The alarm and time of one event.
-#[derive(Clone, Copy)]
-struct LinkStamp {
-    status: u16,
-    severity: u16,
-    time: WallTime,
-}
-
-impl LinkStamp {
-    fn of(alarm: &AlarmInfo, time: WallTime) -> Self {
-        Self {
-            status: alarm.status,
-            severity: alarm.severity,
-            time,
-        }
-    }
-}
-
 /// What a local link's monitors share with the link: C `caLink`'s
 /// cached value and its `CA_DBPROCESS` request.
 struct LocalState {
     cache: ArcSwapOption<Snapshot>,
-    /// C `pca->stat`, `sevr` and `timeStamp`: every event of either monitor
-    /// overwrites them (`dbCa.c:1001-1003`), and `getAlarm` /
-    /// `getTimeStamp` serve the last (`dbCa.c:672-693`).
-    stamp: ArcSwapOption<LinkStamp>,
+    stamp: LinkStampSlot,
     process: ExternalCpProcess,
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
@@ -763,7 +739,7 @@ impl LocalLink {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
             cache: ArcSwapOption::empty(),
-            stamp: ArcSwapOption::empty(),
+            stamp: LinkStampSlot::default(),
             process: ExternalCpProcess::awaiting_first_event(link),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),
@@ -984,7 +960,7 @@ impl LocalLink {
     }
 
     fn stamp(&self) -> Option<LinkStamp> {
-        self.state.stamp.load().as_deref().copied()
+        self.state.stamp.load()
     }
 
     /// `dbCaGetLink` (`dbCa.c:419-506`), which marks a connected link a
@@ -1281,10 +1257,7 @@ impl LinkMonitor {
                             && state.input_string.load(Ordering::Relaxed));
                         // The stamp first, so a read that sees this value
                         // sees its stamp.
-                        state.stamp.store(Some(Arc::new(LinkStamp::of(
-                            &snapshot.alarm,
-                            snapshot.timestamp,
-                        ))));
+                        state.stamp.store(&snapshot.alarm, snapshot.timestamp);
                         state.cache.store(Some(Arc::new(snapshot)));
                         if scan {
                             #[cfg(test)]
@@ -1311,9 +1284,7 @@ impl LinkMonitor {
                     timestamp,
                     ..
                 }) => {
-                    state
-                        .stamp
-                        .store(Some(Arc::new(LinkStamp::of(&alarm, timestamp))));
+                    state.stamp.store(&alarm, timestamp);
                     state.string.store(Some(Arc::new(s)));
                     state.process.request();
                 }

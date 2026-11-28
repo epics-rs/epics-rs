@@ -46,24 +46,29 @@ impl MotorRecord {
         effects
     }
 
-    /// The callback pass past its do_work: the top block's stop, then the
-    /// chain end DoWork and Retried owe (MoveBlock ran the move block),
-    /// unless the move block enters (2241) or a held button defers the
-    /// sections, and the chain end behind them, to the forced poll's pass.
-    /// A put that rode the pass goes to do_work's gate instead.
+    /// The callback pass past its do_work: the top block's stop, then on a
+    /// done axis the forced poll or the chain end. An exit other than
+    /// Collect deferred the sections; a held button they would act on gets
+    /// its pass from the forced poll, as the poll loop posts only a changed
+    /// status (C runs them on this pass, 1487-1492). Otherwise DoWork and
+    /// Retried owe the chain end (MoveBlock ran the move block) unless the
+    /// move block enters (2241). A put that rode the pass goes to do_work's
+    /// gate instead.
     #[inline(always)]
     fn finish_callback_pass(&mut self, effects: &mut ProcessEffects, exit: BlockExit) {
         if !self.put_rides() {
-            // A CALLBACK_DATA chain end has only its SYNC arm, so the
-            // rarely set latch is tested first.
-            if !self.take_latent_stop(effects) && self.internal.sync != 0 {
-                std::hint::cold_path();
-                if matches!(exit, BlockExit::DoWork | BlockExit::Retried)
-                    && !effects.request_poll
-                    && self.stat.dmov != 0
-                    && self.pos.dval == self.internal.ldvl
-                {
-                    self.chain_end(effects, ProcReason::CallbackData);
+            if !self.take_latent_stop(effects) && self.stat.dmov != 0 {
+                if exit != BlockExit::Collect && self.held_button_acts() {
+                    std::hint::cold_path();
+                    effects.request_poll = true;
+                } else if self.internal.sync != 0 {
+                    // A CALLBACK_DATA chain end has only its SYNC arm.
+                    std::hint::cold_path();
+                    if matches!(exit, BlockExit::DoWork | BlockExit::Retried)
+                        && self.pos.dval == self.internal.ldvl
+                    {
+                        self.chain_end(effects, ProcReason::CallbackData);
+                    }
                 }
             }
         } else {
@@ -375,12 +380,10 @@ impl MotorRecord {
             return exit;
         }
         if pp && exit == BlockExit::DoWork {
-            // This early-return quiesces the axis without
-            // finalize_motion and dispatches nothing, deferring a held
-            // button to a later pass. pp is now cleared, so the next
-            // forced poll falls through to dispatch_latent_collection
-            // and resumes it.
-            self.request_poll_for_held_button(effects);
+            // This early-return dispatches nothing, deferring a held
+            // button to finish_callback_pass's forced poll. pp is now
+            // cleared, so that poll's pass falls through to
+            // dispatch_latent_collection and resumes it.
             return BlockExit::DoWork;
         }
         // C do_work gate (motorRecord.cc:1487-1492): a done-record
@@ -399,7 +402,7 @@ impl MotorRecord {
     /// per site (maybeRetry 1055/1063/1088, the stop during a retry 1878).
     // Inlined into retry_test, it costs every callback pass a saved register.
     #[inline(never)]
-    pub(crate) fn finalize_motion(&mut self, effects: &mut ProcessEffects) {
+    pub(crate) fn finalize_motion(&mut self) {
         self.set_dmov(true);
         self.set_movn(false);
         // RCNT is NOT zeroed at completion: C resets it only at dispatch
@@ -422,40 +425,6 @@ impl MotorRecord {
         // maybeRetry's close-enough branch (1096-1101) — see
         // restore_spmg_move_to_pause(). A completion that reached this
         // point through that branch has already restored.
-
-        // queued_motion was cleared, but a jog/home/tweak button latched
-        // across this completion still resumes only on a later pass —
-        // request the forced poll that delivers it.
-        self.request_poll_for_held_button(effects);
-    }
-
-    /// A jog/home/tweak button latched across a quiescing record pass (a motion
-    /// completion, or the SET-mode pp-resync early-return) resumes only on a
-    /// subsequent pass, where the Idle-arm `dispatch_latent_collection` re-fires
-    /// it. The poll loop now notifies the record only on a changed status (the C
-    /// `statusChanged_` gate, asynMotorAxis.cpp:316-322), so a now-stationary
-    /// axis would never deliver that pass and the held button would strand.
-    /// Request one forced poll (→ `DeviceActions::force_poll`) so the deferred
-    /// level-triggered action gets its pass. A jog button counts only with its
-    /// MIP_JOG_REQ armed: `special()` arms it only at mip==MIP_DONE
-    /// (motorRecord.cc:3045), so a button pressed during a move stays inert.
-    ///
-    /// Single owner of the rule, called at every quiescing site so the closed-
-    /// loop DOL pull stays excluded (the change-gate leaves it to CP-link/SCAN,
-    /// as C does). Bounded to one forced poll: a limit-blocked jog/home returns
-    /// from `dispatch_latent_buttons` without re-entering a quiescing path,
-    /// `collect_tweak` clears twf/twr on its first attempt, and the pp-resync
-    /// clears `pp` before its forced poll so it cannot re-trigger.
-    pub(crate) fn request_poll_for_held_button(&self, effects: &mut ProcessEffects) {
-        if self.can_accept_command()
-            && (self.stat.mip.contains(MipFlags::JOG_REQ)
-                || self.ctrl.homf != 0
-                || self.ctrl.homr != 0
-                || self.ctrl.twf != 0
-                || self.ctrl.twr != 0)
-        {
-            effects.request_poll = true;
-        }
     }
 
     /// C maybeRetry close-enough restore (motorRecord.cc:1097-1101): a
@@ -594,7 +563,7 @@ impl MotorRecord {
         // Nothing more runs: DMOV is TRUE from 1351, and a MIP left
         // without that edge (an idle Pause's MIP_STOP under DLY) stays.
         if dmov_edge {
-            self.finalize_motion(effects);
+            self.finalize_motion();
         }
         BlockExit::DoWork
     }
@@ -652,7 +621,7 @@ impl MotorRecord {
                 self.mark(m::RCNT);
                 self.retry.miss = 1;
                 self.mark(m::MISS);
-                self.finalize_motion(effects);
+                self.finalize_motion();
                 // C 1067-1069.
                 self.internal.lval = self.pos.val;
                 self.internal.ldvl = self.pos.dval;
@@ -711,7 +680,10 @@ impl MotorRecord {
             // (2204-2235), so its do_work dispatches the retry to the new
             // target.
             if self.can_accept_command() && !self.put_rides() {
-                return self.retry_move_block(effects);
+                // The do_work move block C runs after maybeRetry
+                // (1487-1492).
+                self.plan_absolute_move(effects);
+                return BlockExit::MoveBlock;
             }
             // C 1077-1078: DMOV FALSE, unposted, so Go's move block
             // enters on !dmov (2241).
@@ -741,24 +713,13 @@ impl MotorRecord {
             {
                 self.plan_absolute_move(effects);
                 if !self.stat.mip.contains(MipFlags::MOVE) {
-                    self.finalize_motion(effects);
+                    self.finalize_motion();
                 }
                 return BlockExit::MoveBlock;
             }
-            self.finalize_motion(effects);
+            self.finalize_motion();
         }
         BlockExit::Retried
-    }
-
-    /// The do_work move block C runs after maybeRetry (1487-1492).
-    fn retry_move_block(&mut self, effects: &mut ProcessEffects) -> BlockExit {
-        self.plan_absolute_move(effects);
-        // plan_absolute_move sets MIP_MOVE only when it dispatches: a
-        // refused leg quiesces the axis, a quiescing site.
-        if !self.stat.mip.contains(MipFlags::MOVE) {
-            self.request_poll_for_held_button(effects);
-        }
-        BlockExit::MoveBlock
     }
 
     /// Compute the backlash pre-target position.

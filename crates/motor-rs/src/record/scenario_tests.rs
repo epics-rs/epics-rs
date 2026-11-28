@@ -1900,8 +1900,8 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
 /// The SET-mode pp-resync early-return quiesces the axis WITHOUT
 /// finalize_motion and dispatches nothing — a formerly-bypassing member of the
 /// held-button deferral family. With the idle-poll change-gate it would strand
-/// a held home. The shared `request_poll_for_held_button` owner now closes it
-/// too: the pp-resync must request the forced poll.
+/// a held home, so the forced poll `finish_callback_pass` requests for every
+/// deferring exit covers it too.
 #[test]
 fn pp_resync_requests_forced_poll_for_held_home() {
     let mut rec = make_record();

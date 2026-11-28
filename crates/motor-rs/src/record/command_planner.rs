@@ -754,7 +754,7 @@ impl MotorRecord {
                 // adopted into the lasts, so nothing replays.
                 self.stat.mip = MipFlags::empty();
                 self.mark(m::MIP);
-                self.finalize_motion(effects);
+                self.finalize_motion();
                 self.internal.lval = self.pos.val;
                 self.internal.ldvl = self.pos.dval;
                 self.internal.lrvl = self.pos.rval;
@@ -959,6 +959,27 @@ impl MotorRecord {
         }
     }
 
+    /// C jog-start gate (2081-2082): an armed MIP_JOG_REQ with no jog in
+    /// flight, JOGF winning (2106). On a hardware-blocked direction the
+    /// button stays latched and the pass falls through, like C's home/jog
+    /// gates failing into the move block. Returns the jog direction.
+    #[inline(always)]
+    fn latent_jog_request(&self) -> Option<bool> {
+        if self.stat.mip.intersects(Self::MIP_JOG)
+            || !self.stat.mip.contains(MipFlags::JOG_REQ)
+            || (self.ctrl.jogf == 0 && self.ctrl.jogr == 0)
+        {
+            return None;
+        }
+        let forward = self.ctrl.jogf != 0;
+        let dir = if forward {
+            MotionDirection::Positive
+        } else {
+            MotionDirection::Negative
+        };
+        (!self.is_blocked_by_hw_limit(dir)).then_some(forward)
+    }
+
     #[inline(always)]
     fn dispatch_latent_buttons(&mut self, effects: &mut ProcessEffects) -> bool {
         // Home (C 2010-2013): pure button-state gate per direction,
@@ -967,36 +988,36 @@ impl MotorRecord {
             self.start_home(forward, effects);
             return true;
         }
-
-        // Jog start (C 2079-2081): an armed MIP_JOG_REQ with no jog in
-        // flight. On a hardware-blocked direction the button stays
-        // latched and the pass falls through, like C's home/jog gates
-        // failing into the move block. Soft-limit refusal happens inside
-        // start_jog like the C section body.
-        if !self.stat.mip.intersects(Self::MIP_JOG)
-            && self.stat.mip.contains(MipFlags::JOG_REQ)
-            && (self.ctrl.jogf != 0 || self.ctrl.jogr != 0)
-        {
-            let forward = self.ctrl.jogf != 0;
-            let dir = if forward {
-                MotionDirection::Positive
+        // Soft-limit refusal happens inside start_jog like the C section
+        // body.
+        if let Some(forward) = self.latent_jog_request() {
+            // The other button is released as in the Jogf/Jogr dispatch
+            // arm (#170).
+            if forward {
+                self.ctrl.jogr = 0;
             } else {
-                MotionDirection::Negative
-            };
-            if !self.is_blocked_by_hw_limit(dir) {
-                // C 2106 JOGF precedence; the other button is released as
-                // in the Jogf/Jogr dispatch arm (#170).
-                if forward {
-                    self.ctrl.jogr = 0;
-                } else {
-                    self.ctrl.jogf = 0;
-                }
-                self.start_jog(forward, effects);
-                return true;
+                self.ctrl.jogf = 0;
             }
-            return false;
+            self.start_jog(forward, effects);
+            return true;
         }
         false
+    }
+
+    /// Whether the do_work sections (C 2010-2181) would act on a held
+    /// button: [`Self::dispatch_latent_collection`]'s gates, without
+    /// acting. The cheap "any button" test leads, as a done pass reads it.
+    pub(super) fn held_button_acts(&self) -> bool {
+        let tweak = self.ctrl.twf != 0 || self.ctrl.twr != 0;
+        (tweak
+            || self.ctrl.homf != 0
+            || self.ctrl.homr != 0
+            || self.stat.mip.contains(MipFlags::JOG_REQ))
+            && self.can_accept_command()
+            && !self.closed_loop_dol_collection()
+            && (tweak
+                || self.latent_home_request().is_some()
+                || self.latent_jog_request().is_some())
     }
 
     /// C `MIP_JOG` (motorRecord.cc:293): a jog or its backlash in flight.

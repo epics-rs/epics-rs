@@ -6523,6 +6523,65 @@ fn test_closed_loop_jog_request_keeps_the_parked_target_parked() {
     assert_eq!(rec.pos.dval, 10.0);
 }
 
+/// A stopped callback with DMOV TRUE runs do_work on its own pass
+/// (1487-1492), whose closed-loop bypass (1994-2008) leaves a held jog
+/// request to no section: no status pass asks for another.
+#[test]
+fn test_closed_loop_held_jog_request_forces_no_poll() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap();
+    rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    rec.links.omsl = 1;
+    rec.links.dol = "setpoint_src.VAL".into();
+    rec.set_link_type("DOL", LinkType::Db);
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
+    live_pass(&mut rec, &state, None);
+    for pass in 0..3 {
+        let a = live_pass(&mut rec, &state, Some(status_at(0.0, false)));
+        assert!(!a.force_poll, "pass {pass}: {a:?}");
+        assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
+    }
+}
+
+/// A home blocked by its limit switch fails the home section (2013) of
+/// the do_work a done callback runs on its own pass (1487-1492), so the
+/// LOAD_POS completion asks for no further pass.
+#[test]
+fn test_home_held_on_its_limit_forces_no_poll_at_a_completion() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+    let state = live_axis(&mut rec);
+    let on_limit = |position| asyn_rs::interfaces::motor::MotorStatus {
+        high_limit: true,
+        ..status_at(position, false)
+    };
+    live_pass(&mut rec, &state, Some(on_limit(0.0)));
+    rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
+    live_pass(&mut rec, &state, None);
+    live_pass(&mut rec, &state, Some(on_limit(0.0)));
+    rec.put_field("SET", EpicsValue::Short(1)).unwrap();
+    rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
+    let load = live_pass(&mut rec, &state, None);
+    assert!(
+        load.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
+        "{:?}",
+        load.commands
+    );
+    let done = live_pass(&mut rec, &state, Some(on_limit(5.0)));
+    assert!(rec.stat.dmov != 0);
+    assert!(rec.ctrl.homf != 0, "the home stays held");
+    assert!(!done.force_poll, "{done:?}");
+}
+
 #[test]
 fn test_go_riding_a_status_pass_starts_the_parked_jog() {
     // do_work's Go (1914-1918) re-arms the request and its jog section

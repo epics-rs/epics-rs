@@ -750,6 +750,7 @@ pub struct ProcessEffects {
     pub schedule_delay: Option<std::time::Duration>,
     /// A forced poll no C GET_INFO asks for: it prints nothing and posts
     /// even an unchanged status. A C GET_INFO is a [`MotorCommand::Poll`].
+    /// Only a callback pass that deferred do_work's sections sets it.
     pub request_poll: bool,
     /// The pass leaves through C `goto process_exit` (motorRecord.cc:1379,
     /// 1425, 1454), past do_work and the RLNK put at 1495.

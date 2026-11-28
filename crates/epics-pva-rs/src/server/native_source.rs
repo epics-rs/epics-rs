@@ -60,6 +60,22 @@ struct NativeChannel {
     /// re-parses the suffix per channel (`dbChannel.c:471`), so the two
     /// dbChannels own separate filter instances.
     property_filters: FilterChain,
+    /// The tree a GET fills: pvxs builds the channel's value prototype once
+    /// (`ioc/singlesource.cpp:442`) and reads into a `cloneEmpty()` of it
+    /// (`:283`). Held per shape, as [`PostRing`] holds its layout, so a
+    /// read whose shape differs rebuilds it.
+    get_proto: parking_lot::Mutex<Option<Arc<NtProto>>>,
+}
+
+impl NativeChannel {
+    /// [`NtProto`] of `shape`, built on the first read of that shape.
+    fn get_proto(&self, shape: NtShape) -> Arc<NtProto> {
+        let mut slot = self.get_proto.lock();
+        match &*slot {
+            Some(p) if p.layout.shape == shape => Arc::clone(p),
+            _ => Arc::clone(slot.insert(Arc::new(NtProto::new(shape)))),
+        }
+    }
 }
 
 /// Per-peer channel objects, keyed `(peer, name)`.
@@ -93,6 +109,7 @@ fn channel_for(
         cn,
         value_filters,
         property_filters,
+        get_proto: parking_lot::Mutex::new(None),
     });
     cache
         .lock()
@@ -386,9 +403,7 @@ impl NtShape {
 /// `snap` served, its time split along `nsec_mask`, the record's
 /// `Q:time:tag` mask (0 for a mailbox PV, which has no record).
 fn snapshot_to_pv_field(snap: &Snapshot, nsec_mask: u64) -> PvField {
-    let mut v = crate::pvdata::encode::default_value_for(&NtShape::of(snap).desc());
-    fill_nt(&mut v, snap, nsec_mask);
-    v
+    NtProto::new(NtShape::of(snap)).fill(snap, nsec_mask)
 }
 
 /// The value and the introspection are one [`NtShape`], so they stay in
@@ -397,11 +412,35 @@ fn snapshot_to_field_desc(snap: &Snapshot) -> FieldDesc {
     NtShape::of(snap).desc()
 }
 
-/// Fill every leaf `snap` serves into `v`, a tree of `NtShape::of(snap)`.
-fn fill_nt(v: &mut PvField, snap: &Snapshot, nsec_mask: u64) {
-    let layout = NtLayout::new(NtShape::of(snap));
-    fill_nt_meta(v, layout.shape, snap);
-    fill_nt_event(v, &layout.event, &LogLeaves::of_snapshot(snap, nsec_mask));
+/// One shape's type-default tree and leaf layout, cut from one descriptor.
+struct NtProto {
+    layout: NtLayout,
+    tree: PvField,
+}
+
+impl NtProto {
+    fn new(shape: NtShape) -> Self {
+        let desc = shape.desc();
+        Self {
+            layout: NtLayout {
+                shape,
+                event: EventLeaves::of(&desc),
+            },
+            tree: crate::pvdata::encode::default_value_for(&desc),
+        }
+    }
+
+    /// Every leaf `snap`, a snapshot of this shape, serves.
+    fn fill(&self, snap: &Snapshot, nsec_mask: u64) -> PvField {
+        let mut v = self.tree.clone();
+        fill_nt_meta(&mut v, self.layout.shape, snap);
+        fill_nt_event(
+            &mut v,
+            &self.layout.event,
+            &LogLeaves::of_snapshot(snap, nsec_mask),
+        );
+        v
+    }
 }
 
 /// An [`NtShape`] with the positions of the leaves an event assigns, resolved
@@ -1411,7 +1450,7 @@ impl ChannelSource for PvDatabaseSource {
             // [`NativeChannel`]).
             let ch = channel_for(&db, &cache, &name, peer)?;
             let (snap, nsec_mask) = channel_snapshot(&db, &ch.cn, &ch.value_filters).await?;
-            let value = snapshot_to_pv_field(&snap, nsec_mask);
+            let value = ch.get_proto(NtShape::of(&snap)).fill(&snap, nsec_mask);
             Some(SourceRead::marked(
                 value,
                 read_leaves(
@@ -6211,6 +6250,33 @@ ASG(DEFAULT) {
                 .post(&LogLeaves::of_snapshot(&snap(&second), 0))
                 .into_owned();
             assert_eq!(served, fresh, "{first:?} then {second:?}");
+        }
+    }
+
+    /// The same for a channel's GET prototype: the second read is served the
+    /// tree a fresh build serves for it.
+    #[epics_macros_rs::epics_test]
+    async fn channel_get_proto_serves_the_new_shape_across_a_shape_change() {
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::server::snapshot::Snapshot;
+        let snap = |v: &EpicsValue| Snapshot::new(v.clone(), 0, 0, std::time::UNIX_EPOCH);
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("AI:PROTO", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let source = PvDatabaseSource::new(db);
+        for (i, (first, second)) in shape_changes().into_iter().enumerate() {
+            let peer = SocketAddr::from(([127, 0, 0, 1], 5000 + i as u16));
+            let ch = channel_for(&source.db, &source.channels, b"AI:PROTO", peer).unwrap();
+            ch.get_proto(NtShape::of(&snap(&first)))
+                .fill(&snap(&first), 0);
+            let s2 = snap(&second);
+            let served = ch.get_proto(NtShape::of(&s2)).fill(&s2, 0);
+            assert_eq!(
+                served,
+                snapshot_to_pv_field(&s2, 0),
+                "{first:?} then {second:?}"
+            );
         }
     }
 

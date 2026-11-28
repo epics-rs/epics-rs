@@ -760,6 +760,19 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// Start `cell` on the process-global delayed-callback timer — C
+/// `callbackRequestDelayed` (`callback.c:410-419`) of a requester-owned
+/// cell. Cancel with [`CallbackCell::cancel`].
+///
+/// [`CallbackCell::cancel`]: crate::runtime::background::CallbackCell::cancel
+pub fn start_cell_background<B: crate::runtime::background::CallbackBody>(
+    priority: CallbackPriority,
+    delay: Duration,
+    cell: &Arc<crate::runtime::background::CallbackCell<B>>,
+) {
+    cell.start(&background().timer().handle(), priority, delay);
+}
+
 /// Wait `duration` on the process-global delayed-callback timer, measured on
 /// `std::time` — C `callbackRequestDelayed` (`callback.c:410-419`) of the
 /// running callback from its own body. Like C's timer queue, the wait never

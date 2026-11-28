@@ -75,6 +75,7 @@ use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
 use super::callback_queue::{BandQueue, Parking, ReadyCursor, Returns};
+use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
 use crate::runtime::sync::UnlistedPriorityInheritanceMutex;
 use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
@@ -401,6 +402,18 @@ pub trait CallbackBody: Send + Sync + 'static {
     /// One run of the request. The cell is idle again before this is called,
     /// so a request made from inside it queues the cell once more.
     fn run(&self);
+
+    /// Whether a request of the cell made now is taken, judged as it is made:
+    /// for a delayed one, when its timer fires, which is when C's `notify`
+    /// calls `callbackRequest` (`callback.c:404-408`). A refused request is
+    /// dropped, as one made after `callbackStop` is.
+    ///
+    /// A fire asks it with the cell's timer state locked, so the fire's due
+    /// mark lands with its request. It must not start, cancel or take the
+    /// cell, nor wait on a lock the cell's owner holds while doing so.
+    fn admits(&self) -> bool {
+        true
+    }
 }
 
 /// A preallocated, re-armable callback request — C's `epicsCallback` in its
@@ -418,6 +431,7 @@ pub trait CallbackBody: Send + Sync + 'static {
 /// clear.
 pub struct CallbackCell<B> {
     queued: AtomicBool,
+    delayed: CellTimer,
     body: B,
 }
 
@@ -426,8 +440,60 @@ impl<B: CallbackBody> CallbackCell<B> {
     pub fn new(body: B) -> Arc<Self> {
         Arc::new(CallbackCell {
             queued: AtomicBool::new(false),
+            delayed: CellTimer::new(),
             body,
         })
+    }
+
+    /// C `callbackRequestDelayed` (`callback.c:410-419`): request the cell on
+    /// `priority` once `delay` has passed on `timer`. A pending one is
+    /// restarted, as `epicsTimerStartDelay` restarts its pending timer
+    /// (`timer.cpp:65-126`), so a cell holds one entry however often it is
+    /// started, and nothing is allocated per start.
+    ///
+    /// The run a fire requests finds [`take_due`](Self::take_due) `true`
+    /// unless the cell is cancelled first. A start after the fire leaves it
+    /// so: C's `notify` has queued the callback by then, and it runs whatever
+    /// its timer does next (`callback.c:404-408`).
+    ///
+    /// A zero delay fires here, on the caller's thread: it has no deadline
+    /// for the timer to keep, and the hop through the timer thread is all
+    /// the timer would add. A start on a timer that has shut down starts
+    /// nothing, whatever its delay.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        timer: &TimerHandle,
+        priority: CallbackPriority,
+        delay: std::time::Duration,
+    ) {
+        if delay.is_zero() {
+            self.delayed.fire_now(timer, || {
+                timer
+                    .sink()
+                    .request_cell_taken(priority, self)
+                    .ok()
+                    .flatten()
+            });
+            return;
+        }
+        self.delayed.start(timer, priority, delay, || {
+            Arc::downgrade(self) as std::sync::Weak<dyn CellRun>
+        });
+    }
+
+    /// C `callbackCancelDelayed` (`callback.c:421-428`): drop the pending
+    /// delayed request. One that fired and whose run has not taken it is
+    /// cancelled too: that run finds [`take_due`](Self::take_due) `false`.
+    pub fn cancel(&self) {
+        self.delayed.cancel();
+    }
+
+    /// Whether a delayed request fired and was not cancelled since; `true`
+    /// once, to the run the fire requested. The body asks it under the lock
+    /// its owner starts and cancels the cell under, so the answer holds for
+    /// the rest of the run.
+    pub fn take_due(&self) -> bool {
+        self.delayed.take_due()
     }
 
     /// The body, for the owner that keeps state in it.
@@ -441,19 +507,38 @@ impl<B: CallbackBody> CallbackCell<B> {
     }
 }
 
-/// A cell as its band holds it, type-erased so every body shares one entry.
-trait CellRun: Send + Sync {
+/// A cell as its band and its timer hold it, type-erased so every body shares
+/// one entry.
+pub(super) trait CellRun: Send + Sync {
+    fn admits(&self) -> bool;
+    /// Mark the cell queued; whether it already was.
+    fn claim(&self) -> bool;
     fn idle(&self);
     fn run_body(&self);
+    fn delayed(&self) -> &CellTimer;
 }
 
 impl<B: CallbackBody> CellRun for CallbackCell<B> {
+    fn admits(&self) -> bool {
+        self.body.admits()
+    }
+
+    fn claim(&self) -> bool {
+        // A swap, not a compare-exchange: a coalesced request must still
+        // write, so the run pending for it acquires what it published.
+        self.queued.swap(true, Ordering::AcqRel)
+    }
+
     fn idle(&self) {
         self.queued.swap(false, Ordering::AcqRel);
     }
 
     fn run_body(&self) {
         self.body.run();
+    }
+
+    fn delayed(&self) -> &CellTimer {
+        &self.delayed
     }
 }
 
@@ -475,6 +560,19 @@ impl Drop for CellEntry {
     fn drop(&mut self) {
         if let Some(cell) = self.0.take() {
             cell.idle();
+        }
+    }
+}
+
+/// A [`CallbackCell`] request a run will take. The push that began a batch
+/// owes its band a worker, and dropping this recruits it: the holder drops it
+/// once it holds no lock the run takes, or the woken worker blocks on that.
+pub(super) struct Taken<'a>(Option<&'a Parking>);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if let Some(parking) = self.0 {
+            parking.wake_one();
         }
     }
 }
@@ -729,23 +827,24 @@ impl PriorityQueue {
     /// supply ([`Queued::Cell`]). Never refused for a full band: C loses a
     /// full ring's request (`callback.c:367-373`), and with it a record's
     /// completion; a cell already queued is taken by the run pending for it
-    /// (`callback.c:865-868`, intrusive form).
-    fn request_cell<B: CallbackBody>(
+    /// (`callback.c:865-868`, intrusive form). `Some` when a run will take
+    /// the request, `None` when it was dropped.
+    fn request_cell<C: CellRun + ?Sized>(
         &self,
         name: &str,
-        cell: &Arc<CallbackCell<B>>,
-    ) -> Result<(), CallbackError> {
-        if !self.admit(name)? {
-            return Ok(());
+        cell: &C,
+        entry: impl FnOnce() -> Arc<dyn CellRun>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        if !cell.admits() || !self.admit(name)? {
+            return Ok(None);
         }
-        // A swap, not a compare-exchange: a coalesced request must still
-        // write, so the run pending for it acquires what it published.
-        if cell.queued.swap(true, Ordering::AcqRel) {
+        if cell.claim() {
             self.unadmit();
-            return Ok(());
+            return Ok(Some(Taken(None)));
         }
-        let entry = Queued::Cell(CellEntry(Some(Arc::clone(cell) as Arc<dyn CellRun>)));
-        if let Err(entry) = self.queue.push_task(entry, || self.parking.wake_one()) {
+        let entry = Queued::Cell(CellEntry(Some(entry())));
+        let mut owed = false;
+        if let Err(entry) = self.queue.push_task(entry, || owed = true) {
             // Only reachable with the whole 4 G index space queued; dropping
             // the entry idles the cell.
             drop(entry);
@@ -755,8 +854,9 @@ impl PriorityQueue {
                 band = name,
                 "callback band queue arena exhausted; cell request dropped"
             );
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(Taken(owed.then_some(&self.parking))))
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
@@ -987,7 +1087,29 @@ impl CallbackHandle {
         priority: CallbackPriority,
         cell: &Arc<CallbackCell<B>>,
     ) -> Result<(), CallbackError> {
-        self.queues[priority.index()].request_cell(priority.name_prefix(), cell)
+        self.request_cell_taken(priority, cell).map(drop)
+    }
+
+    /// [`Self::request_cell`]: `Some` when a run will take it.
+    fn request_cell_taken<B: CallbackBody>(
+        &self,
+        priority: CallbackPriority,
+        cell: &Arc<CallbackCell<B>>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        self.queues[priority.index()].request_cell(priority.name_prefix(), &**cell, || {
+            Arc::clone(cell) as Arc<dyn CellRun>
+        })
+    }
+
+    /// [`Self::request_cell`] for the cell a delayed request fired: `Some`
+    /// when a run will take it.
+    pub(super) fn request_dyn_cell(
+        &self,
+        priority: CallbackPriority,
+        cell: &Arc<dyn CellRun>,
+    ) -> Result<Option<Taken<'_>>, CallbackError> {
+        self.queues[priority.index()]
+            .request_cell(priority.name_prefix(), &**cell, || Arc::clone(cell))
     }
 
     /// Queue a spawned future's run-queue entry on `priority`. Unlike
@@ -1283,7 +1405,11 @@ impl CallbackPool {
         priority: CallbackPriority,
         cell: &Arc<CallbackCell<B>>,
     ) -> Result<(), CallbackError> {
-        self.queues[priority.index()].request_cell(priority.name_prefix(), cell)
+        self.queues[priority.index()]
+            .request_cell(priority.name_prefix(), &**cell, || {
+                Arc::clone(cell) as Arc<dyn CellRun>
+            })
+            .map(drop)
     }
 
     /// Lifetime overflow count for a band — C `queueOverflows`
@@ -2595,7 +2721,11 @@ mod tests {
     fn a_cell_dropped_with_its_band_is_idle_again() {
         let (cell, rx) = count_cell();
         let pq = PriorityQueue::new(1, 1, armed());
-        pq.request_cell("test", &cell).unwrap();
+        let entry = || Arc::clone(&cell) as Arc<dyn CellRun>;
+        assert!(matches!(
+            pq.request_cell("test", &*cell, entry),
+            Ok(Some(_))
+        ));
         assert!(cell.is_queued());
         drop(pq);
         assert!(!cell.is_queued(), "the un-run entry left the cell claimed");

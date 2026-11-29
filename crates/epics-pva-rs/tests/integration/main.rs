@@ -24,6 +24,7 @@ mod monitor_decode_fault_resets_circuit;
 mod monitor_finish_body;
 mod multi_pv_streaming;
 mod put_bench;
+mod put_init_error_sends_destroy;
 mod put_two_phase;
 mod pv_request_follows_reconnect_order;
 mod pva_server_builder_resolves_a_pva_link;

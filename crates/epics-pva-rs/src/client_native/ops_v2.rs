@@ -318,34 +318,30 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
     ack_at.clamp(1, queue_size)
 }
 
-/// Drop-guard for the per-IOID router entry.
+/// The one owner of an op's end: every exit forgets the ioid, and an op the
+/// server holds is sent its DESTROY_REQUEST at most once.
 ///
-/// **Client-side**: `unregister_ioid` is always called, even on `?`
-/// early-returns from inside `op_*` helpers. The remove is idempotent,
-/// so an explicit `unregister_ioid` at the success-path tail and the
-/// guard's drop-time call cooperate without double-fault.
-///
-/// **Server-side**: when an op is abandoned mid-flight (caller drops
-/// the future, or a long-running monitor handle is dropped without an
-/// explicit `stop()`), the server still holds an in-flight operation
-/// keyed by `(sid, ioid)`. If `sid` is set, the guard emits a
-/// best-effort DESTROY_REQUEST via `try_send` so the server can free
-/// that slot. The send is non-blocking — Drop is sync, and we'd rather
-/// drop the cleanup frame than block the runtime; the server reaps
-/// stranded ops on disconnect anyway.
+/// [`Self::done`] ends an op on the server's last reply or refusal, as pvxs
+/// `GPROp::sendReply` does in `Done`, counting the DESTROY in the channel's
+/// tx (`clientget.cpp:331-349`). Drop ends it any other way — a dropped
+/// future, a timeout, a lost circuit — as pvxs `_cancel` does: the DESTROY
+/// is left out of the channel's tx, and an op still `Creating` gets none
+/// (`clientget.cpp:198-209`). [`Self::keep`] hands the ioid to the warm-GET
+/// cache instead.
 struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
-    /// `Some(sid)` when DESTROY_REQUEST should be sent on drop. Cleared
-    /// to `None` (via `disarm()`) once the op has explicitly cleaned up,
-    /// to avoid emitting a redundant DESTROY after the success-path
-    /// destroy has already been sent.
-    destroy_sid: Option<u32>,
-    /// When true, Drop becomes a no-op: no DESTROY, no router unregister.
-    /// Set by `defuse()` for the warm-GET cache path where the caller
-    /// intentionally keeps the (sid, ioid) binding alive past op_get's
-    /// return so subsequent warm GETs can reuse it.
-    defused: bool,
+    stage: OpStage,
+}
+
+#[derive(Clone, Copy)]
+enum OpStage {
+    /// INIT sent, unanswered: the server holds nothing the client can name.
+    Creating,
+    /// The server answered the INIT on `sid` and holds the op.
+    Live { sid: u32 },
+    /// Ended, or handed to the warm-GET cache.
+    Ended,
 }
 
 impl IoidGuard {
@@ -353,52 +349,57 @@ impl IoidGuard {
         Self {
             server,
             ioid,
-            destroy_sid: None,
-            defused: false,
+            stage: OpStage::Creating,
         }
     }
 
-    /// Arm the drop-time DESTROY_REQUEST emitter with this `sid`.
-    /// Call after the op has been registered server-side so that any
-    /// abandonment (caller drops the future / handle) trips the cleanup.
-    fn arm_destroy(&mut self, sid: u32) {
-        self.destroy_sid = Some(sid);
+    /// The INIT reply decoded: refused or not, the server holds the op.
+    fn answered(&mut self, sid: u32) {
+        self.stage = OpStage::Live { sid };
     }
 
-    /// Disarm the DESTROY_REQUEST emitter — the success path has already
-    /// sent its own cleanup, so the guard should only release the
-    /// client-side router slot on drop.
-    fn disarm(&mut self) {
-        self.destroy_sid = None;
+    /// End the op on the server's reply.
+    fn done(&mut self) {
+        if let OpStage::Live { sid } = std::mem::replace(&mut self.stage, OpStage::Ended) {
+            let codec = PvaCodec {
+                big_endian: matches!(self.server.byte_order(), ByteOrder::Big),
+            };
+            let _ = self
+                .server
+                .send_for_channel_sync(sid, codec.build_destroy_request(sid, self.ioid));
+        }
+        self.server.unregister_ioid(self.ioid);
     }
 
-    /// Make Drop a complete no-op. Used by the warm-GET cache path,
-    /// which transitions the by_ioid entry from TwoShot to Reusable
-    /// and intentionally keeps both the server-side ioid binding and
-    /// the client-side router slot alive past op_get's return.
-    fn defuse(&mut self) {
-        self.defused = true;
-        self.destroy_sid = None;
+    /// `reply`, after ending the op when it is the server's refusal.
+    fn done_on_err<T>(&mut self, reply: PvaResult<T>) -> PvaResult<T> {
+        if reply.is_err() {
+            self.done();
+        }
+        reply
+    }
+
+    /// Leave the router slot and the server op to the warm-GET cache.
+    fn keep(&mut self) {
+        self.stage = OpStage::Ended;
     }
 }
 
 impl Drop for IoidGuard {
     fn drop(&mut self) {
-        if self.defused {
-            return;
-        }
-        if let Some(sid) = self.destroy_sid.take() {
-            // Best-effort server-side cleanup. We can't `await`, so we
-            // fall back to a non-blocking enqueue and ignore the result.
-            // The frame format is identical to what op_get / op_put emit
-            // on success, just synthesised here from the cached
-            // byte-order. Failure to enqueue is benign: the server
-            // reaps stranded ops when the TCP circuit drops.
-            let codec = PvaCodec {
-                big_endian: matches!(self.server.byte_order(), ByteOrder::Big),
-            };
-            let frame = codec.build_destroy_request(sid, self.ioid);
-            let _ = self.server.try_send(frame);
+        match std::mem::replace(&mut self.stage, OpStage::Ended) {
+            OpStage::Ended => return,
+            OpStage::Creating => {}
+            OpStage::Live { sid } => {
+                // Drop is sync: a non-blocking enqueue, and a dead circuit
+                // has already taken the server op with it.
+                let codec = PvaCodec {
+                    big_endian: matches!(self.server.byte_order(), ByteOrder::Big),
+                };
+                let _ = self
+                    .server
+                    .try_send(codec.build_destroy_request(sid, self.ioid));
+            }
         }
         self.server.unregister_ioid(self.ioid);
     }
@@ -1175,8 +1176,9 @@ async fn one_shot_attempt<O: OneShotOp>(
         O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
     )?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
-    let desc = op_init_reply(&server, &init_frame, O::NAME)?;
-    ioid_guard.arm_destroy(sid);
+    let init = op_init_reply(&server, &init_frame, O::NAME)?;
+    ioid_guard.answered(sid);
+    let desc = ioid_guard.done_on_err(init)?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
     // a late snapshot reply on this op's ioid would desync the exec
@@ -1197,20 +1199,21 @@ async fn one_shot_attempt<O: OneShotOp>(
     let intro = O::intro(desc);
     let result = O::exec_reply(&server, &reply_frame, &intro)?;
 
-    if op.keep(channel, &server, sid, ioid, &intro, &result) {
-        ioid_guard.defuse();
-    } else {
-        ioid_guard.disarm();
-        let _ = server.send_for_channel_sync(sid, codec.build_destroy_request(sid, ioid));
-    }
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
+    if op.keep(channel, &server, sid, ioid, &intro, &result) {
+        ioid_guard.keep();
+    } else {
+        ioid_guard.done();
+    }
     drop(ioid_guard);
     result
 }
 
-/// An op's INIT reply: the prototype, or why the op cannot go on.
-fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<FieldDesc> {
+/// An op's INIT reply. The outer error is a reply that did not decode,
+/// which has already reset the circuit; the inner result is the prototype
+/// or the server's refusal.
+fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaResult<FieldDesc>> {
     let init = match decode_op_or_reset(server, frame, None)? {
         OpResponse::Init(i) => i,
         other => {
@@ -1223,9 +1226,9 @@ fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<Fiel
         }
     };
     if !init.status.is_success() {
-        return Err(PvaError::RemoteError(init.status));
+        return Ok(Err(PvaError::RemoteError(init.status)));
     }
-    Ok(init.introspection)
+    Ok(Ok(init.introspection))
 }
 
 /// A PUT's `GetOPut` readback reply. pvxs reads the present value with a
@@ -1739,7 +1742,6 @@ pub struct PutOp {
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
     ioid_guard: IoidGuard,
-    codec: PvaCodec,
     order: ByteOrder,
     intro: Arc<FieldDesc>,
     present: Option<(PvField, BitSet)>,
@@ -1816,8 +1818,9 @@ async fn op_put_begin_attempt(
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
-    let intro = Arc::new(op_init_reply(&server, &init_frame, "PUT")?);
-    ioid_guard.arm_destroy(sid);
+    let init = op_init_reply(&server, &init_frame, "PUT")?;
+    ioid_guard.answered(sid);
+    let intro = Arc::new(ioid_guard.done_on_err(init)?);
 
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
@@ -1834,7 +1837,6 @@ async fn op_put_begin_attempt(
         ioid,
         stream,
         ioid_guard,
-        codec,
         order,
         intro,
         present,
@@ -1873,7 +1875,6 @@ impl PutOp {
             ioid,
             stream,
             ioid_guard,
-            codec,
             order,
             intro,
             op_timeout,
@@ -1890,7 +1891,6 @@ impl PutOp {
             ioid,
             stream,
             ioid_guard,
-            codec,
             intro,
             op_timeout,
         })
@@ -1935,7 +1935,6 @@ pub struct PutSent {
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
     ioid_guard: IoidGuard,
-    codec: PvaCodec,
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
@@ -1955,22 +1954,16 @@ impl PutSent {
     pub async fn wait(self) -> PvaResult<()> {
         let PutSent {
             server,
-            sid,
-            ioid,
             mut stream,
             mut ioid_guard,
-            codec,
             intro,
             op_timeout,
+            ..
         } = self;
 
         let done_frame = await_frame_within(&mut stream, op_timeout).await?;
         let result = put_done_reply(&server, &done_frame, &intro)?;
-
-        ioid_guard.disarm();
-        let destroy = codec.build_destroy_request(sid, ioid);
-        let _ = server.send_for_channel(sid, destroy).await;
-        drop(ioid_guard);
+        ioid_guard.done();
         result
     }
 }

@@ -532,6 +532,7 @@ mod dfanout_ivoa_owner;
 mod dfanout_posts_val_alone;
 mod dfanout_reads_sell_before_check_alarms;
 mod direct_bits_follow_the_dset_init;
+mod disabled_exit_keeps_link_alarm;
 mod disconnected_ca_put_is_silent;
 mod dol_constant_loads_through_load_scalar;
 mod dol_link_is_cached_per_put;

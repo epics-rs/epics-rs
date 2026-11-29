@@ -3907,24 +3907,15 @@ macro_rules! disabled_exit {
             instance.common.putf = false;
             let notify = instance.notify.take();
 
-            // Reset nsta/nsev so stale alarm state doesn't bleed
-            // into a subsequent (re-enabled) cycle. C resets
-            // them after the sevr/stat transition; doing it
-            // first here is observationally identical because
-            // the SDIS bail short-circuits any record-support
-            // path that could read them.
-            instance.common.nsta = 0;
-            instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
-
-            // C `dbAccess.c:580-581` — if already in
-            // DISABLE_ALARM, the alarm post is skipped entirely
-            // (the alarm cycle is debounced). The rpro/putf
-            // clear above still ran, matching C's pre-`goto
-            // all_done` ordering.
+            // C `dbAccess.c:579-580` — a record already in DISABLE_ALARM
+            // skips the transition and its NSTA/NSEV clear, so a LINK alarm
+            // the SDIS read raised stays pending for the next enabled cycle.
             if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
                 use crate::server::recgbl::EventMask;
                 instance.common.sevr = crate::server::record::AlarmSeverity::from_u16($diss as u16);
                 instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
+                instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
+                instance.common.nsta = 0;
                 // C `dbAccess.c:586-593` posts each field with
                 // its own mask:
                 //   db_post_events(&stat, DBE_VALUE);

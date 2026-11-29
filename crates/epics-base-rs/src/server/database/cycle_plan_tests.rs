@@ -1176,3 +1176,39 @@ async fn a_stale_out_target_with_no_local_answer_is_dropped() {
     let t = db.get_record("T").unwrap();
     assert!(t.read().parsed_out.out_target().is_none());
 }
+
+/// The owned arm's disabled exit leaves a pending alarm alone once STAT is
+/// DISABLE_ALARM (`dbAccess.c:579-580`), as the engine arm's does.
+#[epics_macros_rs::epics_test]
+async fn the_owned_disabled_exit_keeps_a_pending_alarm() {
+    use crate::server::recgbl::alarm_status::{DISABLE_ALARM, LINK_ALARM};
+    use crate::server::record::AlarmSeverity::{Invalid, Major};
+    let (db, _) = IocBuilder::new()
+        .db_string(
+            r#"record(ai, "T") { field(INP, "5") field(DTYP, "Soft Channel")
+                field(DISV, "1") field(DISS, "MAJOR") }"#,
+            &HashMap::new(),
+        )
+        .expect("db")
+        .build()
+        .await
+        .expect("ioc");
+    db.put_pv("T.DISA", EpicsValue::Short(1)).await.unwrap();
+    let t = db.get_record("T").unwrap();
+    db.process_record_with_links("T", &mut super::ProcStack::new())
+        .await
+        .unwrap();
+    {
+        let mut inst = t.write();
+        assert_eq!((inst.common.stat, inst.common.sevr), (DISABLE_ALARM, Major));
+        inst.common.nsta = LINK_ALARM;
+        inst.common.nsev = Invalid;
+    }
+    db.process_record_with_links("T", &mut super::ProcStack::new())
+        .await
+        .unwrap();
+    let inst = t.read();
+    assert_eq!(inst.ran_arm(), CyclePlan::OwnedSoftIn);
+    assert_eq!((inst.common.stat, inst.common.sevr), (DISABLE_ALARM, Major));
+    assert_eq!((inst.common.nsta, inst.common.nsev), (LINK_ALARM, Invalid));
+}

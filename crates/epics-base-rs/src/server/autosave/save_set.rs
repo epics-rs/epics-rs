@@ -2792,11 +2792,10 @@ pub(super) type ReadOn<'a> = dyn FnMut() -> Option<String> + Send + 'a;
 
 /// C's walk of an array member's value (`SR_array_restore`,
 /// `dbrestore.c:477-713`; `manual_array_restore`, save_restore.c:2984-3170),
-/// traced as `func` traces it, or silent without one. From the `{` of an
-/// `@array@` value it reads on through each line `read_on` gives, as C reads
-/// on in the file, to the `}` or the end of the file. A value without the
-/// marker, C's text for an array of one element, is that element: C walks
-/// from a `{` in it into the next PVs' lines, a C defect not copied.
+/// traced as `func` traces it, or silent without one. From the value's first
+/// `{`, `@array@` before it or not, it reads on through each line `read_on`
+/// gives, as C reads on in the file, to the `}` or the end of the file. A
+/// value without a `{` is one element.
 pub(super) struct ArrayWalk {
     func: Option<ArrayFn>,
     /// `begin_mark_found`.
@@ -2839,11 +2838,9 @@ impl ArrayWalk {
             }
             return walk;
         }
-        let begin = match value.starts_with(super::format::ARRAY_MARKER) {
-            true => value.find('{'),
-            false => None,
-        };
-        let Some(mut i) = begin else {
+        // `strchr(value_string, ARRAY_BEGIN)` (dbrestore.c:504,
+        // save_restore.c:2987).
+        let Some(mut i) = value.find('{') else {
             if debug >= 11 {
                 t(format_args!("ARRAY_BEGIN not found\n"));
             }
@@ -3015,10 +3012,11 @@ impl ArrayWalk {
             .collect()
     }
 
-    /// The member's value for a field like `template`: an `@array@` value's
-    /// elements, another text as [`save_file::parse_array_value`] reads it.
+    /// The member's value for a field like `template`: the elements walked
+    /// from a `{`, or the one an `@array@` text without one is, which `atof`
+    /// reads as 0; another text as [`save_file::parse_array_value`] reads it.
     fn value(&self, value: &str, template: &EpicsValue, from: ArrayRestore) -> Option<EpicsValue> {
-        if value.starts_with(super::format::ARRAY_MARKER) {
+        if self.begin || value.starts_with(super::format::ARRAY_MARKER) {
             Some(save_file::array_of_texts(&self.texts(), template, from))
         } else {
             save_file::parse_array_value(value, template, from)

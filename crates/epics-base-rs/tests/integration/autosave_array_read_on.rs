@@ -42,6 +42,9 @@ E 6\n\
 
 const U_SAV: &str = "E 2\nW @array@ { \"1\"\nB 7\n<END>\n";
 
+const V_SAV: &str =
+    "W x { \"1\" \"2\"\nB 7\n\"3\" }\nZ y { \"a\" \"b\" }\nC 9\nE @array@ 7\n<END>\n";
+
 /// The st.cmd, in the child only.
 #[epics_macros_rs::epics_test]
 async fn child_script() {
@@ -63,7 +66,8 @@ async fn child_script() {
 }
 
 /// The oracle's script with `boot` as the pass-1 file: each record after the
-/// boot restore and, after `t.sav`, after a manual restore of each file.
+/// boot restore and, but for `u.sav`, after a manual restore of `boot`; after
+/// `t.sav`'s, a manual restore of `u.sav`.
 fn script(dir: &std::path::Path, boot: &str) -> String {
     let d = dir.display();
     let dbgf =
@@ -78,7 +82,7 @@ fn script(dir: &std::path::Path, boot: &str) -> String {
         "echo ==boot".into(),
     ];
     lines.extend(dbgf("WXYZBCDE"));
-    if boot == "t.sav" {
+    if boot != "u.sav" {
         lines.extend([
             "create_manual_set(\"x.req\")".into(),
             "epicsThreadSleep 1".into(),
@@ -87,10 +91,12 @@ fn script(dir: &std::path::Path, boot: &str) -> String {
         lines.extend("BCDE".chars().map(|r| format!("dbpf {r} 0")));
         lines.extend([
             "echo ==manual".into(),
-            "fdbrestore(\"t.sav\")".into(),
+            format!("fdbrestore(\"{boot}\")"),
             "epicsThreadSleep 2".into(),
         ]);
         lines.extend(dbgf("WXYZBCDE"));
+    }
+    if boot == "t.sav" {
         lines.extend([
             "dbpf W 9".into(),
             "dbpf B 0".into(),
@@ -113,6 +119,7 @@ fn console(boot: &str) -> (Vec<String>, Vec<String>) {
     std::fs::write(d.join("x.req"), "X\n").unwrap();
     std::fs::write(d.join("t.sav"), format!("{HEADER}{T_SAV}")).unwrap();
     std::fs::write(d.join("u.sav"), format!("{HEADER}{U_SAV}")).unwrap();
+    std::fs::write(d.join("v.sav"), format!("{HEADER}{V_SAV}")).unwrap();
     std::fs::write(d.join("st.cmd"), script(d, boot)).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -181,6 +188,39 @@ fn an_array_reads_on_through_the_lines_after_it() {
         stderr,
         ["../save_restore.c:manual_array_restore *** EOF during array-parse"]
     );
+}
+
+/// A field of more than one element is an array whatever its text, and its
+/// walk starts at the text's first `{` (dbrestore.c:504, :537;
+/// save_restore.c:2987, :3011); `@array@` with no `{` is the one element
+/// `atof` reads as 0.
+#[test]
+fn an_array_starts_at_its_brace_without_the_marker() {
+    let (stdout, stderr) = console("v.sav");
+    // `X` and `Y`, which the file does not hold, as they were.
+    let values = |unheld: &'static str| {
+        [
+            "DBF_DOUBLE[3]:      1         2         3",
+            unheld,
+            unheld,
+            "DBF_STRING[2]:      \"a\"       \"b\"",
+            "DBF_DOUBLE:         0",
+            "DBF_DOUBLE:         9",
+            "DBF_DOUBLE:         0",
+            "DBF_DOUBLE:         0",
+        ]
+    };
+    let mut expected = vec!["==boot"];
+    expected.extend(values("DBF_DOUBLE[0]: (empty)"));
+    // The `dbpf`s.
+    expected.extend(["DBF_DOUBLE:         9"; 3]);
+    expected.push("DBF_STRING:         \"9\"");
+    expected.extend(["DBF_DOUBLE:         0"; 4]);
+    expected.extend(["==manual", "save_restore:fdbrestore:entry"]);
+    expected.extend(values("DBF_DOUBLE:         9"));
+    expected.push("==end");
+    assert_eq!(stdout, expected, "{stderr:?}");
+    assert!(stderr.is_empty(), "{stderr:?}");
 }
 
 #[test]

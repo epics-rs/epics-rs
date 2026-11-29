@@ -68,13 +68,13 @@ mod platform {
         pub use libc::termios;
         /// `speed_t`, the type of a termios speed code.
         pub type Speed = libc::speed_t;
+        #[cfg(test)]
+        pub use libc::tcgetattr;
         pub use libc::{
             B300, B9600, CLOCAL, CREAD, CS5, CS6, CS7, CS8, CSIZE, CSTOPB, IGNBRK, IGNPAR, IXANY,
             IXOFF, IXON, PARENB, PARODD, TCIFLUSH, TCSANOW, VMIN, VSTART, VSTOP, VTIME,
         };
-        pub use libc::{
-            cfmakeraw, cfsetispeed, cfsetospeed, tcflush, tcgetattr, tcsendbreak, tcsetattr,
-        };
+        pub use libc::{cfmakeraw, cfsetispeed, cfsetospeed, tcflush, tcsendbreak, tcsetattr};
 
         /// Hardware flow control.
         pub const CRTSCTS: libc::tcflag_t = libc::CRTSCTS;
@@ -167,6 +167,9 @@ mod platform {
         // pointer to this one is not that. The symbols themselves are the
         // same: `librtemscpu.a` defines all twelve as `T`.
         unsafe extern "C" {
+            /// Tests only: the port keeps its termios, as C does, and never
+            /// reads the live one back.
+            #[cfg(test)]
             pub fn tcgetattr(fd: libc::c_int, t: *mut termios) -> libc::c_int;
             pub fn tcsetattr(
                 fd: libc::c_int,

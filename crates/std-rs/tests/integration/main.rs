@@ -13,6 +13,7 @@ mod epid_dtyp_put_keeps_the_init_dset;
 mod epid_empty_inp_is_constant;
 mod epid_link_failure_raises_link_alarm;
 mod epid_monitor_posts_against_its_own_copies;
+mod epid_nan_val_deadband;
 mod epid_rset_metadata;
 mod epid_secondary_monitor_mask;
 mod epid_tests;

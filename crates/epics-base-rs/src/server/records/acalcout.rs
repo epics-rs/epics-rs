@@ -1701,18 +1701,18 @@ impl Record for AcalcoutRecord {
     /// C keeps no previous copy of an array. The NUSE clamp and AMEM post
     /// through their marks.
     fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
-        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::recgbl::{EventMask, check_open_coded_deadband};
         use crate::server::record::FieldSlot;
         use crate::server::record::dbd_generated::slots::acalcout;
         let mut mask = m.alarm_mask();
-        check_deadband(
+        check_open_coded_deadband(
             &mut self.mlst,
             self.val,
             self.mdel,
             &mut mask,
             EventMask::VALUE,
         );
-        check_deadband(
+        check_open_coded_deadband(
             &mut self.alst,
             self.val,
             self.adel,

@@ -7,10 +7,13 @@ use crate::calink_ioc;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::{LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 
 const DECOY: f64 = -1.0;
 
@@ -102,8 +105,21 @@ async fn a_local_source_is_read_through_ca_on_every_event() {
                 num(&db, "CP") == v && num(&db, "CPP") == v
             })
             .await;
-            db.process_record("CA").await.unwrap();
-            assert_eq!(num(&db, "CA"), v);
+            // The CA input reads its own link's monitor (`dbCa.c:1290-1294`),
+            // whose event may land after the CP and CPP holders' events.
+            let deadline = deadline_from_now(FACT_BUDGET);
+            loop {
+                db.process_record("CA").await.unwrap();
+                if num(&db, "CA") == v {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "CA reads {} for X = {v}",
+                    num(&db, "CA")
+                );
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+            }
             assert_eq!(db.get_pv("CA.SEVR").unwrap().to_f64(), Some(0.0));
         }
     }

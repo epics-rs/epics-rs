@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::runtime::log::errlog_vprintf;
+use crate::runtime::stdlib::c_isspace;
 use crate::types::EpicsValue;
 use chrono::Local;
 
@@ -80,7 +81,6 @@ impl ErrorMessageLine {
     /// the text after the line's first word, as `%s%c%[^\n]` splits it
     /// (:3322), so `!7` counts 0.
     pub fn manual_count(&self) -> i32 {
-        use crate::runtime::stdlib::c_isspace;
         let word = self.text.trim_start_matches(c_isspace);
         crate::types::c_parse::atoi(word.trim_start_matches(|c| !c_isspace(c)))
     }
@@ -658,10 +658,11 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
             continue;
         }
 
-        // Normal line: PV_NAME<space>VALUE. A value that begins with the
-        // marker is an array, as C's `strncmp` decides (dbrestore.c:913),
-        // whose restore reads on to its `}` (`ArrayWalk`).
-        match line.split_once(' ') {
+        // Normal line: C's `%s%c` (save_restore.c:3322) ends the name at
+        // its first whitespace, which is the one separator. A value that
+        // begins with the marker is an array, as C's `strncmp` decides
+        // (dbrestore.c:913), whose restore reads on to its `}` (`ArrayWalk`).
+        match first_c_space(line).map(|at| (&line[..at], &line[at + 1..])) {
             Some((pv_name, value)) if !pv_name.is_empty() => {
                 out.entries.push(SaveEntry {
                     pv_name: pv_name.to_string(),
@@ -675,6 +676,36 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
     }
 
     out
+}
+
+/// The byte index of `line`'s first C `isspace` character.
+///
+/// Every such byte is below 0x21, so this tests eight bytes at a time for
+/// one, as fast as the `memchr` of a single separator; a per-char
+/// predicate search costs the parse a fifth more.
+fn first_c_space(line: &str) -> Option<usize> {
+    const ONES: u64 = u64::from_le_bytes([0x01; 8]);
+    const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+    let b = line.as_bytes();
+    let mut i = 0;
+    while let Some(&word) = b[i..].first_chunk::<8>() {
+        let w = u64::from_le_bytes(word);
+        // Flags the bytes below 0x21; the lowest flag has no borrow in it.
+        let below = w.wrapping_sub(ONES * 0x21) & !w & HIGH;
+        if below == 0 {
+            i += 8;
+            continue;
+        }
+        let j = i + below.trailing_zeros() as usize / 8;
+        if c_isspace(b[j] as char) {
+            return Some(j);
+        }
+        i = j + 1;
+    }
+    b[i..]
+        .iter()
+        .position(|&c| c_isspace(c as char))
+        .map(|j| i + j)
 }
 
 /// The native array text `[e1,e2,e3]` — the one owner of that form, in
@@ -1296,6 +1327,47 @@ mod tests {
                 Some(EpicsValue::LongArray(vec![5].into())),
                 "{from:?}"
             );
+        }
+    }
+
+    /// C reads a line as `%s%c%[^\n]` (save_restore.c:3322, dbrestore.c:889):
+    /// the name ends at its first whitespace of any kind, and that one
+    /// character is the separator.
+    #[test]
+    fn any_whitespace_ends_the_name_and_separates_the_value() {
+        for (line, value) in [
+            ("X:a\t5", "5"),
+            ("X:a\thello world", "hello world"),
+            ("X:a\t 5", " 5"),
+            ("X:a\u{0b}5", "5"),
+        ] {
+            let contents = parse_save_content(line);
+            assert!(contents.malformed.is_empty(), "{line:?}");
+            let entry = &contents.entries[0];
+            assert_eq!(
+                (entry.pv_name.as_str(), entry.value.as_str()),
+                ("X:a", value),
+                "{line:?}"
+            );
+        }
+        // Names across the scan's eight-byte words, holding a control byte
+        // and a non-ASCII character, neither of them whitespace.
+        for len in 1..=20 {
+            for sep in [' ', '\t', '\u{0b}', '\u{0c}', '\r'] {
+                for odd in ['n', '\u{01}', 'é'] {
+                    let name: String = (0..len)
+                        .map(|i| if i == len / 2 { odd } else { 'n' })
+                        .collect();
+                    let line = format!("{name}{sep}v");
+                    let contents = parse_save_content(&line);
+                    let entry = &contents.entries[0];
+                    assert_eq!(
+                        (entry.pv_name.as_str(), entry.value.as_str()),
+                        (name.as_str(), "v"),
+                        "{line:?}"
+                    );
+                }
+            }
         }
     }
 

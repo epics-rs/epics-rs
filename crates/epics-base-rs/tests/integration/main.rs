@@ -112,6 +112,7 @@ mod after_ioc_running_runs_inside_ioc_init;
 mod ai_alarm_deadband_c_stream;
 mod ai_ao_slope_restore_follows_dset_init;
 mod ai_ao_special_linconv;
+mod ai_bpt_alarm_ends_with_its_convert;
 mod ai_monitor_posts_from_its_own_copies;
 mod ai_oraw_is_never_posted;
 mod ai_raw_soft_dead_inp_keeps_val_and_rval;

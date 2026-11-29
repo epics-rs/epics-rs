@@ -82,8 +82,8 @@ pub struct AoRecord {
     /// fails — the table could not be resolved, or the engineering value
     /// fell past an end of the table. C `aoRecord.c::convert` raises
     /// `SOFT_ALARM/MAJOR_ALARM` and returns (rval left unchanged) in both
-    /// cases (aoRecord.c:494-499); `check_alarms` consumes this flag to do
-    /// the same.
+    /// cases (aoRecord.c:494-499). Only `check_alarms` clears it, as it
+    /// raises it, so the alarm belongs to the cycle whose convert failed.
     #[state]
     bpt_error: bool,
     /// Set by `convert_readback()` when the asyn `raw → eng` readback's
@@ -91,7 +91,7 @@ pub struct AoRecord {
     /// table). C `processAo` raises `WRITE_ALARM/INVALID_ALARM` and returns,
     /// leaving `VAL` unchanged (devAsynInt32.c:988-990) — a different alarm
     /// from the forward `convert()`'s `SOFT/MAJOR`, so it has its own flag.
-    /// `check_alarms` consumes it.
+    /// Only `check_alarms` (or the init-time `dset_init_convert`) clears it.
     #[state]
     readback_bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
@@ -283,10 +283,6 @@ impl AoRecord {
 
         // convert(): engineering units to raw value
         // Step 1: linearization (SLOPE or LINEAR)
-        self.bpt_error = false;
-        // Clear the readback-failure flag so a stale prior readback alarm
-        // cannot survive into this forward convert's check_alarms.
-        self.readback_bpt_error = false;
         match self.linr {
             1 | 2 => {
                 // SLOPE/LINEAR: (value - eoff) / eslo
@@ -383,8 +379,6 @@ impl AoRecord {
         // (:993) — so VAL is left unchanged and the record goes INVALID. This
         // is a different alarm from the forward `convert()`'s SOFT/MAJOR, so
         // it sets `readback_bpt_error` (consumed by `check_alarms`).
-        self.bpt_error = false;
-        self.readback_bpt_error = false;
         match self.linr {
             0 => {}
             1 | 2 => {
@@ -648,6 +642,10 @@ impl Record for AoRecord {
             .ok_or_else(|| CaError::TypeMismatch("IVOV".into()))?;
         self.val = v;
         self.process()?;
+        // C raises this convert's SOFT/MAJOR under the INVALID that chose
+        // IVOV, where `recGblSetSevr` changes nothing; it must not reach the
+        // next cycle's `check_alarms`.
+        self.bpt_error = false;
         Ok(())
     }
 
@@ -790,9 +788,9 @@ impl Record for AoRecord {
     /// Breakpoint-table failures raise the same alarms C does. The forward
     /// `convert()` (eng→raw) raises `SOFT_ALARM/MAJOR_ALARM` (aoRecord.c:
     /// 494-499); the asyn `convert_readback()` (raw→eng) raises
-    /// `WRITE_ALARM/INVALID_ALARM` (devAsynInt32.c:988). The two are mutually
-    /// exclusive within a single process (forward XOR readback), each clearing
-    /// the other's flag, so at most one fires.
+    /// `WRITE_ALARM/INVALID_ALARM` (devAsynInt32.c:988). Each flag is
+    /// consumed as it is raised, so a cycle that runs neither conversion (a
+    /// failed closed-loop DOL read) raises neither.
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
         // C uses the no-message `recGblSetSevr` on BOTH ao bpt paths —
         // forward `aoRecord.c:497` and asyn readback `devAsynInt32.c:988` —
@@ -800,6 +798,7 @@ impl Record for AoRecord {
         // with ai (`aiRecord.c:435` uses `recGblSetSevrMsg(…,"BPT Error")`):
         // ai carries the message, ao does not. Match C — no message here.
         if self.bpt_error {
+            self.bpt_error = false;
             crate::server::recgbl::rec_gbl_set_sevr(
                 common,
                 crate::server::recgbl::alarm_status::SOFT_ALARM,
@@ -807,6 +806,7 @@ impl Record for AoRecord {
             );
         }
         if self.readback_bpt_error {
+            self.readback_bpt_error = false;
             crate::server::recgbl::rec_gbl_set_sevr(
                 common,
                 crate::server::recgbl::alarm_status::WRITE_ALARM,
@@ -1076,5 +1076,59 @@ mod tests {
         assert_eq!(common.nsev, AlarmSeverity::Major);
         assert_eq!(common.nsta, alarm_status::SOFT_ALARM);
         assert!(common.namsg.is_empty(), "ao bpt forward AMSG must be empty");
+    }
+
+    /// A failed closed-loop DOL read skips `convert` (aoRecord.c:188), so
+    /// the previous cycle's off-table convert raises nothing in it.
+    #[test]
+    fn forward_bpt_error_belongs_to_the_cycle_whose_convert_failed() {
+        use crate::server::record::{AlarmSeverity, CommonFields};
+
+        let mut rec = AoRecord::default();
+        rec.install_breaktable_registry(ramp_registry());
+        rec.aslo = 1.0;
+        rec.put_field(
+            "LINR",
+            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
+        )
+        .unwrap();
+        rec.val = 1000.0; // past the table's high end (30)
+        rec.process().unwrap();
+        let mut failed = CommonFields::default();
+        rec.check_alarms(&mut failed);
+        assert_eq!(failed.nsev, AlarmSeverity::Major);
+
+        rec.closed_loop_dol_read_failed();
+        rec.process().unwrap();
+        let mut next = CommonFields::default();
+        rec.check_alarms(&mut next);
+        assert_eq!(next.nsev, AlarmSeverity::NoAlarm);
+    }
+
+    /// The same for an off-table readback's WRITE/INVALID.
+    #[test]
+    fn readback_bpt_error_belongs_to_the_cycle_whose_readback_failed() {
+        use crate::server::record::{AlarmSeverity, CommonFields};
+
+        let mut rec = AoRecord::default();
+        rec.install_breaktable_registry(ramp_registry());
+        rec.aslo = 1.0;
+        rec.put_field(
+            "LINR",
+            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
+        )
+        .unwrap();
+        rec.apply_raw_readback(400); // past the table's high end (300)
+        rec.set_device_did_compute(true);
+        rec.process().unwrap();
+        let mut failed = CommonFields::default();
+        rec.check_alarms(&mut failed);
+        assert_eq!(failed.nsev, AlarmSeverity::Invalid);
+
+        rec.closed_loop_dol_read_failed();
+        rec.process().unwrap();
+        let mut next = CommonFields::default();
+        rec.check_alarms(&mut next);
+        assert_eq!(next.nsev, AlarmSeverity::NoAlarm);
     }
 }

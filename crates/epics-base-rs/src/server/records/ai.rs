@@ -61,8 +61,8 @@ pub struct AiRecord {
     /// fails — the table could not be resolved, or the raw value fell past
     /// an end of the table. C `aiRecord.c::convert` raises
     /// `SOFT_ALARM/MAJOR_ALARM` ("BPT Error") in both cases
-    /// (aiRecord.c:434-435); `check_alarms` consumes this flag to do the
-    /// same so the misconfiguration / out-of-range is not silent.
+    /// (aiRecord.c:434-435). Only `check_alarms` clears it, as it raises it,
+    /// so the alarm belongs to the cycle whose convert failed.
     #[state]
     bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
@@ -376,7 +376,6 @@ impl Record for AiRecord {
             v += self.aoff;
 
             // Step 2: Apply linearization based on LINR
-            self.bpt_error = false;
             match self.linr {
                 0 => {} // NO_CONVERSION: skip linearization
                 1 | 2 => {
@@ -463,12 +462,12 @@ impl Record for AiRecord {
     }
 
     /// C `aiRecord.c::convert` raises `SOFT_ALARM/MAJOR_ALARM` when the
-    /// breakpoint-table conversion fails. epics-base-rs has no
-    /// breakpoint-table registry, so any `LINR >= 3` is an unresolvable
-    /// table — `process()` flags `bpt_error` and this hook raises the
-    /// C-equivalent alarm so the misconfiguration is visible.
+    /// breakpoint-table conversion fails; this raises the failure the
+    /// cycle's `process()` flagged and takes the flag, so a cycle that skips
+    /// convert (`read_ai` returning 2) raises none.
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
         if self.bpt_error {
+            self.bpt_error = false;
             raise_bpt_error(common);
         }
     }
@@ -603,14 +602,12 @@ impl Record for AiRecord {
 }
 
 /// C `aiRecord.c:136-173` under `devAiSoft`, whose `read_ai` returns 2 for a
-/// constant INP: no `convert()`.
+/// constant INP: no `convert()`, so no BPT Error.
 impl crate::server::record::ProcessOwner for AiRecord {
     fn process_in(&mut self, cx: &mut crate::server::record::Cycle<'_>) -> crate::error::DbResult {
         cx.stamp();
         self.skip_convert = false;
-        let common = cx.common();
-        common.udf = self.val.is_nan() as u8;
-        Record::check_alarms(self, common);
+        cx.common().udf = self.val.is_nan() as u8;
         cx.check_udf();
         let common = cx.common();
         if common.analog_alarm.is_some() {

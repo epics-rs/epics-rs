@@ -396,9 +396,8 @@ impl PutStatus {
             // above the put: measured on the C softIoc, `caput REC.STAT 3`
             // (a `special(SPC_NOMOD)` field) answers "Write access denied".
             CaError::ReadOnlyField(_) => ECA_NOWTACCESS,
-            // Not an rsrv case — its database is local — but this server also
-            // backs the CA gateway, whose shadow PV can be destroyed under a
-            // write; its channel is going too.
+            // Not an rsrv case — its database is local. A target removed
+            // under the put, record or simple PV, is a refusal below instead.
             CaError::Disconnected | CaError::Shutdown | CaError::Io(_) => ECA_DISCONN,
             // Every way the database can refuse a put — a value the field's
             // converter rejects, a menu string that names no choice, a

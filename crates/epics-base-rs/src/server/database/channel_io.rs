@@ -476,20 +476,25 @@ pub async fn put(
 ) -> Result<PutStarted, PutRefused> {
     let write = write.into();
     match target {
-        ChannelTarget::SimplePv(pv) => match (pv.write_hook(), write) {
-            (Some(hook), write) => match hook(write, ctx()).await {
-                Ok(forward) => Ok(pv.forward_write(forward, notify)?),
-                Err(status) => Ok(PutStarted::Failed(status)),
-            },
-            (None, PvWrite::Value(value)) => {
-                pv.set(value);
-                Ok(PutStarted::Started(ProcessCompletion::Unprocessed))
+        ChannelTarget::SimplePv(pv) => {
+            // Before the hook, which would audit a put that goes nowhere; a
+            // destroy during the hook is `forward_write`'s to refuse.
+            pv.refuse_if_destroyed()?;
+            match (pv.write_hook(), write) {
+                (Some(hook), write) => match hook(write, ctx()).await {
+                    Ok(forward) => Ok(pv.forward_write(forward, notify)?),
+                    Err(status) => Ok(PutStarted::Failed(status)),
+                },
+                (None, PvWrite::Value(value)) => {
+                    pv.set(value);
+                    Ok(PutStarted::Started(ProcessCompletion::Unprocessed))
+                }
+                // pcas's own `casPV::write` (casPV.cc:107-110).
+                (None, PvWrite::AlarmAck(..)) => Ok(PutStarted::Failed(
+                    crate::error::DbStatus::CAS_APP_NO_SUPPORT,
+                )),
             }
-            // pcas's own `casPV::write` (casPV.cc:107-110).
-            (None, PvWrite::AlarmAck(..)) => Ok(PutStarted::Failed(
-                crate::error::DbStatus::CAS_APP_NO_SUPPORT,
-            )),
-        },
+        }
         ChannelTarget::RecordField { record, field } => {
             let at = PutAt::Cell(record);
             let value = match write {
@@ -751,6 +756,64 @@ mod tests {
         }
         assert_eq!(db.get_pv("R").unwrap(), EpicsValue::Double(0.0));
         assert_eq!(db.get_pv("R.ACKT").unwrap(), ackt);
+    }
+
+    /// A channel held on a removed simple PV refuses every put as a removed
+    /// record's does, hook or none, and its write hook never sees one.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_whose_pv_was_removed_puts_nothing() {
+        use crate::server::pv::{WriteForward, WriteHook};
+        use crate::server::record::AlarmAck;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = PvDatabase::new();
+        let hooked = Arc::new(AtomicUsize::new(0));
+        let calls = hooked.clone();
+        let hook: WriteHook = Arc::new(move |_write, _ctx| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let forward: WriteForward = Box::new(|_| Ok(()));
+                Ok(forward)
+            })
+        });
+        db.add_pv("P:plain", EpicsValue::Double(0.0)).await.unwrap();
+        db.add_pv_with_hook("P:hooked", EpicsValue::Double(0.0), hook)
+            .await
+            .unwrap();
+        for name in ["P:plain", "P:hooked"] {
+            let pv = db.find_pv(name).unwrap();
+            let target = ChannelTarget::SimplePv(pv.clone());
+            assert!(db.remove_simple_pv(name).await.is_some());
+            let writes = [
+                (PvWrite::Value(EpicsValue::Double(5.0)), false),
+                (PvWrite::Value(EpicsValue::Double(6.0)), true),
+                (
+                    PvWrite::AlarmAck(AlarmAck::Transient, EpicsValue::Short(0)),
+                    false,
+                ),
+            ];
+            for (write, notify) in writes {
+                let what = format!("{name} {write:?} notify={notify}");
+                let put = put(
+                    &db,
+                    &target,
+                    LongStringMode::Plain,
+                    write,
+                    notify,
+                    Default::default,
+                )
+                .await;
+                let Err(refused) = put else {
+                    panic!("{what}: put to the removed PV was taken");
+                };
+                let e = refused.into_error();
+                assert!(
+                    matches!(&e, crate::error::CaError::ChannelNotFound(n) if n == name),
+                    "{what}: {e:?}"
+                );
+            }
+            assert_eq!(pv.get(), EpicsValue::Double(0.0), "{name}");
+        }
+        assert_eq!(hooked.load(Ordering::SeqCst), 0, "the hook saw a put");
     }
 
     /// One record of every base type, the array ones in several element

@@ -1305,9 +1305,7 @@ impl ProcessVariable {
         notify: bool,
     ) -> Result<PutStarted, CaError> {
         let mut held = self.writes.held.lock();
-        if self.is_destroyed() {
-            return Err(CaError::Disconnected);
-        }
+        self.refuse_if_destroyed()?;
         if self.is_pending() {
             // Only this lock's holders change the count, so no wake is lost.
             if held.len() > MAX_SIMUL_WRITE_IO {
@@ -1918,8 +1916,26 @@ impl ProcessVariable {
 
     /// Whether `Self::destroy` has run. A server holding an `Arc` to this
     /// PV reads it to learn that the channel it serves has to be torn down.
+    #[inline]
     pub fn is_destroyed(&self) -> bool {
         self.subscribers.is_closed()
+    }
+
+    /// The refusal of a put to a destroyed PV: the `ChannelNotFound` a
+    /// removed record's channel gives.
+    #[inline]
+    pub(crate) fn refuse_if_destroyed(&self) -> Result<(), CaError> {
+        if self.is_destroyed() {
+            return Err(self.destroyed_refusal());
+        }
+        Ok(())
+    }
+
+    // Out of line, so the put's live-PV path is the flag test alone.
+    #[cold]
+    #[inline(never)]
+    fn destroyed_refusal(&self) -> CaError {
+        CaError::ChannelNotFound(self.name.to_string())
     }
 
     /// A fresh, LIVE PV carrying this one's identity: same name, same
@@ -3132,7 +3148,7 @@ mod pending_tests {
         assert_eq!(held.try_end(), Some(Err(DbStatus::CANCELED_ASYNC_IO)));
         assert!(matches!(
             pv.forward_write(forward(&sent, 2, true), false),
-            Err(CaError::Disconnected)
+            Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
         assert!(sent.lock().is_empty());
     }
@@ -3254,7 +3270,7 @@ mod pending_tests {
         assert!(poll_once(woken.as_mut()).await.is_ready());
         assert!(matches!(
             pv.forward_write(forward(&sent, 1000, true), false),
-            Err(CaError::Disconnected)
+            Err(CaError::ChannelNotFound(name)) if name == "P:pending"
         ));
     }
 

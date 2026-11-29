@@ -532,12 +532,14 @@ impl CompressRecord {
         }
     }
 
-    /// Linearise the circular buffer per BALG: returns NUSE elements
-    /// in oldest-to-newest order (FIFO) or newest-to-oldest (LIFO).
+    /// Linearise the circular buffer per BALG: returns NUSE elements, at most
+    /// NSAM, in oldest-to-newest order (FIFO) or newest-to-oldest (LIFO).
     /// Mirrors C `get_array_info` (compressRecord.c:409-431).
     pub(crate) fn linearise_val(&self) -> Vec<f64> {
         let nsam = self.nsam.max(0) as usize;
-        let nuse = self.nuse.max(0) as usize;
+        // `dbGet` cuts the read to NUSE (dbAccess.c:996-998) from a request no
+        // wider than NSAM, so a NUSE stored above NSAM reads the full ring.
+        let nuse = (self.nuse.max(0) as usize).min(nsam);
         if nuse == 0 || nsam == 0 {
             return Vec::new();
         }

@@ -856,12 +856,75 @@ fn poll_inline_or_spawn<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let mut fut = Box::pin(fut);
+    // Out of the slot for the poll, so a body that re-enters here boxes its own.
+    let mut body = match take_inline_box::<F>() {
+        Some(mut body) => {
+            body.set(Some(fut));
+            body
+        }
+        None => Box::pin(Some(fut)),
+    };
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match std::future::Future::poll(fut.as_mut(), &mut cx) {
-        std::task::Poll::Ready(()) => None,
-        std::task::Poll::Pending => Some(reactor.spawn(fut).abort_handle()),
+    match poll_body(&mut body, &mut cx) {
+        std::task::Poll::Ready(()) => {
+            body.set(None);
+            put_inline_box(body);
+            None
+        }
+        std::task::Poll::Pending => Some(
+            reactor
+                .spawn(std::future::poll_fn(move |cx| poll_body(&mut body, cx)))
+                .abort_handle(),
+        ),
     }
+}
+
+/// An emptied box is a finished body, so `None` is `Ready`.
+fn poll_body<F: std::future::Future<Output = ()>>(
+    body: &mut std::pin::Pin<Box<Option<F>>>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    body.as_mut()
+        .as_pin_mut()
+        .map_or(std::task::Poll::Ready(()), |f| f.poll(cx))
+}
+
+type InlineBox<F> = Option<std::pin::Pin<Box<Option<F>>>>;
+
+thread_local! {
+    /// One box per body type this thread has run to completion inline,
+    /// emptied before it was put back: the memory is reused, never the
+    /// value. Bodies of different call sites alternating on one thread each
+    /// find their own box; a promoted body takes its box to the task.
+    static INLINE_BOXES: std::cell::RefCell<Vec<(std::any::TypeId, Box<dyn std::any::Any>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_inline_box<F: 'static>() -> InlineBox<F> {
+    let id = std::any::TypeId::of::<F>();
+    INLINE_BOXES
+        .try_with(|boxes| {
+            let mut boxes = boxes.borrow_mut();
+            let (_, slot) = boxes.iter_mut().find(|(t, _)| *t == id)?;
+            slot.downcast_mut::<InlineBox<F>>()?.take()
+        })
+        .ok()
+        .flatten()
+}
+
+fn put_inline_box<F: 'static>(body: std::pin::Pin<Box<Option<F>>>) {
+    let id = std::any::TypeId::of::<F>();
+    let _ = INLINE_BOXES.try_with(|boxes| {
+        let mut boxes = boxes.borrow_mut();
+        match boxes.iter_mut().find(|(t, _)| *t == id) {
+            Some((_, slot)) => {
+                if let Some(slot) = slot.downcast_mut::<InlineBox<F>>() {
+                    *slot = Some(body);
+                }
+            }
+            None => boxes.push((id, Box::new(Some(body)))),
+        }
+    });
 }
 
 /// What the park owner needs from its caller that is not on the channel.
@@ -22272,6 +22335,93 @@ mod tests {
             ],
             "hook re-fires with the previous identity on a rejected re-auth"
         );
+    }
+}
+
+#[cfg(test)]
+mod inline_body_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use super::poll_inline_or_spawn;
+    use crate::server_native::blocking::tests::harness_reactor;
+
+    async fn holding(held: Arc<()>, ran: Arc<AtomicUsize>) {
+        std::future::ready(()).await;
+        std::hint::black_box(&held);
+        ran.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bodies of two call sites alternating on one thread, as GET and PUT
+    /// do, each finish inline without an allocation once each has run.
+    fn alternating_inline_bodies_allocate_nothing_body() {
+        let reactor = harness_reactor();
+        let held = Arc::new(());
+        let ran = Arc::new(AtomicUsize::new(0));
+        let allocs = |f: &dyn Fn()| {
+            let before = crate::test_alloc::this_thread();
+            f();
+            assert!(epics_base_rs::runtime::task::in_test_ioc_thread());
+            crate::test_alloc::this_thread() - before
+        };
+        let small = || {
+            let body = holding(held.clone(), ran.clone());
+            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+        };
+        let big = || {
+            let (big, ran) = ([0u8; 4096], ran.clone());
+            let body = async move {
+                std::hint::black_box(&big);
+                ran.fetch_add(1, Ordering::Relaxed);
+            };
+            assert!(poll_inline_or_spawn(&reactor, body).is_none());
+        };
+        allocs(&small);
+        allocs(&big);
+        for _ in 0..3 {
+            assert_eq!(allocs(&small), 0, "the small body allocated its own box");
+            assert_eq!(allocs(&big), 0, "the big body allocated its own box");
+        }
+        assert_eq!(ran.load(Ordering::Relaxed), 8);
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn alternating_inline_bodies_allocate_nothing() {
+        epics_base_rs::runtime::task::test_ioc_thread(
+            alternating_inline_bodies_allocate_nothing_body,
+        );
+    }
+
+    /// Not an async block: it owns its capture until it is dropped, as
+    /// `tracing::Instrumented` owns its span.
+    struct Holds(Arc<()>);
+
+    impl Future for Holds {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            std::hint::black_box(&self.0);
+            Poll::Ready(())
+        }
+    }
+
+    #[test]
+    fn a_finished_body_is_dropped_before_return() {
+        epics_base_rs::runtime::task::test_ioc_thread(|| {
+            let reactor = harness_reactor();
+            let held = Arc::new(());
+            for _ in 0..2 {
+                assert!(poll_inline_or_spawn(&reactor, Holds(held.clone())).is_none());
+                assert_eq!(
+                    Arc::strong_count(&held),
+                    1,
+                    "a body that finished inline is still alive after the call"
+                );
+            }
+        });
     }
 }
 

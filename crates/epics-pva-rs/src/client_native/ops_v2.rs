@@ -1187,7 +1187,8 @@ async fn one_shot_attempt<O: OneShotOp>(
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
         let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
-        put_readback_reply(&server, &snap_frame, &desc)?.map(|d| d.value)
+        let readback = put_readback_reply(&server, &snap_frame, &desc)?;
+        Some(ioid_guard.done_on_err(readback)?.value)
     } else {
         None
     };
@@ -1234,17 +1235,24 @@ fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaR
 /// A PUT's `GetOPut` readback reply. pvxs reads the present value with a
 /// CMD_PUT data-phase frame (`subcmd=0x40`, no value body) on the put's own
 /// `ioid`, so the server returns it through the put's own pvRequest mask
-/// before the exec (clientget.cpp:258,299-300,536). An error status decodes
-/// to `OpResponse::Status` and stays best-effort: `None`. A malformed reply
-/// resets the circuit (pvxs `M.fault()`), via `decode_op_or_reset`.
+/// before the exec (clientget.cpp:258,299-300,536). The outer error is a
+/// reply that did not decode or answers no readback, which has reset the
+/// circuit (pvxs `M.fault()`, `:487-503`); the inner result is the present
+/// value or the server's refusal, which ends the op (`:520-529`).
 fn put_readback_reply(
     server: &ServerConn,
     frame: &Frame,
     intro: &FieldDesc,
-) -> PvaResult<Option<OpDataResponse>> {
+) -> PvaResult<PvaResult<OpDataResponse>> {
     match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Data(d) => Ok(Some(d)),
-        _ => Ok(None),
+        OpResponse::Data(d) => Ok(Ok(d)),
+        OpResponse::Status(s) if s.subcmd & 0x40 != 0 => Ok(Err(PvaError::RemoteError(s.status))),
+        other => {
+            server.close();
+            Err(PvaError::Protocol(format!(
+                "expected PUT readback, got {other:?}"
+            )))
+        }
     }
 }
 
@@ -1689,11 +1697,11 @@ async fn op_put_inner(
 /// prototypes that need it, so an ordinary scalar PUT keeps its single
 /// round trip and a write-only PV is not gated on a GET. The snapshot rides
 /// the put's own op as pvxs's `GPROp::GetOPut` phase (`subcmd=0x40` on the
-/// same `ioid`), not a separate `ChannelGet`. A snapshot that returns an
-/// error *status* is best-effort (`None`): the builder still runs and falls
-/// back to the no-snapshot path. A transport failure (send / timeout /
-/// malformed reply) fails the op instead, because the snapshot shares the
-/// op's ioid and a late reply would desync the exec await.
+/// same `ioid`), not a separate `ChannelGet`. A snapshot the server refuses
+/// fails the op with that refusal before the builder runs, as pvxs ends a
+/// refused `GetOPut` (`clientget.cpp:520-529`). A transport failure (send /
+/// timeout / malformed reply) fails the op too, because the snapshot shares
+/// the op's ioid and a late reply would desync the exec await.
 pub(crate) async fn op_put_inner_build<FB, WP>(
     channel: &Arc<Channel>,
     request: Option<&dyn EncodePvRequest>,
@@ -1763,8 +1771,7 @@ impl std::fmt::Debug for PutOp {
 /// `Put` with no pvRequest does — the DATA frame's changed bitset says what
 /// is written), and when `fetch_present` the `GetOPut` readback on the same
 /// ioid (`subcmd=0x40`, pvxs `clientget.cpp:299-300`). A readback the
-/// server answers with an error status is best-effort: the op stays open
-/// with no present value, exactly as the one-call builder treats it.
+/// server refuses ends the op with that refusal.
 pub async fn op_put_begin(
     channel: &Arc<Channel>,
     request: Option<&crate::pv_request::PvRequestExpr>,
@@ -1826,7 +1833,9 @@ async fn op_put_begin_attempt(
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
         let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
-        put_readback_reply(&server, &snap_frame, &intro)?.map(|d| (d.value, d.changed))
+        let readback = put_readback_reply(&server, &snap_frame, &intro)?;
+        let d = ioid_guard.done_on_err(readback)?;
+        Some((d.value, d.changed))
     } else {
         None
     };
@@ -1851,8 +1860,8 @@ impl PutOp {
     }
 
     /// The readback: the current value and the leaves the server marked in
-    /// it. `None` when the op was begun without `fetch_present`, when the
-    /// server refused the readback, or once taken.
+    /// it. `None` when the op was begun without `fetch_present`, or once
+    /// taken.
     pub fn take_present(&mut self) -> Option<(PvField, BitSet)> {
         self.present.take()
     }

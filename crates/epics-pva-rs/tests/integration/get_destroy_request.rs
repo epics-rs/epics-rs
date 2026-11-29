@@ -4,14 +4,19 @@
 //! `GPROp::disconnected` for every op of a destroyed channel
 //! (`client.cpp:149`, `clientget.cpp:380-404`), the op goes back to
 //! `Connecting` and sends nothing, and a later `_cancel` sends DESTROY only
-//! from `Idle`, `GetOPut` or `Exec` (`clientget.cpp:203-205`). One test per
+//! from `Idle`, `GetOPut` or `Exec` (`clientget.cpp:201-203`). One test per
 //! client site that ends a GET: the cold op, the warm GET, and
 //! `pvget_many`'s warm GET.
+//!
+//! A warm GET the server refuses leaves its op to a cancel: pvxs answers a
+//! refused re-exec by going back to `Idle` (`clientget.cpp:520-526`), and
+//! `_cancel` sends an `Idle` op's DESTROY outside its channel's tx count
+//! (`clientget.cpp:201-203`), where only `sendReply` counts (`:339`).
 //!
 //! The scripted server serves one PV, answers each GET EXEC as its test's
 //! [`Exec`] rule says, and records what the client sends.
 
-// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(4): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -40,13 +45,16 @@ enum Seen {
     Create {
         sid: u32,
     },
+    /// `len` is the frame's length on the wire, header included.
     Init {
         sid: u32,
         ioid: u32,
+        len: usize,
     },
     Exec {
         sid: u32,
         ioid: u32,
+        len: usize,
     },
     /// The server answered the EXEC of `ioid` with DESTROY_CHANNEL(`sid`).
     DestroyedChannel {
@@ -87,6 +95,8 @@ enum Exec {
     Data,
     /// DESTROY_CHANNEL for the EXEC's channel instead of a reply.
     DestroyChannel,
+    /// An error status.
+    Refuse,
 }
 
 /// Server-wide, as a client re-creates a destroyed channel on a new circuit.
@@ -168,13 +178,21 @@ async fn serve_conn(
                 let mut p = Vec::new();
                 p.put_u32(ioid, ORDER);
                 if subcmd & 0x08 != 0 {
-                    let _ = seen.send(Seen::Init { sid, ioid });
+                    let _ = seen.send(Seen::Init {
+                        sid,
+                        ioid,
+                        len: 8 + len,
+                    });
                     p.put_u8(0x08);
                     Status::ok().write_into(ORDER, &mut p);
                     epics_pva_rs::pvdata::encode::encode_type_desc(&intro(), ORDER, &mut p);
                     Some(app_frame(Command::Get.code(), p))
                 } else {
-                    let _ = seen.send(Seen::Exec { sid, ioid });
+                    let _ = seen.send(Seen::Exec {
+                        sid,
+                        ioid,
+                        len: 8 + len,
+                    });
                     match answer(counts.execs.fetch_add(1, Ordering::SeqCst) + 1) {
                         Exec::Data => {
                             p.put_u8(subcmd);
@@ -182,6 +200,11 @@ async fn serve_conn(
                             p.put_u8(0x01); // bitset: one byte follows
                             p.put_u8(0x02); // bit 1 = `value`
                             p.extend_from_slice(&1.0f64.to_le_bytes());
+                            Some(app_frame(Command::Get.code(), p))
+                        }
+                        Exec::Refuse => {
+                            p.put_u8(subcmd);
+                            Status::error("refused").write_into(ORDER, &mut p);
                             Some(app_frame(Command::Get.code(), p))
                         }
                         Exec::DestroyChannel => {
@@ -295,4 +318,70 @@ async fn a_pvget_many_warm_get_on_a_destroyed_channel_sends_no_destroy() {
         }
     }
     assert_no_destroy_after("pvget_many", &mut seen).await;
+}
+
+/// The bytes the client counted against channel `name` since its last report.
+fn chan_tx(client: &PvaClient, name: &str) -> u64 {
+    client
+        .report_zeroed(true)
+        .connections
+        .iter()
+        .flat_map(|c| c.channels.iter())
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("{name} is on no connection"))
+        .bytes_tx
+}
+
+/// A warm GET the server refuses: the client abandons the cached op and
+/// re-runs the GET cold. The abandoned op's DESTROY is sent but not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
+    let (addr, mut seen) = spawn_server(|n| match n {
+        2 => Exec::Refuse,
+        _ => Exec::Data,
+    })
+    .await;
+    let client = client(addr);
+    let pvget = |n| {
+        let client = &client;
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), client.pvget("B25:PV"))
+                .await
+                .unwrap_or_else(|_| panic!("pvget #{n} timed out"))
+                .unwrap_or_else(|e| panic!("pvget #{n}: {e}"))
+        }
+    };
+    pvget(1).await;
+    chan_tx(&client, "B25:PV");
+    // The server recorded the first GET before answering it.
+    while seen.try_recv().is_ok() {}
+
+    pvget(2).await;
+    let counted = chan_tx(&client, "B25:PV");
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
+        frames.push(ev);
+    }
+    let Some(&Seen::Exec { ioid: warm, .. }) = frames.first() else {
+        panic!("the second pvget sent no warm GET first: {frames:?}");
+    };
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f, Seen::Destroy { ioid, .. } if *ioid == warm)),
+        "the refused warm GET's op was not destroyed: {frames:?}"
+    );
+    let sent: usize = frames
+        .iter()
+        .map(|f| match f {
+            Seen::Init { len, .. } | Seen::Exec { len, .. } => *len,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(
+        counted, sent as u64,
+        "the channel's tx must count the warm GET and the cold INIT and EXEC, and not \
+         the abandoned op's DESTROY (pvxs _cancel, clientget.cpp:201-203). Frames: {frames:?}"
+    );
 }

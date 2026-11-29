@@ -610,17 +610,10 @@ async fn op_get_default_attempt(
                 });
             }
             Ok(None) | Err(_) => {
-                // warm-GET failure abandoned the cached
-                // (sid, ioid) without cleanup. The server's
-                // per-channel op slot for that IOID stayed alive
-                // until TCP close, and the per-circuit Reusable
-                // routing slot lingered in `by_ioid`. Repeated
-                // warm failures could thus push the server's per-
-                // channel op cap. Mirror pvxs `clientget.cpp:
-                // 188-200` — send DESTROY_REQUEST and unregister
-                // the IOID before the cold INIT allocates a new
-                // one.
-                server.finish_op(warm_ioid);
+                // Abandon the cached op before the cold INIT allocates
+                // a new one, as pvxs `_cancel` drops an op a refused
+                // re-exec left `Idle` (`clientget.cpp:201-203`, `:524`).
+                server.cancel_op(warm_ioid);
                 // Cache stale (server forgot ioid, channel reset, etc.).
                 // Fall through to cold path; do NOT restore the cache
                 // — the next cold success will refill it.

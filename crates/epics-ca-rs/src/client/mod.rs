@@ -3545,7 +3545,7 @@ async fn run_coordinator(
                                 priority,
                                 deadband,
                                 consumer,
-                                circuit: request.as_ref().map(|(_, circuit)| circuit.clone()),
+                                needs_restore: request.is_none(),
                                 last_value: None,
                                 nreplace: 0,
                             });
@@ -4066,13 +4066,7 @@ async fn run_coordinator(
                     }
                     TransportEvent::MonitorData { subid, data_type, count, data, delivery } => {
                         use subscription::MonitorDeliveryOutcome;
-                        match subscriptions.on_monitor_data(
-                            subid,
-                            delivery.circuit(),
-                            data_type,
-                            count,
-                            &data,
-                        ) {
+                        match subscriptions.on_monitor_data(subid, data_type, count, &data) {
                             MonitorDeliveryOutcome::Delivered => {}
                             MonitorDeliveryOutcome::Slotted => {
                                 // Coalesced into the slot (overflow or
@@ -4117,7 +4111,7 @@ async fn run_coordinator(
                         // is full or closed); matches libca's
                         // exception-callback semantics.
                         use subscription::MonitorDeliveryOutcome;
-                        match subscriptions.on_monitor_error(subid, delivery.circuit(), eca_status) {
+                        match subscriptions.on_monitor_error(subid, eca_status) {
                             MonitorDeliveryOutcome::Delivered => {}
                             MonitorDeliveryOutcome::Slotted => {
                                 metrics::counter!(
@@ -4444,7 +4438,7 @@ fn disconnect_channels(
     // says "the channel is down", so a handler that reacts to the
     // connection event never observes an IO of the dead channel still
     // pending.
-    subscriptions.mark_disconnected(&affected, kind);
+    subscriptions.mark_disconnected(&affected);
     let affected_set: HashSet<u32> = affected.iter().copied().collect();
     // A channel's IO sits in the table of the circuit it is installed on.
     let mut circuits: Vec<&Arc<CircuitIo>> = Vec::new();
@@ -8237,94 +8231,80 @@ mod review_race_tests {
         (updates, subid, a)
     }
 
-    /// A subscription made on A and re-created on B, a newer circuit to the
-    /// same server and priority, after A closed. What its callback was handed
-    /// up to then is drained.
+    /// A subscription made on A, whose reader reads `status` and `value` for
+    /// it in the very poll that retires A, then re-created on B, a newer
+    /// circuit to the same server and priority.
     async fn subscribed_on_b_after_a(
         r: &mut Rig,
-    ) -> (Updates, u32, Arc<CircuitIo>, Arc<CircuitIo>) {
+        status: u32,
+        value: f64,
+    ) -> (Updates, u32, Arc<CircuitIo>) {
         let (updates, subid, a) = subscribed_on_a(r).await;
-        let b = types::CircuitIo::new();
-        r.event_tx.send(closed(&a)).unwrap();
+        transport::spawn_retiring_circuit(
+            a,
+            r.event_tx.clone(),
+            transport::monitor_frame(subid, status, value),
+        );
         settle().await;
         find_again(r).await;
+        let b = types::CircuitIo::new();
         r.event_tx.send(created(&b, 9)).unwrap();
         assert!(
             Arc::ptr_eq(&subscribed_on(r, subid).await, &b),
             "re-created on B"
         );
         settle().await;
-        updates.lock().clear();
-        (updates, subid, a, b)
-    }
-
-    /// A one-element DBR_DOUBLE update for `subid`, under `status`.
-    fn update(subid: u32, status: u32, value: f64) -> Vec<u8> {
-        let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
-        hdr.data_type = epics_base_rs::types::DBR_DOUBLE;
-        hdr.count = 1;
-        hdr.cid = status;
-        hdr.available = subid;
-        hdr.postsize = 8;
-        let mut frame = hdr.to_bytes().to_vec();
-        frame.extend_from_slice(&value.to_be_bytes());
-        frame
+        (updates, subid, b)
     }
 
     /// C's send thread waits for the receive thread to exit before
     /// `cac::destroyIIU` disconnects the circuit's channels
-    /// (`tcpiiu.cpp:205-229`), so nothing a closed circuit read reaches a
-    /// subscription re-created on its successor.
+    /// (`tcpiiu.cpp:205-229`), so what a closed circuit read reaches its
+    /// subscription ahead of the disconnect, never on its successor.
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_update_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::ECA_NORMAL;
+        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORMAL};
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
-        let (updates, subid, a, b) = subscribed_on_b_after_a(&mut r).await;
-        let (mut on_a, _a) = transport::spawn_reader(a, r.event_tx.clone());
+        let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORMAL, 1.0).await;
         let (mut on_b, _b) = transport::spawn_reader(b, r.event_tx.clone());
-        on_a.write_all(&update(subid, ECA_NORMAL, 1.0))
+        on_b.write_all(&transport::monitor_frame(subid, ECA_NORMAL, 2.0))
             .await
             .unwrap();
         settle().await;
         assert_eq!(
             updates.lock().clone(),
-            Vec::<String>::new(),
-            "A's update reached the subscription on B"
+            [
+                "Double(1.0)".to_string(),
+                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                "Double(2.0)".to_string(),
+            ],
+            "A's update reached the subscription after A's close"
         );
-        on_b.write_all(&update(subid, ECA_NORMAL, 2.0))
-            .await
-            .unwrap();
-        settle().await;
-        assert_eq!(updates.lock().clone(), ["Double(2.0)"]);
     }
 
     /// The status sibling: `cac::eventAddRespAction` hands a non-NORMAL
     /// update to the subscription's exception callback (`cac.cpp:971-975`).
     #[epics_macros_rs::epics_test]
     async fn a_closed_circuits_monitor_status_does_not_reach_the_subscription_on_its_successor() {
-        use epics_base_rs::error::eca::ECA_NORDACCESS;
+        use epics_base_rs::error::eca::{ECA_DISCONN, ECA_NORDACCESS};
         use tokio::io::AsyncWriteExt;
         let mut r = rig();
-        let (updates, subid, a, b) = subscribed_on_b_after_a(&mut r).await;
-        let (mut on_a, _a) = transport::spawn_reader(a, r.event_tx.clone());
+        let (updates, subid, b) = subscribed_on_b_after_a(&mut r, ECA_NORDACCESS, 0.0).await;
         let (mut on_b, _b) = transport::spawn_reader(b, r.event_tx.clone());
-        on_a.write_all(&update(subid, ECA_NORDACCESS, 0.0))
+        on_b.write_all(&transport::monitor_frame(subid, ECA_NORDACCESS, 0.0))
             .await
             .unwrap();
         settle().await;
+        let denied = format!("{:?}", CaError::ServerError(ECA_NORDACCESS));
         assert_eq!(
             updates.lock().clone(),
-            Vec::<String>::new(),
-            "A's status reached the subscription on B"
-        );
-        on_b.write_all(&update(subid, ECA_NORDACCESS, 0.0))
-            .await
-            .unwrap();
-        settle().await;
-        assert_eq!(
-            updates.lock().clone(),
-            [format!("{:?}", CaError::ServerError(ECA_NORDACCESS))]
+            [
+                denied.clone(),
+                format!("{:?}", CaError::ServerError(ECA_DISCONN)),
+                denied,
+            ],
+            "A's status reached the subscription after A's close"
         );
     }
 
@@ -8343,7 +8323,7 @@ mod review_race_tests {
         settle().await;
         updates.lock().clear();
         let (mut on_a, _a) = transport::spawn_reader(a, r.event_tx.clone());
-        on_a.write_all(&update(subid, ECA_NORMAL, 3.0))
+        on_a.write_all(&transport::monitor_frame(subid, ECA_NORMAL, 3.0))
             .await
             .unwrap();
         settle().await;

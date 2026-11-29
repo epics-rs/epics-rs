@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::runtime::stdlib::c_isspace;
 use crate::server::database::PvDatabase;
 use crate::server::db_loader::MacroDefs;
 use crate::types::EpicsValue;
@@ -1431,7 +1432,10 @@ pub async fn restore_from_entries_with_mode(
     let mut p_data = Vec::new();
     let mut lines = text.split_inclusive('\n').enumerate();
     while let Some((index, line)) = lines.next() {
-        if line.trim() == super::format::END_MARKER {
+        if line
+            .trim_start_matches(c_isspace)
+            .starts_with(super::format::END_MARKER)
+        {
             break;
         }
         let mut read_on = || lines.next().map(|(_, line)| line.to_string());
@@ -1535,7 +1539,7 @@ pub async fn do_manual_restore(
         // C's `sscanf` reads no name from a blank line and leaves `PVname`
         // the line before's (save_restore.c:3322-3326), whose value it then
         // overwrites with "". A C defect: the name is traced, nothing put.
-        let blank = match line.split_ascii_whitespace().next() {
+        let blank = match line.split(c_isspace).find(|word| !word.is_empty()) {
             Some(name) => {
                 pv_name = name.to_string();
                 false
@@ -1637,14 +1641,15 @@ pub async fn restore_boot_file(
             }
             expanded
         };
-        let framing = line.trim();
+        let framing = line.trim_matches(c_isspace);
         if framing.is_empty() {
             if debug >= 10 {
                 errlog(format_args!("line (fragment) '{line}' ignored.\n"));
             }
             continue;
         }
-        if framing == super::format::END_MARKER {
+        // `strncmp(PVname, "<END>", 5)` (dbrestore.c:896).
+        if framing.starts_with(super::format::END_MARKER) {
             break;
         }
         // The lines an array reads on into, unexpanded.
@@ -2665,10 +2670,8 @@ enum ByName {
 /// rules. C's `sscanf` splits the name, one separator and the value up to
 /// `\n`, and `\r` too at boot.
 fn by_name(line: &str, boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByName {
-    let line = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let end = line
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(line.len());
+    let line = line.trim_start_matches(c_isspace);
+    let end = line.find(c_isspace).unwrap_or(line.len());
     let (name, rest) = line.split_at(end);
     let first = name.as_bytes().first().copied().unwrap_or(0);
     if first == b'#' {

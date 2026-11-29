@@ -196,6 +196,7 @@ mod autosave_as_verify;
 mod autosave_backup;
 mod autosave_backup_publish;
 mod autosave_boot_name_length;
+mod autosave_c_whitespace;
 mod autosave_check_file_version;
 mod autosave_command_shapes;
 mod autosave_config_menu;

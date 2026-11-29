@@ -605,12 +605,14 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
         // value is the empty string is the empty tail after that space —
         // trimming the line first is what used to erase the separator and
         // drop the entry.
-        let line = raw.trim_start();
-        let framing = line.trim_end();
+        let line = raw.trim_start_matches(c_isspace);
+        let framing = line.trim_end_matches(c_isspace);
         if framing.is_empty() {
             continue;
         }
-        if framing == END_MARKER {
+        // C's `strncmp(PVname, "<END>", 5)` (dbrestore.c:896,
+        // save_restore.c:3324) ends on any name the marker begins.
+        if framing.starts_with(END_MARKER) {
             break;
         }
         let malformed = |out: &mut SaveFileContents| {
@@ -976,7 +978,7 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
 
 /// Parse a save file value string back to EpicsValue, using template for type.
 pub fn parse_save_value(raw: &str, template: &EpicsValue) -> Option<EpicsValue> {
-    let s = raw.trim();
+    let s = raw.trim_matches(c_isspace);
     // [`value_to_save_str`]'s own array text, handed over without a file.
     if s.starts_with(ARRAY_MARKER) && !template.is_array() {
         return parse_save_value(&encode_array_text(c_array_elements(s)?), template);
@@ -1051,7 +1053,7 @@ where
 /// it as, unescaped first (dbrestore.c:513, save_restore.c:2996), an empty
 /// one as a zero (dbrestore.c:478-536, save_restore.c:2973-3010).
 fn array_element_texts(raw: &str) -> Option<Vec<String>> {
-    let s = raw.trim();
+    let s = raw.trim_matches(c_isspace);
     Some(if s.starts_with(ARRAY_MARKER) {
         c_array_elements(s)?
     } else if s.starts_with('[') {
@@ -1368,6 +1370,73 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// C's whitespace is `isspace`'s six ASCII characters, `\v` among
+    /// them: a no-break space is part of the text it sits in.
+    #[test]
+    fn only_c_whitespace_frames_a_value() {
+        let nbsp = '\u{a0}';
+        let longs = EpicsValue::LongArray(vec![0; 4].into());
+        // `atol("\xc2\xa05")` is 0 (save_restore.c:3001, dbrestore.c:524).
+        assert_eq!(
+            parse_array_value(&format!("{nbsp}5"), &longs, ArrayRestore::Boot),
+            Some(EpicsValue::LongArray(vec![0].into()))
+        );
+        // `epicsParseInt64` refuses the trailing byte (dbrestore.c:528).
+        assert_eq!(
+            parse_array_value(
+                &format!("5{nbsp}"),
+                &EpicsValue::Int64Array(vec![0; 4].into()),
+                ArrayRestore::Boot
+            ),
+            Some(EpicsValue::Int64Array(vec![0].into()))
+        );
+        assert_eq!(
+            parse_save_value(&format!("5{nbsp}"), &EpicsValue::Double(0.0)),
+            None
+        );
+        // `%s` skips only `isspace`, so the name keeps the no-break space.
+        let contents = parse_save_content(&format!("{nbsp}X:a 5"));
+        assert_eq!(contents.entries[0].pv_name, format!("{nbsp}X:a"));
+        // `\v` is C whitespace, which `is_ascii_whitespace` is not.
+        let contents = parse_save_content("\u{0b}X:a 5");
+        assert_eq!(contents.entries[0].pv_name, "X:a");
+        assert_eq!(
+            parse_save_value("5\u{0b}", &EpicsValue::Double(0.0)),
+            Some(EpicsValue::Double(5.0))
+        );
+    }
+
+    /// A line of `\v` alone is blank: C's `%s` finds no name in it
+    /// (dbrestore.c:889-895). A no-break space is not C whitespace, so
+    /// `%s` reads it as a name; Unicode trimming would blank it too.
+    #[test]
+    fn a_vertical_tab_line_is_blank() {
+        let contents = parse_save_content("X:a 1\n\u{0b}\nX:b 2\n\u{0b} \u{0b}\n\u{a0} \n");
+        let names: Vec<_> = contents
+            .entries
+            .iter()
+            .map(|e| e.pv_name.as_str())
+            .collect();
+        assert_eq!(names, ["X:a", "X:b", "\u{a0}"]);
+        assert!(contents.malformed.is_empty());
+    }
+
+    /// C's `strncmp(PVname, "<END>", 5)` ends the file at a name the marker
+    /// begins (dbrestore.c:896, save_restore.c:3324).
+    #[test]
+    fn a_name_the_end_marker_begins_ends_the_file() {
+        for end in ["<END>\u{a0}", "<END>x", "<END>\t1"] {
+            let contents = parse_save_content(&format!("X:a 1\n{end}\nX:b 2\n"));
+            let names: Vec<&str> = contents
+                .entries
+                .iter()
+                .map(|e| e.pv_name.as_str())
+                .collect();
+            assert_eq!(names, ["X:a"], "{end:?}");
+            assert!(contents.malformed.is_empty(), "{end:?}");
         }
     }
 

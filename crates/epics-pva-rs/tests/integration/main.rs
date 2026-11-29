@@ -16,6 +16,7 @@ mod cli_unknown_iface;
 mod create_channel_backpressure;
 mod get_destroy_request;
 mod get_exec_after_init_reply;
+mod get_field_destroy_request;
 mod heartbeat_echo;
 mod interop_pvxs;
 mod json5_round_trip;

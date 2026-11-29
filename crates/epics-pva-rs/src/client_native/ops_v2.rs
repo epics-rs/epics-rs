@@ -339,7 +339,8 @@ struct IoidGuard {
 enum OpStage {
     /// INIT sent, unanswered: the server holds nothing the client can name.
     Creating,
-    /// The server answered the INIT and holds the op.
+    /// The server holds the op: it answered the INIT, or got a request
+    /// that has none.
     Live,
     /// Ended, or handed to the warm-GET cache.
     Ended,
@@ -356,6 +357,12 @@ impl IoidGuard {
 
     /// The INIT reply decoded: refused or not, the server holds the op.
     fn answered(&mut self) {
+        self.stage = OpStage::Live;
+    }
+
+    /// A GET_FIELD, which has no INIT, sent: the server holds it until its
+    /// one reply (`clientintrospect.cpp:95-99`).
+    fn sent(&mut self) {
         self.stage = OpStage::Live;
     }
 
@@ -823,7 +830,7 @@ async fn op_get_field_attempt(
     let codec = PvaCodec { big_endian };
     let ioid = alloc_ioid();
     let mut stream = server.register_ioid_stream(sid, ioid, Command::GetField.code());
-    let _ioid_guard = IoidGuard::new(server.clone(), ioid);
+    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let req = codec.build_get_field(sid, ioid, subfield);
     let send_result = server.send_for_channel(sid, req).await;
@@ -831,6 +838,7 @@ async fn op_get_field_attempt(
         server.unregister_ioid(ioid);
         return Err(PvaError::Protocol("GET_FIELD send failed".into()));
     }
+    ioid_guard.sent();
     let frame = await_frame(&mut stream, op_timeout).await;
     server.unregister_ioid(ioid);
     let frame = frame?;

@@ -4136,8 +4136,12 @@ async fn run_coordinator(
                         }
                         drop(delivery);
                     }
-                    TransportEvent::AccessRightsChanged { cid, access } => {
-                        if let Some(ch) = channels.get_mut(&cid) {
+                    TransportEvent::AccessRightsChanged(update) => {
+                        let types::AccessRightsUpdate { cid, access, circuit } = *update;
+                        if let Some(ch) = channels
+                            .get_mut(&cid)
+                            .filter(|ch| ch.link.installed_on(&circuit))
+                        {
                             ch.access_rights = access;
                             ch.announce(
                                 &snapshots,
@@ -4181,18 +4185,19 @@ async fn run_coordinator(
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
                         handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, &io, &diag, &snapshots, &exception_slot);
                     }
-                    TransportEvent::ServerDisconnect { cid, server_addr } => {
+                    TransportEvent::ServerDisconnect { cid, server_addr, circuit } => {
                         handle_server_disconnect(
                             &mut channels,
                             &mut subscriptions,
                             &search_tx,
                             cid,
                             server_addr,
+                            &circuit,
                             &snapshots,
                             &exception_slot,
                         );
                     }
-                    TransportEvent::CircuitUnresponsive { server_addr, priority } => {
+                    TransportEvent::CircuitUnresponsive { server_addr, priority, circuit } => {
                         diag.unresponsive_events.fetch_add(1, Ordering::Relaxed);
                         diag.record(DiagEvent::Unresponsive { server: server_addr });
                         tracing::warn!(server = %server_addr, priority, "circuit unresponsive (echo timeout)");
@@ -4204,11 +4209,9 @@ async fn run_coordinator(
                         // connected channels (`tcpiiu.cpp:922`
                         // `connectedList.count()`) — and then walks each of
                         // them through `nciu::unresponsiveCircuitNotify`.
-                        if channels.values().any(|ch| {
-                            ch.server_addr == Some(server_addr)
-                                && ch.priority == priority
-                                && ch.state() == ChannelState::Connected
-                        }) {
+                        let connected_on =
+                            |ch: &ChannelInner| matches!(&ch.link, Link::Connected(_, on) if Arc::ptr_eq(on, &circuit));
+                        if channels.values().any(connected_on) {
                             types::dispatch_exception(
                                 &exception_slot,
                                 types::unresponsive_circuit_exception(server_addr),
@@ -4224,15 +4227,11 @@ async fn run_coordinator(
                             &mut subscriptions,
                             &snapshots,
                             DisconnectKind::Unresponsive,
-                            |ch| {
-                                ch.server_addr == Some(server_addr)
-                                    && ch.priority == priority
-                                    && ch.state() == ChannelState::Connected
-                            },
+                            connected_on,
                             |_| {},
                         );
                     }
-                    TransportEvent::CircuitResponsive { server_addr, priority } => {
+                    TransportEvent::CircuitResponsive { server_addr, priority, circuit: io } => {
                         diag.record(DiagEvent::Responsive { server: server_addr });
                         tracing::info!(server = %server_addr, priority, "circuit responsive again");
                         // C `tcpiiu::responsiveCircuitNotify`
@@ -4248,9 +4247,8 @@ async fn run_coordinator(
                         // changed during the gap remained invisible.
                         let mut recovered_cids: Vec<u32> = Vec::new();
                         for ch in channels.values_mut() {
-                            if ch.server_addr == Some(server_addr)
-                                && ch.priority == priority
-                                && let Link::Unresponsive(native, circuit) = &ch.link
+                            if let Link::Unresponsive(native, circuit) = &ch.link
+                                && Arc::ptr_eq(circuit, &io)
                             {
                                 ch.link = Link::Connected(*native, circuit.clone());
                                 // The down edge told the receiver no-rights;
@@ -4507,6 +4505,7 @@ fn handle_server_disconnect(
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     cid: u32,
     server_addr: SocketAddr,
+    circuit: &Arc<CircuitIo>,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
 ) {
@@ -4516,7 +4515,7 @@ fn handle_server_disconnect(
         subscriptions,
         snapshots,
         DisconnectKind::CircuitGone,
-        |ch| ch.cid == cid && ch.server_addr == Some(server_addr),
+        |ch| ch.cid == cid && ch.link.installed_on(circuit),
         |ch| {
             pv_name = ch.pv_name.clone();
             let _ = search_tx.send(SearchRequest::Schedule {
@@ -6661,7 +6660,9 @@ mod disconnect_transition_tests {
     async fn r8_17_server_disconnect_drops_only_that_channel_to_no_rights() {
         let mut channels = HashMap::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
-        let (other, mut other_rx) = connected_channel(43, 0);
+        let (mut other, mut other_rx) = connected_channel(43, 0);
+        let io = ch.link.circuit().unwrap().clone();
+        other.link = Link::Connected(DbFieldType::Double, io.clone());
         channels.insert(42u32, ch);
         channels.insert(43u32, other);
         let mut subscriptions = SubscriptionRegistry::new();
@@ -6675,6 +6676,7 @@ mod disconnect_transition_tests {
             &search_tx,
             42,
             addr(),
+            &io,
             &snapshots,
             &exception_slot,
         );
@@ -7966,5 +7968,150 @@ mod review_race_tests {
                 .get(&1)
                 .is_some_and(|s| Arc::ptr_eq(&s.writer.io, &b))
         );
+    }
+
+    /// The channel connected on A, A closed, and it connected again on B, a
+    /// newer circuit to the same server and priority. What it hears, the
+    /// searches and the raises are drained.
+    async fn connected_on_b_after_a(
+        r: &mut Rig,
+    ) -> (
+        broadcast::Receiver<ConnectionEvent>,
+        Arc<CircuitIo>,
+        Arc<CircuitIo>,
+    ) {
+        let mut conn_rx = register_found(r).await;
+        let (a, b) = (types::CircuitIo::new(), types::CircuitIo::new());
+        r.event_tx.send(created(&a, 5)).unwrap();
+        settle().await;
+        r.event_tx.send(closed(&a)).unwrap();
+        settle().await;
+        find_again(r).await;
+        r.event_tx.send(created(&b, 9)).unwrap();
+        settle().await;
+        assert!(
+            r.snapshots
+                .get(&1)
+                .is_some_and(|s| Arc::ptr_eq(&s.writer.io, &b)),
+            "the channel connected on B"
+        );
+        heard(&mut conn_rx);
+        searches(r);
+        r.raised.lock().clear();
+        (conn_rx, a, b)
+    }
+
+    fn unresponsive(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::CircuitUnresponsive {
+            server_addr: addr(),
+            priority: 0,
+            circuit: io.clone(),
+        }
+    }
+
+    fn responsive(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::CircuitResponsive {
+            server_addr: addr(),
+            priority: 0,
+            circuit: io.clone(),
+        }
+    }
+
+    fn server_disconnect(io: &Arc<CircuitIo>) -> TransportEvent {
+        TransportEvent::ServerDisconnect {
+            cid: 1,
+            server_addr: addr(),
+            circuit: io.clone(),
+        }
+    }
+
+    fn rights(io: &Arc<CircuitIo>, bits: u32) -> TransportEvent {
+        TransportEvent::AccessRightsChanged(Box::new(types::AccessRightsUpdate {
+            cid: 1,
+            access: AccessRights::from_u32(bits),
+            circuit: io.clone(),
+        }))
+    }
+
+    const DOWN: [ConnectionEvent; 2] = [
+        ConnectionEvent::Disconnected,
+        ConnectionEvent::AccessRightsChanged {
+            read: false,
+            write: false,
+        },
+    ];
+
+    /// C marks only the stalled iiu's channels unresponsive
+    /// (`tcpiiu::unresponsiveCircuitNotify`, `tcpiiu.cpp:899-941`).
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuits_stall_leaves_the_channel_on_its_successor() {
+        let mut r = rig();
+        let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
+        r.event_tx.send(unresponsive(&a)).unwrap();
+        settle().await;
+        assert_eq!(
+            r.raised.lock().clone(),
+            Vec::<u32>::new(),
+            "A's stall raised for B"
+        );
+        assert_eq!(heard(&mut conn_rx), vec![]);
+        r.event_tx.send(unresponsive(&b)).unwrap();
+        settle().await;
+        assert_eq!(
+            r.raised.lock().clone(),
+            vec![crate::protocol::ECA_UNRESPTMO]
+        );
+        assert_eq!(heard(&mut conn_rx), DOWN);
+    }
+
+    /// C's `tcpiiu::responsiveCircuitNotify` reconnects only that iiu's
+    /// unresponsive channels (`tcpiiu.cpp:861-877`).
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuits_recovery_leaves_its_successors_stall() {
+        let mut r = rig();
+        let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
+        r.event_tx.send(unresponsive(&b)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), DOWN);
+        r.event_tx.send(responsive(&a)).unwrap();
+        settle().await;
+        assert_eq!(
+            heard(&mut conn_rx),
+            vec![],
+            "A's recovery reconnected the channel stalled on B"
+        );
+        r.event_tx.send(responsive(&b)).unwrap();
+        settle().await;
+        assert!(heard(&mut conn_rx).contains(&ConnectionEvent::Connected));
+    }
+
+    /// A SERVER_DISCONN is the retirement of a cid by the server it was
+    /// created on (`cac::verifyAndDisconnectChan`, `cac.cpp:1170-1193`).
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuits_server_disconnect_leaves_the_channel_on_its_successor() {
+        let mut r = rig();
+        let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
+        r.event_tx.send(server_disconnect(&a)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), vec![], "A retired the channel on B");
+        assert_eq!(searches(&mut r), (0, 0));
+        r.event_tx.send(server_disconnect(&b)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), DOWN);
+        assert_eq!(searches(&mut r), (1, 0));
+    }
+
+    /// The rights a channel holds are the ones its own server granted
+    /// (`cac::accessRightsRespAction`, `cac.cpp:1122-1137`).
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_circuits_access_rights_leave_the_channel_on_its_successor() {
+        let mut r = rig();
+        let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
+        r.event_tx.send(rights(&a, 0)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), vec![], "A set the rights on B");
+        r.event_tx.send(rights(&b, 0)).unwrap();
+        settle().await;
+        assert_eq!(heard(&mut conn_rx), DOWN[1..]);
     }
 }

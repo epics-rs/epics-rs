@@ -102,6 +102,11 @@ impl Link {
         }
     }
 
+    /// Whether this channel is installed on `io`.
+    pub fn installed_on(&self, io: &Arc<CircuitIo>) -> bool {
+        self.circuit().is_some_and(|on| Arc::ptr_eq(on, io))
+    }
+
     /// Whether a create reply read on `io` answers this channel, as C's
     /// `tcpiiu::connectNotify` accepts only a channel on that iiu's
     /// create-pending list. A channel still `Creating` has no circuit to

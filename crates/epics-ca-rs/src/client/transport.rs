@@ -2147,7 +2147,7 @@ async fn connect_server(
     // under one mutex, exactly as C guards it under the cac lock, so a
     // `CircuitResponsive` from the read loop can never be enqueued ahead
     // of a `CircuitUnresponsive` still in flight from the write loop.
-    let unresponsive = std::sync::Arc::new(UnresponsiveGate::new());
+    let unresponsive = std::sync::Arc::new(UnresponsiveGate::new(io.clone()));
     let (beacon_arrival_tx, beacon_arrival_rx) = mpsc::unbounded_channel::<bool>();
     // A build with no beacon monitor has nothing that will ever send on
     // this. Dropping the sender here puts `read_loop`'s arrival arm in the
@@ -2379,6 +2379,8 @@ async fn connect_server(
 /// out of order.
 struct UnresponsiveGate {
     state: std::sync::Mutex<bool>,
+    /// The circuit both events name.
+    circuit: std::sync::Arc<CircuitIo>,
     /// C `tcpiiu::_receiveThreadIsBusy` (`tcpiiu.cpp:494/526`): true while
     /// `read_loop` is processing a just-arrived message batch. C's
     /// `tcpSendWatchdog::expire` reads it under the mutex and RESTARTS the
@@ -2392,9 +2394,10 @@ struct UnresponsiveGate {
 }
 
 impl UnresponsiveGate {
-    fn new() -> Self {
+    fn new(circuit: std::sync::Arc<CircuitIo>) -> Self {
         Self {
             state: std::sync::Mutex::new(false),
+            circuit,
             recv_busy: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -2429,6 +2432,7 @@ impl UnresponsiveGate {
             let _ = event_tx.send(TransportEvent::CircuitUnresponsive {
                 server_addr,
                 priority,
+                circuit: self.circuit.clone(),
             });
         }
     }
@@ -2450,6 +2454,7 @@ impl UnresponsiveGate {
             let _ = event_tx.send(TransportEvent::CircuitResponsive {
                 server_addr,
                 priority,
+                circuit: self.circuit.clone(),
             });
         }
     }
@@ -2924,10 +2929,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // pre-create path stashes for the CREATE_CHAN
                     // consumer (which folds it into ChannelCreated).
                     if known_cids.contains(&hdr.cid) {
-                        let _ = event_tx.send(TransportEvent::AccessRightsChanged {
-                            cid: hdr.cid,
-                            access,
-                        });
+                        let _ = event_tx.send(TransportEvent::AccessRightsChanged(Box::new(
+                            super::types::AccessRightsUpdate {
+                                cid: hdr.cid,
+                                access,
+                                circuit: io.clone(),
+                            },
+                        )));
                     } else {
                         // bound the stash size. C
                         // `libca/cac.cpp:1119-1134`
@@ -3385,6 +3393,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     let _ = event_tx.send(TransportEvent::ServerDisconnect {
                         cid: hdr.cid,
                         server_addr,
+                        circuit: io.clone(),
                     });
                 }
                 // opcodes that C `libca/cac.cpp:60-89`
@@ -3591,7 +3600,7 @@ mod read_loop_tests {
             beacon_rx,
             crate::client::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4067,7 +4076,7 @@ mod recv_body_limit_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4130,7 +4139,7 @@ mod recv_body_limit_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4230,7 +4239,7 @@ mod malformed_header_close_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4282,7 +4291,7 @@ mod malformed_header_close_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4330,7 +4339,7 @@ mod malformed_header_close_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4454,7 +4463,7 @@ mod error_echo_dispatch_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4580,7 +4589,7 @@ mod error_echo_dispatch_tests {
             ba_rx,
             in_flight,
             exception_slot,
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4673,7 +4682,7 @@ mod error_echo_dispatch_tests {
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4765,7 +4774,7 @@ mod error_echo_dispatch_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4875,7 +4884,7 @@ mod write_identity_tests {
             ba_rx,
             in_flight,
             exception_slot,
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -4991,7 +5000,7 @@ mod flow_control_tests {
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
-            Arc::new(UnresponsiveGate::new()),
+            Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             probe,
             CircuitWatchdog::new(),
         ));
@@ -5169,7 +5178,7 @@ mod recv_watchdog_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
-        let unresponsive = Arc::new(UnresponsiveGate::new());
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // A silent-but-open peer: the duplex never yields a byte, and we hold
         // `client_io` so the read never hits EOF.
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -5292,7 +5301,7 @@ mod recv_watchdog_tests {
             ba_rx,
             super::super::types::InFlightOps::new(),
             crate::client::types::CaExceptionSlot::default(),
-            Arc::new(UnresponsiveGate::new()),
+            Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -5337,7 +5346,7 @@ mod recv_watchdog_tests {
             ba_rx,
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
-            std::sync::Arc::new(UnresponsiveGate::new()),
+            std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));
@@ -5556,7 +5565,7 @@ mod circuit_send_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let unresponsive = Arc::new(UnresponsiveGate::new());
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let socket = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = BufferedAboveSocketWriter::new(socket.clone());
 
@@ -5719,7 +5728,7 @@ mod write_loop_timeout_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending_frames = Arc::new(AtomicUsize::new(0));
-        let unresponsive = Arc::new(UnresponsiveGate::new());
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let writer = PartialThenStallWriter {
             first_write: Arc::new(AtomicUsize::new(0)),
         };
@@ -5784,7 +5793,7 @@ mod write_loop_timeout_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending_frames = Arc::new(AtomicUsize::new(1));
-        let unresponsive = Arc::new(UnresponsiveGate::new());
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = ResumeAfterStallWriter {
             polls: Arc::new(AtomicUsize::new(0)),
@@ -5853,7 +5862,7 @@ mod write_loop_timeout_tests {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending_frames = Arc::new(AtomicUsize::new(1));
-        let unresponsive = Arc::new(UnresponsiveGate::new());
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // Recv thread mid-processing when the send stalls.
         unresponsive.set_recv_busy(true);
         let writer = PartialThenStallWriter {
@@ -7560,7 +7569,7 @@ mod reply_fence_tests {
             ba_rx,
             in_flight.clone(),
             crate::client::types::CaExceptionSlot::default(),
-            Arc::new(UnresponsiveGate::new()),
+            Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
             CircuitWatchdog::new(),
         ));

@@ -1855,6 +1855,15 @@ pub(crate) struct ChannelCreated {
     pub(crate) writer: DirectServerWriter,
 }
 
+/// Boxed in its event: inline, its `circuit` cost each monitor update
+/// in the coordinator loop about 23 instructions of event re-packing.
+pub(crate) struct AccessRightsUpdate {
+    pub(crate) cid: u32,
+    pub(crate) access: AccessRights,
+    /// The circuit that read it, as for [`TransportEvent::ServerDisconnect`].
+    pub(crate) circuit: Arc<CircuitIo>,
+}
+
 pub(crate) enum TransportEvent {
     /// The CreateChannel for `cid` rides `circuit`. Sent before its
     /// CREATE_CHAN frame, so ahead of any reply to it.
@@ -1895,10 +1904,7 @@ pub(crate) enum TransportEvent {
         eca_status: u32,
         delivery: Delivery,
     },
-    AccessRightsChanged {
-        cid: u32,
-        access: AccessRights,
-    },
+    AccessRightsChanged(Box<AccessRightsUpdate>),
     ChannelCreateFailed {
         cid: u32,
         /// The circuit the create was on: one that refused it, or one whose
@@ -1918,16 +1924,24 @@ pub(crate) enum TransportEvent {
     ServerDisconnect {
         cid: u32,
         server_addr: SocketAddr,
+        /// The circuit that read it. A closed circuit's pumps can still
+        /// emit after its `TcpClosed`, so only channels on this circuit
+        /// hear it, never a same-key successor's.
+        circuit: Arc<CircuitIo>,
     },
     /// Echo timed out once — circuit may be unresponsive but TCP is still up.
     CircuitUnresponsive {
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that stalled, as for [`Self::ServerDisconnect`].
+        circuit: Arc<CircuitIo>,
     },
     /// Data received after unresponsive state — circuit recovered.
     CircuitResponsive {
         server_addr: SocketAddr,
         priority: u8,
+        /// The circuit that recovered, as for [`Self::ServerDisconnect`].
+        circuit: Arc<CircuitIo>,
     },
     /// A fresh TCP circuit was just inserted into the connections map.
     /// Used by the coordinator to issue a `BeaconControl::ResetServer`

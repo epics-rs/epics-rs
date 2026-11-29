@@ -463,6 +463,7 @@ mod db_load_template_says_which_row;
 mod db_load_writes_nomod_fields;
 mod db_loader_link_context;
 mod db_parse_context_matches_c;
+mod db_put_field_refuses_an_attribute_first;
 mod db_record_name_validate_prints_as_softioc;
 mod db_string_is_a_byte_string;
 mod db_subscription_reads_options_at_delivery;

@@ -34,13 +34,12 @@ pub enum ProcessMode {
 /// precedes the PROC-driven `dbProcess` (`dbAccess.c:1265-1277`), so
 /// `caput REC.PROC 1` on a `DISP=1` record is refused, not force-processed.
 ///
-/// Single owner for every `dbPutField` boundary: the CA / `dbpf` route
-/// ([`PvDatabase::put_record_field_from_ca`]), the QSRV precondition
-/// check ([`PvDatabase::check_external_put_preconditions`]) and a device's
-/// own `dbPutField` ([`super::HeldInstance::db_put_field`]). Internal puts
-/// (`put_pv`, link and processing writes — the `dbPut` analogue) deliberately
-/// do not cross it.
-pub(crate) fn check_put_disabled(
+/// A `dbPutField` entry crosses it through [`PvDatabase::check_put_field_entry`],
+/// which refuses a record attribute first; only the QSRV precondition check
+/// ([`PvDatabase::check_external_put_preconditions`]) asks it alone. Internal
+/// puts (`put_pv`, link and processing writes — the `dbPut` analogue)
+/// deliberately do not cross it.
+fn check_put_disabled(
     instance: &crate::server::record::RecordInstance,
     field_upper: &str,
 ) -> CaResult<()> {
@@ -48,6 +47,29 @@ pub(crate) fn check_put_disabled(
         return Err(CaError::PutDisabled(field_upper.to_string()));
     }
     Ok(())
+}
+
+impl PvDatabase {
+    /// C `dbPutField`'s gates ahead of everything else it does
+    /// (`dbAccess.c:1254-1258`): a record attribute, whose address carries
+    /// `special == SPC_ATTRIBUTE` with or without `$`, is `S_db_noMod`; then
+    /// [`check_put_disabled`]. The entry of every `dbPutField` analogue: the
+    /// CA / `dbpf` body, a link-field put, a `DBR_PUT_ACKT`/`ACKS` put and a
+    /// device's `dbPutField` from its hold.
+    pub(crate) fn check_put_field_entry(
+        &self,
+        rec: &RecordCell,
+        addr: crate::server::record::record_instance::FieldAddr,
+        instance: &RecordInstance,
+        field_upper: &str,
+    ) -> CaResult<()> {
+        // Every declared field has a desc, so only a name without one can be
+        // an attribute.
+        if addr.desc.is_none() && self.attribute_field_type(rec, field_upper).is_some() {
+            return Err(CaError::ReadOnlyField(field_upper.to_string()));
+        }
+        check_put_disabled(instance, field_upper)
+    }
 }
 
 /// C's `dbPut` no-modify gate — the put-side consumer of the SPC_NOMOD
@@ -2644,9 +2666,9 @@ impl PvDatabase {
     }
 
     /// C `dbPutField` of the DBF link field `field` of `rec` made from an
-    /// entry's hold, as far as C takes it with no lock: DISP
-    /// (`dbAccess.c:1258`), then `dbPutFieldLink`'s request-type switch and
-    /// `dbParseLink` (`:1087-1103`). Their refusal is the put's status.
+    /// entry's hold, as far as C takes it with no lock: its entry gates
+    /// (`dbAccess.c:1254-1258`), then `dbPutFieldLink`'s request-type switch
+    /// and `dbParseLink` (`:1087-1103`). Their refusal is the put's status.
     pub(super) fn unheld_link_put(
         &self,
         rec: &RecordCell,
@@ -2654,7 +2676,8 @@ impl PvDatabase {
         field: &str,
         value: EpicsValue,
     ) -> CaResult<UnheldLinkPut> {
-        check_put_disabled(&rec.read(), field)?;
+        let addr = crate::server::record::record_instance::FieldAddr::resolve_in(rec, field);
+        self.check_put_field_entry(rec, addr, &rec.read(), field)?;
         let record_type = rec.rdes().record_type;
         if let Some(text) = link_put_text(record_type, field, &value)? {
             check_json_link_lookup(&self.link_list(), record_type, field, &text)
@@ -4113,9 +4136,11 @@ impl PvDatabase {
             .gate_record_at(at, "", None)
             .ok_or_else(|| channel_not_found(at.name(), field))?;
         let field_upper = held.rec.canonical_field(field);
+        let addr =
+            crate::server::record::record_instance::FieldAddr::resolve_in(&held.rec, &field_upper);
 
         let mut instance = held.rec.write();
-        check_put_disabled(&instance, &field_upper)?;
+        self.check_put_field_entry(&held.rec, addr, &instance, &field_upper)?;
         match ack {
             crate::server::record::AlarmAck::Transient => instance.put_ackt(value),
             crate::server::record::AlarmAck::Severity => instance.put_acks(value),
@@ -4595,13 +4620,13 @@ impl PvDatabase {
         {
             let instance = rec.read();
 
-            // C `dbPutField` gate order (`dbAccess.c:1252-1277`): the DISP
-            // put-disable gate runs BEFORE `dbPut` — hence before the
+            // C `dbPutField` gate order (`dbAccess.c:1254-1277`): the
+            // attribute and DISP gates run BEFORE `dbPut` — hence before the
             // SPC_NOMOD rejection of PACT/LCNT/PUTF (`dbAccess.c:123`) — and
             // BEFORE the PROC-driven `dbProcess`. So on a `DISP=1` record
-            // EVERY non-DISP field, PROC included, is refused with
-            // `S_db_putDisabled` and the record does not process.
-            check_put_disabled(&instance, &field)?;
+            // EVERY non-DISP field but an attribute, PROC included, is
+            // refused with `S_db_putDisabled` and the record does not process.
+            self.check_put_field_entry(rec, at.field(), &instance, &field)?;
 
             // C `dbPutField` hands a DBF link field to `dbPutFieldLink`
             // instead of `dbPut` (`dbAccess.c:1259-1260`), which parses the

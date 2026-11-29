@@ -14,6 +14,7 @@ mod cli_missing_pv_name_exit;
 mod cli_timeout_text;
 mod cli_unknown_iface;
 mod create_channel_backpressure;
+mod get_destroy_request;
 mod get_exec_after_init_reply;
 mod heartbeat_echo;
 mod interop_pvxs;

@@ -2390,14 +2390,8 @@ impl PvaClient {
                 *channel.cached_get.lock() = Some(warm);
             } else {
                 // Tear down the abandoned (sid, ioid) — best effort.
-                let order = warm.server.upgrade().map(|srv| srv.byte_order());
-                if let (Some(srv), Some(order)) = (warm.server.upgrade(), order) {
-                    let codec = crate::codec::PvaCodec {
-                        big_endian: matches!(order, crate::proto::ByteOrder::Big),
-                    };
-                    let dr = codec.build_destroy_request(warm.sid, warm.ioid);
-                    let _ = srv.send_sync(dr);
-                    srv.unregister_ioid(warm.ioid);
+                if let Some(srv) = warm.server.upgrade() {
+                    srv.cancel_op(warm.ioid);
                 }
             }
             results[idx] = value;

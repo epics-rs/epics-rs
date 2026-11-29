@@ -1344,14 +1344,54 @@ impl ServerConn {
     }
 
     pub fn unregister_ioid(&self, ioid: u32) {
+        self.take_binding(ioid);
+        self.forget_ioid(ioid);
+    }
+
+    /// End the op on `ioid` on the server's last reply: forget it, and send
+    /// the DESTROY_REQUEST counted in its channel's tx, as pvxs
+    /// `GPROp::sendReply` does in `Done` (`clientget.cpp:331-349`).
+    pub(crate) fn finish_op(&self, ioid: u32) {
+        if let Some(sid) = self.take_binding(ioid) {
+            let _ = self.send_for_channel_sync(sid, self.destroy_request(sid, ioid));
+        }
+        self.forget_ioid(ioid);
+    }
+
+    /// End the op on `ioid` any other way: forget it, and send the
+    /// DESTROY_REQUEST left out of its channel's tx, as pvxs `_cancel` does
+    /// (`clientget.cpp:198-209`). Non-blocking, for a `Drop`.
+    pub(crate) fn cancel_op(&self, ioid: u32) {
+        if let Some(sid) = self.take_binding(ioid) {
+            let _ = self.try_send(self.destroy_request(sid, ioid));
+        }
+        self.forget_ioid(ioid);
+    }
+
+    /// The SID `ioid` was still bound to, unbinding it: `None` once a
+    /// CMD_DESTROY_CHANNEL or the circuit's end took the server's op with
+    /// it. Both ends send only on `Some`: pvxs sends nothing for an op its
+    /// channel's destruction took (`GPROp::disconnected`,
+    /// `clientget.cpp:380-404`), and the first end takes the binding.
+    fn take_binding(&self, ioid: u32) -> Option<u32> {
+        self.ioid_to_sid.remove(&ioid).map(|(_, sid)| sid)
+    }
+
+    fn forget_ioid(&self, ioid: u32) {
         self.by_ioid.remove(&ioid);
-        self.ioid_to_sid.remove(&ioid);
         self.ioid_to_cmd.remove(&ioid);
         // Drop the reader-captured introspection for this op. The reader is
         // otherwise the only mutator (insert on INIT, remove on MONITOR
         // FINISH); this covers GET/PUT/RPC and any op torn down before a
         // FINISH so the map cannot leak across the op's lifetime.
         self.op_introspection.remove(&ioid);
+    }
+
+    fn destroy_request(&self, sid: u32, ioid: u32) -> Vec<u8> {
+        crate::codec::PvaCodec {
+            big_endian: matches!(self.byte_order(), ByteOrder::Big),
+        }
+        .build_destroy_request(sid, ioid)
     }
 
     pub fn register_sid_close(

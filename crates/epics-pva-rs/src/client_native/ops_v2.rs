@@ -321,13 +321,14 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// The one owner of an op's end: every exit forgets the ioid, and an op the
 /// server holds is sent its DESTROY_REQUEST at most once.
 ///
-/// [`Self::done`] ends an op on the server's last reply or refusal, as pvxs
-/// `GPROp::sendReply` does in `Done`, counting the DESTROY in the channel's
-/// tx (`clientget.cpp:331-349`). Drop ends it any other way — a dropped
-/// future, a timeout, a lost circuit — as pvxs `_cancel` does: the DESTROY
-/// is left out of the channel's tx, and an op still `Creating` gets none
-/// (`clientget.cpp:198-209`). [`Self::keep`] hands the ioid to the warm-GET
-/// cache instead.
+/// [`Self::done`] ends an op on the server's last reply or refusal through
+/// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
+/// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
+/// and an op still `Creating` gets no DESTROY (`clientget.cpp:198-209`).
+/// [`Self::keep`] hands the ioid to the warm-GET cache instead.
+///
+/// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
+/// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
 struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
@@ -338,8 +339,8 @@ struct IoidGuard {
 enum OpStage {
     /// INIT sent, unanswered: the server holds nothing the client can name.
     Creating,
-    /// The server answered the INIT on `sid` and holds the op.
-    Live { sid: u32 },
+    /// The server answered the INIT and holds the op.
+    Live,
     /// Ended, or handed to the warm-GET cache.
     Ended,
 }
@@ -354,21 +355,16 @@ impl IoidGuard {
     }
 
     /// The INIT reply decoded: refused or not, the server holds the op.
-    fn answered(&mut self, sid: u32) {
-        self.stage = OpStage::Live { sid };
+    fn answered(&mut self) {
+        self.stage = OpStage::Live;
     }
 
     /// End the op on the server's reply.
     fn done(&mut self) {
-        if let OpStage::Live { sid } = std::mem::replace(&mut self.stage, OpStage::Ended) {
-            let codec = PvaCodec {
-                big_endian: matches!(self.server.byte_order(), ByteOrder::Big),
-            };
-            let _ = self
-                .server
-                .send_for_channel_sync(sid, codec.build_destroy_request(sid, self.ioid));
+        match std::mem::replace(&mut self.stage, OpStage::Ended) {
+            OpStage::Live => self.server.finish_op(self.ioid),
+            OpStage::Creating | OpStage::Ended => self.server.unregister_ioid(self.ioid),
         }
-        self.server.unregister_ioid(self.ioid);
     }
 
     /// `reply`, after ending the op when it is the server's refusal.
@@ -388,20 +384,10 @@ impl IoidGuard {
 impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
-            OpStage::Ended => return,
-            OpStage::Creating => {}
-            OpStage::Live { sid } => {
-                // Drop is sync: a non-blocking enqueue, and a dead circuit
-                // has already taken the server op with it.
-                let codec = PvaCodec {
-                    big_endian: matches!(self.server.byte_order(), ByteOrder::Big),
-                };
-                let _ = self
-                    .server
-                    .try_send(codec.build_destroy_request(sid, self.ioid));
-            }
+            OpStage::Ended => {}
+            OpStage::Creating => self.server.unregister_ioid(self.ioid),
+            OpStage::Live => self.server.cancel_op(self.ioid),
         }
-        self.server.unregister_ioid(self.ioid);
     }
 }
 
@@ -634,9 +620,7 @@ async fn op_get_default_attempt(
                 // 188-200` — send DESTROY_REQUEST and unregister
                 // the IOID before the cold INIT allocates a new
                 // one.
-                let dr = codec.build_destroy_request(sid, warm_ioid);
-                let _ = server.send_for_channel(sid, dr).await;
-                server.unregister_ioid(warm_ioid);
+                server.finish_op(warm_ioid);
                 // Cache stale (server forgot ioid, channel reset, etc.).
                 // Fall through to cold path; do NOT restore the cache
                 // — the next cold success will refill it.
@@ -1177,7 +1161,7 @@ async fn one_shot_attempt<O: OneShotOp>(
     )?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
     let init = op_init_reply(&server, &init_frame, O::NAME)?;
-    ioid_guard.answered(sid);
+    ioid_guard.answered();
     let desc = ioid_guard.done_on_err(init)?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
@@ -1831,7 +1815,7 @@ async fn op_put_begin_attempt(
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
     let init = op_init_reply(&server, &init_frame, "PUT")?;
-    ioid_guard.answered(sid);
+    ioid_guard.answered();
     let intro = Arc::new(ioid_guard.done_on_err(init)?);
 
     let present = if fetch_present {

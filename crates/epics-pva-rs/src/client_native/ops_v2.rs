@@ -1360,11 +1360,11 @@ fn value_at_path(root: &PvField, parts: &[&str]) -> Option<PvField> {
 }
 
 /// Assign `leaf` at a dotted path inside a value tree of shape `desc`,
-/// adding each member on the path that the tree lacks. No-op if `desc`
-/// has no such path.
+/// adding each member on the path that the tree lacks, and writing it over
+/// what is there with [`write_over`]. No-op if `desc` has no such path.
 fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: PvField) {
     let Some((head, tail)) = parts.split_first() else {
-        *root = leaf;
+        write_over(root, desc, leaf);
         return;
     };
     let (PvField::Structure(s), FieldDesc::Structure { fields, .. }) = (root, desc) else {
@@ -1387,18 +1387,23 @@ fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: Pv
     s.fields.push((head.to_string(), child));
 }
 
-/// Assign `leaf` at a dotted path through members `root` already has;
-/// no-op where one is missing.
-fn assign_existing(root: &mut PvField, parts: &[&str], leaf: PvField) {
-    match parts.split_first() {
-        None => *root = leaf,
-        Some((head, tail)) => {
-            if let PvField::Structure(s) = root {
-                if let Some(child) = s.get_field_mut(head) {
-                    assign_existing(child, tail, leaf);
-                }
+/// Write `leaf` over `dst`, a field of shape `desc`. A structure goes member
+/// by member, so no assignment removes a member another wrote, as pvxs's
+/// struct-to-struct `copyIn` fills members and removes none
+/// (`data.cpp:731-760`); anything else replaces `dst`. Kept out of line:
+/// inlined into `assign_at_path`, it cost a one-field PUT +0.4-0.6% cycles.
+#[inline(never)]
+fn write_over(dst: &mut PvField, desc: &FieldDesc, leaf: PvField) {
+    match leaf {
+        PvField::Structure(src)
+            if matches!(desc, FieldDesc::Structure { .. })
+                && matches!(dst, PvField::Structure(_)) =>
+        {
+            for (name, member) in src.fields {
+                assign_at_path(dst, desc, &[&name], member);
             }
         }
+        leaf => *dst = leaf,
     }
 }
 
@@ -4443,10 +4448,6 @@ fn assign_fields(
     mut changed: BitSet,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
-    // A structure an assignment placed keeps the members it was given: a
-    // later assignment below it lands only on one it has, as it did when
-    // the delta started from the full default tree.
-    let mut placed: Vec<Vec<&str>> = Vec::new();
     for (path, leaf) in assignments {
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         let missing =
@@ -4456,17 +4457,7 @@ fn assign_fields(
         let Some(pv) = leaf_into_field(desc, leaf)? else {
             continue;
         };
-        if placed
-            .iter()
-            .any(|q| q.len() < parts.len() && parts.starts_with(q))
-        {
-            assign_existing(&mut value, &parts, pv);
-        } else {
-            if let PvField::Structure(_) = pv {
-                placed.push(parts.clone());
-            }
-            assign_at_path(&mut value, intro, &parts, pv);
-        }
+        assign_at_path(&mut value, intro, &parts, pv);
         changed.set(bit);
     }
     Ok((value, changed))
@@ -6427,8 +6418,9 @@ mod tests {
             assert_eq!(sent, wire(&full, intro, bits));
         }
 
-        /// The delta as built from the full default tree: each leaf
-        /// written only through members the tree has.
+        /// The delta as pvxs `PRBase::Args::build` makes it
+        /// (clientget.cpp:26-43): each leaf written over the full default
+        /// tree, a structure member by member.
         fn full_tree_delta(
             intro: &FieldDesc,
             assignments: &[(String, PutLeaf)],
@@ -6439,7 +6431,14 @@ mod tests {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
                 let desc = field_desc_at_path(intro, &parts).unwrap();
                 if let Some(pv) = leaf_into_field(desc, leaf).unwrap() {
-                    assign_existing(&mut value, &parts, pv);
+                    let mut slot = &mut value;
+                    for part in &parts {
+                        let PvField::Structure(s) = slot else {
+                            panic!("{path} crosses a non-structure")
+                        };
+                        slot = s.get_field_mut(part).unwrap();
+                    }
+                    overlay(slot, &pv);
                     bits.set(intro.bit_for_path(path).unwrap());
                 }
             }
@@ -6492,7 +6491,7 @@ mod tests {
             let int = |i| PvField::Scalar(ScalarValue::Int(i));
             let alarm = PvField::Structure(alarm);
             let cases: Vec<Vec<(String, PutLeaf)>> = vec![
-                // A member the placed structure lacks is not written.
+                // A member the placed structure lacks is still written.
                 vec![
                     typed("alarm", alarm.clone()),
                     typed("alarm.severity", int(2)),
@@ -6560,6 +6559,77 @@ mod tests {
             let intro = NTEnum::new().build();
             assert_wire_as_on_full_default(&intro, &build_enum_value_delta(&intro, 1).unwrap());
         }
+    }
+
+    /// A member assigned after a typed structure that lacks it is still
+    /// written: pvxs `PRBase::Args::build` (clientget.cpp:26-43) copies each
+    /// assignment into a full `cloneEmpty()` tree, and a struct-to-struct
+    /// `copyIn` (data.cpp:731-760) fills members without removing any.
+    #[test]
+    fn a_member_set_after_its_partial_structure_is_sent() {
+        use crate::nt::NTScalar;
+        use crate::pvdata::encode::decode_pv_field_with_bitset;
+
+        let intro = NTScalar::new(ScalarType::Double).build();
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm
+            .fields
+            .push(("status".into(), PvField::Scalar(ScalarValue::Int(3))));
+        let assignments = vec![
+            (
+                "alarm".to_string(),
+                PutLeaf::Typed(PvField::Structure(alarm)),
+            ),
+            (
+                "alarm.severity".to_string(),
+                PutLeaf::Typed(PvField::Scalar(ScalarValue::Int(2))),
+            ),
+        ];
+        let (value, bits) = build_field_delta(&intro, &assignments).unwrap();
+        let order = ByteOrder::Little;
+        let mut wire = Vec::new();
+        encode_pv_field_with_bitset(&value, &intro, &bits, 0, order, &mut wire);
+        let mut cur = Cursor::new(wire.as_slice());
+        let sent = decode_pv_field_with_bitset(&intro, &bits, 0, &mut cur, order).unwrap();
+        let PvField::Structure(root) = &sent else {
+            panic!("not a structure: {sent:?}")
+        };
+        let Some(PvField::Structure(alarm)) = root.get_field("alarm") else {
+            panic!("no alarm sent: {sent:?}")
+        };
+        assert_eq!(
+            alarm.get_field("severity"),
+            Some(&PvField::Scalar(ScalarValue::Int(2))),
+            "alarm.severity=2 was dropped",
+        );
+        assert_eq!(
+            alarm.get_field("status"),
+            Some(&PvField::Scalar(ScalarValue::Int(3)))
+        );
+    }
+
+    /// A partial structure written onto a readback keeps the readback's
+    /// other members: pvxs hands the readback to the builder as the
+    /// prototype (clientget.cpp:286-291), and `copyIn` removes none.
+    #[test]
+    fn a_partial_structure_onto_a_readback_keeps_its_other_members() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let int = |i| PvField::Scalar(ScalarValue::Int(i));
+        let mut base = crate::pvdata::encode::default_value_for(&intro);
+        assign_at_path(&mut base, &intro, &["alarm", "severity"], int(1));
+        let mut marked = BitSet::new();
+        marked.set(intro.bit_for_path("alarm.severity").unwrap());
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm.fields.push(("status".into(), int(3)));
+        let (value, _) = assign_fields(
+            &intro,
+            base,
+            marked,
+            &[("alarm".into(), PutLeaf::Typed(PvField::Structure(alarm)))],
+        )
+        .unwrap();
+        assert_eq!(value_at_path(&value, &["alarm", "severity"]), Some(int(1)));
+        assert_eq!(value_at_path(&value, &["alarm", "status"]), Some(int(3)));
     }
 
     /// Round-trip a built PUT value through encode/decode against its

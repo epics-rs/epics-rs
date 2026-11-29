@@ -2570,9 +2570,6 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let DirectServerWriter { write_tx, io, .. } = &writer;
     let mut buf = vec![0u8; 8192];
     let mut accumulated = Vec::new();
-    // Every subscription update this circuit forwards, so a reply read after
-    // it waits for its delivery ([`super::types::Answer`]).
-    let fence = super::types::DeliveryFence::new();
     // C `tcpiiu::processIncoming`'s receive-side body limit and its
     // ignore-don't-close policy — see [`RecvBodyPolicy`], shared with the
     // name-service circuit's reader.
@@ -3021,13 +3018,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                     count: hdr.actual_count(),
                                     data: accumulated[data_start..data_start + actual_post]
                                         .to_vec(),
-                                    delivery: fence.forward(),
+                                    delivery: io.forward(),
                                 }
                             } else {
                                 TransportEvent::MonitorStatusError {
                                     subid,
                                     eca_status: hdr.cid,
-                                    delivery: fence.forward(),
+                                    delivery: io.forward(),
                                 }
                             });
                         }
@@ -3035,7 +3032,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             let data = &accumulated[data_start..data_start + actual_post];
                             let _ = tx.send(Answer::new(
                                 make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
-                                fence.point(),
+                                io.point(),
                             ));
                         }
                         Some(ReadClaim::Get(_, tx)) => {
@@ -3054,7 +3051,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             // back out as the generic `ECA_GETFAIL`.
                             let _ = tx.send(Answer::new(
                                 Err(epics_base_rs::error::CaError::ServerError(hdr.cid)),
-                                fence.point(),
+                                io.point(),
                             ));
                         }
                         None => {}
@@ -3106,7 +3103,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         } else {
                             Err(epics_base_rs::error::CaError::WriteFailed(status))
                         };
-                        let _ = reply_tx.send(Answer::new(result, fence.point()));
+                        let _ = reply_tx.send(Answer::new(result, io.point()));
                     }
                 }
                 CA_PROTO_EVENT_ADD => {
@@ -3172,7 +3169,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         let _ = event_tx.send(TransportEvent::MonitorStatusError {
                             subid: hdr.available,
                             eca_status: hdr.cid,
-                            delivery: fence.forward(),
+                            delivery: io.forward(),
                         });
                     } else {
                         let data = accumulated[data_start..data_start + actual_post].to_vec();
@@ -3181,7 +3178,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             data_type: hdr.data_type,
                             count: hdr.actual_count(),
                             data,
-                            delivery: fence.forward(),
+                            delivery: io.forward(),
                         });
                     }
                 }
@@ -3272,7 +3269,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 ioid,
                                 Answer::new(
                                     Err(epics_base_rs::error::CaError::ServerError(eca_status)),
-                                    fence.point(),
+                                    io.point(),
                                 ),
                             );
                         }
@@ -3280,7 +3277,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             if let Some(reply_tx) = io.claim_write(ioid) {
                                 let _ = reply_tx.send(Answer::new(
                                     Err(epics_base_rs::error::CaError::ServerError(eca_status)),
-                                    fence.point(),
+                                    io.point(),
                                 ));
                             }
                         }
@@ -3307,7 +3304,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             let _ = event_tx.send(TransportEvent::MonitorStatusError {
                                 subid: ioid,
                                 eca_status,
-                                delivery: fence.forward(),
+                                delivery: io.forward(),
                             });
                         }
                         // EVENT_CANCEL confirmations have no per-op waiter;
@@ -4095,6 +4092,42 @@ async fn drain_or_event(
     })
     .await
     .ok()?
+}
+
+/// `io`'s reader on an in-memory stream, posting to `event_tx`: for a
+/// coordinator test, a circuit whose reader runs on past its close, as an
+/// abort cannot stop a poll in progress. The end returned is the server's.
+#[cfg(test)]
+pub(super) fn spawn_reader(
+    io: std::sync::Arc<CircuitIo>,
+    event_tx: mpsc::UnboundedSender<TransportEvent>,
+) -> (
+    tokio::io::DuplexStream,
+    epics_base_rs::runtime::task::TaskHandle<()>,
+) {
+    let (write_tx, _write_rx) = mpsc::unbounded_channel();
+    let (_beacon_tx, beacon_rx) = mpsc::unbounded_channel::<bool>();
+    let (server_end, client_end) = tokio::io::duplex(4096);
+    let task = epics_base_rs::runtime::task::Reactor::current()
+        .expect("reactor")
+        .spawn(read_loop(
+            client_end,
+            "127.0.0.1:5064".parse().unwrap(),
+            0,
+            event_tx,
+            DirectServerWriter {
+                write_tx,
+                pending_frames: Default::default(),
+                io: io.clone(),
+            },
+            beacon_rx,
+            super::types::InFlightOps::new(),
+            super::types::CaExceptionSlot::default(),
+            std::sync::Arc::new(UnresponsiveGate::new(io)),
+            drained_socket_probe(),
+            CircuitWatchdog::new(),
+        ));
+    (server_end, task)
 }
 
 #[cfg(test)]

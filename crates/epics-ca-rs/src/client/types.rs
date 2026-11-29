@@ -705,64 +705,47 @@ impl<T> Answer<T> {
     }
 }
 
-/// A circuit's subscription updates, counted as the read loop forwards them
-/// and as the coordinator delivers them. [`Self::forward`] is the only
+/// A circuit's subscription updates, counted as its read loop forwards them
+/// and as the coordinator delivers them. [`CircuitIo::forward`] is the only
 /// counter of the first and a [`Delivery`] dropping the only counter of the
 /// second, so each forwarded update is counted delivered exactly once,
 /// whether the coordinator handles its event or drops it unhandled. The
 /// coordinator takes events in order, so the delivered count is a position.
-pub(crate) struct DeliveryFence {
+struct DeliveryFence {
     forwarded: AtomicU64,
     delivered: AtomicU64,
     progressed: tokio::sync::Notify,
 }
 
-impl DeliveryFence {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            forwarded: AtomicU64::new(0),
-            delivered: AtomicU64::new(0),
-            progressed: tokio::sync::Notify::new(),
-        })
-    }
+/// An update's place in its circuit's [`DeliveryFence`], dropped once the
+/// update is in its subscription's queue or slot.
+pub(crate) struct Delivery(Arc<CircuitIo>);
 
-    /// One more update leaving the read loop; the ticket rides its event.
-    pub(crate) fn forward(self: &Arc<Self>) -> Delivery {
-        self.forwarded.fetch_add(1, Ordering::Relaxed);
-        Delivery(self.clone())
-    }
-
-    /// The position of a reply the read loop reads now: behind every update
-    /// it has forwarded.
-    pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
-        let at = self.forwarded.load(Ordering::Relaxed);
-        if self.delivered.load(Ordering::Acquire) >= at {
-            return FencePoint(None);
-        }
-        FencePoint(Some((self.clone(), at)))
+impl Delivery {
+    /// The circuit that read the update.
+    pub(crate) fn circuit(&self) -> &Arc<CircuitIo> {
+        &self.0
     }
 }
 
-/// An update's place in its circuit's [`DeliveryFence`], dropped once the
-/// update is in its subscription's queue or slot.
-pub(crate) struct Delivery(Arc<DeliveryFence>);
-
 impl Drop for Delivery {
     fn drop(&mut self) {
-        self.0.delivered.fetch_add(1, Ordering::Release);
-        self.0.progressed.notify_waiters();
+        let fence = &self.0.fence;
+        fence.delivered.fetch_add(1, Ordering::Release);
+        fence.progressed.notify_waiters();
     }
 }
 
 /// A reply's position in its circuit's [`DeliveryFence`]; `None` when no
 /// update was outstanding.
-pub(crate) struct FencePoint(Option<(Arc<DeliveryFence>, u64)>);
+pub(crate) struct FencePoint(Option<(Arc<CircuitIo>, u64)>);
 
 impl FencePoint {
     async fn reached(self) {
-        let Some((fence, at)) = self.0 else {
+        let Some((circuit, at)) = self.0 else {
             return;
         };
+        let fence = &circuit.fence;
         loop {
             let progressed = fence.progressed.notified();
             let mut progressed = std::pin::pin!(progressed);
@@ -907,6 +890,7 @@ pub(crate) struct CircuitIo {
     /// `tcpiiu::minorProtocolVersion`), [`Self::UNDECLARED`] until that frame
     /// arrives.
     server_minor: AtomicU32,
+    fence: DeliveryFence,
 }
 
 enum IoTable {
@@ -1008,10 +992,31 @@ impl CircuitIo {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
             server_minor: AtomicU32::new(Self::UNDECLARED),
+            fence: DeliveryFence {
+                forwarded: AtomicU64::new(0),
+                delivered: AtomicU64::new(0),
+                progressed: tokio::sync::Notify::new(),
+            },
         })
     }
 
     const UNDECLARED: u32 = u32::MAX;
+
+    /// One more update leaving the read loop; the ticket rides its event.
+    pub(crate) fn forward(self: &Arc<Self>) -> Delivery {
+        self.fence.forwarded.fetch_add(1, Ordering::Relaxed);
+        Delivery(self.clone())
+    }
+
+    /// The position of a reply the read loop reads now: behind every update
+    /// it has forwarded.
+    pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
+        let at = self.fence.forwarded.load(Ordering::Relaxed);
+        if self.fence.delivered.load(Ordering::Acquire) >= at {
+            return FencePoint(None);
+        }
+        FencePoint(Some((self.clone(), at)))
+    }
 
     /// libca `versionRespNotify` (`tcpiiu.cpp:2196-2199`).
     pub(crate) fn set_server_minor(&self, minor: u16) {

@@ -373,7 +373,9 @@ pub(crate) struct SubscriptionRecord {
     /// circuit this subscription's flow control accounts against.
     pub priority: u8,
     pub consumer: Consumer,
-    pub needs_restore: bool,
+    /// The circuit its `EVENT_ADD` rode, `None` until one does: only that
+    /// circuit's updates reach it.
+    pub circuit: Option<Arc<CircuitIo>>,
     /// Client-side deadband: suppress callback if |new - old| < deadband.
     pub deadband: f64,
     /// Last delivered scalar value (for deadband filtering).
@@ -544,11 +546,31 @@ impl SubscriptionRegistry {
         self.subscriptions.remove(&subid)
     }
 
+    /// `subid`'s record if `circuit` carries it. A subscription re-created
+    /// on a newer circuit keeps its id, and the reader of the one it left
+    /// can still be running when the coordinator learns of the close.
+    fn installed(
+        &mut self,
+        subid: u32,
+        circuit: &Arc<CircuitIo>,
+    ) -> Option<&mut SubscriptionRecord> {
+        self.subscriptions.get_mut(&subid).filter(|rec| {
+            rec.circuit
+                .as_ref()
+                .is_some_and(|on| Arc::ptr_eq(on, circuit))
+        })
+    }
+
     /// Deliver a non-NORMAL monitor status (libca `pmiu->exception`
     /// path, `cac.cpp:971-975`) to the per-subscription consumer as
     /// an `Err(CaError::ServerError(eca_status))`.
-    pub fn on_monitor_error(&mut self, subid: u32, eca_status: u32) -> MonitorDeliveryOutcome {
-        let Some(rec) = self.subscriptions.get_mut(&subid) else {
+    pub fn on_monitor_error(
+        &mut self,
+        subid: u32,
+        circuit: &Arc<CircuitIo>,
+        eca_status: u32,
+    ) -> MonitorDeliveryOutcome {
+        let Some(rec) = self.installed(subid, circuit) else {
             return MonitorDeliveryOutcome::NotFound;
         };
         if rec.consumer.is_gone() {
@@ -560,11 +582,12 @@ impl SubscriptionRegistry {
     pub fn on_monitor_data(
         &mut self,
         subid: u32,
+        circuit: &Arc<CircuitIo>,
         data_type: u16,
         count: u32,
         data: &[u8],
     ) -> MonitorDeliveryOutcome {
-        let Some(rec) = self.subscriptions.get_mut(&subid) else {
+        let Some(rec) = self.installed(subid, circuit) else {
             return MonitorDeliveryOutcome::NotFound;
         };
         // Checked before routing: a pause-held value goes to the slot
@@ -624,13 +647,19 @@ impl SubscriptionRegistry {
     /// `cac::disconnectAllIO()` (`modules/ca/src/client/cac.cpp:676-696`)
     /// iterates every in-flight IO on the channel (including
     /// subscriptions) and fires `pNetIO->exception(... ECA_DISCONN ...)`.
-    /// Pre-fix Rust silently flipped `needs_restore = true` and waited
-    /// for reconnect, so a libca-style `MonitorHandle::recv()` saw
+    /// Pre-fix Rust silently flagged the subscription for restore and
+    /// waited for reconnect, so a libca-style `MonitorHandle::recv()` saw
     /// nothing when the circuit died.
-    pub fn mark_disconnected(&mut self, cids: &[u32]) {
+    ///
+    /// A subscription leaves its circuit only when the channel does: an
+    /// unresponsive circuit keeps it installed, as the server answers it
+    /// when the circuit recovers.
+    pub fn mark_disconnected(&mut self, cids: &[u32], kind: super::DisconnectKind) {
         for rec in self.subscriptions.values_mut() {
             if cids.contains(&rec.cid) {
-                rec.needs_restore = true;
+                if kind == super::DisconnectKind::CircuitGone {
+                    rec.circuit = None;
+                }
                 rec.consumer.disconnected();
             }
         }
@@ -669,7 +698,7 @@ impl SubscriptionRegistry {
         let stale: Vec<u32> = self
             .subscriptions
             .values()
-            .filter(|rec| rec.cid == cid && rec.needs_restore && rec.consumer.is_gone())
+            .filter(|rec| rec.cid == cid && rec.circuit.is_none() && rec.consumer.is_gone())
             .map(|rec| rec.subid)
             .collect();
         for subid in &stale {
@@ -677,8 +706,7 @@ impl SubscriptionRegistry {
             failed += 1;
         }
         for rec in self.subscriptions.values_mut() {
-            if rec.cid == cid && rec.needs_restore {
-                rec.needs_restore = false;
+            if rec.cid == cid && rec.circuit.is_none() {
                 rec.server_addr = server_addr;
                 // A redefined record re-derives a derived pair, the `-#`
                 // cap re-clamped to the new native count; without a native
@@ -708,7 +736,6 @@ impl SubscriptionRegistry {
                             error = %e,
                             "failed to send subscription request during channel connect"
                         );
-                        rec.needs_restore = true;
                         continue;
                     }
                 };
@@ -722,6 +749,7 @@ impl SubscriptionRegistry {
                     priority: rec.priority,
                     circuit: circuit.clone(),
                 });
+                rec.circuit = Some(circuit.clone());
                 restored += 1;
             }
         }
@@ -776,6 +804,12 @@ mod tests {
         "127.0.0.1:5064".parse().unwrap()
     }
 
+    /// The circuit the installed records here ride.
+    fn wire() -> &'static Arc<CircuitIo> {
+        static WIRE: std::sync::LazyLock<Arc<CircuitIo>> = std::sync::LazyLock::new(CircuitIo::new);
+        &WIRE
+    }
+
     /// A circuit whose server declared CA minor `minor`.
     fn circuit(minor: u16) -> Arc<CircuitIo> {
         let io = CircuitIo::new();
@@ -803,7 +837,7 @@ mod tests {
                 tx: callback_tx,
                 slot: CoalesceSlot::new(),
             },
-            needs_restore: true,
+            circuit: None,
             deadband: 0.0,
             last_value: None,
             nreplace: 0,
@@ -893,7 +927,7 @@ mod tests {
 
         // IOC redefines the record: reconnect with native type
         // DBR_DOUBLE(6), count 3, native_changed = true.
-        reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
+        reg.subscriptions.get_mut(&1).unwrap().circuit = None;
         let (restored, failed) = reg.restore_for_channel(
             100,
             8,
@@ -950,7 +984,7 @@ mod tests {
         assert_eq!(drained_type(&mut rx), (20, 0));
 
         // The IOC comes back with the record redefined as an ENUM(3).
-        reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
+        reg.subscriptions.get_mut(&1).unwrap().circuit = None;
         let (restored, failed) = reg.restore_for_channel(
             100,
             8,
@@ -1003,7 +1037,7 @@ mod tests {
         assert_eq!(reg.get(1).unwrap().kind.request(), Some((15, 0)));
 
         // Same registry, reconnect onto a V413 peer: the 0 travels verbatim.
-        reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
+        reg.subscriptions.get_mut(&1).unwrap().circuit = None;
         let (restored, _) = reg.restore_for_channel(
             100,
             8,
@@ -1137,7 +1171,7 @@ mod tests {
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx).1, 4, "cap below native ⇒ cap");
         // Native-type change, array now 2 elements: cap 4 > native 2 ⇒ 2.
-        reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
+        reg.subscriptions.get_mut(&1).unwrap().circuit = None;
         let (restored, _) = reg.restore_for_channel(
             100,
             8,
@@ -1231,7 +1265,7 @@ mod tests {
             server_addr: addr(),
             priority: 0,
             consumer,
-            needs_restore: false,
+            circuit: Some(wire().clone()),
             deadband: 0.0,
             last_value: None,
             nreplace: 0,
@@ -1249,7 +1283,7 @@ mod tests {
     fn post_long_to(reg: &mut SubscriptionRegistry, subid: u32, v: i32) -> MonitorDeliveryOutcome {
         const DBR_TIME_LONG: u16 = 19;
         let bytes = epics_base_rs::types::encode_dbr(DBR_TIME_LONG, &long_snap(v)).expect("encode");
-        reg.on_monitor_data(subid, DBR_TIME_LONG, 1, &bytes)
+        reg.on_monitor_data(subid, wire(), DBR_TIME_LONG, 1, &bytes)
     }
 
     #[test]
@@ -1366,7 +1400,7 @@ mod tests {
             post_long(&mut reg, v);
         }
 
-        reg.mark_disconnected(&[100]);
+        reg.mark_disconnected(&[100], crate::client::DisconnectKind::CircuitGone);
 
         // Channel still has pre-disconnect data. Drain it.
         let _v1 = rx.try_recv().expect("v1");
@@ -1511,7 +1545,7 @@ mod tests {
         let coalesce_slot = CoalesceSlot::new();
         reg.add(slotted_record(coalesce_slot.clone(), callback_tx));
 
-        reg.mark_disconnected(&[100]);
+        reg.mark_disconnected(&[100], crate::client::DisconnectKind::CircuitGone);
         assert!(rx.try_recv().is_err(), "DISCONN did NOT go to the channel");
         match coalesce_slot.take_raw().expect("DISCONN in error cell") {
             Err(CaError::ServerError(192)) => {}
@@ -1535,7 +1569,7 @@ mod tests {
         post_long(&mut reg, 1);
         post_long(&mut reg, 2);
         assert!(matches!(
-            reg.on_monitor_error(1, 192),
+            reg.on_monitor_error(1, wire(), 192),
             MonitorDeliveryOutcome::Slotted
         ));
 
@@ -1693,7 +1727,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    reg.on_monitor_error(1, 192),
+                    reg.on_monitor_error(1, wire(), 192),
                     MonitorDeliveryOutcome::ConsumerGone
                 ),
                 "error, paused={paused}"
@@ -1747,7 +1781,7 @@ mod tests {
         // No `-#` cap → count is autosize (0); type derives to 15.
         assert_eq!(drained_type(&mut rx), (15, 0));
 
-        reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
+        reg.subscriptions.get_mut(&1).unwrap().circuit = None;
         let (restored, _) = reg.restore_for_channel(
             100,
             8,
@@ -1826,10 +1860,10 @@ mod tests {
             MonitorDeliveryOutcome::ConsumerGone
         ));
         assert!(matches!(
-            reg.on_monitor_error(1, 192),
+            reg.on_monitor_error(1, wire(), 192),
             MonitorDeliveryOutcome::ConsumerGone
         ));
-        reg.mark_disconnected(&[100]);
+        reg.mark_disconnected(&[100], crate::client::DisconnectKind::CircuitGone);
         assert!(log.lock().unwrap().is_empty());
     }
 
@@ -1871,7 +1905,7 @@ mod tests {
         let log = CallLog::default();
         let (rec, _gone) = callback_record(1, &log);
         reg.add(rec);
-        reg.mark_disconnected(&[100]);
+        reg.mark_disconnected(&[100], crate::client::DisconnectKind::CircuitGone);
         let log = log.lock().unwrap();
         assert!(matches!(
             log.as_slice(),

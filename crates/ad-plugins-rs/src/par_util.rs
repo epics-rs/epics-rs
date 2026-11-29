@@ -357,6 +357,13 @@ pub fn thread_pool() -> &'static rayon::ThreadPool {
     d.pool.get_or_init(|| d.build())
 }
 
+/// The most workers of any domain's pool.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) fn most_workers() -> usize {
+    let pools = POOLS.get_or_init(Pools::new);
+    pools.domains.iter().map(|d| d.workers).max().unwrap_or(1)
+}
+
 #[cfg(feature = "parallel")]
 struct Pools {
     /// The domain of each CPU by number; a CPU outside every domain takes

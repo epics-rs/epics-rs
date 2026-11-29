@@ -3531,7 +3531,7 @@ mod tests {
         fn hold_on(&self, line: &str) {
             tracing::subscriber::with_default(ConsoleSubscriber, || errlog_printf(line));
             self.entered
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the worker reaches the console write");
         }
 
@@ -3586,7 +3586,7 @@ mod tests {
             let _ = done_tx.send(capture.finish());
         });
         // `finish` has read its end and is waiting in its flush.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while errlog_pvt().queue.lock().flushers.is_empty() {
             assert!(std::time::Instant::now() < deadline, "finish never flushed");
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3598,7 +3598,7 @@ mod tests {
         held.release();
 
         let lines = done
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("finish returns once the worker is released");
         finisher.join().unwrap();
         assert_eq!(lines, ["held\n", "late\n"]);

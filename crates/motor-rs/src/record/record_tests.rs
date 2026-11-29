@@ -13803,3 +13803,71 @@ fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
         (1, 0, 1, 150.0, 150.0)
     );
 }
+
+fn review_probe_status(
+    motor: f64,
+    encoder: f64,
+    moving: bool,
+) -> asyn_rs::interfaces::motor::MotorStatus {
+    asyn_rs::interfaces::motor::MotorStatus {
+        done: !moving,
+        moving,
+        has_encoder: true,
+        ..asyn_rs::interfaces::motor::MotorStatus::default()
+            .with_position(motor)
+            .with_encoder_position(encoder)
+    }
+}
+
+/// A move to 50 that stops 0.2 short under RMOD_I with DLY 0.
+fn review_probe_settling() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 0.01;
+    rec.conv.eres = 0.003;
+    rec.conv.ueip = true;
+    rec.limits.dhlm = 100.0;
+    rec.limits.dllm = -100.0;
+    rec.retry.rtry = 3;
+    rec.retry.rdbd = 0.025;
+    rec.retry.rmod = RetryMode::InPosition;
+    rec.stat.msta = MstaFlags::DONE;
+    rec.pos.dval = 50.0;
+    rec.pos.val = 50.0;
+    rec.plan_motion(CommandSource::Val);
+    rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
+        2500.0, 8333.0, true,
+    )));
+    rec.do_process();
+    rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
+        4980.0, 16600.0, false,
+    )));
+    let e = rec.do_process();
+    assert!(e.schedule_delay.is_some());
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
+    rec
+}
+
+#[test]
+fn review_probe_set_mode_in_position_settle_pass_loads_position() {
+    // C: SET is not pp, so switching it on during an RMOD_I settle runs no
+    // pass. The next settle pass's maybeRetry re-arms RMOD_I (1432-1438),
+    // do_work runs (1489 MIP_RETRY), the move block enters on !dmov (2241)
+    // and its set test (2257-2262) calls load_pos: LOAD_POS + GET_INFO,
+    // mip = MIP_LOAD_P (3802).
+    let mut rec = review_probe_settling();
+    rec.put_field("SET", EpicsValue::Short(1)).unwrap();
+    rec.set_event(MotorEvent::DelayExpired);
+    rec.do_process();
+    rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
+        4980.0, 16600.0, false,
+    )));
+    let e = rec.do_process();
+    assert!(
+        e.commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
+        "{:?}",
+        e.commands
+    );
+    assert_eq!(rec.stat.mip, MipFlags::LOAD_P);
+}

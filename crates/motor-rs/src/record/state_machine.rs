@@ -6,8 +6,8 @@ enum BlockExit {
     /// `goto process_exit` (1379, 1453): do_work does not run.
     ProcessExit,
     /// Into do_work, whose move block (2241) the block already ran: a
-    /// maybeRetry leg dispatched or refused, the RMOD_I settle watchdog
-    /// re-armed, or a write replayed (1384-1397). Its chain end is not
+    /// maybeRetry leg dispatched, refused or held by RMOD_I (2384), or a
+    /// write replayed (1384-1397). Its chain end is not
     /// reached.
     MoveBlock,
     /// Into do_work, after a maybeRetry that left its move block unrun.
@@ -649,24 +649,6 @@ impl MotorRecord {
             // the move block enters on !dmov (2241) and its too_small
             // restore (2333) applies.
             self.stat.dmov = 0;
-            if self.retry.rmod == RetryMode::InPosition {
-                // C RMOD_I (motorRecord.cc:1432-1438): no move is
-                // re-issued — callbackRequestDelayed(dly) re-arms the
-                // settle watchdog UNCONDITIONALLY (dly == 0 fires it
-                // immediately), counting the cycle against RTRY. DMOV
-                // holds FALSE across the whole settle loop (maybeRetry
-                // 1077-1080); only the close-enough or give-up branch
-                // ends it.
-                self.retry.rcnt += 1;
-                self.mark(m::RCNT);
-                self.stat.mip = MipFlags::RETRY | MipFlags::DELAY_REQ;
-                self.mark(m::MIP);
-                effects.schedule_delay = Some(epics_base_rs::runtime::time::duration_from_secs(
-                    self.timing.dly,
-                ));
-                return BlockExit::MoveBlock;
-            }
-
             // C maybeRetry 1077-1082 only arms the retry (mip = MIP_RETRY,
             // dmov = FALSE); the next do_work pass re-enters the FULL move
             // block — entry via !dmov (2241), dispatch gate via MIP_RETRY
@@ -677,18 +659,7 @@ impl MotorRecord {
             // dispatch keeps the RETRY bit (C 2461 mip |= MIP_MOVE).
             self.retry.rcnt += 1;
             self.mark(m::RCNT);
-            self.stat.mip = MipFlags::RETRY;
-            self.mark(m::MIP);
-            // Under Pause, do_work returns at 2237 and the armed retry
-            // waits for Go. A put riding this pass is collected first
-            // (2204-2235), so its do_work dispatches the retry to the new
-            // target.
-            if self.can_accept_command() && !self.put_rides() {
-                // The do_work move block C runs after maybeRetry
-                // (1487-1492).
-                self.plan_absolute_move(effects);
-                return BlockExit::MoveBlock;
-            }
+            return self.arm_retry(effects);
         } else {
             // Close enough or RTRY disabled. C maybeRetry: the
             // close-enough else-branch clears MISS
@@ -719,6 +690,34 @@ impl MotorRecord {
                 return BlockExit::MoveBlock;
             }
             self.finalize_motion();
+        }
+        BlockExit::Retried
+    }
+
+    /// maybeRetry's MIP_RETRY (motorRecord.cc:1078) with RMOD_I's settle
+    /// re-arm (1432-1438), then do_work's move block (1487-1492). Out of
+    /// line: inlined, its live values cost every retry_test pass two
+    /// register saves.
+    #[inline(never)]
+    fn arm_retry(&mut self, effects: &mut ProcessEffects) -> BlockExit {
+        self.stat.mip = MipFlags::RETRY;
+        if self.retry.rmod == RetryMode::InPosition {
+            // C RMOD_I re-arms the settle watchdog unconditionally (dly ==
+            // 0 fires it at once). Its move block still runs the SET test
+            // and too_small, then returns at the RMOD chain (2384) without
+            // a move.
+            self.stat.mip.insert(MipFlags::DELAY_REQ);
+            effects.schedule_delay = Some(epics_base_rs::runtime::time::duration_from_secs(
+                self.timing.dly,
+            ));
+        }
+        self.mark(m::MIP);
+        // Under Pause, do_work returns at 2237 and the armed retry waits
+        // for Go. A put riding this pass is collected first (2204-2235),
+        // so its do_work dispatches the retry to the new target.
+        if self.can_accept_command() && !self.put_rides() {
+            self.plan_absolute_move(effects);
+            return BlockExit::MoveBlock;
         }
         BlockExit::Retried
     }

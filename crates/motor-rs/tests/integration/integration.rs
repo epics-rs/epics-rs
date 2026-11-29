@@ -496,9 +496,88 @@ async fn test_idle_poll_change_detection_suppresses_unchanged_reposts() {
 /// by those callbacks and the puts, the production wiring.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_jog_held_through_a_move_strands_until_pressed_again() {
+    use asyn_rs::error::AsynResult;
+    use asyn_rs::interfaces::motor::MotorStatus;
+    use asyn_rs::user::AsynUser;
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::server::record::ScanType;
-    let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(SimMotor::new()));
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An axis whose move lands on its target only after `land`, so the
+    /// press is in the move whatever the scheduling; each poll before it
+    /// steps on, a moving post.
+    struct HeldMove {
+        position: f64,
+        target: Option<f64>,
+        land: Arc<AtomicBool>,
+    }
+    impl AsynMotor for HeldMove {
+        fn poll(&mut self, _user: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
+            match self.target {
+                Some(target) if self.land.swap(false, Ordering::SeqCst) => {
+                    self.position = target;
+                    self.target = None;
+                }
+                Some(_) => self.position += 1.0,
+                None => {}
+            }
+            *status = MotorStatus {
+                done: self.target.is_none(),
+                moving: self.target.is_some(),
+                ..MotorStatus::default().with_position(self.position)
+            };
+            Ok(())
+        }
+        fn move_absolute(
+            &mut self,
+            _user: &AsynUser,
+            position: f64,
+            _min_vel: f64,
+            _max_vel: f64,
+            _accel: f64,
+        ) -> AsynResult<()> {
+            self.target = Some(position);
+            Ok(())
+        }
+        fn move_relative(
+            &mut self,
+            _user: &AsynUser,
+            distance: f64,
+            _min_vel: f64,
+            _max_vel: f64,
+            _accel: f64,
+        ) -> AsynResult<()> {
+            self.target = Some(self.position + distance);
+            Ok(())
+        }
+        fn stop(&mut self, _user: &AsynUser, _accel: f64) -> AsynResult<()> {
+            Ok(())
+        }
+        fn home(
+            &mut self,
+            _user: &AsynUser,
+            _min_vel: f64,
+            _max_vel: f64,
+            _accel: f64,
+            _forwards: bool,
+        ) -> AsynResult<()> {
+            Ok(())
+        }
+        fn set_position(&mut self, _user: &AsynUser, position: f64) -> AsynResult<()> {
+            self.position = position;
+            Ok(())
+        }
+        fn poll_failure(&self) -> asyn_rs::interfaces::motor::PollFailure {
+            asyn_rs::interfaces::motor::PollFailure::NONE
+        }
+    }
+
+    let land = Arc::new(AtomicBool::new(false));
+    let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(HeldMove {
+        position: 0.0,
+        target: None,
+        land: land.clone(),
+    }));
     let mut setup = make_builder(motor).build();
 
     let db = Arc::new(PvDatabase::new());
@@ -520,12 +599,12 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
         .await
         .unwrap();
     db.scan_control().finish_dev_sup();
-    let motor_record = |f: &dyn Fn(&motor_rs::MotorRecord) -> bool| {
+    fn motor_record<T>(db: &PvDatabase, f: impl FnOnce(&motor_rs::MotorRecord) -> T) -> T {
         let rec = db.get_record("M").unwrap();
         let mut inst = rec.write();
         let record = inst.record.as_any_mut().unwrap();
         f(record.downcast_ref::<motor_rs::MotorRecord>().unwrap())
-    };
+    }
     let put = |field: &'static str, value: EpicsValue| {
         let db = db.clone();
         async move {
@@ -535,20 +614,25 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
         }
     };
 
-    // Moderate speed (≈40ms over several 5ms polls), so the poller posts
-    // genuine moving-phase callbacks before completion; lands within RDBD
-    // of the target (close-enough on arrival).
-    put("VELO", EpicsValue::Double(50.0)).await;
     put("RDBD", EpicsValue::Double(0.5)).await;
     put("VAL", EpicsValue::Double(2.0)).await;
+    assert!(motor_record(&db, |r| r.stat().mip == MipFlags::MOVE));
     // Operator holds JOGF DURING the move (mip == MOVE, not DONE): MIP_JOG_REQ
     // is never armed — exactly the case C strands.
     put("JOGF", EpicsValue::Short(1)).await;
+    let pressed_at = motor_record(&db, |r| r.pos().rrbv);
+    let moved_on = wait_until(Duration::from_secs(10), || {
+        motor_record(&db, |r| r.pos().rrbv > pressed_at)
+    })
+    .await;
+    assert!(moved_on, "a moving pass reads the held move");
+    assert!(motor_record(&db, |r| r.stat().mip == MipFlags::MOVE));
+    land.store(true, Ordering::SeqCst);
 
     // Phase 1: the move completes (finalize runs; the jog is NOT fired in
     // the completion pass).
-    let completed = wait_until(Duration::from_secs(2), || {
-        motor_record(&|r| r.stat().dmov != 0)
+    let completed = wait_until(Duration::from_secs(10), || {
+        motor_record(&db, |r| r.stat().dmov != 0)
     })
     .await;
     assert!(completed, "the positional move must complete close-enough");
@@ -556,18 +640,20 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
     // Phase 2: every pass the poller's callbacks still run leaves the axis
     // idle.
     let jogged = wait_until(Duration::from_millis(300), || {
-        motor_record(&|r| r.stat().mip.intersects(MipFlags::JOGF | MipFlags::JOGR))
+        motor_record(&db, |r| {
+            r.stat().mip.intersects(MipFlags::JOGF | MipFlags::JOGR)
+        })
     })
     .await;
     assert!(!jogged, "a callback pass started the stranded jog");
     assert!(
-        motor_record(&|r| r.ctrl().jogf != 0),
+        motor_record(&db, |r| r.ctrl().jogf != 0),
         "the button stays latched"
     );
 
     // Phase 3: a fresh press on the idle record arms and starts the jog.
     put("JOGF", EpicsValue::Short(1)).await;
-    assert!(motor_record(&|r| r
+    assert!(motor_record(&db, |r| r
         .stat()
         .mip
         .intersects(MipFlags::JOGF | MipFlags::JOGR)));

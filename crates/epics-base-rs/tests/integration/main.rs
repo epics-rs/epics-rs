@@ -55,6 +55,7 @@ mod a_piped_shell_command_reads_the_next_script_line;
 mod a_pre_chain_rewrites_only_its_subscribers_log;
 mod a_property_post_reads_a_table_written_in_place;
 mod a_pump_wired_before_ioc_init_is_no_second_callback_init;
+mod a_put_callback_blocker_is_freed_by_the_processing_end;
 mod a_put_to_an_unopened_ca_link_is_refused;
 mod a_pva_link_is_not_a_ca_link;
 mod a_read_time_warning_prints_at_its_line;

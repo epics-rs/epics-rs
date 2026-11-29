@@ -31,6 +31,7 @@ use super::{
     PvDatabaseInner,
 };
 use crate::runtime::sync::oneshot;
+use crate::runtime::task::{CallbackPriority, spawn_background};
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::{MonitorEvent, PutStarted, SubscribeRefused, WriteContext, WriteEnd};
 use crate::server::record::{ProcessCompletion, RecordCell};
@@ -1315,8 +1316,9 @@ pub(super) struct LocalChannel {
     db: Weak<PvDatabaseInner>,
     chan: DbAccessChannel,
     /// C `dbPutNotifyBlocker`: one put callback at a time per channel,
-    /// held until the put completes. Taken only by a channel a record opens
-    /// itself ([`Self::issue_put`]); see [`Self::write`] for links.
+    /// held until the put's processing ends. Taken only by a channel a
+    /// record opens itself ([`Self::issue_put`]); see [`Self::write`] for
+    /// links.
     blocker: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1441,9 +1443,8 @@ impl LocalChannel {
     }
 
     /// `dbChannelIO::write` issued: a plain put is done when this returns
-    /// (`None`); a put callback returns its completion, which holds the
-    /// channel's `dbPutNotifyBlocker` until the record's processing is
-    /// done.
+    /// (`None`); a put callback returns its completion
+    /// ([`Self::put_callback`]).
     pub(super) async fn issue_put(
         &self,
         value: EpicsValue,
@@ -1462,24 +1463,36 @@ impl LocalChannel {
             .map_err(|_| "put callback request timed out".to_string())
     }
 
-    /// `dbChannelIO::write` with a notify: the completion, which holds the
-    /// channel's `dbPutNotifyBlocker` until the record's processing is done.
-    /// `Err` is the blocker's wait for the put in flight running out
-    /// (`requestTimedOut`).
+    /// `dbChannelIO::write` with a notify: its completion. `Err` is the
+    /// blocker's wait for the put in flight running out (`requestTimedOut`).
     pub(super) async fn put_callback(
         &self,
         value: EpicsValue,
     ) -> Result<super::ca_client::PutCompletion, crate::error::CaError> {
-        let (completion, status, blocker) = self.put_notify(value).await?;
+        let (mut issued, status, blocker) = self.put_notify(value).await?;
+        if let Some(settled) = issued.try_settle() {
+            drop(blocker);
+            return Ok(Box::pin(std::future::ready(status.and(settled))));
+        }
+        // C `putNotifyCompletion` on the notify's priorityLow callback
+        // (`dbPutNotifyBlocker.cpp:105-133`, `dbNotify.c:129-131`): the
+        // processing's end frees the blocker, whether or not the caller
+        // ever awaits the completion.
+        let done = spawn_background(CallbackPriority::Low, async move {
+            let settled = issued.settle().await;
+            drop(blocker);
+            settled
+        });
         Ok(Box::pin(async move {
-            let _blocker = blocker;
-            let settled = completion.settle().await;
+            let settled = done
+                .await
+                .unwrap_or_else(|e| Err(format!("put notify unsuccessful: {e}")));
             status.and(settled)
         }))
     }
 
-    /// A put callback issued under the channel's `dbPutNotifyBlocker`, which
-    /// the caller holds until the completion settles: the completion and the
+    /// A put callback issued under the channel's `dbPutNotifyBlocker`, to
+    /// be freed when the put's processing ends: the completion and the
     /// status it reports, a refusal's included (`putNotifyCompletion` reads
     /// `notifyError` once the process ends). `Err` is a put never issued.
     async fn put_notify(
@@ -1549,6 +1562,22 @@ impl Issued {
         match put {
             Ok(issued) => (issued, Ok(())),
             Err(refused) => (Self::Record(refused.completion), Err(refused.error)),
+        }
+    }
+
+    /// A put callback's completion if the put already ended.
+    fn try_settle(&mut self) -> Option<Result<(), String>> {
+        use crate::runtime::sync::oneshot::error::TryRecvError;
+        match self {
+            Self::Record(ProcessCompletion::Sync | ProcessCompletion::Unprocessed) => Some(Ok(())),
+            Self::Record(ProcessCompletion::Async(done)) => match done.try_recv() {
+                Ok(()) => Some(Ok(())),
+                Err(TryRecvError::Closed) => Some(Err("put notify unsuccessful: canceled".into())),
+                Err(TryRecvError::Empty) => None,
+            },
+            Self::Pv(end) => end.try_end().map(|status| {
+                status.map_err(|status| format!("put notify unsuccessful: {status}"))
+            }),
         }
     }
 

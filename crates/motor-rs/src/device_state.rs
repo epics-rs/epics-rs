@@ -78,6 +78,14 @@ pub struct MotorDeviceState {
     /// The `seq` [`Self::update_values`] last took: `needUpdate` is
     /// `latest_status` past it.
     consumed_seq: u64,
+    /// `consumed_seq` when motordevCom's last `motor_callback` pass ended: a
+    /// post read past it was read off the band, as C's put reads the
+    /// callback's copy, and its own pass reads nothing new
+    /// (motordevCom.cc:541-556).
+    band_consumed: u64,
+    /// A `motor_callback` pass under way for a post read off the band, set
+    /// and ended in one hold of the record ([`run_motor_callback`]).
+    nothing_new: bool,
     /// Where `latest_status` stamps come from: the list the record is bound
     /// to, or its own while bound to none.
     stamps: Stamps,
@@ -176,6 +184,28 @@ pub(crate) fn call_back(
     {
         before_init(&mut ds);
     }
+}
+
+/// motordevCom's `motor_callback` on the band for the post stamped `seq`:
+/// its pass `dbProcess`ed under `dbScanLock(pmr)` (motordevCom.cc:555-557).
+/// The pass's mark ends in the same hold, so a pass `dbProcess` does not
+/// run leaves none for the next read.
+fn run_motor_callback(state: SharedDeviceState, trace: Arc<MotorTrace>, seq: u64) {
+    let Some(db) = state.lock().ok().and_then(|ds| ds.callbacks.db.clone()) else {
+        return;
+    };
+    let held_trace = trace.clone();
+    db.0.run_io_intr_callback_with(trace.record(), move |held| {
+        let pass = state.lock().is_ok_and(|mut ds| ds.motor_callback(seq));
+        if pass {
+            let _ = held.db_process(held_trace.record());
+            if let Ok(mut ds) = state.lock() {
+                ds.nothing_new = false;
+                ds.band_consumed = ds.consumed_seq;
+            }
+        }
+        IoIntrAction::Skip
+    });
 }
 
 /// C `callbackRequestDelayed` on one of the record's callbacks: its expiry's
@@ -368,12 +398,26 @@ impl MotorDeviceState {
     /// C `update_values` (devMotorAsyn.c:437-480): the status a pending
     /// `needUpdate` carries, clearing it.
     pub fn update_values(&mut self) -> Option<MotorStatus> {
+        if self.nothing_new {
+            return None;
+        }
         let stamped = self
             .latest_status
             .as_ref()
             .filter(|s| s.seq != self.consumed_seq)?;
         self.consumed_seq = stamped.seq;
         Some(stamped.status.clone())
+    }
+
+    /// Whether motordevCom's `motor_callback` for the post stamped `seq`
+    /// processes the record (motordevCom.cc:555-556): not for a post an
+    /// earlier band pass read, as C's own callback for it would have.
+    fn motor_callback(&mut self, seq: u64) -> bool {
+        if self.consumed_seq < seq {
+            return self.need_update();
+        }
+        self.nothing_new = self.band_consumed < seq;
+        self.nothing_new
     }
 
     /// The status init_record reads, then takes with motorRecord's
@@ -516,7 +560,8 @@ impl Bound {
             MotorDset::MotordevCom => {
                 // Copied here, not on the band as C copies it (motordevCom.cc:
                 // 541-548): a put before the band runs reads the post, and the
-                // queued pass then skips instead of landing stale after it.
+                // queued pass then reads nothing new instead of landing it
+                // stale after the put.
                 ds.copy_post(status);
                 if ds.callbacks.init_sem.is_some() || !ds.callbacks.accepting {
                     ds.init_callback();
@@ -527,19 +572,11 @@ impl Bound {
                 };
                 drop(ds);
                 let state = self.device_state.clone();
-                let record = record.to_owned();
+                let trace = self.trace.clone();
+                let seq = status.seq;
                 db.0.spawn_callback(
                     epics_base_rs::runtime::task::CallbackPriority::Medium,
-                    async move {
-                        let unread = |ds: &mut MotorDeviceState| {
-                            if ds.need_update() {
-                                IoIntrAction::Process
-                            } else {
-                                IoIntrAction::Skip
-                            }
-                        };
-                        call_back(&state, &record, unread, |_| {});
-                    },
+                    async move { run_motor_callback(state, trace, seq) },
                 );
             }
             MotorDset::DevMotorSim => {
@@ -763,6 +800,13 @@ pub(crate) mod passes {
                 std::thread::sleep(Duration::from_millis(1));
             }
             self.take()
+        }
+
+        /// The record disabled (`DISA == DISV`), so `dbProcess` skips it.
+        pub(crate) fn disable(&self, disabled: bool) {
+            let rec = self.1.get_record(NAME).unwrap();
+            let mut inst = rec.write();
+            inst.common.disa = i16::from(disabled) * inst.common.disv;
         }
     }
 
@@ -1074,37 +1118,123 @@ mod tests {
         drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
     }
 
-    // A put that reads a motordevCom post before the band processes it
-    // leaves that process nothing new; it runs no NOTHING_DONE pass, which
-    // would ask the driver for GET_INFO (motorRecord.cc:2546-2557).
-    #[test]
-    fn a_motordevcom_post_a_put_read_first_is_not_processed_again() {
+    /// The medium band held until the sender is dropped or sent to.
+    fn medium_band_held() -> std::sync::mpsc::Sender<()> {
         use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
-        let axis = AxisSubscribers::new();
-        let state = new_shared_state();
-        let trace = Arc::<MotorTrace>::default();
-        let reads = passes::bind(&state, &trace);
-        state.lock().unwrap().set_dset(MotorDset::MotordevCom);
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        axis.attach(state.clone(), tx, trace);
         let (release, held) = std::sync::mpsc::channel::<()>();
         drop(spawn_background(CallbackPriority::Medium, async move {
             let _ = held.recv();
         }));
-        assert!(axis.post(at(1.0)).is_empty());
-        let put_read = state.lock().unwrap().update_values();
+        release
+    }
+
+    /// A motordevCom record bound to `axis`, seeded with the axis' cache at
+    /// 0 as `readGenericPointer` returns it.
+    fn motordevcom_record(axis: &AxisSubscribers) -> (SharedDeviceState, passes::Reads) {
+        let state = new_shared_state();
+        let trace = Arc::<MotorTrace>::default();
+        let reads = passes::bind(&state, &trace);
+        state.lock().unwrap().set_dset(MotorDset::MotordevCom);
+        axis.store(at(0.0));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        axis.attach(state.clone(), tx, trace);
+        (state, reads)
+    }
+
+    fn positions(reads: Vec<Option<MotorStatus>>) -> Vec<Option<f64>> {
+        reads.into_iter().map(|s| s.map(|s| s.position())).collect()
+    }
+
+    /// Each pass's read of a motordevCom record once the band, held through
+    /// `steps`, has run: a step posts its position, or with `None` is a
+    /// put's pass reading off the band.
+    fn band_reads(steps: &[Option<f64>]) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+        let axis = AxisSubscribers::new();
+        let (state, reads) = motordevcom_record(&axis);
+        let release = medium_band_held();
+        let mut put_reads = Vec::new();
+        for step in steps {
+            match step {
+                Some(position) => assert!(axis.post(at(*position)).is_empty()),
+                None => put_reads.push(read(&mut state.lock().unwrap())),
+            }
+        }
         release.send(()).unwrap();
-        assert!(axis.post(at(2.0)).is_empty());
         medium_band_drained();
-        let read: Vec<_> = reads
-            .take()
-            .into_iter()
-            .map(|s| s.map(|s| s.position()))
-            .collect();
+        (put_reads, positions(reads.take()))
+    }
+
+    // A put that reads a motordevCom post before the band processes it
+    // leaves that process nothing new, and motor_callback processes anyway
+    // (motordevCom.cc:555-556).
+    #[test]
+    fn a_motordevcom_post_a_put_read_first_is_processed_with_nothing_new() {
         assert_eq!(
-            (put_read.map(|s| s.position()), read),
-            (Some(1.0), vec![Some(2.0)])
+            band_reads(&[Some(1.0), None]),
+            (vec![Some(1.0)], vec![None])
         );
+    }
+
+    // The pass a put's read owes reads nothing new before the next post's
+    // pass reads that post, as C's two callbacks would.
+    #[test]
+    fn a_motordevcom_post_after_a_put_read_waits_for_the_owed_pass() {
+        assert_eq!(
+            band_reads(&[Some(1.0), None, Some(2.0)]),
+            (vec![Some(1.0)], vec![None, Some(2.0)])
+        );
+    }
+
+    // A put that reads past two queued posts owes one pass, reading
+    // nothing new, as C's put in one callback's window would.
+    #[test]
+    fn a_put_read_past_two_motordevcom_posts_owes_one_pass() {
+        assert_eq!(
+            band_reads(&[Some(1.0), Some(2.0), None]),
+            (vec![Some(2.0)], vec![None])
+        );
+    }
+
+    // Two posts queued on the band take one pass: the first's reads the
+    // second, whose own pass would read nothing new and ask GET_INFO
+    // (motorRecord.cc:2546-2557).
+    #[test]
+    fn a_motordevcom_post_an_earlier_band_pass_read_is_not_processed_again() {
+        assert_eq!(
+            band_reads(&[Some(1.0), Some(2.0)]),
+            (vec![], vec![Some(2.0)])
+        );
+    }
+
+    // The bind's cache, read by the startup pass, had no callback: it owes
+    // the next post's pass nothing.
+    #[test]
+    fn a_motordevcom_read_of_the_bind_cache_owes_no_pass() {
+        assert_eq!(
+            band_reads(&[None, Some(1.0)]),
+            (vec![Some(0.0)], vec![Some(1.0)])
+        );
+    }
+
+    // A callback whose pass `dbProcess` skips leaves nothing on the next
+    // read: here a put's, which reads the post after it.
+    #[test]
+    fn a_motordevcom_pass_the_record_skips_leaves_the_next_read_whole() {
+        let axis = AxisSubscribers::new();
+        let (state, reads) = motordevcom_record(&axis);
+        let release = medium_band_held();
+        assert!(axis.post(at(1.0)).is_empty());
+        assert_eq!(read(&mut state.lock().unwrap()), Some(1.0));
+        reads.disable(true);
+        drop(release);
+        medium_band_drained();
+        reads.disable(false);
+        let release = medium_band_held();
+        assert!(axis.post(at(2.0)).is_empty());
+        assert_eq!(read(&mut state.lock().unwrap()), Some(2.0));
+        drop(release);
+        medium_band_drained();
+        assert_eq!(positions(reads.take()), [None]);
     }
 
     #[test]

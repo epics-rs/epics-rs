@@ -3883,12 +3883,13 @@ impl LinkInputs {
     }
 }
 
-/// C `dbProcess`'s `disa == disv` return (`dbAccess.c:570-593`), with
-/// `$diss` the DISS it raises. The engine arm expands it in place: called
-/// out of line, even cold, it cost calc ~30 instructions a cycle that never
-/// takes it. The owned arm reaches it through [`PvDatabase::process_disabled`].
+/// C `dbProcess`'s `disa == disv` return (`dbAccess.c:570-593`). DISS is
+/// read here, after the SDIS read that may have written it (`:582`). The
+/// engine arm expands it in place: called out of line, even cold, it cost
+/// calc ~30 instructions a cycle that never takes it. The owned arm reaches
+/// it through [`PvDatabase::process_disabled`].
 macro_rules! disabled_exit {
-    ($guard:ident, $traced:ident, $diss:ident) => {{
+    ($guard:ident, $traced:ident) => {{
         let notify = {
             let instance = $guard.hold();
             // C `dbAccess.c:570-571`.
@@ -3912,7 +3913,8 @@ macro_rules! disabled_exit {
             // the SDIS read raised stays pending for the next enabled cycle.
             if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
                 use crate::server::recgbl::EventMask;
-                instance.common.sevr = crate::server::record::AlarmSeverity::from_u16($diss as u16);
+                instance.common.sevr =
+                    crate::server::record::AlarmSeverity::from_u16(instance.common.diss as u16);
                 instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
                 instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
                 instance.common.nsta = 0;
@@ -7146,8 +7148,7 @@ impl PvDatabase {
         let (status, call) = {
             let instance = guard.hold();
             if instance.common.disa == instance.common.disv {
-                let diss = instance.common.diss;
-                Self::process_disabled(guard, traced, diss);
+                Self::process_disabled(guard, traced);
                 return Some(Ok(()));
             }
             let mut snapshot = crate::server::record::ProcessSnapshot::new();
@@ -7178,8 +7179,8 @@ impl PvDatabase {
     /// [`disabled_exit!`] for the owned arm, kept out of its line.
     #[cold]
     #[inline(never)]
-    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool, diss: i16) {
-        disabled_exit!(guard, traced, diss);
+    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool) {
+        disabled_exit!(guard, traced);
     }
 
     /// [`Self::process_cycle`] in a frame of its own, for a hop frame: the
@@ -7267,32 +7268,31 @@ impl PvDatabase {
             // `DISV=3` does NOT disable the record in C (softIoc-verified).
             // Handing back the constant here disabled it forever.
             //
-            // Which of the two it is, is asked in the guard that reads DISV and
-            // DISS: a record with no SDIS source still honours a DISA a client
-            // put there, so the test below stays, but the link clone, the read
-            // and the second guard that re-reads DISA after it all belong to
-            // the sourced case alone.
+            // Which of the two it is, is asked in the guard that compares DISA
+            // with DISV: a record with no SDIS source still honours a DISA a
+            // client put there, so the test below stays, but the link clone, the
+            // read and the second guard that compares them after it all belong
+            // to the sourced case alone. That guard reads DISV anew, as C's
+            // `:569` does: the read may process a source that writes it.
             //
             // The same guard answers the cycle's PACT-exit question. C reads
-            // DISA/DISV/DISS and the record's notify state under the one
+            // DISA/DISV and the record's notify state under the one
             // `dbScanLock`; the port asked for them in two acquisitions with
             // nothing but read-only tests in between.
-            let (sdis_link, disv, diss, disa) = {
+            let (sdis_link, disabled) = {
                 let instance = guard.hold();
                 let sourced = !PLAIN && !instance.parsed_sdis.is_constant();
                 no_sim_pact_exit = instance.pact_exit_without_release();
                 (
                     sourced.then(|| Arc::clone(instance.parsed_sdis.shared())),
-                    instance.common.disv,
-                    instance.common.diss,
-                    instance.common.disa,
+                    instance.common.disa == instance.common.disv,
                 )
             };
 
             // `dbProcess` returns this read's status when the record is disabled
             // (`dbAccess.c:566-572`).
             let mut sdis_status = Ok(());
-            let disa = match sdis_link {
+            let disabled = match sdis_link {
                 Some(sdis_link) => {
                     guard.release();
                     // C `dbGetLink(&prec->sdis, DBR_SHORT, &prec->disa)`, the
@@ -7309,16 +7309,16 @@ impl PvDatabase {
                     if matches!(fetch, crate::server::recgbl::simm::LinkFetch::Failed) {
                         sdis_status = Err(DbStatus::FAILED);
                     }
+                    let instance = guard.hold();
                     if let Some(val) = fetch.value() {
-                        let disa_val = val.to_dbf_i16().unwrap_or(0);
-                        guard.hold().common.disa = disa_val;
+                        instance.common.disa = val.to_dbf_i16().unwrap_or(0);
                     }
-                    guard.hold().common.disa
+                    instance.common.disa == instance.common.disv
                 }
-                None => disa,
+                None => disabled,
             };
-            if disa == disv {
-                disabled_exit!(guard, traced, diss);
+            if disabled {
+                disabled_exit!(guard, traced);
                 return sdis_status.map_err(CaError::ProcessStatus);
             }
         }

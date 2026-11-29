@@ -427,9 +427,6 @@ impl IocBuilder {
                 LinkInit::Build,
             )
             .await?;
-        // On the pool `begin_mode`'s `callbackInit` built, where C's
-        // `asCaStart` runs from inside `asInit` (`asDbLib.c:147`).
-        super::access_security::start_acf_watchers(&db);
         let err = |line: &str| crate::stderr_println!("{line}");
         if !crate::server::ioc_app::build_as_init(&db, &out, &err) {
             return Err(crate::server::ioc_app::as_init_failed());

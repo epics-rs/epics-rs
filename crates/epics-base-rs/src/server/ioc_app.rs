@@ -1995,8 +1995,14 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
 /// `iocBuilding`. Nothing here re-words the REASON: C `asInitFile` reports
 /// an unreadable or unparseable ACF itself and hands back only a status
 /// (`asLibRoutines.c:174-190`).
+///
+/// Every build's `asInit` comes through here, so this is where the cell's
+/// watchers start: C's `asInitCommon` runs `asCaStart` for any IOC
+/// (`asDbLib.c:147`), on the pool this build's `callbackInit` built.
 #[must_use]
-pub(crate) fn build_as_init(db: &PvDatabase, out: &dyn Fn(&str), err: &dyn Fn(&str)) -> bool {
+pub(crate) fn build_as_init(db: &Arc<PvDatabase>, out: &dyn Fn(&str), err: &dyn Fn(&str)) -> bool {
+    // Before the load, so the load waits for the first readings.
+    access_security::start_acf_watchers(db);
     let as_init = crate::server::iocsh::as_init(db.acf(), err);
     if let Some(message) = as_init.message() {
         out(message);
@@ -2349,13 +2355,6 @@ impl IocBuild {
             return Err(CaError::InvalidValue(build_refusal()));
         };
 
-        // Both of this IOC's access-security watchers spawn on the pool
-        // `BuildSequence::begin`'s `callbackInit` just built (C `asCaStart`,
-        // reached from `asInitCommon`, `asDbLib.c:147`). They are the reason
-        // moving `background_init` alone changed nothing: the cell used to be
-        // created watching, and that spawn built the pool before the script
-        // ran.
-        access_security::start_acf_watchers(&db);
         ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
         if !build_as_init(&db, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
@@ -5226,6 +5225,38 @@ mod lifecycle_tests {
         // No wait: the `scan-%g` threads holding it are joined, as C's
         // `scanStop` joins them (`dbScan.c:173-176`).
         assert_eq!(published.strong_count(), 0);
+    }
+
+    /// C `asInitCommon` runs `asCaStart` for any IOC (`asDbLib.c:147`), so
+    /// the bare shell's `asInit` returns with the ACF's inputs read, as
+    /// `asprules` shows on softIoc R7.0.10.
+    #[epics_macros_rs::epics_test]
+    async fn a_bare_build_serves_the_acf_inputs() {
+        let dir = tempfile::tempdir().expect("fixture root");
+        let acf = dir.path().join("gate.acf");
+        std::fs::write(
+            &acf,
+            r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#,
+        )
+        .unwrap();
+        let db = Arc::new(PvDatabase::new());
+        db.add_record(
+            "rv",
+            Box::new(crate::server::records::ai::AiRecord::new(5.0)),
+        )
+        .await
+        .unwrap();
+        db.put_record_field_from_ca("rv", "VAL", crate::types::EpicsValue::Double(5.0))
+            .await
+            .unwrap();
+        db.acf()
+            .set_as_filename(Some(acf.to_str().unwrap().as_bytes().to_vec()));
+        build_and_run_on(&db).await;
+        assert_eq!(
+            String::from_utf8(db.acf().load_full().unwrap().dump_rules(None)).unwrap(),
+            "ASG(DEFAULT) {\n\tINPA(rv) value=5.000000\n\
+             \tRULE(1,READ,NOTRAPWRITE) {\n\t\tCALC(\"A>1\") result=TRUE\n\t}\n}\n"
+        );
     }
 
     /// C `initDatabase` puts `iocShutdown` on the exit callbacks

@@ -597,7 +597,6 @@ async fn op_get_default_attempt(
         // Refill the slot with a fresh oneshot, send GET, await
         // single response. If anything goes wrong we fall through
         // to the cold path which re-establishes the cache.
-        let warm_ioid = warm.ioid;
         match try_warm_get(&server, &codec, &warm, op_timeout).await {
             Ok(Some((intro, value, changed))) => {
                 // Re-cache so the next call also takes the fast path.
@@ -610,13 +609,12 @@ async fn op_get_default_attempt(
                 });
             }
             Ok(None) | Err(_) => {
-                // Abandon the cached op before the cold INIT allocates
-                // a new one, as pvxs `_cancel` drops an op a refused
-                // re-exec left `Idle` (`clientget.cpp:201-203`, `:524`).
-                server.cancel_op(warm_ioid);
                 // Cache stale (server forgot ioid, channel reset, etc.).
                 // Fall through to cold path; do NOT restore the cache
-                // — the next cold success will refill it.
+                // — the next cold success will refill it. Dropping
+                // `warm` below abandons the op before the cold INIT
+                // allocates a new one, as pvxs `_cancel` drops an op a
+                // refused re-exec left `Idle` (`clientget.cpp:524`).
             }
         }
     }
@@ -754,8 +752,7 @@ fn take_warm_get(
     if Arc::ptr_eq(&cached_server, server) && cached.sid == sid && server.is_alive() {
         Some(cached)
     } else {
-        // Wrong server / sid — drop. Reader's by_ioid entry will be
-        // GC'd when the connection tears down.
+        // Wrong server / sid: dropping `cached` ends its op.
         None
     }
 }

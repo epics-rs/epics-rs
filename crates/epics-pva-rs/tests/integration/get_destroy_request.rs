@@ -13,10 +13,15 @@
 //! `_cancel` sends an `Idle` op's DESTROY outside its channel's tx count
 //! (`clientget.cpp:201-203`), where only `sendReply` counts (`:339`).
 //!
+//! A cached op nobody will reuse is destroyed: a warm GET whose caller stops
+//! waiting is an op cancelled in `Exec`, which `_cancel` destroys
+//! (`clientget.cpp:201-203`), and a channel dropped from the cache takes its
+//! cached op with it. One test per way the cached op is abandoned.
+//!
 //! The scripted server serves one PV, answers each GET EXEC as its test's
 //! [`Exec`] rule says, and records what the client sends.
 
-// RTEMS-EXEC-MODEL-ALLOW(4): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -97,6 +102,8 @@ enum Exec {
     DestroyChannel,
     /// An error status.
     Refuse,
+    /// No reply.
+    Ignore,
 }
 
 /// Server-wide, as a client re-creates a destroyed channel on a new circuit.
@@ -207,6 +214,7 @@ async fn serve_conn(
                             Status::error("refused").write_into(ORDER, &mut p);
                             Some(app_frame(Command::Get.code(), p))
                         }
+                        Exec::Ignore => None,
                         Exec::DestroyChannel => {
                             let _ = seen.send(Seen::DestroyedChannel { sid, ioid });
                             let mut p = Vec::new();
@@ -384,4 +392,90 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
         "the channel's tx must count the warm GET and the cold INIT and EXEC, and not \
          the abandoned op's DESTROY (pvxs _cancel, clientget.cpp:201-203). Frames: {frames:?}"
     );
+}
+
+/// Caches the op of `name`'s default GET and returns its ioid, with every
+/// frame the server saw so far consumed.
+async fn cache_op(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedReceiver<Seen>) -> u32 {
+    tokio::time::timeout(Duration::from_secs(10), client.pvget(name))
+        .await
+        .expect("caching pvget timed out")
+        .expect("caching pvget");
+    // The server recorded the GET before answering it.
+    let mut ioid = None;
+    while let Ok(ev) = seen.try_recv() {
+        if let Seen::Init { ioid: i, .. } = ev {
+            ioid = Some(i);
+        }
+    }
+    ioid.expect("the caching pvget sent no INIT")
+}
+
+/// Asserts that, within [`WINDOW`], the client sent DESTROY_REQUEST for
+/// the cached op `ioid`.
+async fn assert_destroyed(entry: &str, ioid: u32, seen: &mut mpsc::UnboundedReceiver<Seen>) {
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
+        frames.push(ev);
+        if matches!(ev, Seen::Destroy { ioid: i, .. } if i == ioid) {
+            return;
+        }
+    }
+    panic!(
+        "{entry}: the client abandoned the cached op {ioid:#x} without a DESTROY_REQUEST: {frames:?}"
+    );
+}
+
+/// The second GET EXEC goes unanswered.
+fn ignore_second(n: usize) -> Exec {
+    match n {
+        2 => Exec::Ignore,
+        _ => Exec::Data,
+    }
+}
+
+/// How long a caller waits for an unanswered warm GET, well inside the
+/// client's op timeout.
+const GIVE_UP: Duration = Duration::from_millis(300);
+
+/// A warm GET whose caller gives up before the server answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_warm_get_destroys_its_op() {
+    let (addr, mut seen) = spawn_server(ignore_second).await;
+    let client = client(addr);
+    let warm = cache_op(&client, "B22:PV", &mut seen).await;
+    let got = tokio::time::timeout(GIVE_UP, client.pvget("B22:PV")).await;
+    assert!(got.is_err(), "the unanswered warm GET returned: {got:?}");
+    assert_destroyed("cancelled warm pvget", warm, &mut seen).await;
+}
+
+/// `pvget_many`'s warm GET whose caller gives up before the server answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_pvget_many_warm_get_destroys_its_op() {
+    let (addr, mut seen) = spawn_server(ignore_second).await;
+    let client = client(addr);
+    let warm = cache_op(&client, "B22:PV", &mut seen).await;
+    let got = tokio::time::timeout(GIVE_UP, client.pvget_many(&["B22:PV"])).await;
+    assert!(got.is_err(), "the unanswered warm GET returned: {got:?}");
+    assert_destroyed("cancelled pvget_many", warm, &mut seen).await;
+}
+
+/// A channel dropped from the cache with its op cached, while another
+/// channel keeps the circuit open. pvxs has no cached op, and its dropped
+/// channel sends DESTROY_CHANNEL (`client.cpp:185`), which this client never
+/// sends; the cached op's DESTROY_REQUEST is what frees the server's op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_dropped_from_the_cache_destroys_its_cached_op() {
+    let (addr, mut seen) = spawn_server(|_| Exec::Data).await;
+    let client = client(addr);
+    cache_op(&client, "B22:OTHER", &mut seen).await;
+    let warm = cache_op(&client, "B22:PV", &mut seen).await;
+    client
+        .cache_clear_action(
+            "B22:PV",
+            epics_pva_rs::client_native::context::CacheAction::Drop,
+        )
+        .await;
+    assert_destroyed("dropped channel", warm, &mut seen).await;
 }

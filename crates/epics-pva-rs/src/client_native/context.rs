@@ -2309,15 +2309,9 @@ impl PvaClient {
                     // the cached warm GET this `warm` was
                     // taken from already became stale (server send
                     // failed). Restoring it later would re-use the
-                    // dead (sid, ioid) on the next pvget_many call.
-                    // Mark the cache as gone here so the loop below
-                    // skips the restore. Mirror pvxs `clientget.cpp:
-                    // 188-200`: on send failure, clear the reusable
-                    // slot so the next call falls back to a cold
-                    // INIT.
-                    let _ = req.warm.server.upgrade().map(|srv| {
-                        srv.unregister_ioid(req.warm.ioid);
-                    });
+                    // dead (sid, ioid) on the next pvget_many call,
+                    // so the loop below drops it instead, which ends
+                    // its op.
                     results[req.idx] = Err(PvaError::Protocol("server send failed".into()));
                 }
             }
@@ -2344,9 +2338,9 @@ impl PvaClient {
             // predicate is the dedicated `failed_warm` set — using
             // `results[idx].is_err()` here would skip every warm request
             // because the result vector starts as `Err(Timeout)`.
-            // Phase-2 already cleared the oneshot slot and unregistered
-            // the IOID for these failed reqs, so the cache is correctly
-            // not restored (the `warm` is dropped here).
+            // Phase-2 already cleared the oneshot slot for these failed
+            // reqs; the cache is not restored and dropping `warm` here
+            // ends its op.
             if failed_warm.contains(&wi) {
                 continue;
             }
@@ -2388,11 +2382,6 @@ impl PvaClient {
             // implicit abandon.
             if value.is_ok() {
                 *channel.cached_get.lock() = Some(warm);
-            } else {
-                // Tear down the abandoned (sid, ioid) — best effort.
-                if let Some(srv) = warm.server.upgrade() {
-                    srv.cancel_op(warm.ioid);
-                }
             }
             results[idx] = value;
         }

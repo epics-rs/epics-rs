@@ -7,8 +7,25 @@
 use std::sync::{Arc, Mutex};
 
 use epics_base_rs::error::CaError;
+use epics_base_rs::server::db_server::{DbServer, InitFn, db_register_server, server_init};
 use epics_base_rs::server::ioc_app::{IocApplication, ServerInitArgs};
 use epics_base_rs::server::iocsh::registry::{ArgValue, CommandDef, CommandOutcome};
+
+/// List a `probe` server whose init is `init`, as a registrar does.
+fn register_probe(init: InitFn) {
+    assert!(db_register_server(DbServer {
+        name: "probe",
+        report: None,
+        client: None,
+        init: Some(init),
+    }));
+}
+
+fn failing_init() -> InitFn {
+    server_init(|_args: ServerInitArgs| async {
+        Err::<(), _>(CaError::InvalidValue("probe: port held".into()))
+    })
+}
 
 fn mark(into: Arc<Mutex<Vec<String>>>) -> CommandDef {
     CommandDef::new(
@@ -45,12 +62,10 @@ async fn a_failed_server_init_stops_every_script_level() {
         "server_init_failure_outer.cmd",
         &[&format!("iocshLoad {inner}"), "markLine outer-after"],
     );
+    register_probe(failing_init());
     let err = IocApplication::new()
         .port(0)
         .register_startup_command(mark(ran.clone()))
-        .register_server_init("probe", |_args: ServerInitArgs| async {
-            Err::<(), _>(CaError::InvalidValue("probe: port held".into()))
-        })
         .register_after_init(|| panic!("iocRun must not be reached"))
         .startup_script(&outer)
         .run(|_config| async { panic!("the runner must not be started") })
@@ -69,11 +84,11 @@ async fn a_failed_server_init_stops_every_script_level() {
 async fn a_server_init_hands_its_state_to_the_runner() {
     let got = Arc::new(Mutex::new(None));
     let seen = got.clone();
+    register_probe(server_init(|args: ServerInitArgs| async move {
+        Ok::<_, CaError>(args.port)
+    }));
     IocApplication::new()
         .port(0)
-        .register_server_init("probe", |args: ServerInitArgs| async move {
-            Ok::<_, CaError>(args.port)
-        })
         .startup_script(&script("server_init_state.cmd", &["iocInit"]))
         .run(move |mut config| async move {
             *seen.lock().unwrap() = Some((
@@ -95,11 +110,9 @@ async fn a_server_init_hands_its_state_to_the_runner() {
 /// `_main_` of its own instead of waiting behind the parked one forever.
 #[epics_macros_rs::epics_test]
 async fn a_job_after_the_failed_ioc_init_runs_on_a_main_of_its_own() {
+    register_probe(failing_init());
     let err = IocApplication::new()
         .port(0)
-        .register_server_init("probe", |_args: ServerInitArgs| async {
-            Err::<(), _>(CaError::InvalidValue("probe: port held".into()))
-        })
         .startup_script(&script("server_init_failure_then_job.cmd", &["iocInit"]))
         .run(|_config| async { panic!("the runner must not be started") })
         .await

@@ -118,24 +118,20 @@ record(mbbi, "RIG:MBBI") {
     field(SCAN, "Passive")
 }
 "#;
-    let args = epics_base_rs::server::ioc_app::ServerInitArgs {
-        port,
-        tcp_port: Some(port),
-    };
+    epics_ca_rs::server::iocsh::register_ca_db_server();
     let mut ioc = IocBuilder::new()
         .db_string(db, &HashMap::new())?
         .register_device_support("mbbi", &ENUM_PROP, || Box::<EnumProp>::default())
-        .register_server_init(
-            epics_ca_rs::server::RSRV_SERVER,
-            args,
-            epics_ca_rs::server::rsrv_init,
-        )
+        .server_args(epics_base_rs::server::ioc_app::ServerInitArgs {
+            port,
+            tcp_port: Some(port),
+        })
         .build_ioc()
         .await?;
-    let server = CaServerBuilder::serving(ioc.database().clone(), None, None)
-        .port(port)
-        .tcp_port(port)
-        .bound_at_init(ioc.servers());
+    let sockets = epics_ca_rs::server::take_rsrv_sockets(ioc.servers()).ok_or_else(|| {
+        epics_base_rs::error::CaError::InvalidValue("rsrv is not on the server list".into())
+    })?;
+    let server = CaServerBuilder::serving(ioc.database().clone(), None, None).bound(sockets);
     ioc.run().await;
     let server = server.build().await?;
     epics_libcom_rs::stderr_println!("[ioc] serving RIG:MBBI on CA port {port}");

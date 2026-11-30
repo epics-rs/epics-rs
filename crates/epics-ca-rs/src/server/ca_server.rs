@@ -71,8 +71,8 @@ pub struct CaServerBuilder {
     /// "trust the username string" behaviour.
     #[cfg(feature = "cap-tokens")]
     cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
-    /// Sockets `iocInit` already bound ([`Self::bound_at_init`]); `None`
-    /// binds in [`Self::build`].
+    /// Sockets `iocInit` already bound ([`Self::bound`]); `None` binds in
+    /// [`Self::build`].
     bound: Option<RsrvSockets>,
 }
 
@@ -143,13 +143,11 @@ impl CaServerBuilder {
         }
     }
 
-    /// Serve on the sockets `iocInit` bound, when RSRV's init ran; the
-    /// port settings are then the ones it bound with.
-    pub fn bound_at_init(
-        mut self,
-        servers: &mut epics_base_rs::server::ioc_app::InitializedServers,
-    ) -> Self {
-        self.bound = servers.take::<RsrvSockets>(crate::server::RSRV_SERVER);
+    /// Serve on the sockets RSRV's init bound at `iocInit`
+    /// ([`take_rsrv_sockets`](crate::server::take_rsrv_sockets)); the port
+    /// settings are then the ones it bound with.
+    pub fn bound(mut self, sockets: RsrvSockets) -> Self {
+        self.bound = Some(sockets);
         self
     }
 

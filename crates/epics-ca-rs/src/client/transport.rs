@@ -1307,7 +1307,7 @@ pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRec
     }
     #[cfg(any(exec_backend, ca_blocking_client))]
     {
-        dial_blocking(server_addr).await
+        dial_blocking(&CA_DIAL_POOL, server_addr).await
     }
 }
 
@@ -1353,9 +1353,9 @@ pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRec
 /// so a name server that is down leaked without a ceiling for as long as the
 /// IOC ran.
 ///
-/// The dial thread therefore comes from [`CA_DIAL_POOL`] — at most
-/// `MAX_DIAL_WORKERS` permanent workers for the whole process — and is
-/// returned to it when the connect resolves. The bound is by construction:
+/// The dial thread therefore comes from `pool` — [`CA_DIAL_POOL`] for every
+/// circuit `dial_ca` opens, at most `MAX_DIAL_WORKERS` permanent workers for
+/// the whole process — and is returned to it when the connect resolves. The bound is by construction:
 /// past the first dial at each concurrency level there is nothing left to
 /// create, whatever the redial cadence. See `runtime::blocking_io::DialPool`.
 ///
@@ -1380,12 +1380,15 @@ pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRec
 /// (`connect_server`'s map lookup), so the re-offer loop cannot produce it by
 /// retrying one address.
 #[cfg(any(exec_backend, ca_blocking_client))]
-async fn dial_blocking(server_addr: SocketAddr) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+async fn dial_blocking(
+    pool: &'static epics_base_rs::runtime::blocking_io::DialPool,
+    server_addr: SocketAddr,
+) -> Option<(CaCircuit, OsRecvQueueProbe)> {
     use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
 
     #[cfg(feature = "bringup-probes")]
     let attempt = CA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let dialed_rx = match CA_DIAL_POOL.dial(server_addr) {
+    let dialed_rx = match pool.dial(server_addr) {
         Ok(rx) => rx,
         Err(e) => {
             tracing::warn!(server = %server_addr, error = %e, "cannot start the circuit dial thread");
@@ -7094,7 +7097,7 @@ mod circuit_keepalive_tests {
 #[cfg(all(test, exec_backend, target_os = "linux"))]
 mod dial_pool_tests {
     use super::*;
-    use epics_base_rs::runtime::blocking_io::MAX_DIAL_WORKERS;
+    use epics_base_rs::runtime::blocking_io::{DialPool, MAX_DIAL_WORKERS};
 
     /// A local address whose SYNs the kernel drops, with saturation
     /// *verified* rather than assumed.
@@ -7144,22 +7147,20 @@ mod dial_pool_tests {
         }
     }
 
-    /// Every thread this client creates for a dial, whatever shape the dial
-    /// seam has.
+    /// Every thread created for a dial on the pool named `prefix`, whatever
+    /// shape the dial seam has.
     ///
-    /// Both prefixes on purpose: `"CAC-connect <addr>"` is the per-attempt
-    /// thread the pool replaced and `"CAC-dial <n>"` is a pool worker, so a
-    /// count taken through this function is comparable across the change and
-    /// the bound below is asserted against the old shape as well as the new
-    /// one. (`comm` is truncated to 15 bytes, so both are matched on their
-    /// stable prefix.)
-    fn dial_threads() -> usize {
+    /// `"CAC-connect <addr>"` too, on purpose: it is the per-attempt thread the
+    /// pool replaced, so the bound below is asserted against the old shape as
+    /// well as the new one. (`comm` is truncated to 15 bytes, so both are
+    /// matched on their stable prefix.)
+    fn dial_threads(prefix: &str) -> usize {
         std::fs::read_dir("/proc/self/task")
             .expect("task dir")
             .filter(|e| {
                 let Ok(e) = e else { return false };
                 std::fs::read_to_string(e.path().join("comm"))
-                    .is_ok_and(|c| c.starts_with("CAC-connect") || c.starts_with("CAC-dial"))
+                    .is_ok_and(|c| c.starts_with("CAC-connect") || c.starts_with(prefix))
             })
             .count()
     }
@@ -7198,9 +7199,11 @@ mod dial_pool_tests {
         // Long enough to outgrow the bound it asserts, whatever the bound is
         // set to.
         const DIALS: usize = MAX_DIAL_WORKERS * 3;
+        const PREFIX: &str = "CAC-dial-seq";
+        static POOL: DialPool = DialPool::new(PREFIX, CAC_RECV_PRIORITY);
 
         let (addr, _listener, _fillers) = syn_blackhole();
-        let before = dial_threads();
+        let before = dial_threads(PREFIX);
 
         for i in 0..DIALS {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -7210,7 +7213,7 @@ mod dial_pool_tests {
                     let _ = tx.send(
                         epics_base_rs::runtime::task::timeout(
                             Duration::from_millis(200),
-                            dial_blocking(addr),
+                            dial_blocking(&POOL, addr),
                         )
                         .await
                         .is_err(),
@@ -7226,7 +7229,7 @@ mod dial_pool_tests {
             );
         }
 
-        let after = dial_threads();
+        let after = dial_threads(PREFIX);
         assert!(
             after <= before + MAX_DIAL_WORKERS,
             "{DIALS} sequential dial attempts created {} dial threads (from \
@@ -7266,9 +7269,10 @@ mod dial_pool_tests {
     #[test]
     fn abandoned_dial_leaks_no_socket_and_returns_its_worker() {
         use std::future::Future;
+        static POOL: DialPool = DialPool::new("CAC-dial-abn", CAC_RECV_PRIORITY);
 
         let (addr, listener, fillers) = syn_blackhole();
-        let mut fut = Box::pin(dial_blocking(addr));
+        let mut fut = Box::pin(dial_blocking(&POOL, addr));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         // The first poll submits the dial and parks on the oneshot.
         assert!(
@@ -7280,7 +7284,7 @@ mod dial_pool_tests {
         // the *child* — `std`'s `Builder::name` is applied inside the spawned
         // closure — so between `pthread_create` returning to `dial()` and the
         // worker's first instruction the thread exists under its parent's
-        // `comm` and `dial_threads()` reports 0. `dial()` runs to completion
+        // `comm` and a `/proc` scan reports 0. `dial()` runs to completion
         // inside this very poll, so that window is exactly where the sample
         // below falls, and under a loaded suite the child loses the race often
         // enough to fail the run. `worker_count()` is incremented under the
@@ -7288,7 +7292,7 @@ mod dial_pool_tests {
         // the same fact — one worker now owns this connect — with no dependency
         // on when the child is scheduled.
         assert_eq!(
-            CA_DIAL_POOL.worker_count(),
+            POOL.worker_count(),
             1,
             "the first poll must have handed the connect to a dial worker"
         );
@@ -7341,7 +7345,7 @@ mod dial_pool_tests {
         epics_base_rs::runtime::task::Reactor::current()
             .expect("the exec backend's executor is process-global")
             .spawn(async move {
-                let _ = tx.send(dial_blocking(live_addr).await.is_some());
+                let _ = tx.send(dial_blocking(&POOL, live_addr).await.is_some());
             });
         assert!(
             rx.recv_timeout(Duration::from_secs(6))
@@ -7349,7 +7353,7 @@ mod dial_pool_tests {
             "a dial to a live listener must succeed"
         );
         assert_eq!(
-            dial_threads(),
+            POOL.worker_count(),
             1,
             "the worker that finalised the abandoned socket must serve the \
              next dial, not be replaced by a fresh thread"

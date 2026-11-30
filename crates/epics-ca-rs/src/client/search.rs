@@ -960,13 +960,17 @@ pub(crate) async fn run_search_engine(
     attempts: SearchAttempts,
 ) {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
+    let conn_tmo = super::transport::connection_timeout();
     let Some(transport) = SearchTransport::bind_udp(addr_list) else {
         return;
     };
     run_engine(
         reactor,
         transport,
-        nameserver_entries,
+        NameServers {
+            entries: nameserver_entries,
+            conn_tmo,
+        },
         request_rx,
         response_tx,
         attempts,
@@ -1000,6 +1004,9 @@ pub(crate) async fn run_search_engine(
 /// Returns the engine future rather than running it, so the empty-name-server
 /// refusal is observed by the caller **before** anything is spawned.
 ///
+/// `conn_tmo` is the caller's `EPICS_CA_CONN_TMO`, which every name-service
+/// circuit runs on, as C's read `cac::connTMO`.
+///
 /// Capability-only on every backend: `CaClient` binds UDP, so nothing in this
 /// crate calls it outside the gate tests. It was the sole engine on
 /// `exec_backend` while `SearchTransport` had no UDP variant there.
@@ -1019,13 +1026,17 @@ pub(crate) fn name_servers_only_search_engine(
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
+    conn_tmo: Duration,
 ) -> epics_base_rs::error::CaResult<impl std::future::Future<Output = ()> + Send + 'static> {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
     let transport = SearchTransport::name_servers_only(&nameserver_entries)?;
     Ok(run_engine(
         reactor,
         transport,
-        nameserver_entries,
+        NameServers {
+            entries: nameserver_entries,
+            conn_tmo,
+        },
         request_rx,
         response_tx,
         attempts,
@@ -1033,10 +1044,17 @@ pub(crate) fn name_servers_only_search_engine(
     ))
 }
 
+/// The `EPICS_CA_NAME_SERVERS` circuits an engine opens, and the
+/// `EPICS_CA_CONN_TMO` they run on.
+struct NameServers {
+    entries: Vec<super::AddrEntry>,
+    conn_tmo: Duration,
+}
+
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut transport: SearchTransport,
-    nameserver_entries: Vec<super::AddrEntry>,
+    name_servers: NameServers,
     mut request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
@@ -1062,13 +1080,14 @@ async fn run_engine(
         .unwrap_or(256)
         .max(8);
     let mut nameserver_send_txs: Vec<mpsc::Sender<Vec<u8>>> = Vec::new();
-    for entry in nameserver_entries {
+    let NameServers { entries, conn_tmo } = name_servers;
+    for entry in entries {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(ns_queue_cap);
         nameserver_send_txs.push(tx);
         let resp_tx = tcp_response_tx.clone();
         let conn_reactor = reactor.clone();
         reactor.spawn(async move {
-            run_nameserver_connection(conn_reactor, entry, rx, resp_tx).await;
+            run_nameserver_connection(conn_reactor, entry, rx, resp_tx, conn_tmo).await;
         });
     }
 
@@ -1227,6 +1246,7 @@ async fn run_nameserver_connection(
     mut entry: super::AddrEntry,
     mut outgoing_rx: mpsc::Receiver<Vec<u8>>,
     response_tx: mpsc::UnboundedSender<ParsedDatagram>,
+    conn_tmo: Duration,
 ) {
     loop {
         let prev_sock = entry.sock;
@@ -1260,18 +1280,27 @@ async fn run_nameserver_connection(
         // which is a property of a *data* circuit — a name-service circuit
         // carries only SEARCH and its reply, so it is dropped here rather than
         // threaded through the inline reader below.
-        let Some((stream, _bytes_pending_in_os)) = super::transport::dial_ca(addr).await else {
+        let Some((stream, _bytes_pending_in_os)) = super::transport::dial_ca(addr, conn_tmo).await
+        else {
             // `dial_ca` already logged the OS error.
             tracing::debug!(
                 target: "epics_ca_rs::client::search",
                 nameserver = %addr,
                 "EPICS_CA_NAME_SERVERS connect failed; retrying after EPICS_CA_CONN_TMO"
             );
-            epics_base_rs::runtime::task::sleep(super::transport::connection_timeout()).await;
+            epics_base_rs::runtime::task::sleep(conn_tmo).await;
             continue;
         };
 
-        match serve_nameserver_circuit(&reactor, addr, stream, &mut outgoing_rx, &response_tx).await
+        match serve_nameserver_circuit(
+            &reactor,
+            addr,
+            stream,
+            &mut outgoing_rx,
+            &response_tx,
+            conn_tmo,
+        )
+        .await
         {
             // Outgoing channel closed → no more senders ever → don't
             // reconnect; exit the per-nameserver task.
@@ -1290,7 +1319,7 @@ async fn run_nameserver_connection(
         // Applied to the read-side exits too since the watchdog started
         // producing them; before that, only a failed write waited, and a peer
         // that closed on us was redialled at once.
-        epics_base_rs::runtime::task::sleep(super::transport::connection_timeout()).await;
+        epics_base_rs::runtime::task::sleep(conn_tmo).await;
     }
 }
 
@@ -1327,12 +1356,13 @@ async fn serve_nameserver_circuit(
     stream: super::transport::CaCircuit,
     outgoing_rx: &mut mpsc::Receiver<Vec<u8>>,
     response_tx: &mpsc::UnboundedSender<ParsedDatagram>,
+    conn_tmo: Duration,
 ) -> NameserverCircuitEnd {
     // The watchdog arrives with the halves — see
     // `transport::CircuitWatchdog`. This circuit is retired on the same
-    // `echo_idle_secs() + ECHO_TIMEOUT_SECS` bound a data circuit is,
+    // `echo_idle_secs(conn_tmo) + ECHO_TIMEOUT_SECS` bound a data circuit is,
     // because it is the same rule object, not a second copy of the rule.
-    let (mut reader, mut writer, mut watchdog) = super::transport::split_circuit(stream);
+    let (mut reader, mut writer, mut watchdog) = super::transport::split_circuit(stream, conn_tmo);
 
     // Send initial VERSION + HOST_NAME + CLIENT_NAME so the nameserver
     // accepts our search frames (mirrors transport.rs handshake).
@@ -1360,7 +1390,7 @@ async fn serve_nameserver_circuit(
     // verdict that C's send watchdog defers to. A peer that will not take the
     // handshake inside `EPICS_CA_CONN_TMO` is retired, and the caller redials.
     if !matches!(
-        super::transport::send_on_circuit(&mut writer, &handshake, &mut || {
+        super::transport::send_on_circuit(&mut writer, &handshake, conn_tmo, &mut || {
             super::transport::OnStall::Stop
         })
         .await,
@@ -1453,8 +1483,10 @@ async fn serve_nameserver_circuit(
                             // already owns, on the one CONN_TMO knob.
                             tracing::warn!(
                                 nameserver = %addr,
-                                bound_secs = super::transport::CircuitWatchdog::retire_bound()
-                                    .as_secs(),
+                                bound_secs = super::transport::CircuitWatchdog::retire_bound(
+                                    conn_tmo
+                                )
+                                .as_secs(),
                                 "EPICS_CA_NAME_SERVERS peer did not answer \
                                  CA_PROTO_ECHO; retiring the circuit"
                             );
@@ -1612,7 +1644,7 @@ async fn serve_nameserver_circuit(
                     shutdown = true;
                     break 'pump;
                 };
-                if !pump_send(&mut writer, &bytes, &mut watch, &mut reader_gone).await {
+                if !pump_send(&mut writer, &bytes, conn_tmo, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1626,7 +1658,7 @@ async fn serve_nameserver_circuit(
                     // below ends the pump.
                     break 'pump;
                 };
-                if !pump_send(&mut writer, &probe.bytes(), &mut watch, &mut reader_gone).await {
+                if !pump_send(&mut writer, &probe.bytes(), conn_tmo, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1651,11 +1683,12 @@ async fn serve_nameserver_circuit(
 async fn pump_send<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
+    send_timeout: Duration,
     watch: &mut PumpWatch<'_>,
     reader_gone: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> bool {
     tokio::select! {
-        end = super::transport::send_on_circuit(writer, bytes, watch) => {
+        end = super::transport::send_on_circuit(writer, bytes, send_timeout, watch) => {
             matches!(end, super::transport::SendEnd::OnWire)
         }
         _ = reader_gone => false,
@@ -3284,7 +3317,10 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             transport,
-            Vec::new(),
+            NameServers {
+                entries: Vec::new(),
+                conn_tmo: crate::client::transport::TEST_CONN_TMO,
+            },
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
@@ -3389,7 +3425,10 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             transport,
-            Vec::new(),
+            NameServers {
+                entries: Vec::new(),
+                conn_tmo: crate::client::transport::TEST_CONN_TMO,
+            },
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
@@ -3508,6 +3547,7 @@ mod tests {
             stale,
             out_rx,
             resp_tx,
+            crate::client::transport::TEST_CONN_TMO,
         ));
         let accepted =
             tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await;
@@ -3603,6 +3643,7 @@ mod tests {
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = tokio::spawn(engine);
@@ -3649,55 +3690,11 @@ mod tests {
         }
     }
 
-    /// Shrink the circuit's timers so a test that drives a real loopback peer
-    /// can run on the real clock, and prove the shrink took.
-    ///
-    /// `EPICS_CA_CONN_TMO` sets both halves these tests wait on:
-    /// `CircuitWatchdog::retire_bound()` is `echo_idle_secs()` — the timeout
-    /// itself, floored at 1 s — plus the fixed `ECHO_TIMEOUT_SECS`, and the
-    /// per-name-server redial waits one more `connection_timeout()`. At the
-    /// compiled 30 s default that is 65 s of waiting, which is why these two
-    /// tests used to ask for a paused clock instead.
-    ///
-    /// A paused clock is the wrong tool here. Tokio auto-advances it whenever
-    /// the runtime idles, and it idles while the OS still owes the test an
-    /// `accept` — the park polls I/O once with a zero timeout and, finding
-    /// nothing ready, jumps straight to the next timer
-    /// (`tokio::runtime::time::Driver::park_thread_timeout`; only in-flight
-    /// `spawn_blocking` work inhibits it, never pending I/O). A few such park
-    /// cycles cover the whole 65 s budget in microseconds of wall clock, so a
-    /// virtual deadline around a real accept measures the machine's socket
-    /// latency and not the property under test. That is what made
-    /// `a_silent_name_server_is_retired_on_the_circuit_bound` fail under a
-    /// loaded `--workspace` run and pass alone.
-    ///
-    /// `connection_timeout()` caches its resolution for the life of the
-    /// process, so the value has to be in the environment before anything
-    /// resolves it — one test per process under nextest, and `#[serial]` for
-    /// `cargo test`. The assertion is the point: a cache that was already
-    /// warm would leave the test running the 30 s default, passing slowly
-    /// rather than failing, and that is exactly the kind of silence these
-    /// tests exist to break.
-    ///
-    /// SAFETY: `std::env::set_var` in a multi-threaded process; every caller
-    /// is `#[serial_test::serial]`, the same key `conn_tmo_env_tests` uses.
-    fn shrink_circuit_timers(secs: u64) -> Duration {
-        // SAFETY: as above — every caller is `#[serial_test::serial]`.
-        unsafe { std::env::set_var("EPICS_CA_CONN_TMO", secs.to_string()) };
-        let resolved = crate::client::transport::connection_timeout();
-        assert_eq!(
-            resolved,
-            Duration::from_secs(secs),
-            "EPICS_CA_CONN_TMO was already resolved in this process, so the \
-             shrink did not take; this test must own the resolution"
-        );
-        resolved
-    }
-
     /// An `EPICS_CA_NAME_SERVERS` peer that accepts, keeps reading and never
     /// answers is retired on the bound every CA TCP connection is held to —
-    /// `CircuitWatchdog::retire_bound()`, i.e. `echo_idle_secs()` of quiet plus
-    /// `ECHO_TIMEOUT_SECS` for the `CA_PROTO_ECHO` probe to come back.
+    /// `CircuitWatchdog::retire_bound(conn_tmo)`, i.e. `echo_idle_secs` of
+    /// quiet plus `ECHO_TIMEOUT_SECS` for the `CA_PROTO_ECHO` probe to come
+    /// back.
     ///
     /// Before this rule existed the reader
     /// wrote `CA_PROTO_ECHO` on a hardcoded 60 s tick and never looked for the
@@ -3709,22 +3706,26 @@ mod tests {
     /// waits. Against the pre-fix reader the first accept is the only one there
     /// will ever be, so this test times out instead of passing.
     ///
-    /// Real time on shrunk timers ([`shrink_circuit_timers`]), not a paused
-    /// clock: the bound is built from `EPICS_CA_CONN_TMO`, and a peer that is
-    /// real enough to accept a connection is real enough that its `accept`
-    /// cannot be measured on tokio's virtual clock.
+    /// Real time on a shrunk `conn_tmo`, not a paused clock. Tokio
+    /// auto-advances a paused clock whenever the runtime idles, and it idles
+    /// while the OS still owes the test an `accept` — the park polls I/O once
+    /// with a zero timeout and, finding nothing ready, jumps straight to the
+    /// next timer (`tokio::runtime::time::Driver::park_thread_timeout`; only
+    /// in-flight `spawn_blocking` work inhibits it, never pending I/O). A few
+    /// such park cycles cover the whole bound in microseconds of wall clock,
+    /// so a virtual deadline around a real accept measures the machine's
+    /// socket latency and not the property under test.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    #[serial_test::serial]
     async fn a_silent_name_server_is_retired_on_the_circuit_bound() {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
-        // 1 s floors `echo_idle_secs()`, so the bound is the 5 s echo probe
+        // 1 s floors `echo_idle_secs`, so the bound is the 5 s echo probe
         // plus one second and the redial one second more: ~7 s of real
         // waiting for a property whose failure mode is "no second accept
         // ever", which needs no tight margin.
-        let conn_tmo = shrink_circuit_timers(1);
+        let conn_tmo = Duration::from_secs(1);
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -3764,6 +3765,7 @@ mod tests {
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            conn_tmo,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let _engine_handle = tokio::spawn(engine);
@@ -3778,7 +3780,7 @@ mod tests {
         // From here the peer says nothing at all. Retirement (the watchdog's
         // verdict) plus one CONN_TMO of redial cadence is the whole budget;
         // the slack covers the dial itself.
-        let budget = crate::client::transport::CircuitWatchdog::retire_bound()
+        let budget = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo)
             + conn_tmo
             + Duration::from_secs(10);
         let started = tokio::time::Instant::now();
@@ -3787,7 +3789,7 @@ mod tests {
             .unwrap_or_else(|_| {
                 panic!(
                     "a silent name server must be retired within \
-                     echo_idle_secs() + ECHO_TIMEOUT_SECS and redialled; no \
+                     echo_idle_secs + ECHO_TIMEOUT_SECS and redialled; no \
                      second accept in {budget:?}"
                 )
             })
@@ -3816,12 +3818,11 @@ mod tests {
     /// Measured from the peer, which is where the difference is observable: the
     /// FIN must arrive on the bound, not on the bound plus the redial cadence.
     ///
-    /// Real time on shrunk timers, for the reason [`shrink_circuit_timers`]
-    /// gives — and here the peer's `accept` and its EOF are both real events,
+    /// Real time on a shrunk `conn_tmo`, for the reason
+    /// `a_silent_name_server_is_retired_on_the_circuit_bound` gives — and here the peer's `accept` and its EOF are both real events,
     /// so a virtual clock would have measured neither.
     #[cfg(tokio_backend)]
     #[tokio::test]
-    #[serial_test::serial]
     async fn retiring_a_name_service_circuit_closes_it_before_the_backoff() {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -3830,7 +3831,7 @@ mod tests {
         // shrink to the 1 s floor its sibling uses: 3 s puts the fixed bound
         // at 8 s and the pre-fix hold at 11 s, three seconds apart, and the
         // slack below is spent inside that gap.
-        let conn_tmo = shrink_circuit_timers(3);
+        let conn_tmo = Duration::from_secs(3);
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -3863,11 +3864,12 @@ mod tests {
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            conn_tmo,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let _engine_handle = tokio::spawn(engine);
 
-        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
         let backoff = conn_tmo;
         // Generous enough to absorb the dial and the probe round trip, and
         // still far below the `bound + backoff` the pre-fix scope produced.
@@ -3898,11 +3900,10 @@ mod tests {
     /// The peer is a `std` socket on its own thread, so the test runs on both
     /// backends and its clock is the wall clock either way.
     #[epics_macros_rs::epics_test]
-    #[serial_test::serial]
     async fn a_send_stall_requests_the_name_server_probe() {
         use std::io::{Read, Write};
 
-        let conn_tmo = shrink_circuit_timers(3);
+        let conn_tmo = Duration::from_secs(3);
         let ns_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
@@ -3973,7 +3974,7 @@ mod tests {
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
         let circuit_reactor = reactor.clone();
         let _circuit = reactor.spawn(async move {
-            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
             serve_nameserver_circuit(
@@ -3982,6 +3983,7 @@ mod tests {
                 stream,
                 &mut outgoing_rx,
                 &resp_tx,
+                conn_tmo,
             )
             .await
         });
@@ -4006,11 +4008,10 @@ mod tests {
     /// in a send that can never finish. That send's watchdog reports once and
     /// then waits, so it is the reader's exit that must end the pump.
     #[epics_macros_rs::epics_test]
-    #[serial_test::serial]
     async fn a_name_server_that_stops_reading_is_retired_mid_send() {
         use epics_base_rs::runtime::task::{Reactor, timeout};
 
-        let conn_tmo = shrink_circuit_timers(1);
+        let conn_tmo = Duration::from_secs(1);
         let ns_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
@@ -4026,7 +4027,7 @@ mod tests {
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
-            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
             serve_nameserver_circuit(
@@ -4035,6 +4036,7 @@ mod tests {
                 stream,
                 &mut outgoing_rx,
                 &resp_tx,
+                conn_tmo,
             )
             .await
         });
@@ -4043,7 +4045,7 @@ mod tests {
         let peer = std::thread::spawn(move || ns_listener.accept().expect("accept"));
 
         let budget = conn_tmo
-            + crate::client::transport::CircuitWatchdog::retire_bound()
+            + crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo)
             + Duration::from_secs(2);
         let end = timeout(budget, circuit)
             .await
@@ -4059,13 +4061,12 @@ mod tests {
     /// queued behind it, and is retired one echo window after it stops: C's
     /// `sendBacklogProgressNotify` holds for a name-service `tcpiiu` too.
     #[epics_macros_rs::epics_test]
-    #[serial_test::serial]
     async fn a_name_server_taking_a_search_backlog_is_kept_until_it_drains() {
         use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
         use std::io::Read;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        shrink_circuit_timers(1);
+        let conn_tmo = Duration::from_secs(1);
         let ns_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
@@ -4083,7 +4084,7 @@ mod tests {
         let start = Instant::now();
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
-            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
             serve_nameserver_circuit(
@@ -4092,6 +4093,7 @@ mod tests {
                 stream,
                 &mut outgoing_rx,
                 &resp_tx,
+                conn_tmo,
             )
             .await
         });
@@ -4132,7 +4134,7 @@ mod tests {
             }
         });
 
-        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
         sleep_until(start + bound + Duration::from_secs(2)).await;
         assert!(
             !circuit.is_finished(),
@@ -4157,12 +4159,11 @@ mod tests {
     /// VERSION headers every 300 ms: the circuit is retired one echo window
     /// after that probe, inside the retire bound.
     #[epics_macros_rs::epics_test]
-    #[serial_test::serial]
     async fn only_the_echo_reply_answers_a_name_servers_probe() {
         use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
         use std::io::{Read, Write};
 
-        shrink_circuit_timers(1);
+        let conn_tmo = Duration::from_secs(1);
         let ns_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
@@ -4170,11 +4171,11 @@ mod tests {
         let reactor = Reactor::current().expect("the test driver enters an executor");
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
         let start = Instant::now();
-        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
         let answer_until = start + bound + Duration::from_secs(2);
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
-            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
             serve_nameserver_circuit(
@@ -4183,6 +4184,7 @@ mod tests {
                 stream,
                 &mut outgoing_rx,
                 &resp_tx,
+                conn_tmo,
             )
             .await
         });
@@ -4338,6 +4340,7 @@ mod tests {
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = tokio::spawn(engine);
@@ -4463,6 +4466,7 @@ mod tests {
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = reactor.spawn(engine);

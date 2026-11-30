@@ -434,25 +434,27 @@ pub(super) type CaCircuit = PumpedCircuit;
 #[cfg(not(any(exec_backend, ca_blocking_client)))]
 pub(super) fn split_circuit(
     stream: CaCircuit,
+    conn_tmo: Duration,
 ) -> (
     tokio::net::tcp::OwnedReadHalf,
     tokio::net::tcp::OwnedWriteHalf,
     CircuitWatchdog,
 ) {
     let (reader, writer) = stream.into_split();
-    (reader, writer, CircuitWatchdog::new())
+    (reader, writer, CircuitWatchdog::new(conn_tmo))
 }
 
 /// See the hosted definition.
 #[cfg(any(exec_backend, ca_blocking_client))]
 pub(super) fn split_circuit(
     stream: CaCircuit,
+    conn_tmo: Duration,
 ) -> (
     epics_base_rs::runtime::blocking_io::GuardedReader,
     epics_base_rs::runtime::blocking_io::GuardedWriter,
     CircuitWatchdog,
 ) {
-    (stream.reader, stream.writer, CircuitWatchdog::new())
+    (stream.reader, stream.writer, CircuitWatchdog::new(conn_tmo))
 }
 
 /// Why [`send_on_circuit`] stopped.
@@ -545,12 +547,16 @@ const SEND_CHUNK_BYTES: usize = 0x4000;
 /// The `runtime::task` seam, not `tokio::time::timeout`: on the RTEMS target
 /// this runs with no tokio reactor anywhere in the process, where a tokio
 /// timer panics the task rather than firing.
-pub(super) async fn send_on_circuit<W, S>(writer: &mut W, bytes: &[u8], watch: &mut S) -> SendEnd
+pub(super) async fn send_on_circuit<W, S>(
+    writer: &mut W,
+    bytes: &[u8],
+    send_timeout: Duration,
+    watch: &mut S,
+) -> SendEnd
 where
     W: AsyncWrite + Unpin,
     S: SendWatch,
 {
-    let send_timeout = connection_timeout();
     let mut written = 0usize;
     // C starts the watchdog afresh for each `::send` (`tcpiiu.cpp:238`); here
     // that is each byte the peer takes.
@@ -787,7 +793,7 @@ fn connect_event(
 ///
 /// **Invariant:** every CA TCP connection this client opens to a CA 4.3 or
 /// later peer is retired if the peer answers nothing within
-/// `echo_idle_secs() + ECHO_TIMEOUT_SECS`, and retiring it releases the
+/// `echo_idle_secs(conn_tmo) + ECHO_TIMEOUT_SECS`, and retiring it releases the
 /// descriptor *then* — a circuit is never held open past its own verdict. An
 /// older peer's probe is not awaited ([`ProbeFrame`]), as in C.
 ///
@@ -843,8 +849,8 @@ impl CircuitWatchdog {
     /// seconds rather than tens of seconds.
     const SUSPEND_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-    pub(super) fn new() -> Self {
-        let idle = Duration::from_secs(echo_idle_secs());
+    pub(super) fn new(conn_tmo: Duration) -> Self {
+        let idle = Duration::from_secs(echo_idle_secs(conn_tmo));
         Self {
             idle,
             echo: Duration::from_secs(ECHO_TIMEOUT_SECS),
@@ -861,11 +867,11 @@ impl CircuitWatchdog {
     }
 
     /// The invariant's bound: the longest a peer may say nothing before this
-    /// watchdog calls its circuit dead — `echo_idle_secs()` of quiet, then
+    /// watchdog calls its circuit dead — `echo_idle_secs(conn_tmo)` of quiet, then
     /// `ECHO_TIMEOUT_SECS` for the probe to be answered. One home for the
     /// number, so a test asserting the bound cites what the code enforces.
-    pub(super) fn retire_bound() -> Duration {
-        Duration::from_secs(echo_idle_secs()) + Duration::from_secs(ECHO_TIMEOUT_SECS)
+    pub(super) fn retire_bound(conn_tmo: Duration) -> Duration {
+        Duration::from_secs(echo_idle_secs(conn_tmo)) + Duration::from_secs(ECHO_TIMEOUT_SECS)
     }
 
     /// What to `sleep_until`. Meaningful only while [`Self::is_armed`].
@@ -1283,32 +1289,38 @@ impl RecvBodyPolicy {
 /// `None` on failure, with the reason logged: the search engine retries the
 /// address on its own cadence, which is what C's `disconnectNotify` + `break`
 /// leaves to the same layer.
-pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRecvQueueProbe)> {
-    #[cfg(not(any(exec_backend, ca_blocking_client)))]
-    {
-        // No application-level connect deadline. C `tcpRecvThread::connect`
-        // (`tcpiiu.cpp:606-661`) issues a *blocking* `::connect()` and lets the
-        // OS TCP stack bound it — on Linux that is tcp_syn_retries, ~130 s of
-        // exponentially backed-off SYNs. A hardcoded 5 s cap here made every
-        // server whose handshake takes longer than that (SYN-lossy path,
-        // congested WAN link) permanently unreachable from the port while a C
-        // client on the same wire connects fine.
-        let stream = match TcpStream::connect(server_addr).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(server = %server_addr, error = %e, "TCP connect failed");
-                return None;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        set_circuit_keepalive(&stream);
-        let probe = recv_queue_probe_for(&stream);
-        Some((stream, probe))
-    }
-    #[cfg(any(exec_backend, ca_blocking_client))]
-    {
-        dial_blocking(&CA_DIAL_POOL, server_addr).await
-    }
+#[cfg(not(any(exec_backend, ca_blocking_client)))]
+pub(super) async fn dial_ca(
+    server_addr: SocketAddr,
+    _conn_tmo: Duration,
+) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+    // No application-level connect deadline. C `tcpRecvThread::connect`
+    // (`tcpiiu.cpp:606-661`) issues a *blocking* `::connect()` and lets the
+    // OS TCP stack bound it — on Linux that is tcp_syn_retries, ~130 s of
+    // exponentially backed-off SYNs. A hardcoded 5 s cap here made every
+    // server whose handshake takes longer than that (SYN-lossy path,
+    // congested WAN link) permanently unreachable from the port while a C
+    // client on the same wire connects fine.
+    let stream = match TcpStream::connect(server_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(server = %server_addr, error = %e, "TCP connect failed");
+            return None;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    set_circuit_keepalive(&stream);
+    let probe = recv_queue_probe_for(&stream);
+    Some((stream, probe))
+}
+
+/// See the hosted definition.
+#[cfg(any(exec_backend, ca_blocking_client))]
+pub(super) async fn dial_ca(
+    server_addr: SocketAddr,
+    conn_tmo: Duration,
+) -> Option<(CaCircuit, OsRecvQueueProbe)> {
+    dial_blocking(&CA_DIAL_POOL, server_addr, conn_tmo).await
 }
 
 /// The blocking dial: connect on a thread of its own, set the options, start
@@ -1383,6 +1395,7 @@ pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRec
 async fn dial_blocking(
     pool: &'static epics_base_rs::runtime::blocking_io::DialPool,
     server_addr: SocketAddr,
+    conn_tmo: Duration,
 ) -> Option<(CaCircuit, OsRecvQueueProbe)> {
     use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
 
@@ -1462,7 +1475,7 @@ async fn dial_blocking(
         stream,
         &server_addr.to_string(),
         &PumpConfig {
-            send_timeout: connection_timeout(),
+            send_timeout: conn_tmo,
             stall_owner: SendStallOwner::Caller,
             ..PumpConfig::default()
         },
@@ -1519,11 +1532,12 @@ fn recv_queue_probe_for<S>(_sock: &S) -> OsRecvQueueProbe {
 /// failure, and the conversion is the saturating one — a huge finite
 /// value is `FAR_FUTURE`, not a panic.
 ///
-/// Resolved ONCE per process, as C resolves it once in the `cac`
-/// constructor and stores it in `cac::connTMO`: re-reading `getenv` on
-/// every circuit would let the value drift mid-run and would repeat the
-/// diagnostic below on every reconnect. [`prime_connection_timeout`] does
-/// the resolution at client construction, where C does it.
+/// Resolved once per process and read only by the engines' entry points
+/// (`run_transport_manager`, `search::run_search_engine`), which hand it to
+/// every circuit they open as `conn_tmo`, as C's circuits read
+/// `cac::connTMO` (`cac.cpp:188-194`) rather than `getenv`.
+/// [`prime_connection_timeout`] does the resolution at client construction,
+/// where C does it.
 pub(crate) fn connection_timeout() -> Duration {
     static RESOLVED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *RESOLVED.get_or_init(resolve_connection_timeout)
@@ -1569,14 +1583,15 @@ fn resolve_connection_timeout() -> Duration {
         }
     }
 }
-/// Legacy seconds accessor kept for call sites that need a coarse
-/// number (e.g. `tokio::time::sleep(Duration::from_secs(N))` over a
-/// long interval where sub-second precision does not matter). New
-/// timer code should call `connection_timeout()` directly.
-fn echo_idle_secs() -> u64 {
-    let d = connection_timeout();
-    d.as_secs().max(1)
+/// The receive watchdog's idle period: `conn_tmo` in whole seconds, floored
+/// at 1 s.
+fn echo_idle_secs(conn_tmo: Duration) -> u64 {
+    conn_tmo.as_secs().max(1)
 }
+
+/// The `conn_tmo` a test's circuits run on unless the test shrinks it.
+#[cfg(test)]
+pub(super) const TEST_CONN_TMO: Duration = Duration::from_secs(30);
 
 /// Cap on the client-side TLS handshake, `EPICS_CA_TLS_HANDSHAKE_TMO`
 /// (port-specific; libca has no TLS). Floored at 1 s, default 10 s.
@@ -1891,6 +1906,7 @@ pub(crate) async fn run_transport_manager(
     // the IP literal.
     #[cfg(feature = "experimental-rust-tls")] sni_overrides: std::sync::Arc<super::SniOverrides>,
 ) {
+    let conn_tmo = connection_timeout();
     // circuits are keyed by `(SocketAddr, priority)`, so two
     // channels to the same IOC at different priorities own independent
     // TCP circuits (libca `caServerID`).
@@ -2018,6 +2034,7 @@ pub(crate) async fn run_transport_manager(
                                 io.clone(),
                                 exception_slot_clone,
                                 identity_clone,
+                                conn_tmo,
                                 tls_clone.as_ref(),
                                 sni.as_deref(),
                             );
@@ -2030,6 +2047,7 @@ pub(crate) async fn run_transport_manager(
                                 io.clone(),
                                 exception_slot_clone,
                                 identity_clone,
+                                conn_tmo,
                             );
                             // A dial that panics has failed, and still hands
                             // its key back. C leaks this circuit: an exception
@@ -2594,6 +2612,7 @@ async fn connect_server(
     // takes the in-flight fast path overtake the exception it should follow.
     exception_slot: super::types::CaExceptionSlot,
     identity: super::types::ClientIdentitySlot,
+    conn_tmo: Duration,
     #[cfg(feature = "experimental-rust-tls")] tls: Option<&ClientTlsConfig>,
     #[cfg(feature = "experimental-rust-tls")] tls_server_name: Option<&str>,
 ) -> Option<DialedCircuit> {
@@ -2608,7 +2627,7 @@ async fn connect_server(
     // The dial, its socket options and its receive-queue probe are one step
     // and one seam — see `dial_ca`. It selects the transport at compile time,
     // so nothing below this line knows which one it got.
-    let (stream, bytes_pending_in_os) = dial_ca(server_addr).await?;
+    let (stream, bytes_pending_in_os) = dial_ca(server_addr, conn_tmo).await?;
 
     let (write_tx, write_rx) = mpsc::unbounded_channel();
     let pending_frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2704,7 +2723,7 @@ async fn connect_server(
         // connection, so it carries the same [`CircuitWatchdog`]; `read_loop`
         // takes one by value, which is what makes that unskippable.
         let (reader, writer) = tokio::io::split(tls_stream);
-        let watchdog = CircuitWatchdog::new();
+        let watchdog = CircuitWatchdog::new(conn_tmo);
         #[cfg(all(test, feature = "client"))]
         dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         close::Pumps::new(
@@ -2712,11 +2731,14 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                circuit,
-                event_tx.clone(),
                 pending_frames.clone(),
-                unresponsive.clone(),
-                send_timeout_tx,
+                CircuitSendWatch {
+                    circuit,
+                    event_tx: event_tx.clone(),
+                    unresponsive: unresponsive.clone(),
+                    watchdog_tx: send_timeout_tx,
+                },
+                conn_tmo,
             ),
             read_loop(
                 reader,
@@ -2737,7 +2759,7 @@ async fn connect_server(
             ),
         )
     } else {
-        let (reader, writer, watchdog) = split_circuit(stream);
+        let (reader, writer, watchdog) = split_circuit(stream, conn_tmo);
         #[cfg(all(test, feature = "client"))]
         dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         close::Pumps::new(
@@ -2745,11 +2767,14 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                circuit,
-                event_tx.clone(),
                 pending_frames.clone(),
-                unresponsive.clone(),
-                send_timeout_tx,
+                CircuitSendWatch {
+                    circuit,
+                    event_tx: event_tx.clone(),
+                    unresponsive: unresponsive.clone(),
+                    watchdog_tx: send_timeout_tx,
+                },
+                conn_tmo,
             ),
             read_loop(
                 reader,
@@ -2773,7 +2798,7 @@ async fn connect_server(
 
     #[cfg(not(feature = "experimental-rust-tls"))]
     let pumps = {
-        let (reader, writer, watchdog) = split_circuit(stream);
+        let (reader, writer, watchdog) = split_circuit(stream, conn_tmo);
         #[cfg(all(test, feature = "client"))]
         dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         close::Pumps::new(
@@ -2781,11 +2806,14 @@ async fn connect_server(
             write_loop(
                 writer,
                 write_rx,
-                circuit,
-                event_tx.clone(),
                 pending_frames.clone(),
-                unresponsive.clone(),
-                send_timeout_tx,
+                CircuitSendWatch {
+                    circuit,
+                    event_tx: event_tx.clone(),
+                    unresponsive: unresponsive.clone(),
+                    watchdog_tx: send_timeout_tx,
+                },
+                conn_tmo,
             ),
             read_loop(
                 reader,
@@ -3023,14 +3051,14 @@ pub(super) enum WatchdogNotice {
 }
 
 /// `write_loop`'s answers to [`send_on_circuit`].
-struct CircuitSendWatch<'a> {
+struct CircuitSendWatch {
     circuit: CircuitKey,
-    event_tx: &'a mpsc::UnboundedSender<TransportEvent>,
-    unresponsive: &'a UnresponsiveGate,
-    watchdog_tx: &'a mpsc::UnboundedSender<WatchdogNotice>,
+    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    unresponsive: std::sync::Arc<UnresponsiveGate>,
+    watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
 }
 
-impl SendWatch for CircuitSendWatch<'_> {
+impl SendWatch for CircuitSendWatch {
     fn stalled(&mut self) -> OnStall {
         // C `tcpSendWatchdog::expire` first asks whether the recv thread
         // is mid-message: if it is, the circuit is demonstrably alive, so
@@ -3043,7 +3071,7 @@ impl SendWatch for CircuitSendWatch<'_> {
         }
         let (server_addr, priority) = self.circuit;
         self.unresponsive
-            .send_timeout(self.event_tx, server_addr, priority, self.watchdog_tx);
+            .send_timeout(&self.event_tx, server_addr, priority, &self.watchdog_tx);
         // Never give up on the socket. Recovery (`CircuitResponsive`) and
         // the dead-circuit close both belong to `read_loop`, and on
         // teardown `ServerConnection::drop` aborts this task, so a
@@ -3059,11 +3087,9 @@ impl SendWatch for CircuitSendWatch<'_> {
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    circuit: CircuitKey,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    unresponsive: std::sync::Arc<UnresponsiveGate>,
-    watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
+    mut watch: CircuitSendWatch,
+    conn_tmo: Duration,
 ) {
     // The send rule itself lives in `send_on_circuit`; what belongs here is
     // only this circuit's recovery from a stall. C `tcpSendWatchdog`
@@ -3073,12 +3099,6 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // socket. The send side never tears a circuit down — a
     // permanently dead one is closed by the RECEIVE watchdog (echo timeout in
     // `read_loop`).
-    let mut watch = CircuitSendWatch {
-        circuit,
-        event_tx: &event_tx,
-        unresponsive: &unresponsive,
-        watchdog_tx: &watchdog_tx,
-    };
     let mut batch = Vec::with_capacity(4096);
     while let Some(frame) = rx.recv().await {
         let mut drained: usize = 1;
@@ -3089,7 +3109,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             batch.extend_from_slice(&frame);
             drained += 1;
         }
-        let end = send_on_circuit(&mut writer, &batch, &mut watch).await;
+        let end = send_on_circuit(&mut writer, &batch, conn_tmo, &mut watch).await;
         match end {
             SendEnd::OnWire => {}
             // Both end the circuit. This policy never returns `Stop`, so in
@@ -4093,9 +4113,7 @@ mod read_loop_tests {
     //! has produced by that point — without actual wall-clock
     //! waits that would make the test suite slow and flaky.
     //!
-    //! All three tests assume the default `EPICS_CA_CONN_TMO` of 30
-    //! seconds (echo_idle_secs). Tests do not set the env var to
-    //! avoid cross-test contamination.
+    //! All three tests run their watchdog on `TEST_CONN_TMO` (30 s).
     use super::*;
     use tokio::io::AsyncWriteExt;
 
@@ -4135,7 +4153,7 @@ mod read_loop_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
         (server_end, event_rx, write_rx, beacon_tx, task)
     }
@@ -4156,7 +4174,7 @@ mod read_loop_tests {
         let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
         let (mut server_end, _events, _writes, beacon_tx, task) = spawn_read_loop(io.clone());
         settle().await;
-        let idle = Duration::from_secs(echo_idle_secs());
+        let idle = Duration::from_secs(echo_idle_secs(TEST_CONN_TMO));
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let s = Duration::from_secs;
         assert_eq!(io.watchdog_delay(), Some(idle), "armed at connect");
@@ -4313,7 +4331,7 @@ mod read_loop_tests {
             crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
         );
         settle().await;
-        let idle = Duration::from_secs(echo_idle_secs());
+        let idle = Duration::from_secs(echo_idle_secs(TEST_CONN_TMO));
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let beacons = tokio::spawn(async move {
             loop {
@@ -4780,7 +4798,7 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
         super::types::CaExceptionSlot::default(),
         std::sync::Arc::new(UnresponsiveGate::new(io)),
         drained_socket_probe(),
-        CircuitWatchdog::new(),
+        CircuitWatchdog::new(TEST_CONN_TMO),
     )
 }
 
@@ -4953,7 +4971,7 @@ mod recv_body_limit_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         // Extended header announcing 3x max_frame_body_bytes() of body.
@@ -5016,7 +5034,7 @@ mod recv_body_limit_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         // 20 MiB EVENT_ADD body for a subscription nobody is waiting on: the
@@ -5116,7 +5134,7 @@ mod malformed_header_close_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         // 16-byte header declaring a 12-byte payload: 12 & 0x7 != 0.
@@ -5167,7 +5185,7 @@ mod malformed_header_close_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         // 20 bytes: 16-byte base header with postsize=0xFFFF + only 4 of
@@ -5291,7 +5309,7 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         let mut client = client_io;
@@ -5416,7 +5434,7 @@ mod error_echo_dispatch_tests {
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         // ECA_TOLARGE echoing subscription id 0xCAFE_BABE — the exact
@@ -5509,7 +5527,7 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         const ECA_GETFAIL: u32 = 0xC4;
@@ -5604,7 +5622,7 @@ mod error_echo_dispatch_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         client
@@ -5726,7 +5744,7 @@ mod write_identity_tests {
             exception_slot,
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         let mut client = client_io;
@@ -5842,7 +5860,7 @@ mod flow_control_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             probe,
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
         Harness {
             client,
@@ -6038,10 +6056,10 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::clone(&unresponsive),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
-        let idle = Duration::from_secs(echo_idle_secs());
+        let idle = Duration::from_secs(echo_idle_secs(TEST_CONN_TMO));
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
 
         // Idle expiry: first echo probe departs, circuit still responsive.
@@ -6156,7 +6174,7 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
 
         drop(client_io);
@@ -6201,7 +6219,7 @@ mod recv_watchdog_tests {
             crate::client::types::CaExceptionSlot::default(),
             std::sync::Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
         (ioid, client_io, event_rx, loop_handle)
     }
@@ -6377,7 +6395,7 @@ mod circuit_send_tests {
 
         assert!(
             matches!(
-                send_on_circuit(&mut writer, &frame, &mut || OnStall::Stop).await,
+                send_on_circuit(&mut writer, &frame, TEST_CONN_TMO, &mut || OnStall::Stop).await,
                 SendEnd::OnWire
             ),
             "a writer that is always ready never reaches the stall policy"
@@ -6431,11 +6449,14 @@ mod circuit_send_tests {
         write_loop(
             writer,
             write_rx,
-            (server_addr, 0),
-            event_tx,
             pending_frames.clone(),
-            unresponsive.clone(),
-            mpsc::unbounded_channel::<WatchdogNotice>().0,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx,
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
         )
         .await;
 
@@ -6589,11 +6610,14 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            (server_addr, 0),
-            event_tx,
             pending_frames.clone(),
-            unresponsive.clone(),
-            mpsc::unbounded_channel::<WatchdogNotice>().0,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx,
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
         ));
 
         pending_frames.fetch_add(1, Ordering::SeqCst);
@@ -6602,8 +6626,8 @@ mod write_loop_timeout_tests {
             .expect("frame enqueue must succeed");
 
         // First event on the stall must be CircuitUnresponsive (keep the
-        // socket), never TcpClosed. `connection_timeout()` (default CONN_TMO 30 s)
-        // elapses on the paused clock and the send watchdog fires.
+        // socket), never TcpClosed. `TEST_CONN_TMO` (30 s) elapses on the
+        // paused clock and the send watchdog fires.
         let evt = tokio::time::timeout(Duration::from_secs(60), event_rx.recv())
             .await
             .expect("write_loop must emit an event before 60 s")
@@ -6654,15 +6678,18 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            (server_addr, 0),
-            event_tx.clone(),
             Arc::new(AtomicUsize::new(1)),
-            unresponsive.clone(),
-            mpsc::unbounded_channel::<WatchdogNotice>().0,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx: event_tx.clone(),
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
         ));
         write_tx.send(vec![0xAAu8; 32]).unwrap();
 
-        tokio::time::sleep(connection_timeout() + Duration::from_millis(1)).await;
+        tokio::time::sleep(TEST_CONN_TMO + Duration::from_millis(1)).await;
         assert!(matches!(
             event_rx.try_recv(),
             Ok(TransportEvent::CircuitUnresponsive { .. })
@@ -6674,7 +6701,7 @@ mod write_loop_timeout_tests {
             Ok(TransportEvent::CircuitResponsive { .. })
         ));
 
-        tokio::time::sleep(connection_timeout() * 3).await;
+        tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert!(
             event_rx.try_recv().is_err(),
             "the same stalled send reported the circuit again"
@@ -6701,11 +6728,14 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            (server_addr, 0),
-            event_tx,
             pending_frames.clone(),
-            unresponsive.clone(),
-            mpsc::unbounded_channel::<WatchdogNotice>().0,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx,
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
         ));
 
         let frame = vec![0xAAu8; 32];
@@ -6770,11 +6800,14 @@ mod write_loop_timeout_tests {
         let task = tokio::spawn(write_loop(
             writer,
             write_rx,
-            (server_addr, 0),
-            event_tx,
             pending_frames.clone(),
-            unresponsive.clone(),
-            mpsc::unbounded_channel::<WatchdogNotice>().0,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx,
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: mpsc::unbounded_channel::<WatchdogNotice>().0,
+            },
+            TEST_CONN_TMO,
         ));
 
         write_tx
@@ -6825,7 +6858,10 @@ mod write_loop_timeout_tests {
         };
 
         let started = tokio::time::Instant::now();
-        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || OnStall::Stop).await;
+        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], TEST_CONN_TMO, &mut || {
+            OnStall::Stop
+        })
+        .await;
 
         assert!(
             matches!(end, SendEnd::Abandoned),
@@ -6833,7 +6869,7 @@ mod write_loop_timeout_tests {
         );
         assert_eq!(
             started.elapsed(),
-            connection_timeout(),
+            TEST_CONN_TMO,
             "the send watchdog is one EPICS_CA_CONN_TMO, not a shorter guess"
         );
     }
@@ -6848,7 +6884,7 @@ mod write_loop_timeout_tests {
         let mut asked = 0usize;
 
         let started = tokio::time::Instant::now();
-        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || {
+        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], TEST_CONN_TMO, &mut || {
             asked += 1;
             if asked < 3 {
                 OnStall::Resume
@@ -6865,7 +6901,7 @@ mod write_loop_timeout_tests {
         );
         assert_eq!(
             started.elapsed(),
-            connection_timeout() * 3,
+            TEST_CONN_TMO * 3,
             "each resume re-arms the same watchdog rather than shortening it"
         );
     }
@@ -6918,7 +6954,7 @@ mod write_loop_timeout_tests {
         let send = tokio::spawn({
             let (mut writer, asked) = (peer.clone(), asked.clone());
             async move {
-                send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || {
+                send_on_circuit(&mut writer, &[0xAAu8; 32], TEST_CONN_TMO, &mut || {
                     asked.fetch_add(1, Ordering::SeqCst);
                     OnStall::Wait
                 })
@@ -6926,7 +6962,7 @@ mod write_loop_timeout_tests {
             }
         });
 
-        tokio::time::sleep(connection_timeout() * 3).await;
+        tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert_eq!(
             asked.load(Ordering::SeqCst),
             1,
@@ -6934,7 +6970,7 @@ mod write_loop_timeout_tests {
         );
 
         peer.grant(4);
-        tokio::time::sleep(connection_timeout() * 3).await;
+        tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert_eq!(asked.load(Ordering::SeqCst), 2, "progress re-arms it once");
 
         peer.grant(28);
@@ -7016,6 +7052,7 @@ mod connect_deadline_tests {
             crate::client::types::CircuitIo::new(),
             crate::client::types::CaExceptionSlot::default(),
             identity,
+            TEST_CONN_TMO,
             #[cfg(feature = "experimental-rust-tls")]
             None,
             #[cfg(feature = "experimental-rust-tls")]
@@ -7073,7 +7110,9 @@ mod circuit_keepalive_tests {
     async fn a_dialed_circuit_probes_after_15_s_idle_then_every_5_s() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let server = listener.local_addr().expect("local_addr");
-        let circuit = dial_ca(server).await.expect("dial a live listener");
+        let circuit = dial_ca(server, TEST_CONN_TMO)
+            .await
+            .expect("dial a live listener");
         let (_server_end, client) = listener.accept().expect("accept");
 
         assert_eq!(
@@ -7213,7 +7252,7 @@ mod dial_pool_tests {
                     let _ = tx.send(
                         epics_base_rs::runtime::task::timeout(
                             Duration::from_millis(200),
-                            dial_blocking(&POOL, addr),
+                            dial_blocking(&POOL, addr, TEST_CONN_TMO),
                         )
                         .await
                         .is_err(),
@@ -7272,7 +7311,7 @@ mod dial_pool_tests {
         static POOL: DialPool = DialPool::new("CAC-dial-abn", CAC_RECV_PRIORITY);
 
         let (addr, listener, fillers) = syn_blackhole();
-        let mut fut = Box::pin(dial_blocking(&POOL, addr));
+        let mut fut = Box::pin(dial_blocking(&POOL, addr, TEST_CONN_TMO));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         // The first poll submits the dial and parks on the oneshot.
         assert!(
@@ -7345,7 +7384,11 @@ mod dial_pool_tests {
         epics_base_rs::runtime::task::Reactor::current()
             .expect("the exec backend's executor is process-global")
             .spawn(async move {
-                let _ = tx.send(dial_blocking(&POOL, live_addr).await.is_some());
+                let _ = tx.send(
+                    dial_blocking(&POOL, live_addr, TEST_CONN_TMO)
+                        .await
+                        .is_some(),
+                );
             });
         assert!(
             rx.recv_timeout(Duration::from_secs(6))
@@ -8767,7 +8810,7 @@ mod reply_fence_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
         (client_io, event_rx, in_flight, io)
     }
@@ -8949,7 +8992,7 @@ mod reply_circuit_isolation_tests {
             crate::client::types::CaExceptionSlot::default(),
             Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
             drained_socket_probe(),
-            CircuitWatchdog::new(),
+            CircuitWatchdog::new(TEST_CONN_TMO),
         ));
         Loop { peer, events, task }
     }
@@ -9160,7 +9203,7 @@ mod send_timeout_watchdog_tests {
 
     /// The idle period a circuit runs on unless a test shortens it.
     fn idle() -> Duration {
-        Duration::from_secs(echo_idle_secs())
+        Duration::from_secs(echo_idle_secs(TEST_CONN_TMO))
     }
 
     impl Circuit {
@@ -9170,7 +9213,7 @@ mod send_timeout_watchdog_tests {
             Self::start_on(CircuitWatchdog {
                 idle,
                 deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-                ..CircuitWatchdog::new()
+                ..CircuitWatchdog::new(TEST_CONN_TMO)
             })
         }
 
@@ -9489,7 +9532,7 @@ mod send_timeout_watchdog_tests {
             idle,
             echo,
             deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-            ..CircuitWatchdog::new()
+            ..CircuitWatchdog::new(TEST_CONN_TMO)
         });
         epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
         assert_eq!(c.probes(), 1, "the idle expiry probes");
@@ -9550,11 +9593,14 @@ mod send_timeout_watchdog_tests {
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            (server_addr, 0),
-            event_tx.clone(),
             pending_frames.clone(),
-            unresponsive.clone(),
-            notice_tx,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx: event_tx.clone(),
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: notice_tx,
+            },
+            TEST_CONN_TMO,
         ));
         let idle = Duration::from_millis(300);
         let echo = Duration::from_millis(500);
@@ -9577,7 +9623,7 @@ mod send_timeout_watchdog_tests {
                 idle,
                 echo,
                 deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-                ..CircuitWatchdog::new()
+                ..CircuitWatchdog::new(TEST_CONN_TMO)
             },
         ));
         // 8 KiB every 100 ms, never a byte back: the put takes two and a half
@@ -9656,8 +9702,8 @@ mod send_timeout_watchdog_tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let (stream, probe) = dial_ca(server_addr).await.expect("dialled");
-        let (client_r, client_w, _) = split_circuit(stream);
+        let (stream, probe) = dial_ca(server_addr, TEST_CONN_TMO).await.expect("dialled");
+        let (client_r, client_w, _) = split_circuit(stream, TEST_CONN_TMO);
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
@@ -9666,11 +9712,14 @@ mod send_timeout_watchdog_tests {
         let writer = reactor.spawn(write_loop(
             client_w,
             write_rx,
-            (server_addr, 0),
-            event_tx.clone(),
             pending_frames.clone(),
-            unresponsive.clone(),
-            notice_tx,
+            CircuitSendWatch {
+                circuit: (server_addr, 0),
+                event_tx: event_tx.clone(),
+                unresponsive: unresponsive.clone(),
+                watchdog_tx: notice_tx,
+            },
+            TEST_CONN_TMO,
         ));
         let idle = Duration::from_millis(300);
         let echo = Duration::from_millis(2500);
@@ -9693,7 +9742,7 @@ mod send_timeout_watchdog_tests {
                 idle,
                 echo,
                 deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-                ..CircuitWatchdog::new()
+                ..CircuitWatchdog::new(TEST_CONN_TMO)
             },
         ));
         let t0 = std::time::Instant::now();

@@ -268,31 +268,15 @@ impl Value {
             // arrays copy with element conversion, and Struct/Union/Any
             // (and their array forms) copy through.
             match &dst_desc {
-                FieldDesc::Scalar(t) => {
-                    if let PvField::Scalar(sv) = src_field {
-                        if let Some(coerced) = coerce_scalar(sv, *t, ScalarCopy::In) {
-                            let _ = self.write_scalar(&path, coerced);
-                        }
-                    }
-                }
-                FieldDesc::ScalarArray(t) => {
-                    let elems: Vec<ScalarValue> = match src_field {
-                        PvField::ScalarArray(v) => v.clone(),
-                        PvField::ScalarArrayTyped(a) => a.to_scalar_values(),
-                        _ => continue,
-                    };
-                    // pvxs converts element types and faults when a value
-                    // does not fit; we surface that as an error rather
-                    // than returning Ok after dropping the array.
-                    let converted = elems
-                        .iter()
-                        .map(|e| coerce_scalar(e, *t, ScalarCopy::In))
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| ValueError::NoConvert {
+                // pvxs rethrows the leaf's NoConvert (`data.cpp:750-752`).
+                FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_) => {
+                    let converted = copy_in_field(&dst_desc, src_field).ok_or_else(|| {
+                        ValueError::NoConvert {
                             path: path.clone(),
-                            target: format!("{t:?}[]"),
-                        })?;
-                    let _ = self.write_field(&path, PvField::ScalarArray(converted));
+                            target: dst_desc.to_string(),
+                        }
+                    })?;
+                    let _ = self.write_field(&path, converted);
                 }
                 // pvxs `copyIn` for a `Struct[]` destination enforces the
                 // destination element schema (data.cpp:617-642): any
@@ -623,13 +607,8 @@ impl Value {
         self.desc.bit_for_path(prefix)
     }
 
-    fn write_scalar(&mut self, path: &str, value: ScalarValue) -> Result<(), ValueError> {
-        self.write_field(path, PvField::Scalar(value))
-    }
-
     /// Replace the whole [`PvField`] at a dotted path, descending only
-    /// through structure nodes. Used by both scalar writes and the
-    /// compound-payload copy in [`Self::assign`].
+    /// through structure nodes, for [`Self::assign`].
     fn write_field(&mut self, path: &str, value: PvField) -> Result<(), ValueError> {
         let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         Self::write_field_in(&mut self.field, &segs, value, path)
@@ -1111,6 +1090,51 @@ fn walk_leaf_paths(desc: &FieldDesc, prefix: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// pvxs `Value::copyIn` of `src` into a scalar or scalar-array field of
+/// type `dst` (`data.cpp:544-659`); `None` is its `NoConvert`. A compound
+/// field takes a compound value by descriptor, which `src` does not carry.
+pub(crate) fn copy_in_field(dst: &FieldDesc, src: &PvField) -> Option<PvField> {
+    match (dst, src) {
+        (FieldDesc::Scalar(t), PvField::Scalar(sv)) => {
+            coerce_scalar(sv, *t, ScalarCopy::In).map(PvField::Scalar)
+        }
+        // An empty array clears, whatever it held (`data.cpp:614-616`).
+        (FieldDesc::ScalarArray(_), src) if is_empty_array(src) => {
+            Some(PvField::ScalarArray(Vec::new()))
+        }
+        // As is (`data.cpp:646-648`).
+        (FieldDesc::ScalarArray(t), PvField::ScalarArrayTyped(a)) if a.scalar_type() == *t => {
+            Some(src.clone())
+        }
+        // `convertArr` casts each element, a real into a bool too
+        // (`sharedarray.cpp:161-167`): copyOut's rule, not copyIn's.
+        (FieldDesc::ScalarArray(t), PvField::ScalarArray(v)) => cast_elems(v, *t),
+        (FieldDesc::ScalarArray(t), PvField::ScalarArrayTyped(a)) => {
+            cast_elems(&a.to_scalar_values(), *t)
+        }
+        _ => None,
+    }
+}
+
+fn cast_elems(elems: &[ScalarValue], t: ScalarType) -> Option<PvField> {
+    elems
+        .iter()
+        .map(|e| coerce_scalar(e, t, ScalarCopy::Out))
+        .collect::<Option<Vec<_>>>()
+        .map(PvField::ScalarArray)
+}
+
+fn is_empty_array(f: &PvField) -> bool {
+    match f {
+        PvField::ScalarArray(v) => v.is_empty(),
+        PvField::ScalarArrayTyped(a) => a.is_empty(),
+        PvField::StructureArray(v) => v.is_empty(),
+        PvField::UnionArray(v) => v.is_empty(),
+        PvField::VariantArray(v) => v.is_empty(),
+        _ => false,
+    }
 }
 
 /// Which way a scalar crosses a pvxs `Value`: `In` is `copyIn`, a store into

@@ -2,7 +2,8 @@
 //!
 //! The warm GET re-sends the exec of a GET op it kept. pvxs accepts only a
 //! data reply for an op in `Exec` and answers any other kind with
-//! `M.fault()` and `bev.reset()` (`clientget.cpp:487-503`); the GET then runs
+//! `M.fault()` and `bev.reset()` (`clientget.cpp:487-503`), as it does a
+//! reply whose value does not decode (`:466`, `:507-511`); the GET then runs
 //! again on the next circuit (`:380-404`). A refused exec is the one outcome
 //! that runs the GET cold on the same circuit, for `pvget` and `pvget_many`
 //! alike.
@@ -11,7 +12,7 @@
 //! and gets the second exec (the warm one) wrong; later circuits answer
 //! everything.
 
-// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(5): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -35,6 +36,8 @@ const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Li
 enum WarmReply {
     /// An INIT reply: a kind pvxs faults for an op in `Exec`.
     WrongKind,
+    /// A data reply whose bitset marks `value` but carries none.
+    Undecodable,
     /// A status-only error: the server refused the reused op.
     Refused,
 }
@@ -133,6 +136,15 @@ async fn serve_conn(
                     execs += 1;
                     match (execs, warm) {
                         (2, Some(WarmReply::WrongKind)) => get_reply(ioid, 0x08, Status::ok()),
+                        (2, Some(WarmReply::Undecodable)) => {
+                            let mut p = Vec::new();
+                            p.put_u32(ioid, ORDER);
+                            p.put_u8(subcmd);
+                            Status::ok().write_into(ORDER, &mut p);
+                            p.put_u8(0x01); // bitset: one byte follows
+                            p.put_u8(0x02); // bit 1 = `value`, never sent
+                            app_frame(Command::Get.code(), p)
+                        }
                         (2, Some(WarmReply::Refused)) => {
                             get_reply(ioid, subcmd, Status::error("binding gone"))
                         }
@@ -210,9 +222,9 @@ async fn pvget_value(client: &PvaClient, many: bool) -> Result<(), String> {
         .map_err(|_| "timed out".to_string())?
 }
 
-async fn wrong_kind_resets_the_circuit(many: bool) {
+async fn a_faulting_reply_resets_the_circuit(warm: WarmReply, many: bool) {
     let what = if many { "pvget_many" } else { "pvget" };
-    let s = server(WarmReply::WrongKind).await;
+    let s = server(warm).await;
     pvget_value(&s.client, many)
         .await
         .unwrap_or_else(|e| panic!("{what}: the first GET: {e}"));
@@ -221,8 +233,8 @@ async fn wrong_kind_resets_the_circuit(many: bool) {
     assert_eq!(
         s.inits_after_warm.load(Ordering::SeqCst),
         0,
-        "{what}: a wrong-kind warm reply was taken for a forgotten op and the GET \
-         ran cold on the same circuit; pvxs resets it (clientget.cpp:487-503)"
+        "{what}: a faulting warm reply was taken for a forgotten op and the GET \
+         ran cold on the same circuit; pvxs resets it (clientget.cpp:487-511)"
     );
     assert_eq!(
         s.circuits.load(Ordering::SeqCst),
@@ -233,12 +245,22 @@ async fn wrong_kind_resets_the_circuit(many: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pvget_warm_reply_of_the_wrong_kind_resets_the_circuit() {
-    wrong_kind_resets_the_circuit(false).await;
+    a_faulting_reply_resets_the_circuit(WarmReply::WrongKind, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pvget_many_warm_reply_of_the_wrong_kind_resets_the_circuit() {
-    wrong_kind_resets_the_circuit(true).await;
+    a_faulting_reply_resets_the_circuit(WarmReply::WrongKind, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvget_warm_reply_that_does_not_decode_resets_the_circuit() {
+    a_faulting_reply_resets_the_circuit(WarmReply::Undecodable, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvget_many_warm_reply_that_does_not_decode_resets_the_circuit() {
+    a_faulting_reply_resets_the_circuit(WarmReply::Undecodable, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

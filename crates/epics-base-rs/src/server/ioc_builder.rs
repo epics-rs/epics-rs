@@ -15,6 +15,7 @@ use crate::types::EpicsValue;
 use super::RecordFactory;
 use super::cvt_bpt::BrkTable;
 use super::database::PvDatabase;
+use super::db_server::ServerInits;
 use super::device_support;
 use super::ioc_app::{
     BoundServerInit, BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller,
@@ -46,7 +47,7 @@ pub struct IocBuilder {
     /// load.
     database: Option<Arc<PvDatabase>>,
     /// [`Self::register_server_init`], in registration order.
-    server_inits: Vec<(&'static str, BoundServerInit)>,
+    server_inits: ServerInits<BoundServerInit>,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
     /// [`Self::as_set_filename`], for the database's cell.
@@ -122,7 +123,7 @@ impl IocBuilder {
             registrations: Registrations::default(),
             autosave_config: None,
             database: None,
-            server_inits: Vec::new(),
+            server_inits: ServerInits::default(),
             build_mode: crate::server::ioc_app::BuildMode::Servers,
             as_filename: None,
             as_substitutions: None,
@@ -141,6 +142,10 @@ impl IocBuilder {
     /// `dbInitServers()` (`iocInit.c:222`), after `initialProcess`; an `Err`
     /// fails the build. [`BareIoc::servers`] hands back what it returned
     /// under `name`.
+    ///
+    /// # Panics
+    ///
+    /// When `name` is already registered.
     pub fn register_server_init<F, Fut, T>(
         mut self,
         name: &'static str,
@@ -152,7 +157,7 @@ impl IocBuilder {
         Fut: std::future::Future<Output = CaResult<T>> + Send + 'static,
         T: Send + 'static,
     {
-        self.server_inits.push((
+        self.server_inits.register(
             name,
             Box::new(move || {
                 Box::pin(async move {
@@ -161,7 +166,7 @@ impl IocBuilder {
                         .map(|state| Box::new(state) as Box<dyn std::any::Any + Send>)
                 })
             }),
-        ));
+        );
         self
     }
 
@@ -678,6 +683,20 @@ mod tests {
         let _ = IocBuilder::new()
             .register_link_type("ca", |_db| async { Vec::new() })
             .register_link_type("ca", |_db| async { Vec::new() });
+    }
+
+    /// A second init under a taken server name is refused at the call, as
+    /// C `dbRegisterServer` can't redefine one, not left to bind twice.
+    #[test]
+    #[should_panic(expected = "server 'probe' already has its init")]
+    fn a_second_init_for_one_server_is_refused() {
+        let args = crate::server::ioc_app::ServerInitArgs {
+            port: 0,
+            tcp_port: None,
+        };
+        let _ = IocBuilder::new()
+            .register_server_init("probe", args, |_| async { Ok(()) })
+            .register_server_init("probe", args, |_| async { Ok(()) });
     }
 
     /// An inline record's `init_record` runs after `iocBuild_1`, as a `.db`

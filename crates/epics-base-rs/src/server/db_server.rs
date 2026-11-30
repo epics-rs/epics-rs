@@ -136,6 +136,50 @@ fn admit(reg: &mut Registry, server: DbServer) -> bool {
     true
 }
 
+/// Each registered server's `dbServer.init`, in registration order, one per
+/// name as [`admit`] keeps the layers. A closure has no identity, so C's
+/// "already registered identically" has no counterpart here.
+pub(crate) struct ServerInits<I>(Vec<(&'static str, I)>);
+
+impl<I> Default for ServerInits<I> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<I> ServerInits<I> {
+    /// # Panics
+    ///
+    /// When `name` is already registered: unlike C's printed refusal, which
+    /// would leave the caller's second server unbound with the build going on.
+    pub(crate) fn register(&mut self, name: &'static str, init: I) {
+        assert!(
+            !self.0.iter().any(|(n, _)| *n == name),
+            "server '{name}' already has its init"
+        );
+        self.0.push((name, init));
+    }
+
+    /// The same servers, each with `f` of its init.
+    pub(crate) fn map<J>(self, mut f: impl FnMut(I) -> J) -> ServerInits<J> {
+        ServerInits(
+            self.0
+                .into_iter()
+                .map(|(name, init)| (name, f(init)))
+                .collect(),
+        )
+    }
+}
+
+impl<I> IntoIterator for ServerInits<I> {
+    type Item = (&'static str, I);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 /// C `dbRunServers` (`dbServer.c:157-169`, the `STARTSTOP` macro) — the phase
 /// `dbsr` needs before it will call any layer's report.
 pub fn db_run_servers() {

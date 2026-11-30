@@ -31,6 +31,7 @@ use crate::runtime::net::cas_server_port;
 use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 
 use crate::server::database::PvDatabase;
+use crate::server::db_server::ServerInits;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
 use crate::server::{DeviceSupportFactory, access_security, autosave};
@@ -1499,7 +1500,7 @@ struct IocBuild {
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
     /// Run at `dbInitServers`, in registration order.
-    server_inits: Vec<(&'static str, ServerInit)>,
+    server_inits: ServerInits<ServerInit>,
     protocol: ProtocolStart,
 }
 
@@ -1867,7 +1868,7 @@ impl BuildSequence {
     pub(crate) async fn finish(
         mut self,
         db: &Arc<PvDatabase>,
-        server_inits: Vec<(&'static str, BoundServerInit)>,
+        server_inits: ServerInits<BoundServerInit>,
     ) -> CaResult<InitializedServers> {
         self.reach(InitHookState::AfterScanInit);
         initial_process(db);
@@ -2176,7 +2177,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
     )
     .await;
     // With no hook and no server init, only `asInit` can stop the build.
-    build_as_init(db, &out, &err) && build.finish(db, Vec::new()).await.is_ok()
+    build_as_init(db, &out, &err) && build.finish(db, ServerInits::default()).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -2382,10 +2383,7 @@ impl IocBuild {
             port: protocol.port,
             tcp_port: protocol.tcp_port,
         };
-        let server_inits = server_inits
-            .into_iter()
-            .map(|(name, init)| (name, Box::new(move || init(args)) as BoundServerInit))
-            .collect();
+        let server_inits = server_inits.map(|init| Box::new(move || init(args)) as BoundServerInit);
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
         let servers = build.finish(&db, server_inits).await?;
@@ -2555,7 +2553,7 @@ pub struct IocApplication {
     /// own `iocInit` is the only build, or `run` builds when there is no script.
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
     /// [`Self::register_server_init`].
-    server_inits: Vec<(&'static str, ServerInit)>,
+    server_inits: ServerInits<ServerInit>,
 }
 
 impl IocApplication {
@@ -2577,7 +2575,7 @@ impl IocApplication {
             after_init_hooks: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
-            server_inits: Vec::new(),
+            server_inits: ServerInits::default(),
         }
     }
 
@@ -2731,11 +2729,7 @@ impl IocApplication {
         Fut: std::future::Future<Output = CaResult<T>> + Send + 'static,
         T: Send + 'static,
     {
-        assert!(
-            !self.server_inits.iter().any(|(n, _)| *n == name),
-            "server '{name}' already has its init"
-        );
-        self.server_inits.push((
+        self.server_inits.register(
             name,
             Box::new(move |args| {
                 Box::pin(async move {
@@ -2744,7 +2738,7 @@ impl IocApplication {
                         .map(|state| Box::new(state) as Box<dyn std::any::Any + Send>)
                 })
             }),
-        ));
+        );
         self
     }
 
@@ -5216,7 +5210,7 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, Vec::new()).await.unwrap();
+        build.finish(&db, ServerInits::default()).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
         drop(db);
@@ -5248,7 +5242,7 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(db, Vec::new()).await;
-        build.finish(db, Vec::new()).await.unwrap();
+        build.finish(db, ServerInits::default()).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }

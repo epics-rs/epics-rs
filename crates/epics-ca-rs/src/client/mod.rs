@@ -1453,7 +1453,7 @@ impl CaClient {
 /// ~2160 emits `ClearChannel` for every operational channel before
 /// returning) and awaits the reply with a 2-s ceiling. Once the reply
 /// lands, abort the four top-level tasks. Aborts cascade through the
-/// `connections` HashMap → `ServerConnection` Drop → per-circuit
+/// transport's `close::Circuits` → `ServerConnection` Drop → per-circuit
 /// read/write tasks.
 ///
 /// The spawn goes through `epics_base_rs::runtime::task::spawn` like the

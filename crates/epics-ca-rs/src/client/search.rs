@@ -1322,7 +1322,7 @@ enum NameserverCircuitEnd {
 /// shut the socket down.
 ///
 /// The data circuit gets the same guarantee from a different owner:
-/// `transport::spawn_guarded_pump`'s `CircuitDeathGuard` reports the first half
+/// `transport::close::store`'s pumps' `CircuitDeathGuard` reports the first half
 /// to exit, and the transport manager drops the whole `ServerConnection`, which
 /// aborts the other half.
 async fn serve_nameserver_circuit(

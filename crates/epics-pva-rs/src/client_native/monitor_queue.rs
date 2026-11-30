@@ -301,15 +301,39 @@ impl Drop for MonitorStream {
 pub(crate) struct DeliveryTask(());
 
 impl DeliveryTask {
-    /// Spawn `drain` on `reactor`, handing it the proof.
+    /// Spawn `drain` on the client's callback executor, handing it the proof.
     pub(crate) fn spawn<D, Fut>(reactor: Reactor, drain: D) -> TaskHandle<Fut::Output>
     where
         D: FnOnce(DeliveryTask) -> Fut,
         Fut: std::future::Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        reactor.spawn(drain(DeliveryTask(())))
+        callback_reactor(reactor).spawn(drain(DeliveryTask(())))
     }
+}
+
+/// `reactor` bound to the thread every drain, and so every user callback,
+/// runs on. It is not the band the circuits' reader, writer and heartbeat
+/// run on, so a callback that blocks stalls other subscriptions' delivery
+/// but never a circuit's I/O nor the rest of that band's work.
+#[cfg(exec_backend)]
+fn callback_reactor(reactor: Reactor) -> Reactor {
+    use epics_base_rs::runtime::background::DedicatedExecutor;
+    static CALLBACKS: std::sync::LazyLock<Arc<DedicatedExecutor>> =
+        std::sync::LazyLock::new(|| {
+            Arc::new(
+                DedicatedExecutor::new("PVAC-cb", super::server_conn::PVA_CLIENT_PRIORITY, 1)
+                    .expect("start the PVA client callback thread"),
+            )
+        });
+    reactor.with_executor(&CALLBACKS)
+}
+
+/// The runtime is the executor here, and which worker runs a drain is the
+/// runtime's to choose.
+#[cfg(tokio_backend)]
+fn callback_reactor(reactor: Reactor) -> Reactor {
+    reactor
 }
 
 /// A connection's monitor frames, as tickets the reader issues when it

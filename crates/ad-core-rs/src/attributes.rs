@@ -603,11 +603,11 @@ impl PvAttrDbrType {
 ///
 /// `evaluate()` returns whatever was last written into the shared
 /// [`LiveValueCell`]. The writer is `spawn_ca_monitor`, started by
-/// `NDArrayDriverBase` for every `EPICS_PV` attribute once the IOC has handed
-/// the port a CA client. An IOC that never hands one over leaves the cell at
-/// `Undefined` for its whole life, and `NDArrayDriverBase` reports that
-/// through `ND_ATTRIBUTES_STATUS` rather than letting the file read back as
-/// loaded.
+/// `NDArrayDriverBase` for every `EPICS_PV` attribute on the CA context of the
+/// IOC whose `dbCaLinkInit` installed its database as the default service. A
+/// file read with no such IOC leaves the cell at `Undefined`, and
+/// `NDArrayDriverBase` reports that through `ND_ATTRIBUTES_STATUS` rather than
+/// letting the file read back as loaded.
 #[derive(Debug)]
 pub struct EpicsPvAttributeSource {
     /// The PV name this attribute monitors (the XML `source`).
@@ -644,63 +644,59 @@ impl NDAttributeSource for EpicsPvAttributeSource {
 /// CA-monitor feeder for `EPICS_PV`-type attributes (C++ `PVAttribute`'s
 /// connection and monitor callbacks).
 ///
-/// Requires the `ioc` feature (the `epics-ca-rs` CA client). Spawns a tokio
-/// task that waits for the PV's first connect, subscribes once in the DBR type
-/// and count C picks for its field type, and writes every monitored value into
-/// the source's [`LiveValueCell`], so `evaluate()` returns the latest value.
-/// The request stays as the first connect fixed it across reconnects, as C's
-/// does. The task exits when the client shuts down; the returned
-/// [`tokio::task::JoinHandle`] lets the caller abort it on shutdown.
-///
-/// `runtime` is named rather than taken from the ambient context because the
-/// caller is `NDArrayDriverBase::read_nd_attributes_file`, reached from an
-/// `NDAttributesFile` write on an asyn port thread that is not inside any
-/// runtime.
+/// Requires the `ioc` feature. Runs a task on `context`'s reactor that opens
+/// the PV's channel, waits for its first connect, subscribes once in the DBR
+/// type and count C picks for its field type, and writes every monitored
+/// value into the source's [`LiveValueCell`], so `evaluate()` returns the
+/// latest value. The request stays as the first connect fixed it across
+/// reconnects, as C's does. `None` when the context's database is gone;
+/// aborting the returned handle ends the monitor.
 #[cfg(feature = "ioc")]
 pub fn spawn_ca_monitor(
-    runtime: &tokio::runtime::Handle,
-    client: std::sync::Arc<epics_ca_rs::client::CaClient>,
+    context: &epics_base_rs::server::database::CaClientContext,
     source: &EpicsPvAttributeSource,
-) -> tokio::task::JoinHandle<()> {
+) -> Option<epics_base_rs::runtime::task::TaskHandle<()>> {
     let pv_name = source.pv_name.clone();
     let dbr_type = source.dbr_type;
     let cell = source.cell().clone();
-    runtime.spawn(async move {
+    let ctx = context.clone();
+    context.spawn(async move {
         use asyn_rs::trace::TraceMask;
-        use epics_ca_rs::CaError;
-        use epics_ca_rs::client::ConnectionEvent;
+        use epics_base_rs::server::database::Connection;
+        use epics_base_rs::server::snapshot::Snapshot;
         use epics_ca_rs::protocol::{DBE_VALUE, ECA_DISCONN};
-        use tokio::sync::broadcast::error::RecvError;
         // C prints through an asynUser on no port, which reads the global
         // trace mask (PVAttribute.cpp:23-27).
         let trace = asyn_rs::services::PortServices::global().trace().clone();
-        let channel = client.create_channel(&pv_name);
-        // The snapshot `info` reads is published before `Connected` is sent,
-        // so taking the events first cannot miss the connect.
-        let mut events = channel.connection_events();
-        let info = loop {
-            if let Ok(info) = channel.info().await {
-                break info;
-            }
-            if let Err(RecvError::Closed) = events.recv().await {
-                return;
-            }
+        let Some(channel) = ctx.create_channel(&pv_name).await else {
+            return;
         };
-        let dbf_type = info.native_type as u16;
+        // `%p` of the channel; an address, so the future stays `Send`.
+        let chan_id = std::sync::Arc::as_ptr(&channel).cast::<()>() as usize;
+        loop {
+            match channel.next_connection().await {
+                Some(Connection::Connected) => break,
+                Some(Connection::Disconnected) => {}
+                None => return,
+            }
+        }
+        let (Some(native_type), Some(element_count)) =
+            (channel.native_type(), channel.element_count())
+        else {
+            return;
+        };
+        let dbf_type = native_type as u16;
         trace.print(
             None,
             None,
             0,
             TraceMask::FLOW,
             format_args!(
-                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={:p}, dbfType={dbf_type}, elementCount={}, dbrType={}\n",
-                &channel,
-                info.element_count,
+                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, dbfType={dbf_type}, elementCount={element_count}, dbrType={}\n",
                 dbr_type.chtype()
             ),
         );
-        let Some((wire_type, count, data_type)) =
-            dbr_type.request(info.native_type, info.element_count)
+        let Some((wire_type, count, data_type)) = dbr_type.request(native_type, element_count)
         else {
             trace.print(
                 None,
@@ -717,80 +713,65 @@ pub fn spawn_ca_monitor(
             0,
             TraceMask::FLOW,
             format_args!(
-                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={:p}, type={}\n",
-                &channel, data_type as i32
+                "PVAttribute:connectCallback: Connect event, PV={pv_name}, chanId={chan_id:#x}, type={}\n",
+                data_type as i32
             ),
         );
-        let Ok(wire_type) = epics_ca_rs::client::DbrType::new(wire_type) else {
-            return;
-        };
-        let Ok(mut monitor) = channel
-            .subscribe_with_mask_dbr_type(DBE_VALUE, wire_type, count)
-            .await
-        else {
-            return;
-        };
-        let mut events_open = true;
-        loop {
-            tokio::select! {
-                update = monitor.recv() => match update {
-                    None => return,
-                    // C keeps the value from before the outage; no IOC vouches
-                    // for it until the first value after the reconnect. libca
-                    // never hands a disconnect to the monitor callback
-                    // (oldSubscription.cpp:80), so neither is it traced here.
-                    Some(Err(CaError::ServerError(ECA_DISCONN))) => {
-                        cell.set(NDAttrValue::Undefined)
-                    }
-                    Some(update) => {
-                        trace.print(
-                            None,
-                            None,
-                            0,
-                            TraceMask::FLOW,
-                            format_args!("PVAttribute:monitorCallback: PV={pv_name}\n"),
-                        );
-                        match update {
-                            Ok(snapshot) => cell.set(decode_pv_value(data_type, &snapshot.value)),
-                            // C skips an event whose status is not ECA_NORMAL
-                            // and keeps the subscription (PVAttribute.cpp:125-130).
-                            Err(CaError::ServerError(status)) => trace.print(
-                                None,
-                                None,
-                                0,
-                                TraceMask::ERROR,
-                                format_args!(
-                                    "PVAttribute:monitorCallback: CA returns eha.status={status}\n"
-                                ),
-                            ),
-                            // An error the client raised itself carries no ECA
-                            // status; its text stands in for the number.
-                            Err(e) => trace.print(
-                                None,
-                                None,
-                                0,
-                                TraceMask::ERROR,
-                                format_args!("PVAttribute:monitorCallback: CA returns {e}\n"),
-                            ),
-                        }
-                    }
-                },
-                event = events.recv(), if events_open => match event {
-                    Ok(ConnectionEvent::Disconnected) => trace.print(
+        // The disconnect arrives among the values, so a reconnect's first
+        // value always lands after the outage's Undefined.
+        let on_event = move |event: epics_ca_rs::CaResult<Snapshot>| {
+            let status = match event {
+                Ok(snapshot) => {
+                    trace.print(
                         None,
                         None,
                         0,
                         TraceMask::FLOW,
-                        format_args!(
-                            "PVAttribute:connectCallback: Disconnect event, PV={pv_name}, chanId={:p}\n",
-                            &channel
-                        ),
+                        format_args!("PVAttribute:monitorCallback: PV={pv_name}\n"),
+                    );
+                    cell.set(decode_pv_value(data_type, &snapshot.value));
+                    return;
+                }
+                Err(e) => e.to_eca_status(epics_ca_rs::CaOp::Read),
+            };
+            if status == ECA_DISCONN {
+                trace.print(
+                    None,
+                    None,
+                    0,
+                    TraceMask::FLOW,
+                    format_args!(
+                        "PVAttribute:connectCallback: Disconnect event, PV={pv_name}, chanId={chan_id:#x}\n"
                     ),
-                    Err(RecvError::Closed) => events_open = false,
-                    _ => {}
-                },
+                );
+                // C keeps the value from before the outage; no IOC vouches
+                // for it until the first value after the reconnect.
+                cell.set(NDAttrValue::Undefined);
+                return;
             }
-        }
+            trace.print(
+                None,
+                None,
+                0,
+                TraceMask::FLOW,
+                format_args!("PVAttribute:monitorCallback: PV={pv_name}\n"),
+            );
+            trace.print(
+                None,
+                None,
+                0,
+                TraceMask::ERROR,
+                format_args!("PVAttribute:monitorCallback: CA returns eha.status={status}\n"),
+            );
+        };
+        let Ok(_subscription) = channel
+            .subscribe(wire_type, count, DBE_VALUE, Box::new(on_event))
+            .await
+        else {
+            return;
+        };
+        // The subscription lives as long as the channel's connection edges.
+        while channel.next_connection().await.is_some() {}
     })
 }
 

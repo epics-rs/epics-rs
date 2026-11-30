@@ -54,7 +54,9 @@ async fn a_task_waiting_on_an_in_process_channel_keeps_its_subscription() {
             let chan = in_task.create_channel("B").await.expect("B is served");
             assert_eq!(chan.next_connection().await, Some(Connection::Connected));
             let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-            let callback = Box::new(move |s: epics_base_rs::server::snapshot::Snapshot| {
+            let callback = Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+                let s: epics_base_rs::server::snapshot::Snapshot =
+                    event.expect("an in-process channel has no error event");
                 let _ = tx.send(s.value.to_f64().unwrap());
             });
             let _subscription = chan

@@ -21,7 +21,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::bo::BoRecord;
 use epics_base_rs::server::records::waveform::WaveformRecord;
-use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
 use epics_ca_rs::{DbFieldType, EpicsValue};
@@ -96,7 +95,7 @@ async fn native_enum_and_char_pvs_publish_int16_attributes() {
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
-    let client = Arc::new(CaClient::new().await.expect("CA client"));
+    let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(
         "ADNATIVE",
@@ -107,7 +106,6 @@ async fn native_enum_and_char_pvs_publish_int16_attributes() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client, tokio::runtime::Handle::current());
 
     // No `dbrtype`: C's default is DBR_NATIVE.
     let xml = format!(

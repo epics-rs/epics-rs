@@ -980,8 +980,10 @@ async fn connection_task(
                     let count = if scalar { 1 } else { nelem };
                     let mask = (EventMask::VALUE | EventMask::ALARM).bits();
                     let deliver = deliver.clone();
-                    let callback = Box::new(move |snapshot| {
-                        deliver(LinkEvent::Monitor(values_of(ca_type, snapshot)))
+                    let callback = Box::new(move |event: crate::error::CaResult<_>| {
+                        if let Ok(snapshot) = event {
+                            deliver(LinkEvent::Monitor(values_of(ca_type, snapshot)))
+                        }
                     });
                     match channel
                         .subscribe(ca_type.time_dbr(), count, mask, callback)

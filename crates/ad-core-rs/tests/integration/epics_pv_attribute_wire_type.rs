@@ -118,6 +118,7 @@ async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
+    let _ioc = crate::ioc_ca_context::ioc("").await;
     let client = Arc::new(CaClient::new().await.expect("CA client"));
 
     let mut drv = NDArrayDriverBase::new(
@@ -129,7 +130,6 @@ async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client.clone(), tokio::runtime::Handle::current());
 
     let xml = format!(
         "<Attributes>\

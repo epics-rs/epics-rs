@@ -91,8 +91,10 @@ async fn first_value(count: u32) -> EpicsValue {
             DBR_LONG,
             count,
             MASK,
-            Box::new(move |s| {
-                let _ = tx.try_send(s.value);
+            Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+                if let Ok(s) = event {
+                    let _ = tx.try_send(s.value);
+                }
             }),
         )
         .await

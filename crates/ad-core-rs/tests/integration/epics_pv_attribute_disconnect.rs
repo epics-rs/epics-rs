@@ -16,7 +16,6 @@ use asyn_rs::port::InterfaceMask;
 use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
-use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
 use fact_budget::FACT_BUDGET;
@@ -73,7 +72,7 @@ async fn an_epics_pv_attribute_is_undefined_from_disconnect_to_the_next_value() 
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
-    let client = Arc::new(CaClient::new().await.expect("CA client"));
+    let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(
         "ADDISC",
@@ -84,7 +83,6 @@ async fn an_epics_pv_attribute_is_undefined_from_disconnect_to_the_next_value() 
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client, tokio::runtime::Handle::current());
     let xml = format!(
         "<Attributes><Attribute name=\"Value\" type=\"EPICS_PV\" source=\"{PV}\"/></Attributes>"
     );

@@ -98,7 +98,8 @@ fn a_network_monitor_callback_may_wait_for_room() {
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| {
+        Box::new(move |event: epics_base_rs::error::CaResult<Snapshot>| {
+            let Ok(s) = event else { return };
             if let Err(mpsc::error::TrySendError::Full(v)) = tx.try_send(value(&s)) {
                 let _ = block_on_sync(tx.send(v));
             }
@@ -115,8 +116,10 @@ fn a_network_monitor_callback_may_wait_for_room() {
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| {
-            let _ = pace_tx.send(value(&s));
+        Box::new(move |event: epics_base_rs::error::CaResult<Snapshot>| {
+            if let Ok(s) = event {
+                let _ = pace_tx.send(value(&s));
+            }
         }),
     ))
     .expect("a plain test thread may block")

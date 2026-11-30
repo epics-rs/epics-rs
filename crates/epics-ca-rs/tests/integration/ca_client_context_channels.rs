@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::{ClientChannel, ClientSubscription, Connection, PvDatabase};
 use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::server::records::ai::AiRecord;
@@ -73,8 +74,10 @@ async fn subscribe(
     tokio::sync::mpsc::UnboundedReceiver<Snapshot>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let callback = Box::new(move |s| {
-        let _ = tx.send(s);
+    let callback = Box::new(move |event: CaResult<Snapshot>| {
+        if let Ok(s) = event {
+            let _ = tx.send(s);
+        }
     });
     let sub = ch
         .subscribe(DBR_TIME_DOUBLE, 1, 5, callback)
@@ -253,8 +256,10 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
                 Some(Connection::Connected)
             );
             let (tx, mut monitor) = tokio::sync::mpsc::unbounded_channel();
-            let callback = Box::new(move |s: Snapshot| {
-                let _ = tx.send(s.value);
+            let callback = Box::new(move |event: CaResult<Snapshot>| {
+                if let Ok(s) = event {
+                    let _ = tx.send(s.value);
+                }
             });
             let _sub = bi
                 .subscribe(DBR_STRING, 1, 5, callback)

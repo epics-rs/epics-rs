@@ -19,8 +19,8 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
 use super::{PvDatabase, PvDatabaseInner};
-use crate::error::CaError;
 use crate::error::eca::{ECA_EVDISALLOW, eca_message};
+use crate::error::{CaError, CaResult};
 use crate::runtime::task::{
     BlockingBridge, NotBlockable, StackSizeClass, TaskHandle, ThreadPriority, block_on_sync,
     current_thread_id, spawn_dedicated_thread, thread_by_id,
@@ -69,13 +69,16 @@ pub trait ClientChannel: Send + Sync {
     /// `ca_add_masked_array_event` of `count` elements of `dbr_type`: each
     /// value reaches `callback` until the subscription drops, one callback
     /// at a time with the context's others of the channel's kind, in-process
-    /// or network; neither kind waits on the other.
+    /// or network; neither kind waits on the other. An `Err` is an event
+    /// whose status is not `ECA_NORMAL`, in its place among the values; a
+    /// network channel's disconnect is one, `ECA_DISCONN`, which libca's
+    /// `oldSubscription::exception` keeps from C's callback.
     async fn subscribe(
         &self,
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
 
     /// `ca_array_put` (`callback == false`, completion `None`) or
@@ -126,11 +129,22 @@ pub struct CaClientContext {
     events: InProcessEvents,
 }
 
+/// The context of the database `dbServiceIOInit` installed as libca's
+/// default service (`dbContext.cpp:59-66`). C installs its one database
+/// once; here each database's `dbCaLinkInit` installs its own, the latest
+/// winning.
+static DEFAULT_SERVICE: std::sync::RwLock<Option<CaClientContext>> = std::sync::RwLock::new(None);
+
 impl PvDatabase {
     /// A new CA client context (`ca_context_create`) records of this
     /// database open channels on.
     pub fn ca_client(&self) -> CaClientContext {
         CaClientContext::from_weak(Arc::downgrade(&self.inner))
+    }
+
+    /// `dbServiceIOInit`, from `dbCaLinkInit` (`dbCa.c:344`).
+    pub(super) fn install_default_ca_service(&self) {
+        *DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(self.ca_client());
     }
 }
 
@@ -140,6 +154,20 @@ impl CaClientContext {
             db,
             events: InProcessEvents::default(),
         }
+    }
+
+    /// The one context, shared by every caller, of the database whose
+    /// `dbCaLinkInit` installed `dbContext` as the default service: what C
+    /// code outside any record creates once with `ca_context_create`, as
+    /// `PVAttribute`'s static `pCaInputContext` (`PVAttribute.cpp:47-51`).
+    /// `None` before any database's `dbCaLinkInit`, or once it is gone.
+    pub fn of_default_service() -> Option<Self> {
+        DEFAULT_SERVICE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|ctx| ctx.db.strong_count() > 0)
+            .cloned()
     }
 
     /// The event context this context's in-process subscriptions deliver
@@ -250,6 +278,11 @@ impl InProcessChannel {
         mask: u16,
         callback: impl Fn(Snapshot) + Send + Sync + 'static,
     ) -> Result<InProcessSubscription, String> {
+        let callback = move |event: CaResult<Snapshot>| {
+            if let Ok(snapshot) = event {
+                callback(snapshot)
+            }
+        };
         self.chan
             .subscribe(dbr_type, count, mask, Box::new(callback))
     }
@@ -307,7 +340,7 @@ impl InProcessEvents {
         Ok(())
     }
 
-    /// A network subscription of this context: each value `values` yields
+    /// A network subscription of this context: each event `values` yields
     /// (`None` once it ends) reaches `callback` on the context's
     /// `CAC-callback` thread, one at a time with its other network
     /// callbacks, as libca's receive thread calls them under the context's
@@ -317,8 +350,8 @@ impl InProcessEvents {
     /// that waits holds up the context's network delivery only.
     pub fn subscribe_network(
         &self,
-        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Snapshot>> + Send>,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
         let events = &self.0.0;
         events.start_network()?;
@@ -693,11 +726,11 @@ struct Callback {
     /// Held across each call, and taken by the cancel.
     running: parking_lot::ReentrantMutex<()>,
     canceled: AtomicBool,
-    call: Box<dyn Fn(Snapshot) + Send + Sync>,
+    call: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
 }
 
 impl Callback {
-    fn new(call: Box<dyn Fn(Snapshot) + Send + Sync>) -> Self {
+    fn new(call: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>) -> Self {
         Self {
             running: parking_lot::ReentrantMutex::new(()),
             canceled: AtomicBool::new(false),
@@ -709,11 +742,11 @@ impl Callback {
         self.canceled.load(Ordering::Acquire)
     }
 
-    fn call(&self, snapshot: Snapshot) {
+    fn call(&self, event: CaResult<Snapshot>) {
         let _running = self.running.lock();
         if !self.canceled() {
             let _in = InCallback::enter();
-            (self.call)(snapshot);
+            (self.call)(event);
         }
     }
 
@@ -729,6 +762,7 @@ struct Route {
     record: RecordKey,
     notify: StateNotify,
     count: u32,
+    /// Called with an `Ok` only.
     callback: Callback,
 }
 
@@ -739,13 +773,13 @@ impl Route {
         }
         // `callStateNotify`'s `ECA_GETFAIL` reaches no callback here.
         if let Some(snapshot) = self.notify.state_notify(event, self.count) {
-            self.callback.call(snapshot);
+            self.callback.call(Ok(snapshot));
         }
     }
 }
 
-/// A network subscription's values, as a stream's `poll_next`.
-type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Snapshot>> + Send>;
+/// A network subscription's events, as a stream's `poll_next`.
+type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>;
 
 /// One network subscription's way from its values to its callback.
 struct NetworkRoute {
@@ -768,10 +802,10 @@ impl NetworkRoute {
             }
             next
         };
-        let Poll::Ready(Some(snapshot)) = next else {
+        let Poll::Ready(Some(event)) = next else {
             return false;
         };
-        self.callback.call(snapshot);
+        self.callback.call(event);
         true
     }
 }
@@ -854,7 +888,7 @@ mod context_channel {
             dbr_type: u16,
             count: u32,
             mask: u16,
-            callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+            callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
         ) -> Result<InProcessSubscription, String> {
             let events = &self.events.0.0;
             events.start()?;
@@ -977,7 +1011,7 @@ impl ClientChannel for LocalClientChannel {
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
         self.chan
             .subscribe(dbr_type, count, mask, callback)

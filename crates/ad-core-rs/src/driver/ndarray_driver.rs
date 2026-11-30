@@ -686,7 +686,7 @@ pub(crate) fn trace_write_int32(
 /// `NDArrayDriverBase::clear_attributes`, which replaces both together.
 #[cfg(feature = "ioc")]
 #[derive(Default)]
-pub struct CaMonitorSet(Vec<tokio::task::JoinHandle<()>>);
+pub struct CaMonitorSet(Vec<epics_base_rs::runtime::task::TaskHandle<()>>);
 
 #[cfg(feature = "ioc")]
 impl Drop for CaMonitorSet {
@@ -709,16 +709,6 @@ pub struct DriverAttributes {
     /// Registry of named attribute functions for `FUNCTION`-type attributes
     /// (C++ `registryFunctionFind` / `registerNDAttributeFunction`).
     pub functions: std::sync::Arc<NDAttributeFunctionRegistry>,
-    /// CA client and the runtime its monitors live on, installed by the IOC
-    /// that owns this port ([`Self::set_ca_client`]). C++ has no
-    /// equivalent because `PVAttribute` subscribes through the global CA
-    /// context every IOC already has; here the client is a value someone must
-    /// hand over, and without it an `EPICS_PV` attribute has no feeder.
-    #[cfg(feature = "ioc")]
-    ca_feeder: Option<(
-        std::sync::Arc<epics_ca_rs::client::CaClient>,
-        tokio::runtime::Handle,
-    )>,
     /// Monitors feeding the attributes currently loaded.
     #[cfg(feature = "ioc")]
     ca_monitors: CaMonitorSet,
@@ -738,8 +728,6 @@ impl DriverAttributes {
         Self {
             list: crate::attributes::NDAttributeList::new(),
             functions: NDAttributeFunctionRegistry::new(),
-            #[cfg(feature = "ioc")]
-            ca_feeder: None,
             #[cfg(feature = "ioc")]
             ca_monitors: CaMonitorSet::default(),
             param_sources: Arc::default(),
@@ -761,62 +749,6 @@ impl DriverAttributes {
         }
     }
 
-    /// Load NDArray attribute definitions from the `ND_ATTRIBUTES_FILE`
-    /// parameter, mirroring C++ `asynNDArrayDriver::readNDAttributesFile`.
-    ///
-    /// The parameter value is either a path to an XML file or inline XML
-    /// (recognized by containing `<Attributes>`). The XML schema is the
-    /// areaDetector `NDAttributesFile` schema: a root `<Attributes>` element
-    /// with `<Attribute name="..." source="..." type="..." .../>` children.
-    /// The text is macro-expanded against `ND_ATTRIBUTES_MACROS` first; see
-    /// `expand_attribute_macros`. Attributes are stored on `self.list`; when a file is
-    /// named, `ND_ATTRIBUTES_STATUS` is set to the resulting status code and
-    /// every non-OK code is also returned as an `Err`. An empty name leaves
-    /// the status alone, as C `:327` does.
-    ///
-    /// An `EPICS_PV` attribute is fed from here when the IOC has handed this
-    /// port a CA client through [`Self::set_ca_client`]; each one gets a
-    /// monitor and the status is OK. Without a client there is no feeder, so
-    /// such an attribute evaluates `Undefined` for the life of the IOC and is
-    /// dropped by every file writer — that case keeps a non-OK code rather
-    /// than letting the operator see "Attributes file OK". The rest of the
-    /// file is still loaded, because `PARAM`, `FUNCTION` and `CONST`
-    /// attributes are fed and work; only the status tells the truth about the
-    /// ones that are not. `NDAttributesStatus` is an mbbi with exactly four
-    /// states (NDArrayBase.template:805-822), so `XML_SYNTAX_ERROR` is the
-    /// nearest of C's codes rather than an accurate one.
-    ///
-    /// It is the nearest even though C's own vocabulary has a code for "no
-    /// attribute set is in effect": `NDAttributesFileNotFound` is what the
-    /// constructor seeds (C `asynNDArrayDriver.cpp:997`) and what an IOC that
-    /// never loads a file keeps. That is exactly why this case cannot borrow it
-    /// — code 1 is now the value every port carries before anything is loaded,
-    /// so reusing it here would make a file whose `PARAM`/`FUNCTION`/`CONST`
-    /// attributes are live and working indistinguishable from a port that
-    /// loaded nothing at
-    /// all. `write_octet` discards this `Err`, so the mbbi is the operator's
-    /// only signal that the `EPICS_PV` half is dead.
-    /// Install the CA client that feeds `EPICS_PV` attributes, and start
-    /// feeding any that are already loaded.
-    ///
-    /// Feeding the current set here rather than only at load time is what
-    /// makes the order the IOC does things in stop mattering: install first
-    /// then load, or load first then install, and either way every `EPICS_PV`
-    /// attribute ends up with a monitor.
-    ///
-    /// `runtime` is the handle the monitor tasks are spawned on; it is named
-    /// explicitly because `NDAttributesFile` writes arrive on an asyn port
-    /// thread with no ambient runtime.
-    #[cfg(feature = "ioc")]
-    pub fn set_ca_client(
-        &mut self,
-        client: std::sync::Arc<epics_ca_rs::client::CaClient>,
-        runtime: tokio::runtime::Handle,
-    ) {
-        self.ca_feeder = Some((client, runtime));
-        self.feed_epics_pv_attributes();
-    }
-
     /// Replace the monitor set with one subscription per loaded `EPICS_PV`
     /// attribute, and return the names left unfed.
     ///
@@ -825,26 +757,25 @@ impl DriverAttributes {
     /// leave a monitor writing into a cell nothing reads.
     #[cfg(feature = "ioc")]
     fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
-        let Some((client, runtime)) = self.ca_feeder.clone() else {
-            return self
-                .list
-                .iter()
-                .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
-                .map(|a| a.name.clone())
-                .collect();
-        };
-        let handles: Vec<_> = self
-            .list
-            .iter()
-            .filter_map(|a| a.epics_pv_source())
-            .map(|src| crate::attributes::spawn_ca_monitor(&runtime, client.clone(), src))
-            .collect();
+        let mut handles = Vec::new();
+        let mut unfed = Vec::new();
+        for attr in self.list.iter() {
+            let Some(src) = attr.epics_pv_source() else {
+                continue;
+            };
+            match epics_base_rs::server::database::CaClientContext::of_default_service()
+                .and_then(|ctx| crate::attributes::spawn_ca_monitor(&ctx, src))
+            {
+                Some(handle) => handles.push(handle),
+                None => unfed.push(attr.name.clone()),
+            }
+        }
         self.ca_monitors = CaMonitorSet(handles);
-        Vec::new()
+        unfed
     }
 
-    /// Without the `ioc` feature there is no CA client to build a feeder from,
-    /// so every `EPICS_PV` attribute is unfed.
+    /// Without the `ioc` feature there is no CA context to build a feeder
+    /// from, so every `EPICS_PV` attribute is unfed.
     #[cfg(not(feature = "ioc"))]
     fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
         self.list
@@ -871,6 +802,44 @@ impl DriverAttributes {
         }
     }
 
+    /// Load NDArray attribute definitions from the `ND_ATTRIBUTES_FILE`
+    /// parameter, mirroring C++ `asynNDArrayDriver::readNDAttributesFile`.
+    ///
+    /// The parameter value is either a path to an XML file or inline XML
+    /// (recognized by containing `<Attributes>`). The XML schema is the
+    /// areaDetector `NDAttributesFile` schema: a root `<Attributes>` element
+    /// with `<Attribute name="..." source="..." type="..." .../>` children.
+    /// The text is macro-expanded against `ND_ATTRIBUTES_MACROS` first; see
+    /// `expand_attribute_macros`. Attributes are stored on `self.list`; when a file is
+    /// named, `ND_ATTRIBUTES_STATUS` is set to the resulting status code and
+    /// every non-OK code is also returned as an `Err`. An empty name leaves
+    /// the status alone, as C `:327` does.
+    ///
+    /// An `EPICS_PV` attribute gets a monitor on the CA context C++
+    /// `PVAttribute` creates (`PVAttribute.cpp:47-51`): that of the database
+    /// an IOC's `dbCaLinkInit` installed as the default service, so names the
+    /// IOC serves resolve in-process and the rest over CA. A file read before
+    /// any `dbCaLinkInit`, or outside an IOC, has no feeder, so such an
+    /// attribute evaluates `Undefined` until the file is read again and is
+    /// dropped by every file writer — that case keeps a non-OK code rather
+    /// than letting the operator see "Attributes file OK". The rest of the
+    /// file is still loaded, because `PARAM`, `FUNCTION` and `CONST`
+    /// attributes are fed and work; only the status tells the truth about the
+    /// ones that are not. `NDAttributesStatus` is an mbbi with exactly four
+    /// states (NDArrayBase.template:805-822), so `XML_SYNTAX_ERROR` is the
+    /// nearest of C's codes rather than an accurate one.
+    ///
+    /// It is the nearest even though C's own vocabulary has a code for "no
+    /// attribute set is in effect": `NDAttributesFileNotFound` is what the
+    /// constructor seeds (C `asynNDArrayDriver.cpp:997`) and what an IOC that
+    /// never loads a file keeps. That is exactly why this case cannot borrow it
+    /// — code 1 is now the value every port carries before anything is loaded,
+    /// so reusing it here would make a file whose `PARAM`/`FUNCTION`/`CONST`
+    /// attributes are live and working indistinguishable from a port that
+    /// loaded nothing at
+    /// all. `write_octet` discards this `Err`, so the mbbi is the operator's
+    /// only signal that the `EPICS_PV` half is dead.
+    ///
     /// C `readNDAttributesFile`, from the driver or from the `NDAttributesFile`
     /// / `NDAttributesMacros` write rule. The base alone cannot reach the
     /// driver's own `drvUserCreate`, which C's paramAttribute constructor
@@ -967,8 +936,8 @@ impl DriverAttributes {
                 Err(asyn_rs::error::AsynError::Status {
                     status: asyn_rs::error::AsynStatus::Error,
                     message: format!(
-                        "readNDAttributesFile: no CA client to monitor EPICS_PV \
-                         attribute(s) {}; they will evaluate Undefined",
+                        "readNDAttributesFile: no IOC CA context to monitor \
+                         EPICS_PV attribute(s) {}; they will evaluate Undefined",
                         unfed.join(", ")
                     ),
                 })
@@ -1997,16 +1966,6 @@ impl NDArrayDriverBase {
     /// C++ `asynNDArrayDriver::writeOctet`, for an override to chain to.
     pub fn write_octet(&mut self, user: &AsynUser, data: &[u8]) -> AsynResult<usize> {
         self.port_base.write_octet(user, data)
-    }
-
-    /// See [`DriverAttributes::set_ca_client`].
-    #[cfg(feature = "ioc")]
-    pub fn set_ca_client(
-        &mut self,
-        client: std::sync::Arc<epics_ca_rs::client::CaClient>,
-        runtime: tokio::runtime::Handle,
-    ) {
-        self.owner.attributes.lock().set_ca_client(client, runtime);
     }
 
     /// See [`DriverAttributes::read_file`].

@@ -276,7 +276,11 @@ fn monitor(
         DBR_DOUBLE,
         1,
         MASK,
-        Box::new(move |s| value(s.value.to_f64().unwrap())),
+        Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+            if let Ok(s) = event {
+                value(s.value.to_f64().unwrap())
+            }
+        }),
     ))
     .expect("a plain test thread may block")
     .expect("subscribe")

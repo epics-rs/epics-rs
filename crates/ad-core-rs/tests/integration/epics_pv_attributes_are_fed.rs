@@ -1,18 +1,17 @@
 //! `EPICS_PV` attributes reach a written NDArray.
 //!
 //! `EpicsPvAttributeSource` evaluates whatever a CA monitor last wrote into
-//! its `LiveValueCell`, and `spawn_ca_monitor` is that writer — but nothing
-//! called it, so an `EPICS_PV` attribute evaluated `Undefined` for the life of
-//! the IOC and every file writer dropped it. C++ `PVAttribute` has no
-//! equivalent gap because it subscribes through the CA context the IOC already
-//! owns; here the client is a value someone has to hand over, so the port
-//! takes one and feeds every `EPICS_PV` attribute from it.
+//! its `LiveValueCell`, and `spawn_ca_monitor` is that writer. C++
+//! `PVAttribute` monitors on a context of the IOC's own database, which
+//! `dbCaLinkInit` installed as libca's default service (dbContext.cpp:59-66),
+//! so no driver hands it a client: names the IOC serves resolve in-process,
+//! the rest over CA.
 //!
-//! Needs the `ioc` feature — without it there is no CA client to build a
+//! Needs the `ioc` feature — without it there is no CA context to build a
 //! feeder from, and the file is compiled away.
 #![cfg_attr(exec_backend, allow(unused_imports))]
-// This file's other cases are pure record-layer `#[test]`s; only the one
-// gated below builds a real CA server, which the reactor-free
+// This file's other cases build no CA server; only the one gated below
+// builds one, which the reactor-free
 // `exec_backend` — selected on a host build by
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread`, and unconditionally on RTEMS
 // — does not have. Gated per item rather than per file so the
@@ -20,7 +19,6 @@
 #![cfg(feature = "ioc")]
 
 use asyn_rs::port::InterfaceMask;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ad_core_rs::attributes::{NDAttrValue, NDAttributeSource};
@@ -29,8 +27,7 @@ use ad_core_rs::driver::ndarray_driver::{
 };
 use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use epics_base_rs::server::records::ai::AiRecord;
-#[cfg(tokio_backend)]
-use epics_ca_rs::client::CaClient;
+use epics_ca_rs::EpicsValue;
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
 
@@ -67,10 +64,10 @@ fn status(drv: &NDArrayDriverBase) -> i32 {
         .expect("NDAttributesStatus")
 }
 
-/// Without a client there is no feeder, and the port must keep saying so
+/// Outside an IOC there is no feeder, and the port must keep saying so
 /// rather than reporting the file as loaded.
 #[test]
-fn an_epics_pv_attribute_with_no_ca_client_stays_undefined_and_says_so() {
+fn an_epics_pv_attribute_outside_an_ioc_stays_undefined_and_says_so() {
     let mut drv = NDArrayDriverBase::new(
         "ADATTR_NOCLIENT",
         1,
@@ -89,10 +86,10 @@ fn an_epics_pv_attribute_with_no_ca_client_stays_undefined_and_says_so() {
     assert_eq!(attribute_value(&drv, "Temp"), NDAttrValue::Undefined);
 }
 
-/// The dispatched defect: with a client installed, the attribute tracks its PV.
+/// A name another IOC serves is monitored over CA.
 #[cfg(tokio_backend)]
 #[tokio::test]
-async fn an_epics_pv_attribute_is_fed_from_the_installed_ca_client() {
+async fn an_epics_pv_attribute_is_fed_from_another_ioc() {
     let mut prec3 = AiRecord::new(42.5);
     prec3.prec = 3;
     let server = CaServer::builder()
@@ -106,14 +103,14 @@ async fn an_epics_pv_attribute_is_fed_from_the_installed_ca_client() {
     tokio::spawn(async move { server.run().await });
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is before `CaClient::new` snapshots its resolver
+    // process, and this is before the IOC's CA client snapshots its resolver
     // config.
     unsafe {
         std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
-    let client = Arc::new(CaClient::new().await.expect("CA client"));
+    let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(
         "ADATTR_FED",
@@ -124,7 +121,6 @@ async fn an_epics_pv_attribute_is_fed_from_the_installed_ca_client() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client, tokio::runtime::Handle::current());
 
     // C asks the IOC for DBR_STRING (PVAttribute.cpp:294), which renders the
     // ai at its PREC.
@@ -166,5 +162,51 @@ async fn an_epics_pv_attribute_is_fed_from_the_installed_ca_client() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+}
+
+/// A name the IOC itself serves is monitored in-process, with no CA server
+/// anywhere: the dispatched defect, where nothing fed the attribute at all.
+// RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the
+// exec backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p
+// ad-core-rs --features ioc`); it has no CA server, and its reactor is
+// `#[tokio::test]`'s own, which the backend does not remove.
+#[tokio::test]
+async fn an_epics_pv_attribute_is_fed_from_its_own_ioc() {
+    let db = crate::ioc_ca_context::ioc(&format!(
+        "record(ao, \"{PV}\") {{ field(VAL, \"7.25\") }}\n"
+    ))
+    .await;
+    let mut drv = NDArrayDriverBase::new(
+        "ADATTR_LOCAL",
+        1,
+        1 << 20,
+        ASYN_CANBLOCK,
+        InterfaceMask::NONE,
+        InterfaceMask::NONE,
+    )
+    .expect("driver");
+    load_attributes(&mut drv, &attributes_xml()).expect("a fed EPICS_PV attribute loads clean");
+    assert_eq!(status(&drv), ATTR_STATUS_OK);
+
+    temp_reaches(&drv, 7.25).await;
+    db.put_pv_and_post(PV, EpicsValue::Double(8.5))
+        .await
+        .expect("put the served PV");
+    temp_reaches(&drv, 8.5).await;
+}
+
+async fn temp_reaches(drv: &NDArrayDriverBase, want: f64) {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    loop {
+        let got = attribute_value(drv, "Temp");
+        if got == NDAttrValue::Float64(want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the EPICS_PV attribute never reached {want}: {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

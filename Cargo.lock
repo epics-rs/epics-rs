@@ -8,6 +8,7 @@ version = "0.35.0"
 dependencies = [
  "alloc-count",
  "asyn-rs",
+ "async-trait",
  "bytemuck",
  "epics-base-rs",
  "epics-ca-rs",

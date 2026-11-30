@@ -2381,6 +2381,7 @@ impl PvDatabase {
         if self.inner.link_puts.network().is_none() {
             return false;
         }
+        self.install_default_ca_service();
         if let Some(started) = self
             .inner
             .link_puts

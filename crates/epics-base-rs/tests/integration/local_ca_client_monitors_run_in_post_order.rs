@@ -51,7 +51,8 @@ impl Log {
 async fn subscribe(ctx: &CaClientContext, name: char, log: &Arc<Log>) -> ClientSubscription {
     let ch = ctx.create_channel("AO").await.expect("AO");
     let log = log.clone();
-    let callback = Box::new(move |s: Snapshot| {
+    let callback = Box::new(move |event: epics_base_rs::error::CaResult<Snapshot>| {
+        let s = event.expect("an in-process channel has no error event");
         let v = s.value.to_f64().unwrap() as i64;
         log.push(Step::Start(name, v));
         if name == 'a' {

@@ -496,88 +496,12 @@ async fn test_idle_poll_change_detection_suppresses_unchanged_reposts() {
 /// by those callbacks and the puts, the production wiring.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_jog_held_through_a_move_strands_until_pressed_again() {
-    use asyn_rs::error::AsynResult;
-    use asyn_rs::interfaces::motor::MotorStatus;
-    use asyn_rs::user::AsynUser;
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::server::record::ScanType;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    /// An axis whose move lands on its target only after `land`, so the
-    /// press is in the move whatever the scheduling; each poll before it
-    /// steps on, a moving post.
-    struct HeldMove {
-        position: f64,
-        target: Option<f64>,
-        land: Arc<AtomicBool>,
-    }
-    impl AsynMotor for HeldMove {
-        fn poll(&mut self, _user: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
-            match self.target {
-                Some(target) if self.land.swap(false, Ordering::SeqCst) => {
-                    self.position = target;
-                    self.target = None;
-                }
-                Some(_) => self.position += 1.0,
-                None => {}
-            }
-            *status = MotorStatus {
-                done: self.target.is_none(),
-                moving: self.target.is_some(),
-                ..MotorStatus::default().with_position(self.position)
-            };
-            Ok(())
-        }
-        fn move_absolute(
-            &mut self,
-            _user: &AsynUser,
-            position: f64,
-            _min_vel: f64,
-            _max_vel: f64,
-            _accel: f64,
-        ) -> AsynResult<()> {
-            self.target = Some(position);
-            Ok(())
-        }
-        fn move_relative(
-            &mut self,
-            _user: &AsynUser,
-            distance: f64,
-            _min_vel: f64,
-            _max_vel: f64,
-            _accel: f64,
-        ) -> AsynResult<()> {
-            self.target = Some(self.position + distance);
-            Ok(())
-        }
-        fn stop(&mut self, _user: &AsynUser, _accel: f64) -> AsynResult<()> {
-            Ok(())
-        }
-        fn home(
-            &mut self,
-            _user: &AsynUser,
-            _min_vel: f64,
-            _max_vel: f64,
-            _accel: f64,
-            _forwards: bool,
-        ) -> AsynResult<()> {
-            Ok(())
-        }
-        fn set_position(&mut self, _user: &AsynUser, position: f64) -> AsynResult<()> {
-            self.position = position;
-            Ok(())
-        }
-        fn poll_failure(&self) -> asyn_rs::interfaces::motor::PollFailure {
-            asyn_rs::interfaces::motor::PollFailure::NONE
-        }
-    }
-
-    let land = Arc::new(AtomicBool::new(false));
-    let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(HeldMove {
-        position: 0.0,
-        target: None,
-        land: land.clone(),
-    }));
+    let (held, land) = crate::common::held_move::HeldMove::new();
+    let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(held));
     let mut setup = make_builder(motor).build();
 
     let db = Arc::new(PvDatabase::new());

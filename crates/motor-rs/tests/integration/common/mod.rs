@@ -29,6 +29,8 @@ fn polled(motor: &mut (impl AsynMotor + ?Sized), user: &AsynUser) -> MotorStatus
 use motor_rs::device_support::MotorDeviceSupport;
 use motor_rs::flags::MstaFlags;
 
+pub mod held_move;
+
 /// Reports every commanded position as reached, with the status bits a test
 /// raises.
 pub struct ExactMotor {

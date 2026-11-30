@@ -560,16 +560,18 @@ const DIRECT_RECONNECT_HOLDOFF: std::time::Duration = std::time::Duration::from_
 const DIRECT_REFUSAL_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a single candidate attempt failed inside `ensure_active`. pvxs
-/// paces reconnect differently for a Connecting-stage TCP failure vs a
-/// `CREATE_CHANNEL` refusal, so the two must not collapse into one
-/// exponential counter.
+/// paces reconnect differently for a Connecting-stage TCP failure, a
+/// `CREATE_CHANNEL` refusal and a circuit lost while Creating, so they must
+/// not collapse into one exponential counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailureClass {
     /// TCP connect failed before `CREATE_CHANNEL` was sent.
     Connect,
-    /// TCP connected but the server's `CREATE_CHANNEL` response was an
-    /// error (or the circuit dropped mid-create).
+    /// The server answered `CREATE_CHANNEL` with an error status.
     CreateRefusal,
+    /// The circuit dropped while `CREATE_CHANNEL` was in flight, including
+    /// a reply that did not decode and so reset it.
+    CircuitLost,
 }
 
 /// Map a candidate-loop failure to the reconnect holdoff pvxs would apply.
@@ -589,12 +591,18 @@ enum FailureClass {
 ///   connection-layer 2 s (clientconn.cpp:26-32).
 /// - direct, `CREATE_CHANNEL` refusal → [`DIRECT_REFUSAL_HOLDOFF`], the one
 ///   deviation (clientconn.cpp:386-392).
+/// - circuit lost while Creating: `Channel::disconnect` gives a Creating
+///   channel no ring holdoff (src/client.cpp:166-168) and rebuilds a forced
+///   server's circuit through the 2 s reconnect timer (:219-223) → none when
+///   searched, [`DIRECT_RECONNECT_HOLDOFF`] when direct.
 fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<std::time::Duration> {
     match class {
         Some(FailureClass::Connect) if is_direct => Some(DIRECT_RECONNECT_HOLDOFF),
         Some(FailureClass::Connect) => Some(SEARCH_RING_HOLDOFF),
         Some(FailureClass::CreateRefusal) if is_direct => Some(DIRECT_REFUSAL_HOLDOFF),
         Some(FailureClass::CreateRefusal) => None,
+        Some(FailureClass::CircuitLost) if is_direct => Some(DIRECT_RECONNECT_HOLDOFF),
+        Some(FailureClass::CircuitLost) => None,
         // No classified failure. Unreachable for a direct resolver, whose
         // candidate list is never empty; an empty searched batch already
         // returned earlier, so this is the conservative searched default.
@@ -1048,8 +1056,11 @@ impl Channel {
                             return Ok((server, sid));
                         }
                         Err(e) => {
+                            last_failure = Some(match e {
+                                PvaError::Disconnected => FailureClass::CircuitLost,
+                                _ => FailureClass::CreateRefusal,
+                            });
                             last_err = Some(e);
-                            last_failure = Some(FailureClass::CreateRefusal);
                             continue;
                         }
                     },
@@ -1135,12 +1146,16 @@ impl Channel {
         server.send(req).await?;
         self.stats.count_tx(req_len);
 
+        // A dropped waiter means the circuit went down mid-create.
         let frame = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
             .await
             .map_err(|_| PvaError::Timeout)?
-            .map_err(|_| PvaError::Protocol("create_channel response cancelled".into()))?;
+            .map_err(|_| PvaError::Disconnected)?;
 
-        let resp = decode_create_channel_response(&frame)?;
+        // pvxs resets the circuit on a reply that does not decode
+        // (clientconn.cpp:334-338).
+        let resp = decode_create_channel_response(&frame)
+            .map_err(|e| super::ops_v2::fault_circuit(server, e))?;
         self.stats
             .count_rx((crate::proto::PvaHeader::SIZE + frame.payload.len()) as u64);
         if !resp.status.is_success() {
@@ -1243,6 +1258,17 @@ mod tests {
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::CreateRefusal), true),
             Some(DIRECT_REFUSAL_HOLDOFF)
+        );
+        // Circuit lost while Creating → no ring holdoff when searched, the
+        // circuit's 2 s when direct (src/client.cpp:166-168, :219-223). The refusal's
+        // 10 s here held a direct op past its deadline after a bad reply.
+        assert_eq!(
+            reconnect_holdoff(Some(FailureClass::CircuitLost), false),
+            None
+        );
+        assert_eq!(
+            reconnect_holdoff(Some(FailureClass::CircuitLost), true),
+            Some(DIRECT_RECONNECT_HOLDOFF)
         );
         // No classified failure → the conservative searched default.
         assert_eq!(reconnect_holdoff(None, false), Some(SEARCH_RING_HOLDOFF));

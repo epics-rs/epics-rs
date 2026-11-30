@@ -76,22 +76,30 @@ fn decode_op_or_reset(
     decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
 }
 
-/// The one way a GET/PUT/RPC reply faults its circuit: pvxs `M.fault()` and
+/// The one way a GET/PUT/RPC/GET_FIELD reply faults its circuit: pvxs `M.fault()` and
 /// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
 /// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
 /// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
 /// re-runs it as `GPROp::disconnected` re-queues it (`:380-404`).
-fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> PvaError {
+pub(super) fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> PvaError {
     tracing::warn!(addr = %server.addr, "{why}; resetting the circuit");
     server.close();
     PvaError::Disconnected
 }
 
-/// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD descriptor
-/// buffer (`clientintrospect.cpp:115-133`). A non-success `Status` decodes
-/// to `Ok` (no introspection) and stays per-op at the caller.
+/// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD reply
+/// (`clientintrospect.cpp:129-134`) and `InfoOp::disconnected` re-queues the
+/// op (`:100-109`). A non-success `Status` or a NULL type decodes to `Ok`
+/// (no introspection) and stays per-op at the caller.
 fn decode_get_field_or_reset(server: &ServerConn, frame: &Frame) -> PvaResult<GetFieldResponse> {
-    decode_get_field_response(frame).inspect_err(|_| server.close())
+    decode_get_field_response(frame).map_err(|e| fault_circuit(server, e))
+}
+
+/// The type a successful INIT or GET_FIELD reply carries. pvxs reads a NULL
+/// type as an empty `Value` and keeps the circuit (`dataencode.cpp:80-81`,
+/// `:729-745`); a `FieldDesc` has no empty form, so the op fails alone.
+fn reply_type(desc: Option<FieldDesc>, op: &str) -> PvaResult<FieldDesc> {
+    desc.ok_or_else(|| PvaError::Protocol(format!("{op}: a NULL type in a successful reply")))
 }
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
@@ -693,20 +701,20 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         codec.build_get_init(sid, ioid, pv_request)
     }
 
+    fn intro(init: Option<FieldDesc>) -> PvaResult<Arc<FieldDesc>> {
+        reply_type(init, Self::NAME).map(Arc::new)
+    }
+
     fn exec_frame(
         &self,
         codec: &PvaCodec,
         sid: u32,
         ioid: u32,
         _: ByteOrder,
-        _: &FieldDesc,
+        _: &Arc<FieldDesc>,
         _: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         Ok(codec.build_get(sid, ioid))
-    }
-
-    fn intro(desc: FieldDesc) -> Arc<FieldDesc> {
-        Arc::new(desc)
     }
 
     fn exec_reply(
@@ -880,9 +888,9 @@ async fn op_get_field_attempt(
     if !resp.status.is_success() {
         return Err(PvaError::RemoteError(resp.status));
     }
-    resp.introspection.ok_or_else(|| {
-        PvaError::Protocol("GET_FIELD: no introspection in successful response".into())
-    })
+    // pvxs hands a NULL type to the caller as an empty `Value`
+    // (`clientintrospect.cpp:165-166`).
+    reply_type(resp.introspection, "GET_FIELD")
 }
 
 // ── PUT ────────────────────────────────────────────────────────────────
@@ -1053,8 +1061,12 @@ where
         codec.build_put_init(sid, ioid, pv_request)
     }
 
-    fn fetch_present(&self, intro: &FieldDesc) -> bool {
-        (self.fetch_present)(intro)
+    fn intro(init: Option<FieldDesc>) -> PvaResult<FieldDesc> {
+        reply_type(init, Self::NAME)
+    }
+
+    fn fetch_present<'i>(&self, intro: &'i FieldDesc) -> Option<&'i FieldDesc> {
+        (self.fetch_present)(intro).then_some(intro)
     }
 
     fn exec_frame(
@@ -1068,10 +1080,6 @@ where
     ) -> PvaResult<Vec<u8>> {
         let (value, changed) = (self.delta)(intro, present)?;
         Ok(put_data_frame(sid, ioid, order, intro, &value, &changed))
-    }
-
-    fn intro(desc: FieldDesc) -> FieldDesc {
-        desc
     }
 
     fn exec_reply(
@@ -1108,10 +1116,14 @@ trait OneShotOp: Copy {
         pv_request: &[u8],
     ) -> Vec<u8>;
 
-    /// Whether the exec needs the present value first: pvxs's `GetOPut`
-    /// phase, a PUT's alone.
-    fn fetch_present(&self, _: &FieldDesc) -> bool {
-        false
+    /// The INIT reply's type as the op holds it. A GET or PUT fails alone
+    /// on a NULL type ([`reply_type`]).
+    fn intro(init: Option<FieldDesc>) -> PvaResult<Self::Intro>;
+
+    /// The type to read the present value against when the exec needs it
+    /// first: pvxs's `GetOPut` phase, a PUT's alone.
+    fn fetch_present<'i>(&self, _: &'i Self::Intro) -> Option<&'i FieldDesc> {
+        None
     }
 
     fn exec_frame(
@@ -1120,11 +1132,9 @@ trait OneShotOp: Copy {
         sid: u32,
         ioid: u32,
         order: ByteOrder,
-        intro: &FieldDesc,
+        intro: &Self::Intro,
         present: Option<&PvField>,
     ) -> PvaResult<Vec<u8>>;
-
-    fn intro(desc: FieldDesc) -> Self::Intro;
 
     /// The exec reply. The outer error is a reply that faulted the circuit
     /// ([`fault_circuit`]); the inner result is the op's own outcome.
@@ -1195,27 +1205,32 @@ async fn one_shot_attempt<O: OneShotOp>(
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
-    let desc = ioid_guard.done_on_err(init)?;
+    let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
     // a late snapshot reply on this op's ioid would desync the exec
     // done-frame await.
-    let present = if op.fetch_present(&desc) {
+    let present = if let Some(desc) = op.fetch_present(&intro) {
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
         let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
-        let readback = put_readback_reply(&server, sid, &snap_frame, &desc)?;
+        let readback = put_readback_reply(&server, sid, &snap_frame, desc)?;
         Some(ioid_guard.done_on_err(readback)?.value)
     } else {
         None
     };
 
-    let exec =
-        ioid_guard.done_on_err(op.exec_frame(&codec, sid, ioid, order, &desc, present.as_ref()))?;
+    let exec = ioid_guard.done_on_err(op.exec_frame(
+        &codec,
+        sid,
+        ioid,
+        order,
+        &intro,
+        present.as_ref(),
+    ))?;
     server.send_for_channel_sync(sid, exec)?;
 
     let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
-    let intro = O::intro(desc);
     let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
 
     // Free the router slot before this attempt's frames: freed after them,
@@ -1230,14 +1245,14 @@ async fn one_shot_attempt<O: OneShotOp>(
 }
 
 /// An op's INIT reply. The outer error is a reply that faulted the circuit
-/// ([`fault_circuit`]); the inner result is the prototype or the server's
-/// refusal.
+/// ([`fault_circuit`]); the inner result is the prototype, `None` for no
+/// type, or the server's refusal.
 fn op_init_reply(
     server: &ServerConn,
     sid: u32,
     frame: &Frame,
     op: &str,
-) -> PvaResult<PvaResult<FieldDesc>> {
+) -> PvaResult<PvaResult<Option<FieldDesc>>> {
     let init = accept_op_reply(
         server,
         sid,
@@ -1849,7 +1864,7 @@ async fn op_put_begin_attempt(
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
     let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
     ioid_guard.answered();
-    let intro = Arc::new(ioid_guard.done_on_err(init)?);
+    let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
 
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
@@ -3503,7 +3518,10 @@ where
         // (clientmon.cpp:612-614).
         return Err(td.remote(PvaError::RemoteError(init.status)));
     }
-    let intro = init.introspection;
+    let intro = match reply_type(init.introspection, "MONITOR") {
+        Ok(d) => d,
+        Err(e) => return Err(td.untyped(e)),
+    };
     // The backlog can merge only once it knows the descriptor. Armed
     // HERE — after the INIT reply, before START — so the invariant
     // "a squashable DATA frame implies an armed backlog" holds by the
@@ -3779,7 +3797,8 @@ where
 /// * A non-success `Status` inside a well-formed reply is *data*, not a
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
-///   [`MonitorEnd::Remote`].
+///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
+///   after its DESTROY ([`MonitorTeardown::untyped`]).
 ///
 /// `Fatal` is constructible only through [`MonitorTeardown::invalid`], so the
 /// invariant *`Fatal` ⟹ the circuit has been closed* holds by construction
@@ -3851,6 +3870,19 @@ impl MonitorTeardown<'_> {
     /// keeps the circuit (`clientmon.cpp:612-614`).
     fn remote(&self, e: PvaError) -> MonitorEnd {
         self.release();
+        MonitorEnd::Remote(e)
+    }
+
+    /// Op-local: a successful INIT with a NULL type. pvxs keeps that
+    /// subscription and faults the circuit at its first update, which has no
+    /// type to decode against (`clientmon.cpp:550`, `dataencode.cpp:703-705`);
+    /// ending it here fails it alone, and the DESTROY frees the server's op
+    /// as pvxs `_cancel` does for an accepted one (`clientmon.cpp:305-306`).
+    fn untyped(&self, e: PvaError) -> MonitorEnd {
+        self.server.cancel_op(self.ioid);
+        if let Some(s) = self.state {
+            s.active.lock().take();
+        }
         MonitorEnd::Remote(e)
     }
 
@@ -4044,6 +4076,10 @@ impl OneShotOp for OneShotRpc<'_> {
         pv_req
     }
 
+    fn intro(_: Option<FieldDesc>) -> PvaResult<()> {
+        Ok(())
+    }
+
     fn init_frame(_: &PvaCodec, sid: u32, ioid: u32, order: ByteOrder, pv_req: &[u8]) -> Vec<u8> {
         let mut init = Vec::with_capacity(9 + pv_req.len());
         init.put_u32(sid, order);
@@ -4063,7 +4099,7 @@ impl OneShotOp for OneShotRpc<'_> {
         sid: u32,
         ioid: u32,
         order: ByteOrder,
-        _: &FieldDesc,
+        _: &(),
         _: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         // DATA — RPC argument. pvxs clientget.cpp:307-311 writes the
@@ -4081,8 +4117,6 @@ impl OneShotOp for OneShotRpc<'_> {
         data_frame.extend_from_slice(&data);
         Ok(data_frame)
     }
-
-    fn intro(_: FieldDesc) {}
 
     fn exec_reply(
         server: &ServerConn,

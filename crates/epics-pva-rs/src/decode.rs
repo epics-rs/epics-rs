@@ -387,7 +387,10 @@ pub struct OpInitResponse {
     pub subcmd: u8,
     pub status: Status,
     pub field_name: String,
-    pub introspection: FieldDesc,
+    /// `None` when the reply carries no type: a refusal, an RPC INIT, or
+    /// the NULL type, which pvxs reads as an empty prototype
+    /// (`dataencode.cpp:80-81`).
+    pub introspection: Option<FieldDesc>,
 }
 
 /// Decoded data response (subcmd == 0x00 for GET, == 0x00 for MONITOR data).
@@ -595,7 +598,7 @@ pub fn decode_op_response_cached(
                 subcmd,
                 status,
                 field_name: String::new(),
-                introspection: FieldDesc::Variant,
+                introspection: None,
             }));
         }
         // RPC INIT carries no type descriptor — pvxs clientget.cpp:410
@@ -603,9 +606,9 @@ pub fn decode_op_response_cached(
         // For GET/PUT/MONITOR the introspection follows: a single type-desc
         // byte + body, optionally wrapped in a 0xFD/0xFE cache marker.
         let intro = if matches!(cmd, Command::Rpc) {
-            FieldDesc::Variant
+            None
         } else {
-            crate::pvdata::encode::decode_type_desc_cached(&mut cur, order, type_cache)
+            crate::pvdata::encode::decode_type_desc_cached_opt(&mut cur, order, type_cache)
                 .map_err(|e| PvaError::Decode(e.to_string()))?
         };
         return Ok(OpResponse::Init(OpInitResponse {
@@ -1084,12 +1087,18 @@ pub fn decode_get_field_response(frame: &Frame) -> PvaResult<GetFieldResponse> {
             introspection: None,
         });
     }
-    let intro = crate::pvdata::encode::decode_type_desc(&mut cur, order)
-        .map_err(|e| PvaError::Decode(e.to_string()))?;
+    // A NULL type is pvxs's empty `Value`, not a wire fault
+    // (`clientintrospect.cpp:126-134`, `dataencode.cpp:80-81`).
+    let introspection = crate::pvdata::encode::decode_type_desc_cached_opt(
+        &mut cur,
+        order,
+        &mut crate::pvdata::encode::TypeCache::new(),
+    )
+    .map_err(|e| PvaError::Decode(e.to_string()))?;
     Ok(GetFieldResponse {
         ioid,
         status,
-        introspection: Some(intro),
+        introspection,
     })
 }
 
@@ -1179,7 +1188,7 @@ mod tests {
                 assert_eq!(init.ioid, 99);
                 assert_eq!(init.subcmd & 0x08, 0x08);
                 match init.introspection {
-                    FieldDesc::Structure { struct_id, .. } => {
+                    Some(FieldDesc::Structure { struct_id, .. }) => {
                         assert_eq!(struct_id, "epics:nt/NTScalar:1.0");
                     }
                     other => panic!("expected structure, got {other:?}"),
@@ -1366,7 +1375,7 @@ mod tests {
         for (label, f) in [("B (was 0xFE)", &frame_b), ("A (was 0xFD)", &frame_a)] {
             match decode(f).unwrap_or_else(|e| panic!("decode {label} failed: {e}")) {
                 OpResponse::Init(init) => match init.introspection {
-                    FieldDesc::Structure { struct_id, fields } => {
+                    Some(FieldDesc::Structure { struct_id, fields }) => {
                         assert_eq!(struct_id, "epics:nt/NTScalar:1.0", "{label}");
                         assert_eq!(fields.len(), 2, "{label}");
                     }
@@ -2122,7 +2131,7 @@ mod tests {
             );
             if cmd == Command::Get {
                 match decode_op_response(&frame, None).unwrap() {
-                    OpResponse::Init(init) => assert_eq!(init.introspection, intro),
+                    OpResponse::Init(init) => assert_eq!(init.introspection.as_ref(), Some(&intro)),
                     other => panic!("expected Init, got {other:?}"),
                 }
             }

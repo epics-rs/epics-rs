@@ -3062,8 +3062,14 @@ mod tests {
 
     /// `REFUSED_CLIENTS` is what makes the refusal visible from off the box;
     /// it was private, so nothing could publish it.
+    ///
+    /// In a process of its own: every refusal another test of the process
+    /// makes counts into it between the two reads.
     #[test]
     fn the_refusal_count_is_readable_from_outside() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = refused_clients();
         assert_eq!(
             before,

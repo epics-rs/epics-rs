@@ -1409,13 +1409,14 @@ pub async fn restore_from_entries_with_mode(
     mode: RestoreMode,
     settings: &SrSettings,
 ) -> AutosaveResult<RestoreResult> {
-    let text = save_file::read_save_text(path).await?;
-    if !save_file::has_end_marker(&text) {
+    let bytes = save_file::read_save_bytes(path).await?;
+    if backup::check_file_bytes(&bytes, None) != backup::Trust::Trusted {
         return Err(AutosaveError::CorruptSaveFile {
             path: path.display().to_string(),
             message: "missing <END> marker".to_string(),
         });
     }
+    let text = backup::sav_text(bytes);
     let mut result = RestoreResult::of(path);
     let mut p_data = Vec::new();
     let mut lines = text.split_inclusive('\n');
@@ -1495,7 +1496,7 @@ pub async fn do_manual_restore(
         ManualSource::AsciiFile => Some(path.to_path_buf()),
     };
     let text = match &file {
-        Some(file) => crate::runtime::fs::read_to_string(file).await.ok(),
+        Some(file) => backup::read_sav(file).await.ok().map(backup::sav_text),
         None => None,
     };
     let (Some(file), Some(text)) = (file, text) else {
@@ -1603,7 +1604,7 @@ pub async fn restore_boot_file(
         crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:reboot_restore {line}"))
     };
     let debug = settings.debug();
-    let text = crate::runtime::fs::read_to_string(path).await?;
+    let text = backup::sav_text(backup::read_sav(path).await?);
     let macros = MacroContext::from_macrostring(macrostring);
     if !macrostring.is_empty() && debug >= 5 {
         errlog(format_args!("Current macro definitions:\n"));

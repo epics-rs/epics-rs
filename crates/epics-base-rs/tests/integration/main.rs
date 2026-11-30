@@ -254,6 +254,7 @@ mod autosave_request_parsing;
 mod autosave_restore_is_a_static_put;
 mod autosave_restore_messages;
 mod autosave_restore_target;
+mod autosave_restore_trust;
 mod autosave_rsrv_first_pass;
 mod autosave_sav_escapes;
 mod autosave_sav_is_c_format;

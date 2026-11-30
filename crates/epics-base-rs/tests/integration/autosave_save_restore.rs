@@ -74,8 +74,8 @@ async fn test_missing_end_marker_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("corrupt.sav");
 
-    // Write a file without <END>
-    epics_base_rs::runtime::fs::write(&path, "PV1 1.0\nPV2 2.0\n")
+    // Write a file without <END>, under a header whose version needs it.
+    epics_base_rs::runtime::fs::write(&path, "# save/restore V5.x\nPV1 1.0\nPV2 2.0\n")
         .await
         .unwrap();
 

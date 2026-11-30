@@ -7,6 +7,7 @@ use crate::runtime::stdlib::c_isspace;
 use crate::types::EpicsValue;
 use chrono::Local;
 
+use super::backup::{Trust, check_file_bytes, read_sav, sav_text};
 use super::error::{AutosaveError, AutosaveResult};
 use super::format::{ARRAY_MARKER, END_MARKER};
 use super::settings::SrSettings;
@@ -519,8 +520,7 @@ pub(super) fn print_errno(s: &str, file: &str, line: u32, errno: i32, text: &str
     errlog_vprintf(format_args!("{file}({line}): [0x{errno:x}]={s}:{text}\n"));
 }
 
-/// Read a .sav file and validate `<END>` marker.
-/// Returns None for corrupt files (no END marker).
+/// Read a .sav file; `None` when it is not [`PartialSaveFile::complete`].
 pub async fn read_save_file(path: &Path) -> AutosaveResult<Option<SaveFileContents>> {
     let read = read_partial_save_file(path).await?;
     Ok(read.complete.then_some(read.contents))
@@ -530,8 +530,10 @@ pub async fn read_save_file(path: &Path) -> AutosaveResult<Option<SaveFileConten
 #[derive(Debug, Clone, Default)]
 pub struct PartialSaveFile {
     pub contents: SaveFileContents,
-    /// `false` when the file does not end in `<END>`, i.e. it was
-    /// truncated or is still being written.
+    /// `false` when a boot restore would not trust the file: `<END>` does
+    /// not start 6 or 7 bytes before its end, so it was truncated or is
+    /// still being written, and its header names no version below 1.8
+    /// (dbrestore.c:1162-1219).
     pub complete: bool,
 }
 
@@ -542,17 +544,17 @@ pub struct PartialSaveFile {
 /// `None`, which is what restore needs: a truncated file must not be
 /// pushed into the database as if it were the whole save set.
 pub async fn read_partial_save_file(path: &Path) -> AutosaveResult<PartialSaveFile> {
-    let content = read_save_text(path).await?;
+    let bytes = read_save_bytes(path).await?;
     Ok(PartialSaveFile {
-        complete: has_end_marker(&content),
-        contents: parse_save_content(&content),
+        complete: check_file_bytes(&bytes, None) == Trust::Trusted,
+        contents: parse_save_content(&sav_text(bytes)),
     })
 }
 
-/// A `.sav` file's text; a file that is there but cannot be read is
+/// A `.sav` file's bytes; a file that is there but cannot be read is
 /// corrupt.
-pub(super) async fn read_save_text(path: &Path) -> AutosaveResult<String> {
-    crate::runtime::fs::read_to_string(path).await.map_err(|e| {
+pub(super) async fn read_save_bytes(path: &Path) -> AutosaveResult<Vec<u8>> {
+    read_sav(path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             e.into()
         } else {
@@ -564,21 +566,9 @@ pub(super) async fn read_save_text(path: &Path) -> AutosaveResult<String> {
     })
 }
 
-/// Quick check if a .sav file has a valid `<END>` marker.
+/// Whether a .sav file is [`PartialSaveFile::complete`].
 pub async fn validate_save_file(path: &Path) -> AutosaveResult<bool> {
-    let content = crate::runtime::fs::read_to_string(path).await?;
-    Ok(has_end_marker(&content))
-}
-
-pub(super) fn has_end_marker(content: &str) -> bool {
-    for line in content.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        return trimmed == END_MARKER;
-    }
-    false
+    Ok(check_file_bytes(&read_sav(path).await?, None) == Trust::Trusted)
 }
 
 pub(super) fn parse_save_content(content: &str) -> SaveFileContents {

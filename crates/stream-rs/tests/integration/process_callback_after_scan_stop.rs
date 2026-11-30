@@ -5,7 +5,7 @@
 
 use crate::redirect;
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -135,10 +135,8 @@ impl Drop for BusyLow {
 /// An IOC with `r`, a low-priority ai read over bus `Q`. Its reply sets VAL
 /// when it is read, as C's `readData` does (StreamEpics.cc:1489,
 /// devaiStream.c:62); the cycle ends with PACT 0.
-async fn queued_ai(test: &str) -> Arc<PvDatabase> {
+async fn queued_ai(dir: &Path) -> Arc<PvDatabase> {
     bus::register_stream_bus_interface("Queued", queued);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-    std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("q.proto");
     std::fs::write(&file, "Terminator = LF;\nq { out \"SQ\"; in \"%f\"; }\n").unwrap();
     ioc(&format!(
@@ -177,7 +175,8 @@ async fn low_band_drained() {
 #[test]
 fn a_finish_requested_before_the_scan_stopped_ends_the_cycle() {
     test_block_on(async {
-        let db = queued_ai("a_finish_requested_before_the_scan_stopped").await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = queued_ai(dir.path()).await;
         let busy = BusyLow::take();
         put_proc(&db).await;
         answer().await;
@@ -194,7 +193,8 @@ fn a_finish_requested_before_the_scan_stopped_ends_the_cycle() {
 #[test]
 fn a_finish_requested_after_the_scan_stopped_runs_nothing() {
     test_block_on(async {
-        let db = queued_ai("a_finish_requested_after_the_scan_stopped").await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = queued_ai(dir.path()).await;
         put_proc(&db).await;
         db.scan_control().stop();
         answer().await;

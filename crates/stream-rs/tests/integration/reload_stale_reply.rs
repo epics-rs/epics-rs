@@ -5,7 +5,7 @@
 //! sx.VAL (B's "%d" against B's reply "x") is a chunk of A's reply "k 7".
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -134,14 +134,13 @@ fn proto(dir: &Path, body: &str) {
 
 #[test]
 fn a_reply_of_a_run_the_reload_aborted_does_not_reach_the_next_protocol() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reload_stale_reply");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let a = "p { out \"ZA\"; in \"%*d %*d\"; }";
     let b = "p { out \"ZB\"; in \"%d\"; }";
-    proto(&dir, a);
+    proto(dir.path(), a);
     // SAFETY: under nextest, the repo's runner, each test runs in its own
     // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
     stream_rs::asyn::register();
     let wire = Arc::new(Mutex::new(Wire::default()));
     let flags = PortFlags {
@@ -197,8 +196,9 @@ fn a_reply_of_a_run_the_reload_aborted_does_not_reach_the_next_protocol() {
             })
         };
         let mut hit = None;
-        for round in 0..200 {
-            proto(&dir, if round % 2 == 0 { b } else { a });
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        for round in 0.. {
+            proto(dir.path(), if round % 2 == 0 { b } else { a });
             let mut out = Vec::new();
             assert_eq!(stream_rs::epics::stream_reload(Some("sx"), &mut out), 0);
             let v = db.get_pv("sx").unwrap().to_f64().unwrap();
@@ -206,6 +206,15 @@ fn a_reply_of_a_run_the_reload_aborted_does_not_reach_the_next_protocol() {
                 hit = Some((round, v));
                 break;
             }
+            // 200 reloads, and on until both protocols ran under them
+            let ran = {
+                let w = wire.lock().unwrap();
+                w.za > 0 && w.zb > 0
+            };
+            if (round >= 200 && ran) || Instant::now() >= deadline {
+                break;
+            }
+            // the spacing that lets the putter's runs fall between reloads
             epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
         }
         stop.store(true, Ordering::Release);

@@ -7,7 +7,8 @@ use crate::common;
 
 use std::collections::HashMap;
 use std::sync::Weak;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -15,11 +16,15 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{EventMask, alarm_condition_string};
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
 use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
 
 /// dev.py's replies to the `@init` query, counted per record.
 const REPLIES: [&str; 4] = ["v0", "v1", "v1", "v22"];
+
+/// The bus's answers whose callback has not returned yet.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
 
 /// dev.py on an asyn IP port: every answer comes from another thread, the
 /// reply to "Q<x>" is the next of [`REPLIES`] (one bus per record, so
@@ -34,12 +39,24 @@ struct Dev {
 impl Dev {
     fn answer(&self, f: impl FnOnce(&dyn Client) + Send + 'static) -> bool {
         let client = self.client.clone();
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Some(client) = client.upgrade() {
                 f(&*client);
             }
+            ANSWERING.fetch_sub(1, Ordering::SeqCst);
         });
         true
+    }
+}
+
+/// Every answer the bus gave has returned, and with it the posts its
+/// callback made.
+async fn answered() {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < deadline, "a bus answer never returned");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -178,18 +195,22 @@ record(lso, "e") { field(DTYP, "stream") field(OUT, "@posts.proto f(e) P") field
             }
         }
     };
-    let pause = |ms| epics_base_rs::runtime::task::sleep(Duration::from_millis(ms));
     for r in ["a", "b", "c", "d", "e"] {
         db.put_record_field_from_ca_no_notify(r, "PROC", EpicsValue::Long(1))
             .await
             .unwrap();
     }
-    pause(1500).await;
+    // each fails INVALID: no reply, or one its format rejects
+    for r in ["a", "b", "c", "d", "e"] {
+        common::cycle_ended(&db, r, |r| r.common.sevr == AlarmSeverity::Invalid).await;
+    }
     take(&mut subs);
     for _ in 0..3 {
         assert_eq!(epics_base_rs::server::ioc_app::ioc_pause(), 0);
+        // The @init runs' posts come before the bus's answers return; C
+        // makes them before iocRun returns, here they can follow it.
         assert_eq!(epics_base_rs::server::ioc_app::ioc_run(), 0);
-        pause(1000).await;
+        answered().await;
         take(&mut subs);
     }
 

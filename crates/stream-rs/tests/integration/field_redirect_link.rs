@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use epics_base_rs::runtime::task::{sleep, test_block_on};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
-use redirect::{ASYNC_REPLIES, REPLIES, WRITES, client, get, ioc, process};
+use redirect::{ASYNC_REPLIES, REPLIES, WRITES, client, get, ioc, process, start};
 use stream_rs::bus::StreamIoStatus;
 use stream_rs::epics::stream_reload;
 use stream_rs::error::{ProcessCapture, capture_process_stderr, set_stream_debug};
@@ -38,24 +38,34 @@ fn link(db: &PvDatabase, pv: &str) -> String {
     get(db, pv).text_g()
 }
 
-/// `pv` once it is `want`, or after two seconds.
+/// `pv` once it is `want`, or once the fact budget is spent.
 async fn settled(db: &PvDatabase, pv: &str, want: &str) -> String {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while get(db, pv).text_g() != want && Instant::now() < deadline {
         sleep(Duration::from_millis(5)).await;
     }
     get(db, pv).text_g()
 }
 
-/// What `capture` took until `done` holds of it, or two seconds.
+/// What `capture` took until `done` holds of it, or the fact budget.
 async fn printed(capture: &ProcessCapture, done: impl Fn(&str) -> bool) -> String {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let mut printed = String::new();
     while !done(&printed) && Instant::now() < deadline {
         printed.push_str(&String::from_utf8_lossy(&capture.take()));
         sleep(Duration::from_millis(1)).await;
     }
     printed
+}
+
+/// What `capture` took until `a`'s run took its reply in, debug on:
+/// readCallback prints the line holding the record and the core, and lets
+/// them go only once the run is suspended at its link put.
+async fn suspended(capture: &ProcessCapture) -> String {
+    let line = "StreamCore::readCallback(a) input line:";
+    let out = printed(capture, |p| p.contains(line)).await;
+    assert!(out.contains(line), "{out}");
+    out
 }
 
 /// `record`'s lock set, held on a thread of its own until the sender is
@@ -98,7 +108,7 @@ record(ao, "lk") { field(OUT, "t1") }
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link R") }
 "#)
         .await;
-        assert_eq!(process(&db, "a", 1).await, ["H7"]);
+        assert_eq!(process(&db, "a").await, ["H7"]);
         assert_eq!(f(&db, "a.SEVR"), 0.0, "the put answered Ok");
         assert_eq!(get(&db, "lk.OUT").text_g(), "t2 NPP NMS");
         assert_eq!(f(&db, "lk"), 0.0, "dbPutFieldLink processes nothing");
@@ -126,7 +136,7 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link R")
 "#)
         .await;
         let capture = capture_process_stderr();
-        assert_eq!(process(&db, "a", 1).await, ["H7"]);
+        assert_eq!(process(&db, "a").await, ["H7"]);
         refused_lines(&capture).await;
         assert_eq!(settled(&db, "a.SEVR", "3").await, "3", "INVALID");
         assert_eq!(f(&db, "a.STAT"), 12.0, "CALC");
@@ -147,7 +157,7 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link_mm 
 "#)
         .await;
         let capture = capture_process_stderr();
-        assert_eq!(process(&db, "a", 2).await, ["H8", "MM"]);
+        assert_eq!(process(&db, "a").await, ["H8", "MM"]);
         refused_lines(&capture).await;
         assert_eq!(settled(&db, "a.SEVR", "3").await, "3", "INVALID");
         assert_eq!(f(&db, "a.STAT"), 12.0, "CALC");
@@ -169,7 +179,7 @@ record(ao, "lk") { field(OUT, "t1") }
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link_on R") }
 "#)
         .await;
-        assert_eq!(process(&db, "a", 2).await, ["H9", "after"]);
+        assert_eq!(process(&db, "a").await, ["H9", "after"]);
         assert_eq!(link(&db, "lk.OUT"), "t2 NPP NMS");
         assert_eq!(f(&db, "t"), 5.0);
         assert_eq!(f(&db, "a.SEVR"), 0.0);
@@ -190,7 +200,7 @@ record(ao, "lk2") { field(OUT, "t1") }
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_links R") }
 "#)
         .await;
-        assert_eq!(process(&db, "a", 2).await, ["HB", "after"]);
+        assert_eq!(process(&db, "a").await, ["HB", "after"]);
         assert_eq!(link(&db, "lk.OUT"), "t2 NPP NMS");
         assert_eq!(link(&db, "lk2.OUT"), "t3 NPP NMS");
         assert_eq!(f(&db, "a.SEVR"), 0.0);
@@ -211,7 +221,7 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_links R"
 "#)
         .await;
         let capture = capture_process_stderr();
-        assert_eq!(process(&db, "a", 1).await, ["HB"]);
+        assert_eq!(process(&db, "a").await, ["HB"]);
         let line = "a: dbPutField(lk2.OUT, DBF_STRING, \"@instio\", 1) failed\n";
         let out = printed(&capture, |p| p.contains(line)).await;
         assert!(out.contains(line), "{out:?}");
@@ -241,7 +251,11 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
         assert_eq!(set_id(&db, "lk"), set_id(&db, "a"));
         assert!(set_id(&db, "tb") < set_id(&db, "a"));
         let release = hold(&db, "tb");
-        assert_eq!(process(&db, "a", 1).await, ["H7"]);
+        let capture = capture_process_stderr();
+        set_stream_debug(1);
+        let run = start(&db, "a").await;
+        suspended(&capture).await;
+        set_stream_debug(0);
         let wants_a = {
             let db = db.clone();
             std::thread::spawn(move || {
@@ -250,7 +264,8 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
             })
         };
         assert_eq!(settled(&db, "lk.OUT", "tb NPP NMS").await, "tb NPP NMS");
-        assert!(wants_a.is_finished());
+        wants_a.join().unwrap();
+        assert_eq!(run.completed().await, ["H7"]);
         assert_eq!(f(&db, "a.SEVR"), 0.0);
     });
 }
@@ -272,17 +287,21 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link_on
         .await;
         assert!(set_id(&db, "tb") < set_id(&db, "a"));
         let release = hold(&db, "tb");
-        assert_eq!(process(&db, "a", 1).await, ["H9"]);
+        let capture = capture_process_stderr();
+        set_stream_debug(1);
+        let run = start(&db, "a").await;
+        suspended(&capture).await;
+        set_stream_debug(0);
         let mut out = Vec::new();
         stream_reload(Some("a"), &mut out);
         assert_eq!(String::from_utf8(out).unwrap(), "a: Protocol reloaded\n");
         drop(release);
         assert_eq!(settled(&db, "lk.OUT", "tb NPP NMS").await, "tb NPP NMS");
-        sleep(Duration::from_millis(300)).await;
+        run.completed().await;
         assert_eq!(WRITES.lock().as_slice(), ["H9"], "the aborted run went on");
         assert_eq!(f(&db, "t"), 0.0);
         // and the reloaded protocol runs
-        assert_eq!(process(&db, "a", 2).await, ["H9", "after"]);
+        assert_eq!(process(&db, "a").await, ["H9", "after"]);
         assert_eq!(f(&db, "t"), 5.0);
     });
 }
@@ -304,7 +323,7 @@ record(ai, "il") { field(DTYP, "stream") field(INP, "@redirect.proto intr_link R
 "#)
         .await;
         assert_eq!(settled(&db, "lk.OUT", "t3 NPP NMS").await, "t3 NPP NMS");
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while WRITES.lock().len() < 2 && Instant::now() < deadline {
             sleep(Duration::from_millis(5)).await;
         }
@@ -329,9 +348,10 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
         .await;
         assert!(set_id(&db, "tb") < set_id(&db, "a"));
         let release = hold(&db, "tb");
-        assert_eq!(process(&db, "a", 1).await, ["H7"]);
         let capture = capture_process_stderr();
         set_stream_debug(1);
+        start(&db, "a").await;
+        let mut out = suspended(&capture).await;
         let a = client("a");
         let connect =
             std::thread::spawn(move || a.async_connect_callback(StreamIoStatus::StreamIoSuccess));
@@ -339,7 +359,7 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
         assert!(!connect.is_finished(), "the connect waits for the put");
         drop(release);
         let connected = "StreamCore::connectCallback(a, StreamIoSuccess)";
-        let out = printed(&capture, |p| p.contains(connected)).await;
+        out.push_str(&printed(&capture, |p| p.contains(connected)).await);
         set_stream_debug(0);
         let put = out.find("Stream::matchValue(a): dbPutField(lk.OUT");
         let conn = out.find(connected);

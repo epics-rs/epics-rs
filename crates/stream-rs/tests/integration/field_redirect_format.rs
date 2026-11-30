@@ -25,7 +25,7 @@ record(ao, "e") { field(DTYP, "stream") field(OUT, "@redirect.proto chars R") }
             .unwrap();
         let mut got = Vec::new();
         for r in ["a", "b", "c", "d", "e"] {
-            got.push(process(&db, r, 1).await.join("|"));
+            got.push(process(&db, r).await.join("|"));
         }
         assert_eq!(got, ["7", "3", "7.0", "mm", "hello"]);
     });
@@ -41,6 +41,6 @@ fn an_own_pact_format_prints_the_records_pact() {
             r#"record(ao, "p") { field(DTYP, "stream") field(OUT, "@redirect.proto own_pact R") }"#,
         )
         .await;
-        assert_eq!(process(&db, "p", 2).await, ["0", "1"]);
+        assert_eq!(process(&db, "p").await, ["0", "1"]);
     });
 }

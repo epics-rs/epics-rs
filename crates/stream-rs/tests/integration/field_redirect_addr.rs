@@ -17,7 +17,7 @@ record(ao, "c") { field(DTYP, "stream") field(OUT, "@redirect.proto bare R") }
 "#)
         .await;
         for r in ["a", "b", "c"] {
-            assert_eq!(process(&db, r, 1).await.len(), 1, "{r} wrote nothing");
+            assert_eq!(process(&db, r).await.len(), 1, "{r} wrote nothing");
         }
     });
 }
@@ -31,6 +31,6 @@ fn a_format_of_its_own_dbcommon_field_prints_it() {
 record(ao, "d") { field(DTYP, "stream") field(OUT, "@redirect.proto own_desc R") field(DESC, "beam") }
 "#)
         .await;
-        assert_eq!(process(&db, "d", 1).await, ["beam"]);
+        assert_eq!(process(&db, "d").await, ["beam"]);
     });
 }

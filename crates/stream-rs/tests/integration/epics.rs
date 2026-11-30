@@ -550,12 +550,12 @@ fn fixed_lines(name: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Wait until `out` holds `n` kept lines, or the time is up.
+/// Wait until `out` holds `n` kept lines, or the fact budget is spent.
 fn wait_lines(n: usize) -> Vec<String> {
     let start = Instant::now();
     loop {
         let lines = kept(&out());
-        if lines.len() >= n || start.elapsed() > Duration::from_secs(5) {
+        if lines.len() >= n || start.elapsed() > fact_budget::FACT_BUDGET {
             return lines;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -829,7 +829,9 @@ async fn shell(db: &Arc<PvDatabase>, line: &str) -> Vec<u8> {
         }
         shell.execute_line(line).unwrap()
     });
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !thread.is_finished() {
+        assert!(Instant::now() < deadline, "the command never returned");
         epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
     }
     thread.join().unwrap();

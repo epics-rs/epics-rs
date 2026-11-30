@@ -272,12 +272,12 @@ fn fixed_convert_text(l: &str) -> String {
     l.to_string()
 }
 
-/// Wait until `out` holds `n` kept lines, or the time is up.
+/// Wait until `out` holds `n` kept lines, or the fact budget is spent.
 fn wait_lines(n: usize) -> Vec<String> {
     let start = Instant::now();
     loop {
         let lines = kept(&OUT.lock());
-        if lines.len() >= n || start.elapsed() > Duration::from_secs(5) {
+        if lines.len() >= n || start.elapsed() > fact_budget::FACT_BUDGET {
             return lines;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -342,8 +342,12 @@ async fn run_case(name: &str) {
             .await;
     }
     if case.twice {
-        // run-debug.sh's sleep, then the second dbpf
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(300)).await;
+        // run-debug.sh puts again after its sleep, once the first run is done
+        let done = want
+            .iter()
+            .position(|l| l.starts_with("Stream::process(rec) ready. "))
+            .unwrap();
+        wait_lines(done + 1 - drv);
         let _ = db
             .put_record_field_from_ca_no_notify("rec", "PROC", EpicsValue::Long(1))
             .await;

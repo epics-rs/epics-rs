@@ -77,11 +77,10 @@ fn waiting_bus(
 
 #[test]
 fn a_reload_returns_with_the_replaced_bus_gone_after_its_callback() {
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reload_drops_bus");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("w.proto"), "p { out \"W\"; }\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("w.proto"), "p { out \"W\"; }\n").unwrap();
     // SAFETY: set before any thread of this test binary reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
     bus::register_stream_bus_interface("Waiting", waiting_bus);
     test_block_on(async {
         let ioc = stream_rs::dev::register(IocBuilder::new())

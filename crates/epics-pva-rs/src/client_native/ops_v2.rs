@@ -1583,20 +1583,22 @@ pub fn effective_typed_put_path(intro: &FieldDesc, field_path: &str) -> String {
     parts.into_iter().chain(drill).collect::<Vec<_>>().join(".")
 }
 
-/// The delta a whole-value PUT sends. A structure goes as given under the
-/// `value` bit (the root bit when the prototype has no `value`); a bare
-/// leaf is assigned into `value`, or into the root of a prototype without
-/// one, through [`build_field_delta`], so it meets the same field rule as
-/// every addressed PUT instead of encoding against a mismatched shape.
+/// The delta a whole-value PUT sends: `value` assigned through
+/// [`build_field_delta`] from a bare leaf, or from the `value` member of a
+/// structure given whole, so it meets the same field rule as every
+/// addressed PUT; a prototype without `value` takes either at its root.
 fn value_put_delta(intro: &FieldDesc, value: &PvField) -> PvaResult<(PvField, BitSet)> {
-    let value_bit = intro.bit_for_path("value");
-    if let PvField::Structure(_) = value {
-        let mut changed = BitSet::new();
-        changed.set(value_bit.unwrap_or(0));
-        return Ok((value.clone(), changed));
-    }
-    let path = if value_bit.is_some() { "value" } else { "" };
-    build_field_delta(intro, &[(path.to_string(), PutLeaf::Typed(value.clone()))])
+    let (path, leaf) = match (intro.bit_for_path("value"), value) {
+        (None, _) => ("", value),
+        (Some(_), PvField::Structure(s)) => (
+            "value",
+            s.get_field("value").ok_or_else(|| {
+                PvaError::InvalidValue("whole-value PUT structure has no 'value' member".into())
+            })?,
+        ),
+        (Some(_), _) => ("value", value),
+    };
+    build_field_delta(intro, &[(path.to_string(), PutLeaf::Typed(leaf.clone()))])
 }
 
 /// PUT a pre-built [`PvField`] (typed-NT path). Skips the
@@ -4453,27 +4455,80 @@ fn assign_fields(
 /// on the field a PUT addresses, which the put builder rethrows for a
 /// named field (`clientget.cpp:31-38`). A structure takes no scalar,
 /// array or text (`data.cpp:765`), so naming one is an error, never its
-/// defaults. Text parses as the CLI does; a typed leaf follows
-/// `linkBuildPut` (`pvalink_channel.cpp:147-178`): an array field takes
-/// the array, a scalar field the first element converted
-/// (`data.cpp:535-593`), and `None` for an empty array, which pvxs skips.
+/// defaults. Text parses as the CLI does; a typed leaf as
+/// [`typed_into_field`].
 fn leaf_into_field(desc: &FieldDesc, leaf: &PutLeaf) -> PvaResult<Option<PvField>> {
-    let pv = match (desc, leaf) {
-        (FieldDesc::Structure { .. }, PutLeaf::Typed(pv @ PvField::Structure(_))) => {
-            return Ok(Some(pv.clone()));
-        }
-        (FieldDesc::Structure { .. }, _) => {
-            let source = match leaf {
-                PutLeaf::Str(_) => FieldDesc::Scalar(crate::pvdata::ScalarType::String),
-                PutLeaf::Typed(pv) => pv.descriptor(),
-            };
-            return Err(PvaError::InvalidValue(format!(
-                "Unable to assign struct with {source}"
-            )));
-        }
-        (_, PutLeaf::Str(text)) => return build_put_value(desc, text).map(Some),
-        (_, PutLeaf::Typed(pv)) => pv,
+    match leaf {
+        PutLeaf::Str(_) if matches!(desc, FieldDesc::Structure { .. }) => Err(struct_refuses(
+            &FieldDesc::Scalar(crate::pvdata::ScalarType::String),
+        )),
+        PutLeaf::Str(text) => build_put_value(desc, text).map(Some),
+        PutLeaf::Typed(pv) => typed_into_field(desc, pv),
+    }
+}
+
+fn struct_refuses(source: &FieldDesc) -> PvaError {
+    PvaError::InvalidValue(format!("Unable to assign struct with {source}"))
+}
+
+/// Typed structure `src` copied into a structure of `fields`, leaf by
+/// leaf: pvxs's struct-to-struct `copyIn` copies each marked source leaf
+/// into the target member of its name, so each goes through
+/// [`typed_into_field`], and throws `NoField` for one the target lacks
+/// (`data.cpp:746-756`). A structure it only marks (`:739-744`), and no
+/// typed structure is marked, so one holding no leaf may be absent or sit
+/// over a leaf.
+fn members_into(
+    struct_id: &str,
+    fields: &[(String, FieldDesc)],
+    src: &PvStructure,
+) -> PvaResult<PvStructure> {
+    let absent = |name: &str| {
+        PvaError::InvalidValue(format!("field '{name}' not present in target structure"))
     };
+    let mut out = PvStructure::new(struct_id);
+    for (name, member) in &src.fields {
+        let child = fields.iter().find(|(n, _)| n == name).map(|(_, d)| d);
+        let value = match (child, member) {
+            (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
+                PvField::Structure(members_into(struct_id, fields, s)?)
+            }
+            (_, PvField::Structure(s)) => match first_leaf(s) {
+                Some(leaf) => return Err(absent(leaf)),
+                None => continue,
+            },
+            (None, _) => return Err(absent(name)),
+            (Some(child), _) => match typed_into_field(child, member)? {
+                Some(v) => v,
+                None => continue,
+            },
+        };
+        out.fields.push((name.clone(), value));
+    }
+    Ok(out)
+}
+
+/// The name of the first leaf `s` holds at any depth.
+fn first_leaf(s: &PvStructure) -> Option<&str> {
+    s.fields.iter().find_map(|(name, member)| match member {
+        PvField::Structure(inner) => first_leaf(inner),
+        _ => Some(name.as_str()),
+    })
+}
+
+/// What typed `pv` assigns into a field of shape `desc`. A structure goes
+/// member by member ([`members_into`]). A leaf follows `linkBuildPut`
+/// (`pvalink_channel.cpp:147-178`): an array field takes the array, a
+/// scalar field the first element converted (`data.cpp:535-593`), and
+/// `None` for an empty array, which pvxs skips.
+fn typed_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvField>> {
+    match (desc, pv) {
+        (FieldDesc::Structure { struct_id, fields }, PvField::Structure(src)) => {
+            return members_into(struct_id, fields, src).map(|s| Some(PvField::Structure(s)));
+        }
+        (FieldDesc::Structure { .. }, _) => return Err(struct_refuses(&pv.descriptor())),
+        _ => {}
+    }
     let FieldDesc::Scalar(t) = desc else {
         return Ok(Some(match (pv, desc) {
             (PvField::Scalar(sv), FieldDesc::ScalarArray(_)) => {
@@ -6342,6 +6397,56 @@ mod tests {
             assert!(changed.is_empty());
         }
 
+        /// A structure PUT whole meets the field rule through its `value`
+        /// member, as an addressed typed PUT of `value` does: each leaf
+        /// converts, one `value` lacks is refused, and so is a structure
+        /// with no `value` member.
+        #[test]
+        fn a_structure_value_put_goes_leaf_by_leaf_into_value() {
+            let int = |i| PvField::Scalar(ScalarValue::Int(i));
+            let structure = |members: Vec<(&str, PvField)>| {
+                let mut s = PvStructure::new("");
+                for (name, v) in members {
+                    s.fields.push((name.into(), v));
+                }
+                PvField::Structure(s)
+            };
+            let inner = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![
+                    ("a".into(), FieldDesc::Scalar(ScalarType::Int)),
+                    ("b".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ]
+                .into(),
+            };
+            let intro = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("value".into(), inner)].into(),
+            };
+            let put =
+                |members| value_put_delta(&intro, &structure(vec![("value", structure(members))]));
+            let (value, _) = put(vec![("a", PvField::Scalar(ScalarValue::Double(1.9)))]).unwrap();
+            assert_eq!(value_at_path(&value, &["value", "a"]), Some(int(1)));
+            for (members, said) in [
+                (vec![("a", int(1)), ("bogus", int(2))], "'bogus'"),
+                (
+                    vec![("a", PvField::Scalar(ScalarValue::from("abc")))],
+                    "Unable to assign Int",
+                ),
+            ] {
+                let err = put(members).unwrap_err();
+                assert!(
+                    matches!(err, PvaError::InvalidValue(ref m) if m.contains(said)),
+                    "{err:?}"
+                );
+            }
+            let err = value_put_delta(&intro, &structure(vec![("a", int(1))])).unwrap_err();
+            assert!(
+                matches!(err, PvaError::InvalidValue(ref m) if m.contains("no 'value'")),
+                "{err:?}"
+            );
+        }
+
         /// A typed leaf for a path absent from the prototype is rejected,
         /// same as the text path (no silent drop).
         #[test]
@@ -6549,8 +6654,9 @@ mod tests {
 
     /// A member assigned after a typed structure that lacks it is still
     /// written: pvxs `PRBase::Args::build` (clientget.cpp:26-43) copies each
-    /// assignment into a full `cloneEmpty()` tree, and a struct-to-struct
-    /// `copyIn` (data.cpp:731-760) fills members without removing any.
+    /// assignment into one full `cloneEmpty()` tree, and the structure is
+    /// copied member by member as `Value::assign` does (data.cpp:731-760),
+    /// removing none; PutBuilder itself refuses it (data.cpp:765).
     #[test]
     fn a_member_set_after_its_partial_structure_is_sent() {
         use crate::nt::NTScalar;
@@ -6595,8 +6701,9 @@ mod tests {
     }
 
     /// A partial structure written onto a readback keeps the readback's
-    /// other members: pvxs hands the readback to the builder as the
-    /// prototype (clientget.cpp:286-291), and `copyIn` removes none.
+    /// other members: it is copied member by member as pvxs `Value::assign`
+    /// does (data.cpp:731-760), removing none; PutBuilder refuses it
+    /// (data.cpp:765).
     #[test]
     fn a_partial_structure_onto_a_readback_keeps_its_other_members() {
         let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
@@ -6616,6 +6723,130 @@ mod tests {
         .unwrap();
         assert_eq!(value_at_path(&value, &["alarm", "severity"]), Some(int(1)));
         assert_eq!(value_at_path(&value, &["alarm", "status"]), Some(int(3)));
+    }
+
+    /// A typed structure leaf the prototype lacks, at any depth (under a
+    /// leaf too), fails the PUT, as pvxs `Value::assign` throws `NoField`
+    /// for it (data.cpp:755); PutBuilder refuses the structure whole
+    /// (data.cpp:765). Each leaf meets the rule of a leaf assigned at its
+    /// path: none over a structure, and a conversion that fails is refused.
+    #[test]
+    fn a_typed_structure_member_the_prototype_lacks_is_refused() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let int = |i| PvField::Scalar(ScalarValue::Int(i));
+        let structure = |id: &str, members: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            for (name, v) in members {
+                s.fields.push((name.into(), v));
+            }
+            PvField::Structure(s)
+        };
+        let cases = [
+            (
+                "alarm",
+                structure("alarm_t", vec![("status", int(3)), ("bogus", int(1))]),
+                "'bogus'",
+            ),
+            (
+                "",
+                structure(
+                    "epics:nt/NTScalar:1.0",
+                    vec![("alarm", structure("alarm_t", vec![("bogus", int(1))]))],
+                ),
+                "'bogus'",
+            ),
+            (
+                "",
+                structure(
+                    "epics:nt/NTScalar:1.0",
+                    vec![("value", structure("", vec![("x", int(1))]))],
+                ),
+                "'x'",
+            ),
+            (
+                "",
+                structure("epics:nt/NTScalar:1.0", vec![("alarm", int(1))]),
+                "Unable to assign struct",
+            ),
+            (
+                "",
+                structure(
+                    "epics:nt/NTScalar:1.0",
+                    vec![("value", PvField::Scalar(ScalarValue::from("abc")))],
+                ),
+                "Unable to assign Double",
+            ),
+        ];
+        for (path, pv, said) in cases {
+            let err = build_field_delta(&intro, &[(path.into(), PutLeaf::Typed(pv))]).unwrap_err();
+            assert!(
+                matches!(err, PvaError::InvalidValue(ref m) if m.contains(said)),
+                "{path:?}: {err:?}"
+            );
+        }
+    }
+
+    /// A typed structure goes leaf by leaf, each converting into its member
+    /// as a leaf assigned there would (data.cpp:746-756).
+    #[test]
+    fn a_typed_structure_converts_each_leaf() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let mut root = PvStructure::new("epics:nt/NTScalar:1.0");
+        root.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Int(7))));
+        let assigned = [(String::new(), PutLeaf::Typed(PvField::Structure(root)))];
+        let value = build_field_delta(&intro, &assigned).unwrap().0;
+        assert_eq!(
+            value_at_path(&value, &["value"]),
+            Some(PvField::Scalar(ScalarValue::Double(7.0)))
+        );
+    }
+
+    /// A typed structure holding no leaf is skipped wherever it sits, absent
+    /// from the prototype or over a leaf: pvxs's struct-to-struct `copyIn`
+    /// visits only marked fields, and no typed structure is marked
+    /// (data.cpp:738-744).
+    #[test]
+    fn a_typed_structure_holding_no_leaf_is_skipped() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let int = |i| PvField::Scalar(ScalarValue::Int(i));
+        let structure = |id: &str, members: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            for (name, v) in members {
+                s.fields.push((name.into(), v));
+            }
+            PvField::Structure(s)
+        };
+        let root = |members| structure("epics:nt/NTScalar:1.0", members);
+        let put = |path: &str, pv| {
+            build_field_delta(&intro, &[(path.into(), PutLeaf::Typed(pv))])
+                .unwrap()
+                .0
+        };
+        for (path, pv) in [
+            (
+                "",
+                root(vec![("value", int(7)), ("bogus", structure("", vec![]))]),
+            ),
+            ("", root(vec![("value", structure("", vec![]))])),
+            (
+                "alarm",
+                structure(
+                    "alarm_t",
+                    vec![
+                        ("status", int(3)),
+                        (
+                            "extra",
+                            structure("", vec![("deeper", structure("", vec![]))]),
+                        ),
+                    ],
+                ),
+            ),
+        ] {
+            let value = put(path, pv);
+            assert_eq!(value_at_path(&value, &["bogus"]), None, "{path:?}");
+            assert_eq!(value_at_path(&value, &["alarm", "extra"]), None, "{path:?}");
+        }
     }
 
     /// Round-trip a built PUT value through encode/decode against its

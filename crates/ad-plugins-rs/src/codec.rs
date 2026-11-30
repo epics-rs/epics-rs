@@ -1125,10 +1125,18 @@ fn bslz4_compress_pooled(blocked: usize, block_bytes: usize) -> bool {
     par_util::pool_wins(blocked, 800, 1500, blocked.div_ceil(block_bytes))
 }
 
+/// The runs of frames [`bslz4_compress_blocks`] staged, each a start and
+/// length, in block order, and the pool that compressed them, which the
+/// copy out runs on.
+struct Runs {
+    spans: Vec<(usize, usize)>,
+    #[cfg(feature = "parallel")]
+    pool: Option<&'static rayon::ThreadPool>,
+}
+
 /// Compress `blocked` (whole blocks of `block_bytes`, then the partial
-/// block) into runs of frames in `staging`, which holds every frame's bound,
-/// returning each run's start and length, in block order. C runs these
-/// blocks as one
+/// block) into runs of frames in `staging`, which holds every frame's bound.
+/// C runs these blocks as one
 /// OpenMP loop when built with it (`bshuf_blocked_wrap_fun`,
 /// bitshuffle_core.c:1689), which ADSupport is not.
 fn bslz4_compress_blocks(
@@ -1136,7 +1144,7 @@ fn bslz4_compress_blocks(
     block_bytes: usize,
     elem_size: usize,
     staging: &mut [u8],
-) -> Vec<(usize, usize)> {
+) -> Runs {
     let compress_run = |run: &[u8], slot: &mut [u8], scratch: &mut BshufScratch| {
         run.chunks(block_bytes).fold(0, |len, block| {
             len + bshuf_compress_lz4_block(&mut slot[len..], block, elem_size, scratch)
@@ -1149,7 +1157,7 @@ fn bslz4_compress_blocks(
         let runs = 4 * pool.current_num_threads();
         let run_blocks = blocked.len().div_ceil(block_bytes).div_ceil(runs);
         let slot_bytes = run_blocks * bslz4_frame_bound(block_bytes);
-        return pool.install(|| {
+        let spans = pool.install(|| {
             blocked
                 .par_chunks(run_blocks * block_bytes)
                 .zip(staging.par_chunks_mut(slot_bytes))
@@ -1160,23 +1168,28 @@ fn bslz4_compress_blocks(
                 )
                 .collect()
         });
+        return Runs {
+            spans,
+            pool: Some(pool),
+        };
     }
-    vec![(
-        0,
-        compress_run(blocked, staging, &mut BshufScratch::new(block_bytes)),
-    )]
+    Runs {
+        spans: vec![(
+            0,
+            compress_run(blocked, staging, &mut BshufScratch::new(block_bytes)),
+        )],
+        #[cfg(feature = "parallel")]
+        pool: None,
+    }
 }
 
-/// Write the `runs` of `staging`, each a start and length, back to back,
-/// then the raw `leftover`, into `dst`.
-fn bslz4_write_runs(staging: &[u8], runs: &[(usize, usize)], leftover: &[u8], dst: &mut [u8]) {
-    // There are several runs only when the blocks compressed on the pool,
-    // and the copy pooled with them where that was measured.
-    #[cfg(feature = "parallel")]
-    let parallel = runs.len() > 1;
+/// Write the `runs` of `staging` back to back, then the raw `leftover`,
+/// into `dst`.
+fn bslz4_write_runs(staging: &[u8], runs: &Runs, leftover: &[u8], dst: &mut [u8]) {
     let (mut framed, tail) = dst.split_at_mut(dst.len() - leftover.len());
     tail.copy_from_slice(leftover);
     let slots: Vec<&mut [u8]> = runs
+        .spans
         .iter()
         .map(|&(_, len)| {
             let (slot, rest) = std::mem::take(&mut framed).split_at_mut(len);
@@ -1187,16 +1200,18 @@ fn bslz4_write_runs(staging: &[u8], runs: &[(usize, usize)], leftover: &[u8], ds
     let copy = |&(start, len): &(usize, usize), slot: &mut [u8]| {
         slot.copy_from_slice(&staging[start..start + len]);
     };
+    // The copy pools with the blocks, where that was measured.
     #[cfg(feature = "parallel")]
-    if parallel {
-        par_util::thread_pool().install(|| {
-            runs.par_iter()
+    if let Some(pool) = runs.pool {
+        pool.install(|| {
+            runs.spans
+                .par_iter()
                 .zip(slots)
                 .for_each(|(run, slot)| copy(run, slot));
         });
         return;
     }
-    for (run, slot) in runs.iter().zip(slots) {
+    for (run, slot) in runs.spans.iter().zip(slots) {
         copy(run, slot);
     }
 }
@@ -1282,7 +1297,7 @@ pub fn compress_bslz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
     }
     let staged = &mut staging[..room];
     let runs = bslz4_compress_blocks(blocked, block_bytes, elem_size, staged);
-    let compressed_size = runs.iter().map(|&(_, len)| len).sum::<usize>() + leftover.len();
+    let compressed_size = runs.spans.iter().map(|&(_, len)| len).sum::<usize>() + leftover.len();
     // C allocates the input's size (NDPluginCodec.cpp:708) and writes past it
     // for a stream that does not shrink; that one is charged its own size.
     let arr = encoded_output(
@@ -2935,9 +2950,10 @@ mod tests {
     #[test]
     fn bslz4_on_the_pool_is_byte_identical_to_the_serial_encoder() {
         // bslz4_compress_blocks cuts 4 runs per pool worker; 8 blocks per
-        // worker and one more put 2 or more blocks in a run.
+        // worker of the largest pool and one more put 2 or more blocks in a
+        // run on whichever pool the compress takes.
         #[cfg(feature = "parallel")]
-        let threads = crate::par_util::thread_pool().current_num_threads();
+        let threads = crate::par_util::most_workers();
         #[cfg(not(feature = "parallel"))]
         let threads = 1usize;
         let full_blocks = 8 * threads + 1;
@@ -2974,6 +2990,50 @@ mod tests {
             let decompressed = decompress_bslz4(&compressed).unwrap();
             assert_eq!(decompressed.data().as_u8_slice(), raw, "{data_type:?}");
         }
+    }
+
+    /// A frame's runs copy out on the pool that compressed them, whatever
+    /// pool the copying thread's domain has by then: with that pool's one
+    /// worker held, the copy waits for it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn bslz4_copies_its_runs_out_on_the_pool_that_compressed_them() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let pool: &'static rayon::ThreadPool = Box::leak(Box::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        ));
+        let (release, held) = channel::<()>();
+        let (holding, hold) = channel();
+        pool.spawn(move || {
+            holding.send(()).unwrap();
+            held.recv().ok();
+        });
+        hold.recv().unwrap();
+        let (done, copied) = channel();
+        let copier = std::thread::spawn(move || {
+            let staging: Vec<u8> = (0..16).collect();
+            let runs = Runs {
+                spans: vec![(0, 3), (8, 5)],
+                pool: Some(pool),
+            };
+            let mut dst = vec![0; 10];
+            bslz4_write_runs(&staging, &runs, &[0xee, 0xff], &mut dst);
+            done.send(dst).unwrap();
+        });
+        assert!(
+            copied.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the copy ran off the pool that compressed"
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            copied.recv_timeout(Duration::from_secs(10)).unwrap(),
+            [0, 1, 2, 8, 9, 10, 11, 12, 0xee, 0xff]
+        );
+        copier.join().unwrap();
     }
 
     /// BSLZ4 stages its frames off the pool, in the thread's buffer that

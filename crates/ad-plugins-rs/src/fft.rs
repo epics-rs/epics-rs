@@ -73,7 +73,7 @@ fn pool_output(
     src: &NDArray,
     dims: Vec<NDDimension>,
     values: &[f64],
-    jobs: usize,
+    jobs: Jobs,
 ) -> ADResult<NDArray> {
     let mut arr = pool.alloc(dims, NDDataType::Float64)?;
     let NDDataViewMut::F64(out) = arr.data_mut().view_mut() else {
@@ -172,7 +172,7 @@ impl LineBuf {
     /// The window as `n` elements, the buffer grown as [`resize`] grows it
     /// on `jobs` pool jobs. The values are unspecified: every pass writes
     /// the elements it then reads.
-    fn resize(&mut self, n: usize, jobs: usize) -> &mut [Complex<f64>] {
+    fn resize(&mut self, n: usize, jobs: Jobs) -> &mut [Complex<f64>] {
         resize(&mut self.buf, n + Self::PAD, Complex::new(0.0, 0.0), jobs);
         self.start = self.buf.as_ptr().align_offset(64).min(Self::PAD);
         self.len = n;
@@ -182,7 +182,7 @@ impl LineBuf {
     /// The first `n` elements of the window, which grows to `n` if shorter.
     fn at_least(&mut self, n: usize) -> &mut [Complex<f64>] {
         if self.len < n {
-            self.resize(n, 1);
+            self.resize(n, Jobs::ONE);
         }
         &mut self.buf[self.start..self.start + n]
     }
@@ -219,12 +219,38 @@ fn run(fft: &dyn Fft<f64>, buf: &mut [Complex<f64>], scratch: &mut LineBuf) {
 /// does not repay.
 const POOL_ELEMENTS: usize = 1 << 19;
 
-/// The pool jobs a frame's passes run as: one per pool thread when its
-/// transform passes cover [`POOL_ELEMENTS`], `w*h/2` padded values forward
-/// (rows in pairs, half the columns) and `w*h` inverse, else 1, in order on
-/// this thread. A 1-D frame is one row, one chunk, which leaves the pool
-/// only the conversions around it, and those lose more than they gain.
-fn frame_jobs(dims: &[NDDimension], direction: FFTDirection) -> usize {
+/// The jobs a frame's passes run as: one per thread of `pool`, or one, in
+/// order on this thread. The pool is taken once per frame, so every pass
+/// splits for the pool it runs on wherever the thread has moved since.
+#[derive(Clone, Copy)]
+struct Jobs {
+    #[cfg(feature = "parallel")]
+    pool: Option<&'static rayon::ThreadPool>,
+    /// The jobs a pass splits into, all run in order on this thread.
+    #[cfg(not(feature = "parallel"))]
+    n: usize,
+}
+
+impl Jobs {
+    #[cfg(feature = "parallel")]
+    const ONE: Jobs = Jobs { pool: None };
+    #[cfg(not(feature = "parallel"))]
+    const ONE: Jobs = Jobs { n: 1 };
+
+    fn n(self) -> usize {
+        #[cfg(feature = "parallel")]
+        return self.pool.map_or(1, |p| p.current_num_threads());
+        #[cfg(not(feature = "parallel"))]
+        self.n
+    }
+}
+
+/// The jobs a frame's passes run as: the pool of this thread's domain when
+/// its transform passes cover [`POOL_ELEMENTS`], `w*h/2` padded values
+/// forward (rows in pairs, half the columns) and `w*h` inverse, else one.
+/// A 1-D frame is one row, one chunk, which leaves the pool only the
+/// conversions around it, and those lose more than they gain.
+fn frame_jobs(dims: &[NDDimension], direction: FFTDirection) -> Jobs {
     let values = match (dims, direction) {
         ([w, h], FFTDirection::Forward) => next_pow2(w.size) * next_pow2(h.size) / 2,
         ([w, h], FFTDirection::Inverse) => w.size * h.size,
@@ -232,33 +258,37 @@ fn frame_jobs(dims: &[NDDimension], direction: FFTDirection) -> usize {
     };
     if values >= POOL_ELEMENTS {
         #[cfg(feature = "parallel")]
-        return par_util::thread_pool().current_num_threads();
+        return Jobs {
+            pool: Some(par_util::thread_pool()),
+        };
     }
-    1
+    Jobs::ONE
 }
 
 /// `f(state, first, run)` for each run of adjacent `len`-element chunks of
 /// `out`, `first` the index of its first chunk: all of `out` with
-/// `states[0]` when `jobs` or the chunk count is 1, else on the shared pool
+/// `states[0]` when `jobs` or the chunk count is 1, else on `jobs`' pool
 /// as at most `jobs` runs, one per state. `states` grows to the job count
 /// and keeps its states for later passes.
 fn for_each_run_with<T: Send, S: Default + Send>(
     out: &mut [T],
     len: usize,
-    jobs: usize,
+    jobs: Jobs,
     states: &mut Vec<S>,
     f: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
     let chunks = out.len().div_ceil(len);
-    let jobs = jobs.min(chunks).max(1);
-    if states.len() < jobs {
-        states.resize_with(jobs, S::default);
+    let n = jobs.n().min(chunks).max(1);
+    if states.len() < n {
+        states.resize_with(n, S::default);
     }
-    if jobs > 1 {
-        #[cfg(feature = "parallel")]
-        return par_util::thread_pool().install(|| {
+    #[cfg(feature = "parallel")]
+    if n > 1
+        && let Some(pool) = jobs.pool
+    {
+        return pool.install(|| {
             use rayon::prelude::*;
-            let per_job = chunks.div_ceil(jobs);
+            let per_job = chunks.div_ceil(n);
             out.par_chunks_mut(per_job * len)
                 .zip(states.par_iter_mut())
                 .enumerate()
@@ -274,7 +304,7 @@ fn for_each_run_with<T: Send, S: Default + Send>(
 fn for_each_chunk_with<T: Send, S: Default + Send>(
     out: &mut [T],
     len: usize,
-    jobs: usize,
+    jobs: Jobs,
     states: &mut Vec<S>,
     f: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
@@ -291,7 +321,7 @@ fn for_each_chunk_with<T: Send, S: Default + Send>(
 fn for_each_run<T: Send>(
     out: &mut [T],
     len: usize,
-    jobs: usize,
+    jobs: Jobs,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
     for_each_run_with(out, len, jobs, &mut Vec::new(), |(), first, run| {
@@ -303,34 +333,36 @@ fn for_each_run<T: Send>(
 fn for_each_chunk<T: Send>(
     out: &mut [T],
     len: usize,
-    jobs: usize,
+    jobs: Jobs,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
     for_each_chunk_with(out, len, jobs, &mut Vec::new(), |(), i, c| f(i, c));
 }
 
-/// `buf` resized to `n` elements, new ones `fill`, written by the pool when
-/// `jobs` is above 1. New pages fault in on first touch, which on one thread
-/// costs more than the transforms the pool runs over them.
-fn resize<T: Copy + Send + Sync>(buf: &mut Vec<T>, n: usize, fill: T, jobs: usize) {
-    if jobs > 1 && n > buf.len() {
+/// `buf` resized to `n` elements, new ones `fill`, written by `jobs`' pool
+/// when `jobs` is above 1. New pages fault in on first touch, which on one
+/// thread costs more than the transforms the pool runs over them.
+fn resize<T: Copy + Send + Sync>(buf: &mut Vec<T>, n: usize, fill: T, jobs: Jobs) {
+    if jobs.n() > 1 && n > buf.len() {
         #[cfg(feature = "parallel")]
-        return par_util::thread_pool().install(|| {
-            use rayon::prelude::*;
-            let more = n - buf.len();
-            buf.par_extend(
-                (0..more)
-                    .into_par_iter()
-                    .with_min_len(more.div_ceil(jobs))
-                    .map(|_| fill),
-            );
-        });
+        if let Some(pool) = jobs.pool {
+            return pool.install(|| {
+                use rayon::prelude::*;
+                let more = n - buf.len();
+                buf.par_extend(
+                    (0..more)
+                        .into_par_iter()
+                        .with_min_len(more.div_ceil(jobs.n()))
+                        .map(|_| fill),
+                );
+            });
+        }
     }
     buf.resize(n, fill);
 }
 
 /// `v` as `f64` into `out`, each sample cast as `to_f64_vec` casts it.
-fn to_f64_into<T: PixelCast + Sync>(out: &mut [f64], v: &[T], jobs: usize) {
+fn to_f64_into<T: PixelCast + Sync>(out: &mut [f64], v: &[T], jobs: Jobs) {
     const CHUNK: usize = 1 << 16;
     for_each_run(out, CHUNK, jobs, |i, out| {
         for (o, &x) in out.iter_mut().zip(&v[i * CHUNK..]) {
@@ -342,8 +374,8 @@ fn to_f64_into<T: PixelCast + Sync>(out: &mut [f64], v: &[T], jobs: usize) {
 /// The samples of `data` as `f64` into `vals`, as `jobs` pool jobs. One
 /// job converts through `copy_to_f64`'s SIMD kernels, which cast each
 /// sample as [`to_f64_into`] does in a quarter of its instructions (u16).
-fn load_f64(data: &NDDataBuffer, jobs: usize, vals: &mut Vec<f64>) {
-    if jobs == 1 {
+fn load_f64(data: &NDDataBuffer, jobs: Jobs, vals: &mut Vec<f64>) {
+    if jobs.n() == 1 {
         return data.copy_to_f64(vals);
     }
     resize(vals, data.len(), 0.0, jobs);
@@ -434,7 +466,7 @@ fn fft_columns(
     fft: &Arc<dyn Fft<f64>>,
     data: &mut [Complex<f64>],
     w: usize,
-    jobs: usize,
+    jobs: Jobs,
     cols: &mut LineBuf,
     job_bufs: &mut Vec<JobBufs>,
 ) {
@@ -457,7 +489,7 @@ fn fft_columns(
             *v = cols[k * h + row];
         }
     };
-    if jobs == 1 {
+    if jobs.n() == 1 {
         if job_bufs.is_empty() {
             job_bufs.push(JobBufs::default());
         }
@@ -477,7 +509,7 @@ fn fft_columns(
     // A wave on the pool pays two hand-offs, so it gathers at least
     // `WAVE_ELEMENTS` values.
     let blocks = w.div_ceil(COLS);
-    let wave = blocks.min(jobs.max(WAVE_ELEMENTS.div_ceil(COLS * h)));
+    let wave = blocks.min(jobs.n().max(WAVE_ELEMENTS.div_ceil(COLS * h)));
     let cols = cols.resize(wave * COLS * h, jobs);
     for b0 in (0..blocks).step_by(wave) {
         let c0 = b0 * COLS;
@@ -528,7 +560,7 @@ pub fn fft_1d_rows(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
 /// and every pass runs as `jobs` pool jobs.
 fn fft_1d_rows_with(
     plan: impl FnOnce(usize) -> Arc<dyn Fft<f64>>,
-    jobs: usize,
+    jobs: Jobs,
     src: &NDArray,
     vals: &[f64],
     suppress_dc: bool,
@@ -572,7 +604,10 @@ fn fft_1d_rows_with(
     // bins, reusing `bufs.data`'s allocation.
     let first_row = Mutex::new(std::mem::take(&mut bufs.data));
     let keep_first_row = |bins: &[Complex<f64>]| {
-        first_row.lock().resize(bins.len(), 1).copy_from_slice(bins);
+        first_row
+            .lock()
+            .resize(bins.len(), Jobs::ONE)
+            .copy_from_slice(bins);
     };
     for_each_chunk_with(
         magnitudes,
@@ -639,7 +674,7 @@ pub fn fft_2d(src: &NDArray, suppress_dc: bool) -> Option<NDArray> {
 /// nFreqY rows of `bufs.data` are the spectrum's bins.
 fn fft_2d_with(
     mut plan: impl FnMut(usize) -> Arc<dyn Fft<f64>>,
-    jobs: usize,
+    jobs: Jobs,
     src: &NDArray,
     vals: &[f64],
     suppress_dc: bool,
@@ -728,7 +763,7 @@ fn fft_2d_with(
 /// pass as `jobs` pool jobs.
 fn fft_1d_rows_inverse_with(
     plan: impl FnOnce(usize) -> Arc<dyn Fft<f64>>,
-    jobs: usize,
+    jobs: Jobs,
     src: &NDArray,
     vals: &[f64],
     suppress_dc: bool,
@@ -778,7 +813,7 @@ fn fft_1d_rows_inverse_with(
 /// `1/(w*h)`, into `bufs.out`, as [`fft_1d_rows_inverse_with`] runs.
 fn fft_2d_inverse_with(
     mut plan: impl FnMut(usize) -> Arc<dyn Fft<f64>>,
-    jobs: usize,
+    jobs: Jobs,
     src: &NDArray,
     vals: &[f64],
     suppress_dc: bool,
@@ -1045,7 +1080,7 @@ impl FFTFrame<'_> {
         &self,
         src: &NDArray,
         vals: &[f64],
-        jobs: usize,
+        jobs: Jobs,
         bufs: &mut Buffers,
     ) -> Option<Vec<NDDimension>> {
         let suppress_dc = self.config.suppress_dc;
@@ -1335,7 +1370,7 @@ mod tests {
 
         let pool = NDArrayPool::new(0);
         let before = ad_core_rs::timestamp::EpicsTimestamp::now().as_f64();
-        let out = pool_output(&pool, &src, src.dims.clone(), &[0.0; 8], 1).unwrap();
+        let out = pool_output(&pool, &src, src.dims.clone(), &[0.0; 8], Jobs::ONE).unwrap();
 
         assert_eq!(out.timestamp, src.timestamp);
         assert!(out.time_stamp >= before, "timeStamp is the wall clock");
@@ -1414,6 +1449,44 @@ mod tests {
         (dims, bits(&bufs.out))
     }
 
+    /// `n` jobs, on a pool of `n` threads of the tests' own, so a pass
+    /// splits as `n` whatever size the shared pools are.
+    fn jobs(n: usize) -> Jobs {
+        #[cfg(feature = "parallel")]
+        {
+            static POOLS: std::sync::Mutex<Vec<&'static rayon::ThreadPool>> =
+                std::sync::Mutex::new(Vec::new());
+            if n == 1 {
+                return Jobs::ONE;
+            }
+            let mut pools = POOLS.lock().unwrap();
+            let pool = match pools.iter().find(|p| p.current_num_threads() == n) {
+                Some(&p) => p,
+                None => {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .thread_name(|i| format!("fft-jobs-{i}"))
+                        .build()
+                        .unwrap();
+                    let p: &'static rayon::ThreadPool = Box::leak(Box::new(pool));
+                    pools.push(p);
+                    p
+                }
+            };
+            Jobs { pool: Some(pool) }
+        }
+        #[cfg(not(feature = "parallel"))]
+        Jobs { n }
+    }
+
+    /// Whether `jobs` runs a frame's passes on a pool.
+    fn pooled(jobs: Jobs) -> bool {
+        #[cfg(feature = "parallel")]
+        return jobs.pool.is_some();
+        #[cfg(not(feature = "parallel"))]
+        return jobs.n > 1;
+    }
+
     /// The 2-D inverse as one serial pass: every row loaded, the columns,
     /// then one `process` over the whole frame.
     fn whole_frame_inverse(
@@ -1433,7 +1506,7 @@ mod tests {
             &planner.plan_fft_inverse(h),
             &mut data,
             w,
-            1,
+            Jobs::ONE,
             &mut LineBuf::default(),
             &mut Vec::new(),
         );
@@ -1464,7 +1537,7 @@ mod tests {
                 NDDataBuffer::from_vec::<f64>(vals.clone()),
             );
             for suppress_dc in [false, true] {
-                let mut rows_1d = |jobs: usize| {
+                let mut rows_1d = |jobs: Jobs| {
                     let mut bufs = Buffers::default();
                     let dims = fft_1d_rows_with(
                         |n| planner.plan_fft_forward(n),
@@ -1476,9 +1549,9 @@ mod tests {
                     );
                     out_bits(dims, bufs)
                 };
-                let want = rows_1d(1);
-                assert_eq!(rows_1d(3), want, "1d {w}x{h}");
-                let mut inverse_1d = |jobs: usize| {
+                let want = rows_1d(jobs(1));
+                assert_eq!(rows_1d(jobs(3)), want, "1d {w}x{h}");
+                let mut inverse_1d = |jobs: Jobs| {
                     let mut bufs = Buffers::default();
                     let dims = fft_1d_rows_inverse_with(
                         |n| planner.plan_fft_inverse(n),
@@ -1490,12 +1563,12 @@ mod tests {
                     );
                     out_bits(dims, bufs)
                 };
-                let want = inverse_1d(1);
-                assert_eq!(inverse_1d(3), want, "1d inverse {w}x{h}");
+                let want = inverse_1d(jobs(1));
+                assert_eq!(inverse_1d(jobs(3)), want, "1d inverse {w}x{h}");
                 if h == 1 {
                     continue;
                 }
-                let mut fft_2d = |jobs: usize| {
+                let mut fft_2d = |jobs: Jobs| {
                     let mut bufs = Buffers::default();
                     let dims = fft_2d_with(
                         |n| planner.plan_fft_forward(n),
@@ -1507,9 +1580,9 @@ mod tests {
                     );
                     out_bits(dims, bufs)
                 };
-                let want = fft_2d(1);
-                assert_eq!(fft_2d(3), want, "2d {w}x{h}");
-                let mut inverse_2d = |jobs: usize| {
+                let want = fft_2d(jobs(1));
+                assert_eq!(fft_2d(jobs(3)), want, "2d {w}x{h}");
+                let mut inverse_2d = |jobs: Jobs| {
                     let mut bufs = Buffers::default();
                     let dims = fft_2d_inverse_with(
                         |n| planner.plan_fft_inverse(n),
@@ -1521,8 +1594,8 @@ mod tests {
                     );
                     out_bits(dims, bufs)
                 };
-                let want = inverse_2d(1);
-                assert_eq!(inverse_2d(3), want, "2d inverse {w}x{h}");
+                let want = inverse_2d(jobs(1));
+                assert_eq!(inverse_2d(jobs(3)), want, "2d inverse {w}x{h}");
                 assert_eq!(
                     want.1,
                     whole_frame_inverse(&mut planner, &vals, (w, h), suppress_dc),
@@ -1537,9 +1610,29 @@ mod tests {
     #[test]
     fn a_lone_chunk_runs_on_the_calling_thread() {
         let caller = std::thread::current().id();
-        for_each_chunk(&mut [0u8; 4], 4, 8, |_, _| {
+        for_each_chunk(&mut [0u8; 4], 4, jobs(8), |_, _| {
             assert_eq!(std::thread::current().id(), caller)
         });
+    }
+
+    /// A pass splits for its frame's pool and runs on that pool, not on
+    /// the pool of the domain the thread has moved to since.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_pass_runs_on_the_pool_its_jobs_came_from() {
+        let mut runs = Vec::new();
+        for_each_run_with(
+            &mut [0u8; 64],
+            1,
+            jobs(4),
+            &mut runs,
+            |n: &mut usize, _, _| {
+                let name = std::thread::current().name().map(str::to_owned);
+                assert!(name.is_some_and(|n| n.starts_with("fft-jobs-")));
+                *n += 1;
+            },
+        );
+        assert_eq!(runs, [1; 4]);
     }
 
     /// The pool takes a frame from `POOL_ELEMENTS` values per transform
@@ -1547,20 +1640,18 @@ mod tests {
     /// frame.
     #[test]
     fn frame_jobs_pools_from_the_transform_values() {
-        #[cfg(feature = "parallel")]
-        let pool = par_util::thread_pool().current_num_threads();
-        #[cfg(not(feature = "parallel"))]
-        let pool = 1;
+        let pool = cfg!(feature = "parallel");
         let dims = |d: &[usize]| d.iter().map(|&n| NDDimension::new(n)).collect::<Vec<_>>();
+        let pools = |d: &[usize], direction| pooled(frame_jobs(&dims(d), direction));
         let (fwd, inv) = (FFTDirection::Forward, FFTDirection::Inverse);
-        assert_eq!(frame_jobs(&dims(&[1 << 24]), fwd), 1);
-        assert_eq!(frame_jobs(&dims(&[1 << 24]), inv), 1);
-        assert_eq!(frame_jobs(&dims(&[1024, 512]), fwd), 1);
-        assert_eq!(frame_jobs(&dims(&[1024, 1024]), fwd), pool);
-        assert_eq!(frame_jobs(&dims(&[1000, 600]), fwd), pool);
-        assert_eq!(frame_jobs(&dims(&[1023, 512]), inv), 1);
-        assert_eq!(frame_jobs(&dims(&[1024, 512]), inv), pool);
-        assert_eq!(frame_jobs(&dims(&[1024, 512, 2]), fwd), 1);
+        assert!(!pools(&[1 << 24], fwd));
+        assert!(!pools(&[1 << 24], inv));
+        assert!(!pools(&[1024, 512], fwd));
+        assert_eq!(pools(&[1024, 1024], fwd), pool);
+        assert_eq!(pools(&[1000, 600], fwd), pool);
+        assert!(!pools(&[1023, 512], inv));
+        assert_eq!(pools(&[1024, 512], inv), pool);
+        assert!(!pools(&[1024, 512, 2], fwd));
     }
 
     /// The inverse runs `fft_columns` over the full, unpadded width: six
@@ -1574,13 +1665,13 @@ mod tests {
         let data: Vec<Complex<f64>> = (0..w * h)
             .map(|i| Complex::new(((i * 7919) % 251) as f64, ((i * 104729) % 97) as f64))
             .collect();
-        let columns = |jobs| {
+        let columns = |n| {
             let mut d = data.clone();
             fft_columns(
                 &fft,
                 &mut d,
                 w,
-                jobs,
+                jobs(n),
                 &mut LineBuf::default(),
                 &mut Vec::new(),
             );
@@ -1610,18 +1701,18 @@ mod tests {
             NDDataBuffer::from_vec::<f64>(ints.clone().map(|i| i as f64 / 7.0).collect()),
         ] {
             let want = bits(&data.to_f64_vec());
-            for (jobs, start) in [(1, 9), (1, n + 9), (3, 9), (3, n + 9)] {
+            for (k, start) in [(1, 9), (1, n + 9), (3, 9), (3, n + 9)] {
                 let mut vals = vec![1.0; start];
-                load_f64(&data, jobs, &mut vals);
+                load_f64(&data, jobs(k), &mut vals);
                 assert_eq!(
                     bits(&vals),
                     want,
-                    "{:?} from {start} in {jobs} jobs",
+                    "{:?} from {start} in {k} jobs",
                     data.data_type()
                 );
             }
             let mut out = vec![0.0; n];
-            ad_core_rs::with_buffer!(&data, |v| to_f64_into(&mut out, v, 3));
+            ad_core_rs::with_buffer!(&data, |v| to_f64_into(&mut out, v, jobs(3)));
             assert_eq!(bits(&out), want, "{:?} in 3 jobs", data.data_type());
         }
     }

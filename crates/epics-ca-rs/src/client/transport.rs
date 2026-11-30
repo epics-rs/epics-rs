@@ -625,8 +625,8 @@ enum SendStep {
 /// `unrespCircuit` (`tcpiiu.cpp:922-940`) and a name-service circuit, whose
 /// `connectedList` is empty, falls through that block.
 pub(super) enum WatchdogExpiry {
-    /// The peer has been quiet for the idle period. Probe it, then wait
-    /// `ECHO_TIMEOUT_SECS` for an answer.
+    /// The peer has been quiet for the idle period. Probe it; the deadline is
+    /// now `ECHO_TIMEOUT_SECS` away.
     SendEcho {
         /// libca Issue #190: wall-clock skipped far past the sleep we asked
         /// for, so the host was suspended rather than the peer being quiet.
@@ -634,7 +634,7 @@ pub(super) enum WatchdogExpiry {
         suspend_wake: bool,
         wall_skip: Duration,
     },
-    /// The probe went unanswered inside `ECHO_TIMEOUT_SECS`. The watchdog has
+    /// The ECHO went unanswered inside `ECHO_TIMEOUT_SECS`. The watchdog has
     /// disarmed itself; C `tcpRecvWatchdog::expire` returns `noRestart` here
     /// and `unresponsiveCircuitNotify` cancels the timer outright
     /// (`tcpRecvWatchdog.cpp:81`, `tcpiiu.cpp:915-920`). Only a probe's answer
@@ -665,16 +665,45 @@ pub(super) enum ProbeAnswer {
     Late,
 }
 
+/// The probe a circuit sends, chosen by its peer's minor version, and with it
+/// whether the answer is awaited: C `tcpiiu::echoRequest` sends a READ_SYNC
+/// below CA 4.3 (`tcpiiu.cpp:1401-1419`) and `setEchoRequestPending` returns
+/// false for it (`:1122-1137`), so only an ECHO can time a circuit out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProbeFrame {
+    Echo,
+    ReadSync,
+}
+
+impl ProbeFrame {
+    pub(super) fn for_minor(minor: u16) -> Self {
+        if minor >= 3 {
+            Self::Echo
+        } else {
+            Self::ReadSync
+        }
+    }
+
+    pub(super) fn bytes(self) -> [u8; 16] {
+        CaHeader::new(match self {
+            Self::Echo => CA_PROTO_ECHO,
+            Self::ReadSync => CA_PROTO_READ_SYNC,
+        })
+        .to_bytes()
+    }
+}
+
 /// **The CA client's one TCP liveness rule** — the fourth seam shared by the
 /// upstream circuit's [`read_loop`] and the `EPICS_CA_NAME_SERVERS` circuit's
 /// reader (`client/search.rs::run_nameserver_connection`), after the dial
 /// ([`dial_ca`]), the framing ([`next_frame`]) and the receive-side body limit
 /// ([`RecvBodyPolicy`]).
 ///
-/// **Invariant:** every CA TCP connection this client opens is retired if its
-/// peer answers nothing within `echo_idle_secs() + ECHO_TIMEOUT_SECS`, and
-/// retiring it releases the descriptor *then* — a circuit is never held open
-/// past its own verdict.
+/// **Invariant:** every CA TCP connection this client opens to a CA 4.3 or
+/// later peer is retired if the peer answers nothing within
+/// `echo_idle_secs() + ECHO_TIMEOUT_SECS`, and retiring it releases the
+/// descriptor *then* — a circuit is never held open past its own verdict. An
+/// older peer's probe is not awaited ([`ProbeFrame`]), as in C.
 ///
 /// The second half needs its own owner, because a descriptor outlives the
 /// watchdog's verdict until **both** halves are dropped, and the watchdog only
@@ -778,6 +807,14 @@ impl CircuitWatchdog {
         self.deadline = epics_base_rs::runtime::task::deadline_from_now(delay);
     }
 
+    /// C `probeResponsePending = setEchoRequestPending()`.
+    fn start_probe(&mut self, frame: ProbeFrame) {
+        self.probe = match frame {
+            ProbeFrame::Echo => Probe::Out,
+            ProbeFrame::ReadSync => Probe::Idle,
+        };
+    }
+
     /// Bytes arrived from the peer — libca `messageArrivalNotify`
     /// (`tcpRecvWatchdog.cpp:119-129`). While a probe is out it does nothing:
     /// ending one is [`Self::probe_answered`]'s alone.
@@ -795,11 +832,11 @@ impl CircuitWatchdog {
     /// The peer answered a probe — libca `probeResponseNotify`
     /// (`tcpRecvWatchdog.cpp:131-158`), which only the ECHO reply, or a
     /// pre-V4.3 server's READ_SYNC reply, reaches (`cac.cpp:73-87`, `:841-847`).
-    pub(super) fn probe_answered(&mut self) -> ProbeAnswer {
+    pub(super) fn probe_answered(&mut self, frame: ProbeFrame) -> ProbeAnswer {
         match self.probe {
             Probe::Idle => ProbeAnswer::Unsolicited,
             Probe::TimedOut => {
-                self.probe = Probe::Out;
+                self.start_probe(frame);
                 self.restart(self.echo);
                 ProbeAnswer::Late
             }
@@ -840,11 +877,11 @@ impl CircuitWatchdog {
     /// `tcpRecvWatchdog::sendTimeoutNotify` (`tcpRecvWatchdog.cpp:200-214`).
     /// With no probe out, start one and put the deadline on the echo window;
     /// returns whether it did, i.e. whether the caller owes the probe.
-    pub(super) fn send_timeout(&mut self) -> bool {
+    pub(super) fn send_timeout(&mut self, frame: ProbeFrame) -> bool {
         if self.probe != Probe::Idle {
             return false;
         }
-        self.probe = Probe::Out;
+        self.start_probe(frame);
         self.restart(self.echo);
         true
     }
@@ -860,8 +897,8 @@ impl CircuitWatchdog {
     }
 
     /// The deadline fired. Advances the state machine and says what the peer's
-    /// silence now means.
-    pub(super) fn expired(&mut self) -> WatchdogExpiry {
+    /// silence now means; `frame` is the probe it would send.
+    pub(super) fn expired(&mut self, frame: ProbeFrame) -> WatchdogExpiry {
         let wall_skip = std::time::SystemTime::now()
             .duration_since(self.last_iteration_at)
             .unwrap_or(Duration::ZERO);
@@ -870,7 +907,7 @@ impl CircuitWatchdog {
             self.armed = false;
             return WatchdogExpiry::Unresponsive;
         }
-        self.probe = Probe::Out;
+        self.start_probe(frame);
         let suspend_wake = wall_skip >= self.suspend_threshold;
         let probe = if suspend_wake {
             Self::SUSPEND_PROBE_TIMEOUT
@@ -2801,7 +2838,7 @@ impl UnresponsiveGate {
     /// only on the notice: the gate's mutex orders the mark before those
     /// judgements, and none sees the circuit marked with the probe unarmed.
     #[cold]
-    fn answer_send_timeout(&self, watchdog: &mut CircuitWatchdog) -> bool {
+    fn answer_send_timeout(&self, watchdog: &mut CircuitWatchdog, frame: ProbeFrame) -> bool {
         let mark = {
             let mut state = self.state.lock().unwrap();
             match state.send_timeout.take() {
@@ -2812,7 +2849,7 @@ impl UnresponsiveGate {
         if mark.newly {
             watchdog.cancel();
         }
-        let probe = watchdog.send_timeout();
+        let probe = watchdog.send_timeout(frame);
         mark.newly || probe
     }
 
@@ -2995,17 +3032,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Helper: emit an echo (or pre-v4.3 READ_SYNC) request. Used on idle
     // expiry, on a send timeout, and on the unresponsive transition (C
     // `unresponsiveCircuitNotify` sets `echoRequestPending`, `tcpiiu.cpp:908`).
-    fn send_echo(
-        write_tx: &mpsc::UnboundedSender<Vec<u8>>,
-        server_minor_version: u16,
-    ) -> Result<(), ()> {
-        let cmd = if server_minor_version >= 3 {
-            CA_PROTO_ECHO
-        } else {
-            CA_PROTO_READ_SYNC
-        };
-        let echo_hdr = CaHeader::new(cmd);
-        write_tx.send(echo_hdr.to_bytes().to_vec()).map_err(|_| ())
+    fn send_echo(write_tx: &mpsc::UnboundedSender<Vec<u8>>, frame: ProbeFrame) -> Result<(), ()> {
+        write_tx.send(frame.bytes().to_vec()).map_err(|_| ())
     }
 
     let DirectServerWriter { write_tx, io, .. } = &writer;
@@ -3138,8 +3166,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         watchdog.beacon_arrived();
                     }
                     Some(WatchdogNotice::SendTimeout) => {
-                        if unresponsive.answer_send_timeout(&mut watchdog)
-                            && send_echo(write_tx, io.server_minor()).is_err()
+                        let frame = ProbeFrame::for_minor(io.server_minor());
+                        if unresponsive.answer_send_timeout(&mut watchdog, frame)
+                            && send_echo(write_tx, frame).is_err()
                         {
                             return;
                         }
@@ -3157,14 +3186,15 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // Watchdog deadline expired. Disabled while the watchdog is
             // cancelled (C: unresponsive circuit, timer not restarted).
             _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()), if watchdog.is_armed() => {
+                let frame = ProbeFrame::for_minor(io.server_minor());
                 // A send timeout marked before this expiry moved the deadline.
-                if unresponsive.answer_send_timeout(&mut watchdog) {
-                    if send_echo(write_tx, io.server_minor()).is_err() {
+                if unresponsive.answer_send_timeout(&mut watchdog, frame) {
+                    if send_echo(write_tx, frame).is_err() {
                         return;
                     }
                     continue;
                 }
-                match watchdog.expired() {
+                match watchdog.expired(frame) {
                 WatchdogExpiry::Unresponsive => {
                     // Echo timeout. C `tcpRecvWatchdog::expire` with
                     // `probeResponsePending` set calls `receiveTimeoutNotify`
@@ -3189,7 +3219,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
                     let mark = unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if mark.newly && send_echo(write_tx, io.server_minor()).is_err() {
+                    if mark.newly && send_echo(write_tx, frame).is_err() {
                         return;
                     }
                     continue;
@@ -3204,7 +3234,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 // long enough for it to expire on the schedule it
                 // would have had without any beacons at all.
                 WatchdogExpiry::SendEcho { suspend_wake, wall_skip } => {
-                    if send_echo(write_tx, io.server_minor()).is_err() {
+                    if send_echo(write_tx, frame).is_err() {
                         return;
                     }
                     if suspend_wake {
@@ -3618,18 +3648,19 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // The probe's answer: the one frame that ends a probe,
                     // and with it an unresponsive episode, whichever watchdog
                     // opened it. Never echoed back; only the server echoes.
-                    if unresponsive.answer_send_timeout(&mut watchdog)
-                        && send_echo(write_tx, io.server_minor()).is_err()
+                    let frame = ProbeFrame::for_minor(io.server_minor());
+                    if unresponsive.answer_send_timeout(&mut watchdog, frame)
+                        && send_echo(write_tx, frame).is_err()
                     {
                         return;
                     }
-                    match watchdog.probe_answered() {
+                    match watchdog.probe_answered(frame) {
                         ProbeAnswer::Unsolicited => {}
                         ProbeAnswer::OnTime => {
                             unresponsive.mark_responsive(&event_tx, server_addr, priority)
                         }
                         ProbeAnswer::Late => {
-                            if send_echo(write_tx, io.server_minor()).is_err() {
+                            if send_echo(write_tx, frame).is_err() {
                                 return;
                             }
                         }
@@ -4029,7 +4060,7 @@ mod read_loop_tests {
     /// moves it to the echo window, and the echo timeout cancels it.
     #[tokio::test(start_paused = true)]
     async fn the_watchdog_delay_is_the_time_left_before_it_acts() {
-        let io = crate::client::types::CircuitIo::new();
+        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
         let (mut server_end, _events, _writes, beacon_tx, task) = spawn_read_loop(io.clone());
         settle().await;
         let idle = Duration::from_secs(echo_idle_secs());
@@ -4185,8 +4216,9 @@ mod read_loop_tests {
     #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn beacons_before_the_first_message_do_not_hold_off_the_probe() {
-        let (_server_end, mut events, mut writes, beacon_tx, task) =
-            spawn_read_loop(crate::client::types::CircuitIo::new());
+        let (_server_end, mut events, mut writes, beacon_tx, task) = spawn_read_loop(
+            crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
+        );
         settle().await;
         let idle = Duration::from_secs(echo_idle_secs());
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
@@ -5905,7 +5937,7 @@ mod recv_watchdog_tests {
             DirectServerWriter {
                 write_tx,
                 pending_frames: Default::default(),
-                io: crate::client::types::CircuitIo::new(),
+                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
             },
             ba_rx,
             super::super::types::InFlightOps::new(),
@@ -5923,10 +5955,8 @@ mod recv_watchdog_tests {
         let first = write_rx.try_recv().expect("idle expiry must send an echo");
         assert_eq!(
             CaHeader::from_bytes(&first).unwrap().cmmd,
-            CA_PROTO_READ_SYNC,
-            "idle expiry must emit the liveness probe (no VERSION frame was fed \
-             in, so the circuit's minor is 0 and `send_echo` picks the \
-             pre-v4.3 CA_PROTO_READ_SYNC form)"
+            CA_PROTO_ECHO,
+            "idle expiry must probe a CA 4.3 or later circuit with an ECHO"
         );
         assert!(
             event_rx.try_recv().is_err(),
@@ -9050,7 +9080,7 @@ mod send_timeout_watchdog_tests {
         }
 
         fn start_on(watchdog: CircuitWatchdog) -> (Self, tokio::io::DuplexStream) {
-            let io = CircuitIo::new();
+            let io = CircuitIo::with_minor(CA_MINOR_VERSION);
             let (server_end, client_end) = tokio::io::duplex(8192);
             let (event_tx, _event_rx) = mpsc::unbounded_channel();
             let (write_tx, writes) = mpsc::unbounded_channel();
@@ -9441,7 +9471,7 @@ mod send_timeout_watchdog_tests {
             DirectServerWriter {
                 write_tx: write_tx.clone(),
                 pending_frames,
-                io: crate::client::types::CircuitIo::new(),
+                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
             },
             notice_rx,
             super::super::types::InFlightOps::new(),
@@ -9557,7 +9587,7 @@ mod send_timeout_watchdog_tests {
             DirectServerWriter {
                 write_tx: write_tx.clone(),
                 pending_frames,
-                io: crate::client::types::CircuitIo::new(),
+                io: crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION),
             },
             notice_rx,
             super::super::types::InFlightOps::new(),

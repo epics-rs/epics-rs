@@ -1379,7 +1379,7 @@ async fn serve_nameserver_circuit(
     // `read_loop` already has — it holds the watchdog and pushes the echo
     // bytes out through `write_tx` — and it is why the reader can own the
     // liveness rule without owning the socket's send half.
-    let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<()>();
+    let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<super::transport::ProbeFrame>();
     // And the other way: the pump's send tells the reader's watchdog.
     let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<PumpNotice>();
     // Dropped with the reader, however it ends; see `pump_send`.
@@ -1399,10 +1399,11 @@ async fn serve_nameserver_circuit(
         // toward the announced 4 GiB while the data circuit refused
         // the same frame.
         let mut body_policy = super::transport::RecvBodyPolicy::new();
-        // libca `tcpiiu::minorProtocolVersion` of a name-service circuit,
-        // which `SearchDestTCP::searchRequest` creates with
-        // `CA_UKN_MINOR_VERSION` (`tcpiiu.cpp:2170-2172`).
-        let mut circuit_minor = CA_UKN_MINOR_VERSION;
+        // libca `tcpiiu::minorProtocolVersion` of a name-service circuit:
+        // 11 until its VERSION, as `cac::cac` creates it (`cac.cpp:269-276`).
+        // C's redial (`tcpiiu.cpp:2168-2172`) starts at 0 and sends no search
+        // until VERSION; every dial here sends them at once, as the first does.
+        let mut circuit_minor: u16 = 11;
         loop {
             watchdog.note_iteration();
             let n = tokio::select! {
@@ -1414,7 +1415,8 @@ async fn serve_nameserver_circuit(
                 Some(notice) = stall_rx.recv() => {
                     match notice {
                         PumpNotice::Stalled => {
-                            if watchdog.send_timeout() && echo_tx.send(()).is_err() {
+                            let frame = super::transport::ProbeFrame::for_minor(circuit_minor);
+                            if watchdog.send_timeout(frame) && echo_tx.send(frame).is_err() {
                                 break;
                             }
                         }
@@ -1425,7 +1427,8 @@ async fn serve_nameserver_circuit(
                 _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()),
                     if watchdog.is_armed() =>
                 {
-                    match watchdog.expired() {
+                    let frame = super::transport::ProbeFrame::for_minor(circuit_minor);
+                    match watchdog.expired(frame) {
                         super::transport::WatchdogExpiry::SendEcho {
                             suspend_wake,
                             wall_skip,
@@ -1440,7 +1443,7 @@ async fn serve_nameserver_circuit(
                             }
                             // The pump writes it; a closed channel means
                             // the pump is already gone.
-                            if echo_tx.send(()).is_err() {
+                            if echo_tx.send(frame).is_err() {
                                 break;
                             }
                             continue;
@@ -1505,7 +1508,7 @@ async fn serve_nameserver_circuit(
             // which drops the read_task and lets the reconnect path
             // rebuild.
             let mut bad_frame = None;
-            let mut reprobe = false;
+            let mut reprobe = None;
             loop {
                 match super::transport::next_frame(&accumulated[consumed..]) {
                     super::transport::Frame::Incomplete => break,
@@ -1545,13 +1548,14 @@ async fn serve_nameserver_circuit(
                         }
                         // As on the data circuit, only the ECHO reply (or a
                         // pre-V4.3 server's READ_SYNC) answers the probe.
-                        if (hdr.cmmd == CA_PROTO_ECHO || hdr.cmmd == CA_PROTO_READ_SYNC)
-                            && matches!(
-                                watchdog.probe_answered(),
+                        if hdr.cmmd == CA_PROTO_ECHO || hdr.cmmd == CA_PROTO_READ_SYNC {
+                            let frame = super::transport::ProbeFrame::for_minor(circuit_minor);
+                            if matches!(
+                                watchdog.probe_answered(frame),
                                 super::transport::ProbeAnswer::Late
-                            )
-                        {
-                            reprobe = true;
+                            ) {
+                                reprobe = Some(frame);
+                            }
                         }
                         // `versionRespNotify` (`tcpiiu.cpp:2196-2199`): the
                         // replies before this VERSION go out under the old
@@ -1574,7 +1578,9 @@ async fn serve_nameserver_circuit(
                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                 accumulated.drain(..consumed);
             }
-            if reprobe && echo_tx.send(()).is_err() {
+            if let Some(frame) = reprobe
+                && echo_tx.send(frame).is_err()
+            {
                 break;
             }
             if let Some(reason) = bad_frame {
@@ -1619,13 +1625,12 @@ async fn serve_nameserver_circuit(
                 // arm was a hardcoded 60 s `sleep` whose echo nobody ever
                 // looked for a reply to, which is why a name server that
                 // accepted and went silent was held indefinitely.
-                if probe.is_none() {
+                let Some(probe) = probe else {
                     // Reader gone; the `read_task.is_finished()` check
                     // below ends the pump.
                     break 'pump;
-                }
-                let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
-                if !pump_send(&mut writer, &echo, &mut watch, &mut reader_gone).await {
+                };
+                if !pump_send(&mut writer, &probe.bytes(), &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -3884,8 +3889,10 @@ mod tests {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
             let accepted = Instant::now();
             std::thread::sleep(conn_tmo.mul_f64(0.9));
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
             stream
-                .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
+                .write_all(&version.to_bytes())
                 .expect("write a header");
             let idle_deadline = Instant::now() + conn_tmo;
             std::thread::sleep(
@@ -4359,9 +4366,9 @@ mod tests {
 
     /// A name-service reply seeds its find with the name-service circuit's
     /// own minor (`tcpiiu::searchRespNotify`, `tcpiiu.cpp:2203-2220`), not the
-    /// reply's payload: `CA_UKN_MINOR_VERSION` before the name server's
-    /// VERSION, its declared minor after (`:2196-2199`). The two replies and
-    /// the VERSION between them arrive in one read.
+    /// reply's payload: 11 before the name server's VERSION (`cac.cpp:
+    /// 269-276`), its declared minor after (`tcpiiu.cpp:2196-2199`). The two
+    /// replies and the VERSION between them arrive in one read.
     #[epics_macros_rs::epics_test]
     async fn a_name_server_reply_carries_its_circuit_s_minor() {
         use std::io::{Read, Write};
@@ -4372,7 +4379,7 @@ mod tests {
         let before: (u32, SocketAddr) = (7101, "10.0.0.21:5064".parse().unwrap());
         let after: (u32, SocketAddr) = (7102, "10.0.0.22:5064".parse().unwrap());
         let pvs = ["TEST:CA:NSMINOR:BEFORE", "TEST:CA:NSMINOR:AFTER"];
-        const NS_MINOR: u16 = 11;
+        const NS_MINOR: u16 = 13;
 
         // A `std` peer, so the test runs on both backends. It holds the
         // circuit open after answering, until the client closes it.
@@ -4466,7 +4473,7 @@ mod tests {
         found.sort_by_key(|(cid, _)| *cid);
         assert_eq!(
             found,
-            vec![(before.0, CA_UKN_MINOR_VERSION), (after.0, NS_MINOR)],
+            vec![(before.0, 11), (after.0, NS_MINOR)],
             "each find carries the minor its circuit held when the reply came"
         );
     }

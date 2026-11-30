@@ -52,6 +52,7 @@ mod stability;
 mod subscription_callbacks_run_in_wire_order;
 mod testudpfwd;
 mod tls;
+mod two_phase_put_release_is_uncounted;
 mod typed_nt;
 mod ui25_same_process_discovery;
 mod unbounded_op_timeout;

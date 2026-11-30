@@ -338,7 +338,7 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// and an op still `Creating` gets no DESTROY (`clientget.cpp:198-209`).
 /// [`Self::replied`] ends a GET_FIELD, whose reply leaves the server
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
-/// instead.
+/// instead, and [`Self::hold`] to a two-phase PUT's caller.
 ///
 /// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
 /// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
@@ -408,6 +408,20 @@ impl IoidGuard {
     fn keep(&mut self) {
         self.stage = OpStage::Ended;
     }
+
+    /// Hand the op the server answered to its caller as a [`HeldIoid`].
+    fn hold(self) -> HeldIoid {
+        HeldIoid { _op: self }
+    }
+}
+
+/// A two-phase PUT in its caller's hands: pvxs's `autoExec(false)` op,
+/// which an exec reply, a refusal included, returns to `Idle`
+/// (`clientget.cpp:518-527`, `:573-582`). It has no [`IoidGuard::done`]:
+/// its one end is the caller's release, `_cancel`, whose DESTROY is not
+/// counted (`:201-203`).
+struct HeldIoid {
+    _op: IoidGuard,
 }
 
 impl Drop for IoidGuard {
@@ -1720,13 +1734,13 @@ where
 /// `op_put_begin_unbounded`'s op is neither re-queued nor timed.
 ///
 /// Dropping an uncommitted `PutOp` sends DESTROY_REQUEST and releases the
-/// ioid through its `IoidGuard`.
+/// ioid through its `HeldIoid`.
 pub struct PutOp {
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
-    ioid_guard: IoidGuard,
+    held: HeldIoid,
     order: ByteOrder,
     intro: Arc<FieldDesc>,
     present: Option<(PvField, BitSet)>,
@@ -1822,7 +1836,7 @@ async fn op_put_begin_attempt(
         sid,
         ioid,
         stream,
-        ioid_guard,
+        held: ioid_guard.hold(),
         order,
         intro,
         present,
@@ -1860,7 +1874,7 @@ impl PutOp {
             sid,
             ioid,
             stream,
-            ioid_guard,
+            held,
             order,
             intro,
             op_timeout,
@@ -1868,15 +1882,15 @@ impl PutOp {
         } = self;
 
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed);
-        // A `?` here drops `ioid_guard`, which sends DESTROY and releases
-        // the ioid — the same finalizer every abandoned op reaches.
+        // A `?` here drops `held`, which sends DESTROY and releases the
+        // ioid — the same finalizer every abandoned op reaches.
         server.send_for_channel(sid, frame).await?;
         Ok(PutSent {
             server,
             sid,
             ioid,
             stream,
-            ioid_guard,
+            held,
             intro,
             op_timeout,
         })
@@ -1912,15 +1926,16 @@ impl PutOp {
     }
 }
 
-/// A [`PutOp`] whose DATA is sent ([`PutOp::send`]). Dropping it before
-/// [`Self::wait`] returns sends DESTROY_REQUEST and releases the ioid through
-/// its `IoidGuard`, as dropping an uncommitted [`PutOp`] does.
+/// A [`PutOp`] whose DATA is sent ([`PutOp::send`]). Dropping it, which
+/// [`Self::wait`] does on the completion, sends DESTROY_REQUEST and
+/// releases the ioid through its `HeldIoid`, as dropping an uncommitted
+/// [`PutOp`] does.
 pub struct PutSent {
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
-    ioid_guard: IoidGuard,
+    held: HeldIoid,
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
@@ -1941,7 +1956,7 @@ impl PutSent {
         let PutSent {
             server,
             mut stream,
-            mut ioid_guard,
+            held,
             intro,
             op_timeout,
             ..
@@ -1949,7 +1964,7 @@ impl PutSent {
 
         let done_frame = await_frame_within(&mut stream, op_timeout).await?;
         let result = put_done_reply(&server, &done_frame, &intro)?;
-        ioid_guard.done();
+        drop(held);
         result
     }
 }

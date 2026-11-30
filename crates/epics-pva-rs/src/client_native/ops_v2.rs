@@ -73,14 +73,33 @@ fn decode_op_or_reset(
     frame: &Frame,
     introspection: Option<&FieldDesc>,
 ) -> PvaResult<OpResponse> {
-    decode_op_response(frame, introspection).inspect_err(|_| server.close())
+    decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
 }
 
-/// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD descriptor
-/// buffer (`clientintrospect.cpp:115-133`). A non-success `Status` decodes
-/// to `Ok` (no introspection) and stays per-op at the caller.
+/// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
+/// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
+/// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
+/// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
+/// re-runs it as `GPROp::disconnected` re-queues it (`:380-404`).
+pub(super) fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> PvaError {
+    tracing::warn!(addr = %server.addr, "{why}; resetting the circuit");
+    server.close();
+    PvaError::Disconnected
+}
+
+/// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD reply
+/// (`clientintrospect.cpp:129-134`) and `InfoOp::disconnected` re-queues the
+/// op (`:100-109`). A non-success `Status` or a NULL type decodes to `Ok`
+/// (no introspection) and stays per-op at the caller.
 fn decode_get_field_or_reset(server: &ServerConn, frame: &Frame) -> PvaResult<GetFieldResponse> {
-    decode_get_field_response(frame).inspect_err(|_| server.close())
+    decode_get_field_response(frame).map_err(|e| fault_circuit(server, e))
+}
+
+/// The type a successful INIT or GET_FIELD reply carries. pvxs reads a NULL
+/// type as an empty `Value` and keeps the circuit (`dataencode.cpp:80-81`,
+/// `:729-745`); a `FieldDesc` has no empty form, so the op fails alone.
+fn reply_type(desc: Option<FieldDesc>, op: &str) -> PvaResult<FieldDesc> {
+    desc.ok_or_else(|| PvaError::Protocol(format!("{op}: a NULL type in a successful reply")))
 }
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
@@ -327,7 +346,7 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// and an op still `Creating` gets no DESTROY (`clientget.cpp:198-209`).
 /// [`Self::replied`] ends a GET_FIELD, whose reply leaves the server
 /// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
-/// instead.
+/// instead, and [`Self::hold`] to a two-phase PUT's caller.
 ///
 /// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
 /// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
@@ -383,18 +402,34 @@ impl IoidGuard {
         self.server.unregister_ioid(self.ioid);
     }
 
-    /// `reply`, after ending the op when it is the server's refusal.
-    fn done_on_err<T>(&mut self, reply: PvaResult<T>) -> PvaResult<T> {
-        if reply.is_err() {
+    /// `outcome`, after ending the op when it failed as pvxs ends one in
+    /// `Done`: the server's refusal, or a PUT builder's error
+    /// (`clientget.cpp:295-301`).
+    fn done_on_err<T>(&mut self, outcome: PvaResult<T>) -> PvaResult<T> {
+        if outcome.is_err() {
             self.done();
         }
-        reply
+        outcome
     }
 
     /// Leave the router slot and the server op to the warm-GET cache.
     fn keep(&mut self) {
         self.stage = OpStage::Ended;
     }
+
+    /// Hand the op the server answered to its caller as a [`HeldIoid`].
+    fn hold(self) -> HeldIoid {
+        HeldIoid { _op: self }
+    }
+}
+
+/// A two-phase PUT in its caller's hands: pvxs's `autoExec(false)` op,
+/// which an exec reply, a refusal included, returns to `Idle`
+/// (`clientget.cpp:518-527`, `:573-582`). It has no [`IoidGuard::done`]:
+/// its one end is the caller's release, `_cancel`, whose DESTROY is not
+/// counted (`:201-203`).
+struct HeldIoid {
+    _op: IoidGuard,
 }
 
 impl Drop for IoidGuard {
@@ -542,8 +577,9 @@ pub(crate) async fn ensure_active_with_op_timeout(
 /// `attempt` is re-run from the top, including its
 /// [`ensure_active_with_op_timeout`] — that is what re-searches, since
 /// `Channel::ensure_active` forces a fresh search once the server has
-/// destroyed the SID. Only [`PvaError::Disconnected`] re-queues: a remote
-/// `Status`, a decode fault, or an expired deadline is the op's answer.
+/// destroyed the SID. Only [`PvaError::Disconnected`] re-queues, a reply
+/// that faulted the circuit ([`fault_circuit`]) among them: a remote
+/// `Status` or an expired deadline is the op's answer.
 /// `op_timeout` is the whole operation's budget, not one attempt's, so a
 /// server that keeps dropping the channel still ends at the caller's
 /// deadline rather than looping forever.
@@ -610,29 +646,18 @@ async fn op_get_default_attempt(
         let codec = PvaCodec {
             big_endian: matches!(server.byte_order(), ByteOrder::Big),
         };
-        // Refill the slot with a fresh oneshot, send GET, await
-        // single response. If anything goes wrong we fall through
-        // to the cold path which re-establishes the cache.
-        match try_warm_get(&server, &codec, &warm, op_timeout).await {
-            Ok(Some((intro, value, changed))) => {
-                // Re-cache so the next call also takes the fast path.
-                *channel.cached_get.lock() = Some(warm);
-                let marked = reply_marks(&intro, &changed);
-                return Ok(MarkedRead {
-                    desc: (*intro).clone(),
-                    value,
-                    marked,
-                });
-            }
-            Ok(None) | Err(_) => {
-                // Cache stale (server forgot ioid, channel reset, etc.).
-                // Fall through to cold path; do NOT restore the cache
-                // — the next cold success will refill it. Dropping
-                // `warm` below abandons the op before the cold INIT
-                // allocates a new one, as pvxs `_cancel` drops an op a
-                // refused re-exec left `Idle` (`clientget.cpp:524`).
-            }
+        // Arm the route with a fresh oneshot, send GET, await
+        // single response.
+        if let Some(d) = try_warm_get(&server, &codec, &warm, op_timeout).await? {
+            let read = marked_read(&warm.intro, d);
+            // Re-cache so the next call also takes the fast path.
+            *channel.cached_get.lock() = Some(warm);
+            return Ok(read);
         }
+        // Refused (the server forgot the ioid): run cold; the next cold
+        // success refills the cache. Dropping `warm` here abandons the op
+        // before the cold INIT allocates a new one, as pvxs `_cancel` drops
+        // an op a refused re-exec left `Idle` (`clientget.cpp:524`).
     }
     one_shot_attempt(channel, op_timeout, get).await
 }
@@ -676,59 +701,34 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         codec.build_get_init(sid, ioid, pv_request)
     }
 
+    fn intro(init: Option<FieldDesc>) -> PvaResult<Arc<FieldDesc>> {
+        reply_type(init, Self::NAME).map(Arc::new)
+    }
+
     fn exec_frame(
         &self,
         codec: &PvaCodec,
         sid: u32,
         ioid: u32,
         _: ByteOrder,
-        _: &FieldDesc,
+        _: &Arc<FieldDesc>,
         _: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         Ok(codec.build_get(sid, ioid))
     }
 
-    fn intro(desc: FieldDesc) -> Arc<FieldDesc> {
-        Arc::new(desc)
-    }
-
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &Arc<FieldDesc>,
     ) -> PvaResult<PvaResult<MarkedRead>> {
-        Ok(match decode_op_or_reset(server, frame, Some(intro))? {
-            OpResponse::Data(d) => {
-                if d.status.is_success() {
-                    let marked = reply_marks(intro, &d.changed);
-                    Ok(MarkedRead {
-                        desc: (**intro).clone(),
-                        value: d.value,
-                        marked,
-                    })
-                } else {
-                    Err(PvaError::RemoteError(d.status))
-                }
-            }
-            // a data-phase failure now arrives as a status-only
-            // reply (server echoes the request data subcmd, no bitset/value),
-            // so it decodes to OpResponse::Status. Surface the server status
-            // instead of mislabelling it "expected GET data, got Status".
-            OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-            other => {
-                // Wrong response kind for the GET data step == impossible op
-                // state → connection-fatal (pvxs clientget.cpp:456-493).
-                server.close();
-                Err(PvaError::Protocol(format!(
-                    "expected GET data, got {other:?}"
-                )))
-            }
-        })
+        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d)))
     }
 
     /// Cache (sid, ioid, intro) so the next default GET on this channel can
     /// take the warm path: the TwoShot slot becomes a Reusable slot the warm
-    /// path refills, and the server keeps the binding alive for our reuse.
+    /// path arms, and the server keeps the binding alive for our reuse.
     fn keep(
         &self,
         channel: &Arc<Channel>,
@@ -738,16 +738,14 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         intro: &Arc<FieldDesc>,
         result: &PvaResult<MarkedRead>,
     ) -> bool {
-        if !self.is_default() || result.is_err() {
+        if !self.is_default() || result.is_err() || !server.make_ioid_reusable(ioid) {
             return false;
         }
-        let slot = server.register_ioid_reusable(sid, ioid, Command::Get.code());
         *channel.cached_get.lock() = Some(super::channel::CachedGet {
             server: Arc::downgrade(server),
             sid,
             ioid,
             intro: intro.clone(),
-            slot,
         });
         true
     }
@@ -773,35 +771,72 @@ fn take_warm_get(
     }
 }
 
-/// Warm-GET fast path: send GET only (no INIT), await single response,
-/// decode using cached intro. Returns Ok(None) if the server forgot
-/// the ioid (replied with an error status), Ok(Some) on success, Err
-/// on transport / timeout failures.
+/// Warm-GET fast path: send GET only (no INIT) and await its reply, which
+/// takes the cold GET's own check ([`get_exec_reply`]). `Ok(None)` is a
+/// refusal, after which the GET runs cold; a reply of another kind faults
+/// the circuit and the GET re-queues.
 async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
     warm: &super::channel::CachedGet,
     op_timeout: Duration,
-) -> PvaResult<Option<(Arc<FieldDesc>, PvField, BitSet)>> {
+) -> PvaResult<Option<OpDataResponse>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *warm.slot.lock() = Some(tx);
-    let frame = codec.build_get(warm.sid, warm.ioid);
-    if server.send_for_channel_sync(warm.sid, frame).is_err() {
-        warm.slot.lock().take();
-        return Err(PvaError::Protocol("warm GET send failed".into()));
-    }
-    let data_frame = await_oneshot_frame(rx, op_timeout).await?;
-    match decode_op_or_reset(server, &data_frame, Some(&warm.intro))? {
-        OpResponse::Data(d) => {
-            if d.status.is_success() {
-                Ok(Some((warm.intro.clone(), d.value, d.changed)))
-            } else {
-                // Server rejected — likely lost the binding (channel
-                // close / GC). Caller should retry cold.
-                Ok(None)
-            }
+    server.arm_ioid_reusable(warm.ioid, tx)?;
+    server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
+    let frame = await_oneshot_frame(rx, op_timeout).await?;
+    Ok(get_exec_reply(server, warm.sid, &frame, &warm.intro)?.ok())
+}
+
+/// The one check of a GET exec reply, cold or warm: pvxs takes only a data
+/// reply for an op in `Exec` and faults the circuit on any other kind
+/// (`clientget.cpp:487-503`). The inner error is the server's refusal: a
+/// data-phase failure arrives as a status-only reply (the request subcmd
+/// echoed, no bitset or value), which decodes to `OpResponse::Status`.
+pub(super) fn get_exec_reply(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+    intro: &FieldDesc,
+) -> PvaResult<PvaResult<OpDataResponse>> {
+    accept_op_reply(server, sid, frame, Some(intro), "GET data", |r| match r {
+        OpResponse::Data(d) if d.status.is_success() => Ok(Ok(d)),
+        OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
+        OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+        other => Err(Box::new(other)),
+    })
+}
+
+/// The one point where a GET/PUT/RPC op takes its reply: the frame decodes
+/// ([`decode_op_or_reset`]) and `take` finds it the kind the op's state
+/// expects, else the circuit faults (`clientget.cpp:456-494`). Only a reply
+/// past both checks counts in the channel's receive bytes, where pvxs adds
+/// it to `statRx` (`:496`).
+fn accept_op_reply<T>(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+    intro: Option<&FieldDesc>,
+    expected: impl std::fmt::Display,
+    take: impl FnOnce(OpResponse) -> Result<T, Box<OpResponse>>,
+) -> PvaResult<T> {
+    match take(decode_op_or_reset(server, frame, intro)?) {
+        Ok(t) => {
+            server.count_chan_rx(sid, frame);
+            Ok(t)
         }
-        _ => Ok(None),
+        Err(other) => Err(fault_circuit(
+            server,
+            format_args!("expected {expected}, got {other:?}"),
+        )),
+    }
+}
+
+fn marked_read(intro: &FieldDesc, d: OpDataResponse) -> MarkedRead {
+    MarkedRead {
+        marked: reply_marks(intro, &d.changed),
+        desc: intro.clone(),
+        value: d.value,
     }
 }
 
@@ -847,12 +882,14 @@ async fn op_get_field_attempt(
     let frame = await_frame(&mut stream, op_timeout).await?;
     ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
+    // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
+    server.count_chan_rx(sid, &frame);
     if !resp.status.is_success() {
         return Err(PvaError::RemoteError(resp.status));
     }
-    resp.introspection.ok_or_else(|| {
-        PvaError::Protocol("GET_FIELD: no introspection in successful response".into())
-    })
+    // pvxs hands a NULL type to the caller as an empty `Value`
+    // (`clientintrospect.cpp:165-166`).
+    reply_type(resp.introspection, "GET_FIELD")
 }
 
 // ── PUT ────────────────────────────────────────────────────────────────
@@ -1023,8 +1060,12 @@ where
         codec.build_put_init(sid, ioid, pv_request)
     }
 
-    fn fetch_present(&self, intro: &FieldDesc) -> bool {
-        (self.fetch_present)(intro)
+    fn intro(init: Option<FieldDesc>) -> PvaResult<FieldDesc> {
+        reply_type(init, Self::NAME)
+    }
+
+    fn fetch_present<'i>(&self, intro: &'i FieldDesc) -> Option<&'i FieldDesc> {
+        (self.fetch_present)(intro).then_some(intro)
     }
 
     fn exec_frame(
@@ -1040,16 +1081,13 @@ where
         Ok(put_data_frame(sid, ioid, order, intro, &value, &changed))
     }
 
-    fn intro(desc: FieldDesc) -> FieldDesc {
-        desc
-    }
-
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &FieldDesc,
     ) -> PvaResult<PvaResult<()>> {
-        put_done_reply(server, frame, intro)
+        put_done_reply(server, sid, frame, intro)
     }
 }
 
@@ -1077,10 +1115,14 @@ trait OneShotOp: Copy {
         pv_request: &[u8],
     ) -> Vec<u8>;
 
-    /// Whether the exec needs the present value first: pvxs's `GetOPut`
-    /// phase, a PUT's alone.
-    fn fetch_present(&self, _: &FieldDesc) -> bool {
-        false
+    /// The INIT reply's type as the op holds it. A GET or PUT fails alone
+    /// on a NULL type ([`reply_type`]).
+    fn intro(init: Option<FieldDesc>) -> PvaResult<Self::Intro>;
+
+    /// The type to read the present value against when the exec needs it
+    /// first: pvxs's `GetOPut` phase, a PUT's alone.
+    fn fetch_present<'i>(&self, _: &'i Self::Intro) -> Option<&'i FieldDesc> {
+        None
     }
 
     fn exec_frame(
@@ -1089,17 +1131,15 @@ trait OneShotOp: Copy {
         sid: u32,
         ioid: u32,
         order: ByteOrder,
-        intro: &FieldDesc,
+        intro: &Self::Intro,
         present: Option<&PvField>,
     ) -> PvaResult<Vec<u8>>;
 
-    fn intro(desc: FieldDesc) -> Self::Intro;
-
-    /// The exec reply. The outer error is a reply that did not decode,
-    /// which has already reset the circuit; the inner result is the op's
-    /// own outcome.
+    /// The exec reply. The outer error is a reply that faulted the circuit
+    /// ([`fault_circuit`]); the inner result is the op's own outcome.
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &Self::Intro,
     ) -> PvaResult<PvaResult<Self::Out>>;
@@ -1162,29 +1202,35 @@ async fn one_shot_attempt<O: OneShotOp>(
         O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
     )?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
-    let init = op_init_reply(&server, &init_frame, O::NAME)?;
+    let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
-    let desc = ioid_guard.done_on_err(init)?;
+    let intro = ioid_guard.done_on_err(init.and_then(O::intro))?;
 
     // A transport failure (send / timeout / malformed reply) fails the op:
     // a late snapshot reply on this op's ioid would desync the exec
     // done-frame await.
-    let present = if op.fetch_present(&desc) {
+    let present = if let Some(desc) = op.fetch_present(&intro) {
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
         let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
-        let readback = put_readback_reply(&server, &snap_frame, &desc)?;
+        let readback = put_readback_reply(&server, sid, &snap_frame, desc)?;
         Some(ioid_guard.done_on_err(readback)?.value)
     } else {
         None
     };
 
-    let exec = op.exec_frame(&codec, sid, ioid, order, &desc, present.as_ref())?;
+    let exec = ioid_guard.done_on_err(op.exec_frame(
+        &codec,
+        sid,
+        ioid,
+        order,
+        &intro,
+        present.as_ref(),
+    ))?;
     server.send_for_channel_sync(sid, exec)?;
 
     let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
-    let intro = O::intro(desc);
-    let result = O::exec_reply(&server, &reply_frame, &intro)?;
+    let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
 
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
@@ -1197,21 +1243,26 @@ async fn one_shot_attempt<O: OneShotOp>(
     result
 }
 
-/// An op's INIT reply. The outer error is a reply that did not decode,
-/// which has already reset the circuit; the inner result is the prototype
-/// or the server's refusal.
-fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaResult<FieldDesc>> {
-    let init = match decode_op_or_reset(server, frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            return Err(PvaError::Protocol(format!(
-                "expected {op} INIT, got {other:?}"
-            )));
-        }
-    };
+/// An op's INIT reply. The outer error is a reply that faulted the circuit
+/// ([`fault_circuit`]); the inner result is the prototype, `None` for no
+/// type, or the server's refusal.
+fn op_init_reply(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+    op: &str,
+) -> PvaResult<PvaResult<Option<FieldDesc>>> {
+    let init = accept_op_reply(
+        server,
+        sid,
+        frame,
+        None,
+        format_args!("{op} INIT"),
+        |r| match r {
+            OpResponse::Init(i) => Ok(i),
+            other => Err(Box::new(other)),
+        },
+    )?;
     if !init.status.is_success() {
         return Ok(Err(PvaError::RemoteError(init.status)));
     }
@@ -1222,24 +1273,29 @@ fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaR
 /// CMD_PUT data-phase frame (`subcmd=0x40`, no value body) on the put's own
 /// `ioid`, so the server returns it through the put's own pvRequest mask
 /// before the exec (clientget.cpp:258,299-300,536). The outer error is a
-/// reply that did not decode or answers no readback, which has reset the
-/// circuit (pvxs `M.fault()`, `:487-503`); the inner result is the present
-/// value or the server's refusal, which ends the op (`:520-529`).
+/// reply that faulted the circuit ([`fault_circuit`]); the inner result is
+/// the present value or the server's refusal, which ends the op
+/// (`:520-529`).
 fn put_readback_reply(
     server: &ServerConn,
+    sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
 ) -> PvaResult<PvaResult<OpDataResponse>> {
-    match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Data(d) => Ok(Ok(d)),
-        OpResponse::Status(s) if s.subcmd & 0x40 != 0 => Ok(Err(PvaError::RemoteError(s.status))),
-        other => {
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT readback, got {other:?}"
-            )))
-        }
-    }
+    accept_op_reply(
+        server,
+        sid,
+        frame,
+        Some(intro),
+        "PUT readback",
+        |r| match r {
+            OpResponse::Data(d) => Ok(Ok(d)),
+            OpResponse::Status(s) if s.subcmd & 0x40 != 0 => {
+                Ok(Err(PvaError::RemoteError(s.status)))
+            }
+            other => Err(Box::new(other)),
+        },
+    )
 }
 
 /// A PUT's DATA frame: `value` as the delta `changed` selects against `intro`.
@@ -1267,30 +1323,19 @@ fn put_data_frame(
     frame
 }
 
-/// A PUT's completion reply. The outer error is a reply that did not
-/// decode, which has already reset the circuit; the inner result is the
-/// put's own outcome, after which the op is destroyed.
+/// A PUT's completion reply. The outer error is a reply that faulted the
+/// circuit ([`fault_circuit`]); the inner result is the put's own outcome,
+/// after which the op is destroyed.
 fn put_done_reply(
     server: &ServerConn,
+    sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
 ) -> PvaResult<PvaResult<()>> {
-    Ok(match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
-        }
+    accept_op_reply(server, sid, frame, Some(intro), "PUT done", |r| match r {
+        OpResponse::Status(s) if s.status.is_success() => Ok(Ok(())),
+        OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+        other => Err(Box::new(other)),
     })
 }
 
@@ -1730,13 +1775,13 @@ where
 /// `op_put_begin_unbounded`'s op is neither re-queued nor timed.
 ///
 /// Dropping an uncommitted `PutOp` sends DESTROY_REQUEST and releases the
-/// ioid through its `IoidGuard`.
+/// ioid through its `HeldIoid`.
 pub struct PutOp {
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
-    ioid_guard: IoidGuard,
+    held: HeldIoid,
     order: ByteOrder,
     intro: Arc<FieldDesc>,
     present: Option<(PvField, BitSet)>,
@@ -1812,15 +1857,15 @@ async fn op_put_begin_attempt(
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
-    let init = op_init_reply(&server, &init_frame, "PUT")?;
+    let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
     ioid_guard.answered();
-    let intro = Arc::new(ioid_guard.done_on_err(init)?);
+    let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
 
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
         let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let readback = put_readback_reply(&server, &snap_frame, &intro)?;
+        let readback = put_readback_reply(&server, sid, &snap_frame, &intro)?;
         let d = ioid_guard.done_on_err(readback)?;
         Some((d.value, d.changed))
     } else {
@@ -1832,7 +1877,7 @@ async fn op_put_begin_attempt(
         sid,
         ioid,
         stream,
-        ioid_guard,
+        held: ioid_guard.hold(),
         order,
         intro,
         present,
@@ -1870,7 +1915,7 @@ impl PutOp {
             sid,
             ioid,
             stream,
-            ioid_guard,
+            held,
             order,
             intro,
             op_timeout,
@@ -1878,15 +1923,15 @@ impl PutOp {
         } = self;
 
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed);
-        // A `?` here drops `ioid_guard`, which sends DESTROY and releases
-        // the ioid — the same finalizer every abandoned op reaches.
+        // A `?` here drops `held`, which sends DESTROY and releases the
+        // ioid — the same finalizer every abandoned op reaches.
         server.send_for_channel(sid, frame).await?;
         Ok(PutSent {
             server,
             sid,
             ioid,
             stream,
-            ioid_guard,
+            held,
             intro,
             op_timeout,
         })
@@ -1922,15 +1967,16 @@ impl PutOp {
     }
 }
 
-/// A [`PutOp`] whose DATA is sent ([`PutOp::send`]). Dropping it before
-/// [`Self::wait`] returns sends DESTROY_REQUEST and releases the ioid through
-/// its `IoidGuard`, as dropping an uncommitted [`PutOp`] does.
+/// A [`PutOp`] whose DATA is sent ([`PutOp::send`]). Dropping it, which
+/// [`Self::wait`] does on the completion, sends DESTROY_REQUEST and
+/// releases the ioid through its `HeldIoid`, as dropping an uncommitted
+/// [`PutOp`] does.
 pub struct PutSent {
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
     ioid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
-    ioid_guard: IoidGuard,
+    held: HeldIoid,
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
@@ -1950,16 +1996,17 @@ impl PutSent {
     pub async fn wait(self) -> PvaResult<()> {
         let PutSent {
             server,
+            sid,
             mut stream,
-            mut ioid_guard,
+            held,
             intro,
             op_timeout,
             ..
         } = self;
 
         let done_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let result = put_done_reply(&server, &done_frame, &intro)?;
-        ioid_guard.done();
+        let result = put_done_reply(&server, sid, &done_frame, &intro)?;
+        drop(held);
         result
     }
 }
@@ -2047,9 +2094,10 @@ pub enum MonitorConnEvent {
     /// endpoint (pvxs `tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
     /// The subscription left Active without a clean end-of-stream: the
-    /// circuit died, the channel closed, or the loop hit a fatal/remote
-    /// error. The loop re-subscribes transparently unless the channel is
-    /// closed for good.
+    /// circuit died (an invalid MONITOR frame resets it), the channel
+    /// closed, or the loop hit a remote error. The loop re-subscribes
+    /// transparently after a lost circuit unless the channel is closed for
+    /// good.
     Disconnected,
     /// The server signalled a clean end-of-stream (subcmd `0x10`); no
     /// further updates arrive on this subscription.
@@ -2072,8 +2120,8 @@ pub enum MonitorTermination {
     /// end-of-stream, the channel closed, or [`SubscriptionHandle::stop`]
     /// was called.
     Ended,
-    /// The loop died on a fatal (circuit-level) or remote (per-subscription)
-    /// error and will not re-subscribe.
+    /// The loop died on a remote (per-subscription) error and will not
+    /// re-subscribe.
     Failed(PvaError),
 }
 
@@ -2123,7 +2171,7 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
     }
 
     /// The subscription left Active for any reason other than a clean
-    /// end-of-stream (circuit lost, channel closed, fatal/remote error).
+    /// end-of-stream (circuit lost, channel closed, remote error).
     fn leave_disconnected(&mut self) {
         if !self.connected {
             return;
@@ -2231,24 +2279,22 @@ impl SubscriptionState {
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
     /// terminal stop flag, atomically takes the live `(server, sid,
-    /// ioid)` triple, sends a best-effort `DESTROY_REQUEST` so the
-    /// server releases the IOID rather than waiting for the TCP circuit
-    /// to die, unregisters the IOID, and finally wakes the monitor loop.
+    /// ioid)` triple, ends the op through [`ServerConn::cancel_op`], and
+    /// finally wakes the monitor loop. `cancel_op` sends the
+    /// `DESTROY_REQUEST` only while the IOID is still bound: pvxs sends it
+    /// only from Idle or Running (clientmon.cpp:317-318), and a server's
+    /// DESTROY_CHANNEL has already unbound it.
     ///
-    /// `try_send` (not an awaiting send) is used so this is callable from
-    /// both `Drop` (no async context) and the async cancel paths through
-    /// the same owner. The destroy frame is enqueued to the writer task
-    /// before any caller blocks on the loop — pvxs likewise performs the
-    /// cancel operation before `syncCancel(true)` waits.
+    /// `cancel_op` does not await, so this is callable from both `Drop`
+    /// (no async context) and the async cancel paths through the same
+    /// owner. The destroy frame is enqueued to the writer task before any
+    /// caller blocks on the loop — pvxs likewise performs the cancel
+    /// operation before `syncCancel(true)` waits.
     fn teardown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let snapshot = self.active.lock().take();
-        if let Some((server, sid, ioid)) = snapshot {
-            let codec = PvaCodec {
-                big_endian: matches!(server.byte_order(), ByteOrder::Big),
-            };
-            let _ = server.try_send(codec.build_destroy_request(sid, ioid));
-            server.unregister_ioid(ioid);
+        if let Some((server, _, ioid)) = snapshot {
+            server.cancel_op(ioid);
         }
         // Wake any loop parked in `stream.recv().await`. Even if the loop
         // has not reached its `select!` yet, `Notify` holds the permit so
@@ -2374,7 +2420,7 @@ impl SubscriptionHandle {
         }
     }
 
-    /// True if the inner task has finished (channel closed, fatal
+    /// True if the inner task has finished (channel closed, remote
     /// error, or `stop()` was called and the loop drained). Use to
     /// drive an auto-restart wrapper without consuming the handle.
     pub fn is_done(&self) -> bool {
@@ -2700,7 +2746,7 @@ trait MonitorCycle {
 
 /// Drives one monitor subscription across connections: resubscribe after a
 /// lost circuit, end on a closed channel, a clean FINISH, `stop()` (when
-/// `state` is a handle's) or a fatal/remote error.
+/// `state` is a handle's) or a remote error.
 async fn run_monitor_session<M>(
     channel: Arc<Channel>,
     state: Option<Arc<SubscriptionState>>,
@@ -2753,11 +2799,10 @@ where
                 }
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
             }
-            // Both end the subscription for good — no resubscribe. They differ
-            // only in what already happened to the circuit: `Fatal` closed it
-            // (pvxs `bev.reset()`), `Remote` left it serving its other
-            // channels (pvxs `RemoteError`).
-            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => {
+            // The only error that ends the subscription: pvxs `RemoteError`
+            // sets it Done (`clientmon.cpp:612-614`); an invalid frame took the
+            // lost-circuit arm above.
+            Err(MonitorEnd::Remote(e)) => {
                 cycle.failed();
                 return Err(e);
             }
@@ -3197,7 +3242,8 @@ enum FrameStep {
 }
 
 /// The per-frame classify-and-deliver step: the only part of a MONITOR cycle
-/// the typed and raw paths do not share.
+/// the typed and raw paths do not share. `Err` is a frame invalid for this
+/// subscription, which [`run_monitor_engine`] faults the circuit on.
 trait FrameSink {
     fn on_frame(
         &mut self,
@@ -3205,7 +3251,7 @@ trait FrameSink {
         intro: &FieldDesc,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep;
+    ) -> Result<FrameStep, PvaError>;
 }
 
 /// Relays each update's `changed | value | overrun` body undecoded.
@@ -3224,7 +3270,7 @@ where
         intro: &FieldDesc,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep {
+    ) -> Result<FrameStep, PvaError> {
         // classify the frame through the single control-frame
         // owner. A too-short frame and a FINISH with a missing/malformed
         // Status are INVALID — never silently skipped (`continue`) nor
@@ -3246,12 +3292,12 @@ where
             // has already finalised. pvxs `clientmon.cpp:720-729` treats
             // FINISH as the operation-owner cleanup path: state→Done, IOID
             // maps erased, no DESTROY sent.
-            RawMonitorFrameKind::FinishOk => return FrameStep::End(td.finished()),
+            RawMonitorFrameKind::FinishOk => return Ok(FrameStep::End(td.finished())),
             // Remote error status on a well-formed FINISH — op-local, the
             // circuit keeps serving its other channels.
-            RawMonitorFrameKind::FinishError(e) => return FrameStep::End(Err(td.remote(e))),
+            RawMonitorFrameKind::FinishError(e) => return Ok(FrameStep::End(Err(td.remote(e)))),
             // Invalid MONITOR frame — pvxs `bev.reset()` (clientmon.cpp:601-605).
-            RawMonitorFrameKind::Invalid(e) => return FrameStep::End(Err(td.invalid(e))),
+            RawMonitorFrameKind::Invalid(e) => return Err(e),
         };
         // Body = changed | value | overrun (raw). Wrap in `Bytes` so the
         // broadcast fan-out shares this allocation refcount-style.
@@ -3265,10 +3311,10 @@ where
         // downstream consumer; the typed `run_monitor_loop` path
         // populates `n_srv_squash`. Adding a full value decode purely
         // to read the overrun would defeat this path's purpose.
-        FrameStep::Delivered {
+        Ok(FrameStep::Delivered {
             srv_squash: false,
             last,
-        }
+        })
     }
 }
 
@@ -3295,7 +3341,7 @@ where
         intro: &FieldDesc,
         _order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep {
+    ) -> Result<FrameStep, PvaError> {
         // Decode DATA with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
@@ -3339,16 +3385,18 @@ where
                 };
                 self.prior = Some(value.clone());
                 (self.callback)(intro, &value, marked.as_ref());
-                FrameStep::Delivered { srv_squash, last }
+                Ok(FrameStep::Delivered { srv_squash, last })
             }
             Ok(OpResponse::Status(s)) => {
                 if s.status.is_success() {
-                    return FrameStep::End(td.finished());
+                    return Ok(FrameStep::End(td.finished()));
                 }
                 // A non-success Status on a well-formed frame is data, not a
                 // wire fault: pvxs delivers it as a per-subscription
                 // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
-                FrameStep::End(Err(td.remote(PvaError::RemoteError(s.status))))
+                Ok(FrameStep::End(Err(
+                    td.remote(PvaError::RemoteError(s.status))
+                )))
             }
             Ok(OpResponse::Init(_)) => {
                 // A second INIT while the monitor is already Running is a
@@ -3358,9 +3406,9 @@ where
                 // through the same `invalid` owner the raw path's
                 // `RawMonitorFrameKind::Invalid` uses, instead of being
                 // treated as harmless.
-                FrameStep::End(Err(td.invalid(PvaError::Protocol(
+                Err(PvaError::Protocol(
                     "MONITOR: unexpected second INIT on a running subscription".into(),
-                ))))
+                ))
             }
             Err(e) => {
                 // A decode fault on a post-INIT MONITOR frame (truncated DATA
@@ -3376,9 +3424,7 @@ where
                 // (Ending only the subscription also desyncs pipeline ACK
                 // accounting — the skipped frame's credit is never returned,
                 // stalling a window-limited server.)
-                FrameStep::End(Err(
-                    td.invalid(PvaError::Protocol(format!("MONITOR decode error: {e}")))
-                ))
+                Err(PvaError::Protocol(format!("MONITOR decode error: {e}")))
             }
         }
     }
@@ -3443,7 +3489,12 @@ where
         MonitorInit::Lost => return Err(td.lost()),
     };
     let init = match decode_op_response(&init_frame, None) {
-        Ok(OpResponse::Init(i)) => i,
+        Ok(OpResponse::Init(i)) => {
+            // pvxs counts a MONITOR frame once it fits the op's state
+            // (`clientmon.cpp:608`), the refusing INIT included.
+            server.count_chan_rx(sid, &init_frame);
+            i
+        }
         // A reply that is not the INIT this Creating monitor expects is a
         // state-machine violation: pvxs faults the buffer and resets the
         // circuit (clientmon.cpp:581-605).
@@ -3462,7 +3513,10 @@ where
         // (clientmon.cpp:612-614).
         return Err(td.remote(PvaError::RemoteError(init.status)));
     }
-    let intro = init.introspection;
+    let intro = match reply_type(init.introspection, "MONITOR") {
+        Ok(d) => d,
+        Err(e) => return Err(td.untyped(e)),
+    };
     // The backlog can merge only once it knows the descriptor. Armed
     // HERE — after the INIT reply, before START — so the invariant
     // "a squashable DATA frame implies an armed backlog" holds by the
@@ -3484,7 +3538,7 @@ where
     server
         .send_for_channel(sid, start)
         .await
-        .map_err(|_| MonitorEnd::ConnectionLost)?;
+        .map_err(|_| td.lost())?;
     if let Some(s) = &state {
         *s.active.lock() = Some((server.clone(), sid, ioid));
     }
@@ -3524,7 +3578,12 @@ where
                 None => return Err(td.lost()),
             },
         };
-        let (srv_squash, last) = match sink.on_frame(&frame, &intro, order, &td) {
+        let step = match sink.on_frame(&frame, &intro, order, &td) {
+            Ok(step) => step,
+            Err(e) => return Err(td.invalid(e)),
+        };
+        server.count_chan_rx(sid, &frame);
+        let (srv_squash, last) = match step {
             FrameStep::Delivered { srv_squash, last } => (srv_squash, last),
             FrameStep::End(end) => return end,
         };
@@ -3728,16 +3787,14 @@ where
 ///   invalid MONITOR.  Disconnecting..." and drops the whole virtual circuit
 ///   — `bev.reset()` (`clientmon.cpp:601-605`) — because the frame was
 ///   decoded against the connection's shared `rxRegistry` type cache, which a
-///   half-decoded frame may already have mutated. Every other channel on that
-///   circuit dies with it. → [`MonitorEnd::Fatal`].
+///   half-decoded frame may already have mutated. Every subscription on that
+///   circuit, this one included, then sees a lost circuit and resubscribes
+///   (`SubscriptionImpl::disconnected`, `:379-416`). → [`MonitorEnd::ConnectionLost`].
 /// * A non-success `Status` inside a well-formed reply is *data*, not a
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
-///   [`MonitorEnd::Remote`].
-///
-/// `Fatal` is constructible only through [`MonitorTeardown::invalid`], so the
-/// invariant *`Fatal` ⟹ the circuit has been closed* holds by construction
-/// rather than by each exit path remembering to close.
+///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
+///   after its DESTROY ([`MonitorTeardown::untyped`]).
 #[derive(Debug)]
 #[allow(dead_code)]
 enum MonitorEnd {
@@ -3746,9 +3803,6 @@ enum MonitorEnd {
     /// Op-local: the peer reported an error `Status` on a well-formed frame.
     /// The circuit is intact and still serving its other channels.
     Remote(PvaError),
-    /// Circuit-fatal: an invalid MONITOR frame closed the virtual circuit
-    /// (pvxs `bev.reset()`).
-    Fatal(PvaError),
 }
 
 /// The single teardown owner for one MONITOR subscription.
@@ -3757,12 +3811,6 @@ enum MonitorEnd {
 /// clean end, cancel, connection loss, remote error, invalid frame — passes
 /// through exactly one method here, which unregisters the IOID and drops the
 /// handle's `active` tuple.
-///
-/// MUST NOT: any other site produce a [`MonitorEnd::Fatal`]. Only
-/// [`Self::invalid`] does, and it closes the circuit first — that is what
-/// makes the pvxs `bev.reset()` rule (`clientmon.cpp:601-605`) hold for the
-/// MONITOR loops the way [`decode_op_or_reset`] already holds it for
-/// GET/PUT/RPC/GET_FIELD.
 struct MonitorTeardown<'a> {
     server: &'a ServerConn,
     ioid: u32,
@@ -3808,13 +3856,25 @@ impl MonitorTeardown<'_> {
         MonitorEnd::Remote(e)
     }
 
-    /// Circuit-fatal: an undecodable or out-of-state MONITOR frame. pvxs
-    /// resets the connection (`clientmon.cpp:601-605`); so do we, before
-    /// releasing this subscription.
+    /// Op-local: a successful INIT with a NULL type. pvxs keeps that
+    /// subscription and faults the circuit at its first update, which has no
+    /// type to decode against (`clientmon.cpp:550`, `dataencode.cpp:703-705`);
+    /// ending it here fails it alone, and the DESTROY frees the server's op
+    /// as pvxs `_cancel` does for an accepted one (`clientmon.cpp:305-306`).
+    fn untyped(&self, e: PvaError) -> MonitorEnd {
+        self.server.cancel_op(self.ioid);
+        if let Some(s) = self.state {
+            s.active.lock().take();
+        }
+        MonitorEnd::Remote(e)
+    }
+
+    /// An undecodable or out-of-state MONITOR frame faults the circuit
+    /// (`clientmon.cpp:601-605`), which this subscription then loses like
+    /// every other on it.
     fn invalid(&self, e: PvaError) -> MonitorEnd {
-        self.server.close();
-        self.release();
-        MonitorEnd::Fatal(e)
+        fault_circuit(self.server, e);
+        self.lost()
     }
 }
 
@@ -3998,6 +4058,10 @@ impl OneShotOp for OneShotRpc<'_> {
         pv_req
     }
 
+    fn intro(_: Option<FieldDesc>) -> PvaResult<()> {
+        Ok(())
+    }
+
     fn init_frame(_: &PvaCodec, sid: u32, ioid: u32, order: ByteOrder, pv_req: &[u8]) -> Vec<u8> {
         let mut init = Vec::with_capacity(9 + pv_req.len());
         init.put_u32(sid, order);
@@ -4017,7 +4081,7 @@ impl OneShotOp for OneShotRpc<'_> {
         sid: u32,
         ioid: u32,
         order: ByteOrder,
-        _: &FieldDesc,
+        _: &(),
         _: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
         // DATA — RPC argument. pvxs clientget.cpp:307-311 writes the
@@ -4036,34 +4100,25 @@ impl OneShotOp for OneShotRpc<'_> {
         Ok(data_frame)
     }
 
-    fn intro(_: FieldDesc) {}
-
-    fn exec_reply(server: &ServerConn, frame: &Frame, _: &()) -> PvaResult<PvaResult<RpcReply>> {
-        Ok(match decode_op_or_reset(server, frame, None)? {
-            OpResponse::Data(d) => {
-                if d.status.is_success() {
-                    // An RPC DATA response carries its own type descriptor, so
-                    // `response_desc == None` here means the server sent the NULL
-                    // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
-                    // which its client decodes to an empty `Value`
-                    // (`clientget.cpp:415-421`).
-                    Ok(match d.response_desc {
-                        Some(desc) => RpcReply::Value(desc, d.value),
-                        None => RpcReply::Empty,
-                    })
-                } else {
-                    Err(PvaError::RemoteError(d.status))
-                }
-            }
-            OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-            other => {
-                // Wrong response kind for the RPC data step == impossible op
-                // state → connection-fatal (pvxs clientget.cpp:456-493).
-                server.close();
-                Err(PvaError::Protocol(format!(
-                    "expected RPC data, got {other:?}"
-                )))
-            }
+    fn exec_reply(
+        server: &ServerConn,
+        sid: u32,
+        frame: &Frame,
+        _: &(),
+    ) -> PvaResult<PvaResult<RpcReply>> {
+        accept_op_reply(server, sid, frame, None, "RPC data", |r| match r {
+            // An RPC DATA response carries its own type descriptor, so
+            // `response_desc == None` here means the server sent the NULL
+            // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
+            // which its client decodes to an empty `Value`
+            // (`clientget.cpp:415-421`).
+            OpResponse::Data(d) if d.status.is_success() => Ok(Ok(match d.response_desc {
+                Some(desc) => RpcReply::Value(desc, d.value),
+                None => RpcReply::Empty,
+            })),
+            OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
+            OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+            other => Err(Box::new(other)),
         })
     }
 }

@@ -33,9 +33,9 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
 use super::channel::{Channel, ConnectionPool};
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle, op_get,
-    op_monitor, op_monitor_events, op_monitor_handle, op_monitor_raw_frames_handle,
-    op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle,
+    get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
+    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
 
@@ -463,8 +463,8 @@ impl CacheEntry {
 }
 
 /// Apply a [`CacheAction`] to the channel map, returning the channels that were
-/// removed so the caller can close `Disconnect`ed ones after releasing the map
-/// lock. An empty `pv_name` is the pvxs wildcard over every cached name
+/// removed so the caller can disconnect `Disconnect`ed ones after releasing the
+/// map lock. An empty `pv_name` is the pvxs wildcard over every cached name
 /// (src/client.cpp:1341-1348). `Clean` keeps channels that still have a live
 /// external reference (`Arc::strong_count > 1`, the analog of pvxs
 /// `use_count > 1`); `Drop`/`Disconnect` remove unconditionally
@@ -520,10 +520,10 @@ pub enum CacheAction {
     /// any in-progress operations running on the detached channel
     /// (src/client.cpp:1358-1366).
     Drop,
-    /// Like [`CacheAction::Drop`], and additionally close each removed channel
-    /// so its operation waiters, connect watchers, and monitor loops observe a
-    /// disconnect transition — the analog of pvxs `trash->disconnect(trash)`
-    /// (src/client.cpp:1367-1369).
+    /// Like [`CacheAction::Drop`], and additionally disconnect each removed
+    /// channel, as pvxs `trash->disconnect(trash)` does (src/client.cpp:1367-1369):
+    /// its operations see the disconnect and run again on that channel, which
+    /// connects anew; a monitor resubscribes.
     Disconnect,
 }
 
@@ -1177,23 +1177,20 @@ impl PvaClient {
     /// search map (pvxs `cacheClean` skips the name filter when `name.empty()`,
     /// src/client.cpp:1341-1348). The channel-map effect is governed by `action`:
     /// `Clean` keeps in-use channels, `Drop` removes unconditionally, and
-    /// `Disconnect` additionally closes each removed channel so in-progress
-    /// operations observe the disconnect (src/client.cpp:1350-1369). The pending
+    /// `Disconnect` additionally disconnects each removed channel so in-progress
+    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). The pending
     /// search for the name(s) is always cancelled regardless of `action`.
     pub async fn cache_clear_action(&self, pv_name: &str, action: CacheAction) {
         // Collect the channels to remove under the map lock, then release it
-        // before closing any of them: `Channel::close()` takes the channel's
-        // own state lock, and we must not hold the map write-lock across that.
-        let closed: Vec<Arc<Channel>> = {
+        // before disconnecting any of them: that takes the channel's own state
+        // lock, and we must not hold the map write-lock across it.
+        let removed: Vec<Arc<Channel>> = {
             let mut chans = self.inner.channels.write();
             apply_cache_action(&mut chans, pv_name, action)
         };
         if action == CacheAction::Disconnect {
-            // Route the disconnect through the channel owner so operation
-            // waiters, connect watchers, and monitor loops observe the same
-            // Closed transition as a server-side detach.
-            for ch in &closed {
-                ch.close();
+            for ch in &removed {
+                ch.disconnect();
             }
         }
         if let Ok(engine) = self.search_engine().await {
@@ -1291,13 +1288,15 @@ impl PvaClient {
             let mut map = self.inner.channels.write();
             map.drain().map(|(_, e)| e.chan).collect()
         };
+        // `pool.clear()` closes every pooled connection (waking active
+        // monitor streams via the router drain) before dropping the map and
+        // setting the shutdown gate. It goes first, as pvxs cleans up each
+        // connection before it drops the channels, so no channel sends a
+        // DESTROY_CHANNEL on a circuit about to close.
+        self.inner.pool.clear();
         for ch in channels {
             ch.close();
         }
-        // `pool.clear()` closes every pooled connection (waking active
-        // monitor streams via the router drain) before dropping the map and
-        // setting the shutdown gate.
-        self.inner.pool.clear();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
@@ -2198,14 +2197,9 @@ impl PvaClient {
             warm: super::channel::CachedGet,
             // oneshot the writer-task signal will fulfil
             rx: tokio::sync::oneshot::Receiver<super::server_conn::Reply>,
-            // for decode: cached intro
-            intro: Arc<FieldDesc>,
+            server: Arc<super::server_conn::ServerConn>,
         }
         let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
-        let mut by_server: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
-        let mut combined_frames: HashMap<SocketAddr, Vec<u8>> = HashMap::new();
-        let mut server_handles: HashMap<SocketAddr, Arc<super::server_conn::ServerConn>> =
-            HashMap::new();
 
         for (idx, name) in pv_names.iter().enumerate() {
             // Resolve channel.
@@ -2237,83 +2231,45 @@ impl PvaClient {
                 Some(w) => w,
                 None => continue,
             };
-            let server = match warm.server.upgrade() {
-                Some(s) if s.is_alive() => s,
-                _ => {
-                    // Stale — fall back to cold.
-                    match op_get(&channel, &[], self.inner.timeout).await {
-                        Ok((_intro, value)) => results[idx] = Ok(value),
-                        Err(e) => results[idx] = Err(e),
-                    }
+            let armed = match warm.server.upgrade() {
+                Some(s) if s.is_alive() => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    s.arm_ioid_reusable(warm.ioid, tx).map(|()| (s, rx))
+                }
+                _ => Err(PvaError::Disconnected),
+            };
+            let (server, rx) = match armed {
+                Ok(armed) => armed,
+                Err(_) => {
+                    // Stale, or its op went with its channel: run it fresh.
+                    drop(warm);
+                    results[idx] = op_get(&channel, &[], self.inner.timeout)
+                        .await
+                        .map(|(_, v)| v);
                     continue;
                 }
             };
-            let order = server.byte_order();
-            let codec = crate::codec::PvaCodec {
-                big_endian: matches!(order, crate::proto::ByteOrder::Big),
-            };
-
-            // Refill the slot with a fresh oneshot, build GET frame,
-            // append to per-server combined buffer.
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            *warm.slot.lock() = Some(tx);
-            let frame = codec.build_get(warm.sid, warm.ioid);
-
-            by_server
-                .entry(server.addr)
-                .or_default()
-                .push(warm_reqs.len());
-            combined_frames
-                .entry(server.addr)
-                .or_default()
-                .extend_from_slice(&frame);
-            server_handles
-                .entry(server.addr)
-                .or_insert_with(|| server.clone());
-            let intro = warm.intro.clone();
             warm_reqs.push(WarmReq {
                 idx,
                 channel,
                 warm,
                 rx,
-                intro,
+                server,
             });
         }
 
-        // Phase 2: per server, send the combined frame in ONE TCP
-        // write. The PVA protocol parses messages by header length so
-        // back-to-back GETs in the same buffer are processed in
-        // order; the server replies with N data frames that the
-        // reader task routes to each ioid's Reusable slot.
-        let mut failed_servers: Vec<SocketAddr> = Vec::new();
-        for (addr, frame) in combined_frames {
-            if let Some(server) = server_handles.get(&addr) {
-                if server.send_sync(frame).is_err() {
-                    failed_servers.push(addr);
-                }
-            }
-        }
-        // Phase-2 send failures must be tracked in their own set,
-        // keyed by `warm_reqs` index. The result vector is initialized to
-        // `Err(PvaError::Timeout)` for every slot, so using
-        // `results[idx].is_err()` as the Phase-3 skip predicate skipped
-        // EVERY warm request, not just the failed sends. A successfully
-        // sent warm request would never have its response awaited.
-        let mut failed_warm: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for addr in &failed_servers {
-            if let Some(indices) = by_server.get(addr) {
-                for &wi in indices {
-                    failed_warm.insert(wi);
-                    let req = &warm_reqs[wi];
-                    req.warm.slot.lock().take();
-                    // the cached warm GET this `warm` was
-                    // taken from already became stale (server send
-                    // failed). Restoring it later would re-use the
-                    // dead (sid, ioid) on the next pvget_many call,
-                    // so the loop below drops it instead, which ends
-                    // its op.
-                    results[req.idx] = Err(PvaError::Protocol("server send failed".into()));
-                }
+        // Phase 2: queue the GETs back to back, each through its channel's
+        // send gate; a circuit's writer drains what is queued into one
+        // write, and the reader routes each reply to its ioid's Reusable
+        // slot. A refused send closes its receiver, so Phase 3 runs that
+        // GET again.
+        for req in &mut warm_reqs {
+            let codec = crate::codec::PvaCodec {
+                big_endian: matches!(req.server.byte_order(), crate::proto::ByteOrder::Big),
+            };
+            let get = codec.build_get(req.warm.sid, req.warm.ioid);
+            if req.server.send_for_channel_sync(req.warm.sid, get).is_err() {
+                req.rx.close();
             }
         }
 
@@ -2323,67 +2279,42 @@ impl PvaClient {
         // already ready by the time we reach them — sequential is
         // effectively as fast as join_all here without pulling in
         // futures-util as a dep.
-        use super::decode::OpResponse;
         let op_timeout = self.inner.timeout;
-        for (wi, req) in warm_reqs.into_iter().enumerate() {
+        for req in warm_reqs {
             let WarmReq {
                 idx,
                 channel,
                 warm,
                 rx,
-                intro,
+                server,
             } = req;
-            // Skip await + DO NOT restore cache only for
-            // warm reqs whose Phase-2 send actually failed. The skip
-            // predicate is the dedicated `failed_warm` set — using
-            // `results[idx].is_err()` here would skip every warm request
-            // because the result vector starts as `Err(Timeout)`.
-            // Phase-2 already cleared the oneshot slot for these failed
-            // reqs; the cache is not restored and dropping `warm` here
-            // ends its op.
-            if failed_warm.contains(&wi) {
-                continue;
-            }
-            let frame_res = epics_base_rs::runtime::task::timeout(op_timeout, async {
+            let frame = epics_base_rs::runtime::task::timeout(op_timeout, async {
                 match rx.await {
                     Ok(reply) => Ok(reply.settle().await),
                     Err(closed) => Err(closed),
                 }
             })
             .await;
-            let value = match frame_res {
-                // Decode with no shared cache. The reader side
-                // (`flatten_type_cache_markers`) has already flattened every
-                // `0xFD`/`0xFE` type-cache marker — including any
-                // `any`/`variant` `0xFE <slot>` back-reference inside the GET
-                // DATA value — into a self-contained frame in wire order, so
-                // this frame embeds its own inline types.
-                // If the circuit is already gone the warm op cannot complete.
-                Ok(Ok(frame)) => match warm.server.upgrade() {
-                    Some(_) => match super::decode::decode_op_response(&frame, Some(&intro)) {
-                        Ok(OpResponse::Data(d)) if d.status.is_success() => Ok(d.value),
-                        Ok(OpResponse::Data(d)) => Err(PvaError::RemoteError(d.status)),
-                        Ok(other) => Err(PvaError::Protocol(format!(
-                            "expected GET data, got {other:?}"
-                        ))),
-                        Err(e) => Err(e),
-                    },
-                    None => Err(PvaError::Protocol("warm GET server gone".into())),
-                },
-                Ok(Err(_)) => Err(PvaError::Protocol("warm GET channel closed".into())),
+            let reply = match frame {
+                Ok(Ok(frame)) => get_exec_reply(&server, warm.sid, &frame, &warm.intro),
+                Ok(Err(_)) => Err(PvaError::Disconnected),
                 Err(_) => Err(PvaError::Timeout),
             };
-            // only restore cache on a successful DATA
-            // response. Pre-fix Rust restored after timeout, decode
-            // error, wrong response kind, channel-closed one-shot,
-            // and non-success GET status — leaking dead (sid, ioid)
-            // reuses. Matches pvxs `clientget.cpp:188-200` which
-            // sends DestroyRequest + erases IOID maps on cancel /
-            // implicit abandon.
-            if value.is_ok() {
-                *channel.cached_get.lock() = Some(warm);
-            }
-            results[idx] = value;
+            results[idx] = match reply {
+                Ok(Ok(d)) => {
+                    *channel.cached_get.lock() = Some(warm);
+                    Ok(d.value)
+                }
+                // Refused, or its op went with its channel or circuit (a
+                // fault included): drop the warm GET, which ends its op, and
+                // run the GET again as a fresh one, which re-queues as pvxs
+                // puts a GET back on its channel (clientget.cpp:380-404).
+                Ok(Err(_)) | Err(PvaError::Disconnected) => {
+                    drop(warm);
+                    op_get(&channel, &[], op_timeout).await.map(|(_, v)| v)
+                }
+                Err(e) => Err(e),
+            };
         }
 
         results
@@ -3011,8 +2942,7 @@ mod tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn cache_action_disconnect_removes_and_closes() {
-        use crate::client_native::channel::ChannelState;
+    async fn cache_action_disconnect_removes_the_channel() {
         let mut chans: HashMap<String, CacheEntry> = HashMap::new();
         let in_use = cache_test_channel("pv");
         chans.insert("pv".into(), CacheEntry::new(Arc::clone(&in_use)));
@@ -3020,15 +2950,6 @@ mod tests {
         let removed = apply_cache_action(&mut chans, "pv", CacheAction::Disconnect);
         assert!(!chans.contains_key("pv"), "Disconnect removes the channel");
         assert_eq!(removed.len(), 1);
-        // The owner closes Disconnected channels after releasing the map lock;
-        // closing drives the channel into the Closed disconnect transition.
-        for ch in &removed {
-            ch.close();
-        }
-        assert!(
-            matches!(in_use.current_state(), ChannelState::Closed),
-            "Disconnect close() drives the channel to the Closed transition"
-        );
     }
 
     #[epics_macros_rs::epics_test]

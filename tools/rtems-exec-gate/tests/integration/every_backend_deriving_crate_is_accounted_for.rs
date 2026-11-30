@@ -497,6 +497,30 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/b76_server_destroyed_channel_is_echoed.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b77_cache_disconnect_re_searches.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b78_destroyed_sid_is_not_reused.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b94_destroy_reuses_circuit.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b98_close_during_connect.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/b99_warm_get_after_destroy.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/create_channel_backpressure.rs",
     ),
     ("epics-pva-rs", "tests/integration/heartbeat_echo.rs"),

@@ -15,13 +15,17 @@
 //!
 //! A cached op nobody will reuse is destroyed: a warm GET whose caller stops
 //! waiting is an op cancelled in `Exec`, which `_cancel` destroys
-//! (`clientget.cpp:201-203`), and a channel dropped from the cache takes its
-//! cached op with it. One test per way the cached op is abandoned.
+//! (`clientget.cpp:201-203`). A channel dropped from the cache ends its
+//! cached op with a DESTROY_CHANNEL instead (`destroy_channel.rs`).
+//!
+//! A warm GET whose op its channel's or circuit's end took runs again at
+//! once on a new channel, as pvxs `GPROp::disconnected` puts the op back to
+//! pending (`clientget.cpp:392-396`) and the channel re-creates it.
 //!
 //! The scripted server serves one PV, answers each GET EXEC as its test's
 //! [`Exec`] rule says, and records what the client sends.
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -100,6 +104,10 @@ enum Exec {
     Data,
     /// DESTROY_CHANNEL for the EXEC's channel instead of a reply.
     DestroyChannel,
+    /// The PV's value, then DESTROY_CHANNEL for the EXEC's channel.
+    DataThenDestroyChannel,
+    /// The connection closed instead of a reply.
+    CloseCircuit,
     /// An error status.
     Refuse,
     /// No reply.
@@ -200,28 +208,36 @@ async fn serve_conn(
                         ioid,
                         len: 8 + len,
                     });
+                    let data = |mut p: Vec<u8>| {
+                        p.put_u8(subcmd);
+                        Status::ok().write_into(ORDER, &mut p);
+                        p.put_u8(0x01); // bitset: one byte follows
+                        p.put_u8(0x02); // bit 1 = `value`
+                        p.extend_from_slice(&1.0f64.to_le_bytes());
+                        app_frame(Command::Get.code(), p)
+                    };
+                    let destroy_channel = || {
+                        let _ = seen.send(Seen::DestroyedChannel { sid, ioid });
+                        let mut p = Vec::new();
+                        p.put_u32(sid, ORDER);
+                        p.put_u32(cids.get(&sid).copied().unwrap_or(0), ORDER);
+                        app_frame(Command::DestroyChannel.code(), p)
+                    };
                     match answer(counts.execs.fetch_add(1, Ordering::SeqCst) + 1) {
-                        Exec::Data => {
-                            p.put_u8(subcmd);
-                            Status::ok().write_into(ORDER, &mut p);
-                            p.put_u8(0x01); // bitset: one byte follows
-                            p.put_u8(0x02); // bit 1 = `value`
-                            p.extend_from_slice(&1.0f64.to_le_bytes());
-                            Some(app_frame(Command::Get.code(), p))
-                        }
+                        Exec::Data => Some(data(p)),
                         Exec::Refuse => {
                             p.put_u8(subcmd);
                             Status::error("refused").write_into(ORDER, &mut p);
                             Some(app_frame(Command::Get.code(), p))
                         }
                         Exec::Ignore => None,
-                        Exec::DestroyChannel => {
-                            let _ = seen.send(Seen::DestroyedChannel { sid, ioid });
-                            let mut p = Vec::new();
-                            p.put_u32(sid, ORDER);
-                            p.put_u32(cids.get(&sid).copied().unwrap_or(0), ORDER);
-                            Some(app_frame(Command::DestroyChannel.code(), p))
+                        Exec::DestroyChannel => Some(destroy_channel()),
+                        Exec::DataThenDestroyChannel => {
+                            let mut out = data(p);
+                            out.extend_from_slice(&destroy_channel());
+                            Some(out)
                         }
+                        Exec::CloseCircuit => return,
                     }
                 }
             } else if cmd == Command::DestroyRequest.code() {
@@ -461,21 +477,116 @@ async fn a_cancelled_pvget_many_warm_get_destroys_its_op() {
     assert_destroyed("cancelled pvget_many", warm, &mut seen).await;
 }
 
-/// A channel dropped from the cache with its op cached, while another
-/// channel keeps the circuit open. pvxs has no cached op, and its dropped
-/// channel sends DESTROY_CHANNEL (`client.cpp:185`), which this client never
-/// sends; the cached op's DESTROY_REQUEST is what frees the server's op.
+/// Well inside the client's 5 s op timeout, which a warm GET whose op was
+/// taken by its channel's or circuit's end used to wait out.
+const PROMPT: Duration = Duration::from_secs(2);
+
+/// The CREATE_CHANNELs among the frames the server has recorded so far.
+fn creates(seen: &mut mpsc::UnboundedReceiver<Seen>) -> usize {
+    std::iter::from_fn(|| seen.try_recv().ok())
+        .filter(|f| matches!(f, Seen::Create { .. }))
+        .count()
+}
+
+/// The second GET EXEC is answered by closing the connection.
+fn close_second(n: usize) -> Exec {
+    match n {
+        2 => Exec::CloseCircuit,
+        _ => Exec::Data,
+    }
+}
+
+/// A warm GET whose channel the server destroys mid-flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_channel_dropped_from_the_cache_destroys_its_cached_op() {
-    let (addr, mut seen) = spawn_server(|_| Exec::Data).await;
+async fn a_warm_get_on_a_destroyed_channel_runs_again_at_once() {
+    let (addr, mut seen) = spawn_server(destroy_second).await;
     let client = client(addr);
-    cache_op(&client, "B22:OTHER", &mut seen).await;
-    let warm = cache_op(&client, "B22:PV", &mut seen).await;
-    client
-        .cache_clear_action(
-            "B22:PV",
-            epics_pva_rs::client_native::context::CacheAction::Drop,
-        )
-        .await;
-    assert_destroyed("dropped channel", warm, &mut seen).await;
+    cache_op(&client, "B51:PV", &mut seen).await;
+    let got = tokio::time::timeout(PROMPT, client.pvget("B51:PV"))
+        .await
+        .expect("the warm GET waited out its op after the server destroyed its channel");
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(
+        creates(&mut seen),
+        1,
+        "the GET did not run on a new channel"
+    );
+}
+
+/// A warm GET whose connection closes mid-flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_get_on_a_closed_circuit_runs_again_at_once() {
+    let (addr, mut seen) = spawn_server(close_second).await;
+    let client = client(addr);
+    cache_op(&client, "B51:PV", &mut seen).await;
+    let got = tokio::time::timeout(PROMPT, client.pvget("B51:PV"))
+        .await
+        .expect("the warm GET waited out its op after its connection closed");
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(
+        creates(&mut seen),
+        1,
+        "the GET did not run on a new channel"
+    );
+}
+
+/// `pvget_many`'s warm GET whose channel the server destroys mid-flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvget_many_warm_get_on_a_destroyed_channel_runs_again_at_once() {
+    let (addr, mut seen) = spawn_server(destroy_second).await;
+    let client = client(addr);
+    cache_op(&client, "B51:PV", &mut seen).await;
+    let got = tokio::time::timeout(PROMPT, client.pvget_many(&["B51:PV"]))
+        .await
+        .expect("the warm GET waited out its op after the server destroyed its channel");
+    assert!(got[0].is_ok(), "{got:?}");
+    assert_eq!(
+        creates(&mut seen),
+        1,
+        "the GET did not run on a new channel"
+    );
+}
+
+/// `pvget_many`'s warm GET on a cached op whose channel the server
+/// destroyed after the op's last reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pvget_many_warm_get_after_its_channel_was_destroyed_runs_again_at_once() {
+    let (addr, mut seen) = spawn_server(|n| match n {
+        2 => Exec::DataThenDestroyChannel,
+        _ => Exec::Data,
+    })
+    .await;
+    let client = client(addr);
+    cache_op(&client, "B51:PV", &mut seen).await;
+    tokio::time::timeout(Duration::from_secs(10), client.pvget("B51:PV"))
+        .await
+        .expect("pvget #2 timed out")
+        .expect("pvget #2");
+    // The channel leaves its connection's report once the client has
+    // handled the DESTROY_CHANNEL.
+    let on_conn = |client: &PvaClient| {
+        client
+            .report()
+            .connections
+            .iter()
+            .any(|c| c.channels.iter().any(|ch| ch.name == "B51:PV"))
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while on_conn(&client) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client did not handle the DESTROY_CHANNEL");
+    while seen.try_recv().is_ok() {}
+
+    let got = tokio::time::timeout(PROMPT, client.pvget_many(&["B51:PV"]))
+        .await
+        .expect("the warm GET waited out its op on a channel the server destroyed");
+    assert!(got[0].is_ok(), "{got:?}");
+    assert_eq!(
+        creates(&mut seen),
+        1,
+        "the GET did not run on a new channel"
+    );
 }

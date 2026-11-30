@@ -73,8 +73,8 @@ struct Inner {
     ///
     /// A DATA frame cannot legally arrive before START, and a server that
     /// sends one anyway is rejected by the loop's INIT-expected check
-    /// (`decode_op_response` → `td.invalid`), which ends the subscription
-    /// on that first frame. So "unarmed" is not a window in which the
+    /// (`decode_op_response` → `td.invalid`), which resets the circuit on
+    /// that first frame. So "unarmed" is not a window in which the
     /// queue can grow: it holds the INIT reply and nothing else.
     intro: Option<Arc<FieldDesc>>,
     /// pvxs `nCliSquash` (`clientmon.cpp:73`).

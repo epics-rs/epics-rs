@@ -933,7 +933,7 @@ pub async fn op_put_tokens(
         request,
         op_timeout,
         value_target_is_enum,
-        |intro, previous| build_put_value_mode(intro, tokens, previous),
+        |intro, previous| build_put_value_mode(intro, PlainValue::Tokens(tokens), previous),
     )
     .await
 }
@@ -1659,16 +1659,10 @@ async fn op_put_inner(
         channel,
         request,
         op_timeout,
-        // No get-first snapshot: the programmatic single-value put has no
-        // choice menu to match an enum label against, so it stays one round
-        // trip and the value lowers as-is.
+        // No get-first snapshot: the programmatic single-value put stays one
+        // round trip, so an enum `.value` takes an index, not a label.
         |_intro| false,
-        |intro, _previous| {
-            Ok((
-                build_put_value(intro, value_str)?,
-                value_only_bit_set(intro),
-            ))
-        },
+        |intro, previous| build_put_value_mode(intro, PlainValue::Text(value_str), previous),
     )
     .await
 }
@@ -4210,8 +4204,8 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 ///   are the elements.
 /// - scalar `.value`: exactly one token (more than one is rejected,
 ///   matching upstream's "Can't assign multiple values to scalar").
-/// - any other shape: tokens are space-joined and lowered as-is, so
-///   structure / union / variant prototypes behave as before.
+/// - any other shape: tokens are space-joined and lowered as-is; a
+///   structure refuses them (pvput.cpp:205-206).
 ///
 /// The decision needs the prototype, so this runs from inside the PUT
 /// op after INIT (see [`op_put_inner_build`]).
@@ -4227,7 +4221,7 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
                     .unwrap_or(t);
-                return build_put_value(intro, inner);
+                return plain_value(intro, inner);
             }
             // Legacy positional: the first token is the length, ignored, and
             // each one after it is an element, whole, as pvput.cpp:172-176
@@ -4241,7 +4235,7 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
                     _ => ScalarValue::parse(*st, tok.trim()).map_err(PvaError::InvalidValue),
                 })
                 .collect::<PvaResult<Vec<_>>>()?;
-            Ok(with_value(intro, PvField::ScalarArray(items)))
+            with_value(intro, |_| Ok(PvField::ScalarArray(items)))
         }
         FieldDesc::Scalar(_) => {
             if tokens.len() != 1 {
@@ -4249,29 +4243,41 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
                     "Can't assign multiple values to scalar".to_string(),
                 ));
             }
-            build_put_value(intro, &tokens[0])
+            plain_value(intro, &tokens[0])
         }
-        _ => build_put_value(intro, &tokens.join(" ")),
+        _ => plain_value(intro, &tokens.join(" ")),
     }
 }
 
-/// `value` as the prototype's `.value`, every other member at its default,
-/// as [`build_put_value`] places one it parsed; a bare-leaf prototype is
-/// `value` itself.
-fn with_value(intro: &FieldDesc, value: PvField) -> PvField {
+/// `text` parsed into the prototype's `.value`, which is the only member a
+/// plain value marks ([`value_only_bit_set`]): pvxs `lookup("value").from()`
+/// (`put.cpp:128-135`). A structured `.value`, or a structure without one,
+/// refuses it in [`build_put_value`].
+fn plain_value(intro: &FieldDesc, text: &str) -> PvaResult<PvField> {
+    with_value(intro, |desc| build_put_value(desc, text))
+}
+
+/// `value` built for the prototype's `.value`, every other member at its
+/// default; a bare leaf, or a structure without `value`, is built whole.
+fn with_value(
+    intro: &FieldDesc,
+    value: impl FnOnce(&FieldDesc) -> PvaResult<PvField>,
+) -> PvaResult<PvField> {
     let FieldDesc::Structure { fields, struct_id } = intro else {
-        return value;
+        return value(intro);
     };
-    let mut value = Some(value);
+    let Some(at) = fields.iter().position(|(n, _)| n == "value") else {
+        return value(intro);
+    };
     let mut s = PvStructure::new(struct_id);
-    for (name, child) in fields {
-        let field = if name == "value" { value.take() } else { None };
-        s.fields.push((
-            name.clone(),
-            field.unwrap_or_else(|| default_value_for(child)),
-        ));
+    for (name, child) in &fields[..at] {
+        s.fields.push((name.clone(), default_value_for(child)));
     }
-    PvField::Structure(s)
+    s.fields.push((fields[at].0.clone(), value(&fields[at].1)?));
+    for (name, child) in &fields[at + 1..] {
+        s.fields.push((name.clone(), default_value_for(child)));
+    }
+    Ok(PvField::Structure(s))
 }
 
 /// The changed-bitset for a bare `.value` write: the `value` field's
@@ -4368,29 +4374,43 @@ fn build_enum_value_delta(intro: &FieldDesc, index: i32) -> PvaResult<(PvField, 
 /// owner of pvput.cpp:155-207. An `enum_t` `.value` resolves the lone token
 /// to `value.index` (by choice label, then integer) using the optional
 /// get-first snapshot `previous`, marking only `value.index`; every other
-/// shape lowers through [`build_put_value_from_tokens`] and marks the
-/// `.value` bit. Shared by the deferred CLI classifier
-/// ([`build_put_from_args`]) and the legacy positional token form
-/// ([`op_put_tokens`]).
+/// shape lowers through [`build_put_value_from_tokens`] or [`plain_value`]
+/// and marks the `.value` bit. Shared by the deferred CLI classifier
+/// ([`build_put_from_args`]), the legacy positional token form
+/// ([`op_put_tokens`]) and the programmatic text put ([`op_put`]).
 fn build_put_value_mode(
     intro: &FieldDesc,
-    tokens: &[String],
+    value: PlainValue<'_>,
     previous: Option<&PvField>,
 ) -> PvaResult<(PvField, BitSet)> {
     if value_target_is_enum(intro) {
-        if tokens.len() != 1 {
-            return Err(PvaError::InvalidValue(
-                "Can't assign multiple values to enum".to_string(),
-            ));
-        }
+        let token = match value {
+            PlainValue::Tokens([token]) => token.as_str(),
+            PlainValue::Text(text) => text,
+            PlainValue::Tokens(_) => {
+                return Err(PvaError::InvalidValue(
+                    "Can't assign multiple values to enum".to_string(),
+                ));
+            }
+        };
         let choices = previous.and_then(enum_choices_from_previous);
-        let index = resolve_enum_index(&tokens[0], choices.as_deref())?;
+        let index = resolve_enum_index(token, choices.as_deref())?;
         return build_enum_value_delta(intro, index);
     }
-    Ok((
-        build_put_value_from_tokens(intro, tokens)?,
-        value_only_bit_set(intro),
-    ))
+    let value = match value {
+        PlainValue::Tokens(tokens) => build_put_value_from_tokens(intro, tokens)?,
+        PlainValue::Text(text) => plain_value(intro, text)?,
+    };
+    Ok((value, value_only_bit_set(intro)))
+}
+
+/// A plain value for [`build_put_value_mode`]: CLI tokens, classified
+/// against the prototype as pvput does, or one programmatic string, parsed
+/// whole.
+#[derive(Clone, Copy)]
+enum PlainValue<'a> {
+    Tokens(&'a [String]),
+    Text(&'a str),
 }
 
 /// One leaf of a multi-field PUT assignment. The leaf kind is explicit
@@ -4483,9 +4503,6 @@ fn leaf_into_field(
     changed: &mut BitSet,
 ) -> PvaResult<Option<PvField>> {
     match leaf {
-        PutLeaf::Str(_) if matches!(desc, FieldDesc::Structure { .. }) => Err(struct_refuses(
-            &FieldDesc::Scalar(crate::pvdata::ScalarType::String),
-        )),
         PutLeaf::Str(text) => {
             let pv = build_put_value(desc, text)?;
             changed.set(bit);
@@ -5074,7 +5091,7 @@ fn build_put_from_args(
         // Plain value mode → `.value` (pvput.cpp:155-207), enum-aware: an
         // `enum_t` `.value` resolves the token to `value.index` against the
         // get-first `previous` snapshot.
-        build_put_value_mode(intro, &bare, previous)
+        build_put_value_mode(intro, PlainValue::Tokens(&bare), previous)
     } else {
         // Field=value mode (pvput.cpp:209-244), JSON-aware.
         build_put_field_pairs(intro, &pairs)
@@ -5097,21 +5114,9 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
             }
             Ok(PvField::ScalarArray(items))
         }
-        FieldDesc::Structure { fields, struct_id } => {
-            let mut s = PvStructure::new(struct_id);
-            for (name, child) in fields {
-                if name == "value" {
-                    s.fields
-                        .push((name.clone(), build_put_value(child, value_str)?));
-                } else {
-                    s.fields.push((
-                        name.clone(),
-                        crate::pvdata::encode::default_value_for(child),
-                    ));
-                }
-            }
-            Ok(PvField::Structure(s))
-        }
+        // pvxs `copyIn` takes no text into a structure (`data.cpp:765`);
+        // filling one member would send the rest at their defaults.
+        FieldDesc::Structure { .. } => Err(struct_refuses(&FieldDesc::Scalar(ScalarType::String))),
         FieldDesc::Union { variants, .. } => build_put_union(variants, value_str),
         FieldDesc::UnionArray { variants, .. } => {
             // Element-per-token: each `;`-separated token becomes one
@@ -5157,9 +5162,8 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
         FieldDesc::StructureArray { struct_id, fields } => {
             // Each `;`-separated token builds one element structure; the
             // token is routed into the element's `value` field (or, if
-            // there is none, its first scalar leaf) exactly like the
-            // scalar `Structure` arm above. An empty input yields a
-            // zero-length array.
+            // there is none, its first scalar leaf). An empty input yields
+            // a zero-length array.
             let mut items = Vec::new();
             for tok in value_str
                 .split(';')
@@ -5248,10 +5252,8 @@ fn build_put_variant(value_str: &str) -> VariantValue {
 /// Build one element of a structure array. The token is routed
 /// into the element's `value` field if present, otherwise into its
 /// first scalar / scalar-array leaf; every other field is default-
-/// filled. Distinct from [`build_put_value`]'s `Structure` arm only in
-/// the fallback-to-first-scalar-leaf behaviour, which matters because
-/// structure-array elements are frequently plain `{ value: scalar }`
-/// records without an NT wrapper.
+/// filled, which overwrites nothing because a structure array is sent
+/// whole.
 fn build_put_struct_element(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
     let FieldDesc::Structure { fields, struct_id } = desc else {
         return build_put_value(desc, value_str);
@@ -5630,6 +5632,41 @@ mod tests {
                 matches!(err, PvaError::InvalidValue(ref m) if m.contains("multiple values to scalar")),
                 "got: {err:?}"
             );
+        }
+
+        /// A plain value assigns only into a leaf-shaped `.value`: a
+        /// structured `.value`, or a structure with none, refuses the CLI
+        /// tokens and the programmatic text alike, as pvxs `copyIn`
+        /// (`data.cpp:765`) and pvput.cpp:205-206 do, rather than sending
+        /// that structure's other members at their defaults.
+        #[test]
+        fn a_plain_value_into_a_structure_is_refused() {
+            let int = || FieldDesc::Scalar(ScalarType::Int);
+            let structured = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![(
+                    "value".to_string(),
+                    FieldDesc::Structure {
+                        struct_id: String::new(),
+                        fields: vec![("value".to_string(), int()), ("b".to_string(), int())].into(),
+                    },
+                )]
+                .into(),
+            };
+            let no_value = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("b".to_string(), int())].into(),
+            };
+            let tokens = t(&["1"]);
+            for intro in [&structured, &no_value] {
+                for value in [PlainValue::Tokens(&tokens), PlainValue::Text("1")] {
+                    let err = build_put_value_mode(intro, value, None).unwrap_err();
+                    assert!(
+                        matches!(err, PvaError::InvalidValue(ref m) if m.starts_with("Unable to assign struct")),
+                        "got: {err:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -6223,6 +6260,20 @@ mod tests {
                 assert!(changed.get(intro.bit_for_path("value.index").unwrap()));
                 assert!(!changed.get(intro.bit_for_path("value").unwrap()));
             }
+        }
+
+        /// The programmatic text put reaches the enum through the plain-value
+        /// owner: an index lands on `value.index` alone, and a label, with
+        /// no snapshot to match it against, is refused.
+        #[test]
+        fn a_text_put_to_an_enum_marks_only_the_index() {
+            let intro = nt_enum();
+            let (value, changed) =
+                build_put_value_mode(&intro, PlainValue::Text("1"), None).unwrap();
+            assert_eq!(index_of(&value), 1);
+            assert!(changed.get(intro.bit_for_path("value.index").unwrap()));
+            assert!(!changed.get(intro.bit_for_path("value").unwrap()));
+            assert!(build_put_value_mode(&intro, PlainValue::Text("Peaks"), None).is_err());
         }
 
         /// A bare leaf PUT to the whole value meets the same rule: an
@@ -7567,8 +7618,8 @@ mod tests {
 
     #[test]
     fn put_union_value_field_inside_structure() {
-        // NT-style wrapper: { value: union, alarm: ... } — build_put_value
-        // recurses into the `value` field which is itself a union.
+        // NT-style wrapper: { value: union, alarm: ... } — the plain value
+        // lands in the `value` field, which is itself a union.
         let desc = FieldDesc::Structure {
             struct_id: "epics:nt/NTUnion:1.0".into(),
             fields: vec![
@@ -7584,7 +7635,7 @@ mod tests {
             ]
             .into(),
         };
-        let v = build_put_value(&desc, "intValue=99").unwrap();
+        let (v, _) = build_put_value_mode(&desc, PlainValue::Text("intValue=99"), None).unwrap();
         match &v {
             PvField::Structure(s) => match s.get_field("value") {
                 Some(PvField::Union {
@@ -7644,7 +7695,7 @@ mod tests {
             ]
             .into(),
         };
-        let value = build_put_value(&desc, "42.5").unwrap();
+        let (value, _) = build_put_value_mode(&desc, PlainValue::Text("42.5"), None).unwrap();
 
         // Same BitSet the PUT ops build: only the `value` bit.
         let mut changed = BitSet::new();

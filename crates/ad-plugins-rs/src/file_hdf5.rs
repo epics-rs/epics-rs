@@ -4574,7 +4574,7 @@ fn read_int(s: &str) -> Option<(i32, usize)> {
 /// `ss >> double`: libstdc++ takes the exponent once a mantissa digit is
 /// seen, then fails the read unless strtod consumes all of it and the value
 /// is finite.
-fn read_double(s: &str) -> Option<(f64, usize)> {
+pub(crate) fn read_double(s: &str) -> Option<(f64, usize)> {
     let b = s.as_bytes();
     let mut len = usize::from(matches!(b.first(), Some(b'+' | b'-')));
     let mut mantissa = ascii_digits(&b[len..]);

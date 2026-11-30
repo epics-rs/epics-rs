@@ -260,40 +260,6 @@ impl ChanStat {
     }
 }
 
-/// Op frames for several channels on one circuit, sent as one write.
-/// Once the write is enqueued each frame counts against its own channel:
-/// pvxs counts every op it enqueues, however many leave in one write
-/// (`clientget.cpp:321`).
-#[must_use = "a batch sends nothing until `send`"]
-pub(crate) struct ChannelBatch {
-    server: Arc<ServerConn>,
-    frames: Vec<u8>,
-    lens: Vec<(u32, u64)>,
-}
-
-impl ChannelBatch {
-    pub(crate) fn new(server: Arc<ServerConn>) -> Self {
-        Self {
-            server,
-            frames: Vec::new(),
-            lens: Vec::new(),
-        }
-    }
-
-    pub(crate) fn push(&mut self, sid: u32, frame: &[u8]) {
-        self.lens.push((sid, frame.len() as u64));
-        self.frames.extend_from_slice(frame);
-    }
-
-    pub(crate) fn send(self) -> PvaResult<()> {
-        self.server.send_sync(self.frames)?;
-        for (sid, len) in self.lens {
-            self.server.count_chan_tx(sid, len);
-        }
-        Ok(())
-    }
-}
-
 // NOTE: ServerConn intentionally does NOT have a Drop impl that fires
 // `cancel.cancel()`. The reader/writer/heartbeat tasks each hold their
 // own clone of the CancellationToken AND clones of the writer_tx /
@@ -1261,22 +1227,29 @@ impl ServerConn {
     /// is [`PvaError::Disconnected`]: its channel ended, and the op runs
     /// again on the channel's next binding.
     pub fn send_for_channel_sync(&self, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
-        // Held across the send: `end_sid` removes the entry before it wakes
-        // the SID's ops, so a frame is queued while the SID is live or not
-        // at all.
+        self.while_sid_live(sid, |chan| {
+            let len = frame.len() as u64;
+            self.send_sync(frame)?;
+            chan.count_tx(len);
+            Ok(())
+        })
+    }
+
+    /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
+    /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
+    /// is queued only in here or by `end_sid`: the entry is held across
+    /// `send`, and `end_sid` removes it before it queues DESTROY_CHANNEL or
+    /// wakes the SID's ops, so a frame goes out ahead of the SID's end or
+    /// not at all.
+    fn while_sid_live(
+        &self,
+        sid: u32,
+        send: impl FnOnce(&ChanStat) -> PvaResult<()>,
+    ) -> PvaResult<()> {
         let Some(chan) = self.chan_stats.get(&sid) else {
             return Err(PvaError::Disconnected);
         };
-        let len = frame.len() as u64;
-        self.send_sync(frame)?;
-        chan.count_tx(len);
-        Ok(())
-    }
-
-    fn count_chan_tx(&self, sid: u32, len: u64) {
-        if let Some(s) = self.chan_stats.get(&sid) {
-            s.count_tx(len);
-        }
+        send(&chan)
     }
 
     /// Adds `frame`'s wire length to channel `sid`'s receive counter. Called
@@ -1447,7 +1420,7 @@ impl ServerConn {
     /// (`clientget.cpp:198-209`). Non-blocking, for a `Drop`.
     pub(crate) fn cancel_op(&self, ioid: u32) {
         if let Some(sid) = self.take_binding(ioid) {
-            let _ = self.try_send(self.destroy_request(sid, ioid));
+            let _ = self.while_sid_live(sid, |_| self.send_sync(self.destroy_request(sid, ioid)));
         }
         self.forget_ioid(ioid);
     }
@@ -4828,9 +4801,6 @@ pub(crate) mod tests {
             conn.send_for_channel_sync(7, vec![0; 16]),
             Err(PvaError::Disconnected)
         ));
-        let mut batch = ChannelBatch::new(conn.clone());
-        batch.push(7, &[0; 16]);
-        assert!(batch.send().is_err());
         assert_eq!(stats.tx.load(Ordering::Relaxed), 0);
     }
 
@@ -5023,6 +4993,53 @@ pub(crate) mod tests {
         assert!(
             sent.is_empty(),
             "the client destroyed an op the server had already taken: {sent:?}"
+        );
+    }
+
+    /// `end_sid` takes the SID out of the send gate before it unbinds the
+    /// SID's ops; an op cancelled in between still holds its binding, and
+    /// its DESTROY_REQUEST must not follow the SID's DESTROY_CHANNEL.
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn an_op_cancelled_after_its_sid_left_the_gate_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (conn, mut sock) = validated_circuit().await;
+        let (sid, ioid) = (42u32, 9u32);
+        conn.register_channel(sid, &ChanStat::new("GATE:PV"));
+        let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
+        conn.chan_stats.remove(&sid);
+        conn.cancel_op(ioid);
+
+        conn.send_sync(conn.destroy_request(u32::MAX, u32::MAX))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sent = Vec::new();
+            loop {
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    if !frame.header.flags.is_control()
+                        && frame.header.command == Command::DestroyRequest.code()
+                    {
+                        let sid = u32::from_le_bytes(frame.payload[0..4].try_into().unwrap());
+                        if sid == u32::MAX {
+                            return sent;
+                        }
+                        sent.push(sid);
+                    }
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the circuit closed before the marker");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("the marker DESTROY_REQUEST never came");
+        assert!(
+            sent.is_empty(),
+            "DESTROY_REQUEST for a SID that left the gate: {sent:?}"
         );
     }
 }

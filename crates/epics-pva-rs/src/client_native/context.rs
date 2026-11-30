@@ -2200,8 +2200,6 @@ impl PvaClient {
             server: Arc<super::server_conn::ServerConn>,
         }
         let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
-        let mut by_server: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
-        let mut batches: HashMap<SocketAddr, super::server_conn::ChannelBatch> = HashMap::new();
 
         for (idx, name) in pv_names.iter().enumerate() {
             // Resolve channel.
@@ -2251,22 +2249,6 @@ impl PvaClient {
                     continue;
                 }
             };
-            let order = server.byte_order();
-            let codec = crate::codec::PvaCodec {
-                big_endian: matches!(order, crate::proto::ByteOrder::Big),
-            };
-
-            // Build the GET frame and append it to the per-server buffer.
-            let frame = codec.build_get(warm.sid, warm.ioid);
-
-            by_server
-                .entry(server.addr)
-                .or_default()
-                .push(warm_reqs.len());
-            batches
-                .entry(server.addr)
-                .or_insert_with(|| super::server_conn::ChannelBatch::new(server.clone()))
-                .push(warm.sid, &frame);
             warm_reqs.push(WarmReq {
                 idx,
                 channel,
@@ -2276,18 +2258,18 @@ impl PvaClient {
             });
         }
 
-        // Phase 2: per server, send the combined frame in ONE TCP
-        // write. The PVA protocol parses messages by header length so
-        // back-to-back GETs in the same buffer are processed in
-        // order; the server replies with N data frames that the
-        // reader task routes to each ioid's Reusable slot.
-        // A failed send closes its warm GETs' receivers, so Phase 3 sees
-        // their circuit as gone.
-        for (addr, batch) in batches {
-            if batch.send().is_err() {
-                for &wi in by_server.get(&addr).into_iter().flatten() {
-                    warm_reqs[wi].rx.close();
-                }
+        // Phase 2: queue the GETs back to back, each through its channel's
+        // send gate; a circuit's writer drains what is queued into one
+        // write, and the reader routes each reply to its ioid's Reusable
+        // slot. A refused send closes its receiver, so Phase 3 runs that
+        // GET again.
+        for req in &mut warm_reqs {
+            let codec = crate::codec::PvaCodec {
+                big_endian: matches!(req.server.byte_order(), crate::proto::ByteOrder::Big),
+            };
+            let get = codec.build_get(req.warm.sid, req.warm.ioid);
+            if req.server.send_for_channel_sync(req.warm.sid, get).is_err() {
+                req.rx.close();
             }
         }
 

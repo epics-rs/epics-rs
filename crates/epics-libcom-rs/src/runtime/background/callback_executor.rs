@@ -77,6 +77,7 @@ use std::thread::JoinHandle;
 use super::callback_queue::{BandQueue, Parking, ReadyCursor, Returns};
 use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
+use super::future_exec::OwnedTasks;
 use crate::runtime::sync::UnlistedPriorityInheritanceMutex;
 use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 
@@ -648,6 +649,8 @@ struct PriorityQueue {
     /// worker. Cache-line aligned, and kept out of `used`'s line — see
     /// `callback_queue::Parking`.
     parking: Parking,
+    /// The spawned futures parked on this band.
+    tasks: OwnedTasks,
 }
 
 impl PriorityQueue {
@@ -660,6 +663,7 @@ impl PriorityQueue {
             word: AtomicU64::new(state),
             finished: (0..workers).map(|_| Finished(AtomicU64::new(0))).collect(),
             parking: Parking::new(workers),
+            tasks: OwnedTasks::new(),
         }
     }
 
@@ -953,10 +957,11 @@ impl PriorityQueue {
     }
 
     /// Stop the band and wake every worker so each re-tests its exit
-    /// condition. Idempotent.
+    /// condition, then cancel the futures parked on it. Idempotent.
     fn request_shutdown(&self) {
         self.word.fetch_or(band_state::SHUTDOWN, Ordering::SeqCst);
         self.parking.wake_all();
+        self.tasks.close();
     }
 }
 
@@ -1126,6 +1131,11 @@ impl CallbackHandle {
     /// slot. The caller guarantees at most one such entry per task.
     pub(super) fn schedule_task(&self, priority: CallbackPriority, entry: TaskEntry) {
         self.queues[priority.index()].schedule_task(entry);
+    }
+
+    /// The list that holds a future parked on `priority`.
+    pub(super) fn owned_tasks(&self, priority: CallbackPriority) -> &OwnedTasks {
+        &self.queues[priority.index()].tasks
     }
 
     /// Lifetime overflow count for a band — C `queueOverflows`

@@ -1641,9 +1641,9 @@ fn rbv_updates_during_move() {
 
     let mut rbv_history: Vec<f64> = Vec::new();
 
+    // The sim's own step clock, so each sample is one step on.
     for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
+        let status = motor.step(1);
         rec.process_motor_info(&status);
         rbv_history.push(rec.pos.rbv);
         let _effects = rec.check_completion();

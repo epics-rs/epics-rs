@@ -38,18 +38,18 @@ fn link(db: &PvDatabase, pv: &str) -> String {
     get(db, pv).text_g()
 }
 
-/// `pv` once it is `want`, or after two seconds.
+/// `pv` once it is `want`, or once the fact budget is spent.
 async fn settled(db: &PvDatabase, pv: &str, want: &str) -> String {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while get(db, pv).text_g() != want && Instant::now() < deadline {
         sleep(Duration::from_millis(5)).await;
     }
     get(db, pv).text_g()
 }
 
-/// What `capture` took until `done` holds of it, or two seconds.
+/// What `capture` took until `done` holds of it, or the fact budget.
 async fn printed(capture: &ProcessCapture, done: impl Fn(&str) -> bool) -> String {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let mut printed = String::new();
     while !done(&printed) && Instant::now() < deadline {
         printed.push_str(&String::from_utf8_lossy(&capture.take()));
@@ -323,7 +323,7 @@ record(ai, "il") { field(DTYP, "stream") field(INP, "@redirect.proto intr_link R
 "#)
         .await;
         assert_eq!(settled(&db, "lk.OUT", "t3 NPP NMS").await, "t3 NPP NMS");
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while WRITES.lock().len() < 2 && Instant::now() < deadline {
             sleep(Duration::from_millis(5)).await;
         }

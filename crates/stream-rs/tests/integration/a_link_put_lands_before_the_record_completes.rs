@@ -6,7 +6,6 @@
 
 use crate::redirect;
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::{sleep, test_block_on};
@@ -23,10 +22,8 @@ fn each_record_completes_after_its_link_put() {
         ("LX", format!("{fill} by").leak() as &str),
         ("LY", format!("{fill} ax").leak()),
     ]);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("a_link_put_lands_before_the_record_completes");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("c.proto");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("c.proto");
     let inputs = |target: &str| {
         let mut formats = vec![format!("%({target}.DESC)s"); 39];
         formats.push(format!("%({target}.FLNK)s"));
@@ -65,7 +62,7 @@ record(ai, "by") {{ field(DTYP, "stream") field(INP, "@{0} y R") }}
                     .unwrap();
             }
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while WRITES.lock().len() < before + 2
                 || ["ax", "by"]
                     .iter()

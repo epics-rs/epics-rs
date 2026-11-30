@@ -25,6 +25,8 @@ use stream_rs::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus
 static REPLIES: Mutex<VecDeque<&str>> = Mutex::new(VecDeque::new());
 /// The "I" requests answered.
 static ANSWERED: AtomicUsize = AtomicUsize::new(0);
+/// The bus's answers whose callback has not returned yet.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
 
 /// A bus answering from a thread of its own, as an asyn IP port does.
 struct Device {
@@ -35,12 +37,24 @@ struct Device {
 impl Device {
     fn answer(&self, f: impl FnOnce(&dyn Client) + Send + 'static) -> bool {
         let client = self.client.clone();
+        ANSWERING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Some(client) = client.upgrade() {
                 f(&*client);
             }
+            ANSWERING.fetch_sub(1, Ordering::SeqCst);
         });
         true
+    }
+}
+
+/// Every answer the bus gave has returned, and with it the posts its
+/// callback made.
+async fn answered() {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while ANSWERING.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < deadline, "a bus answer never returned");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -113,14 +127,11 @@ fn drain(subs: &mut [DbSubscription]) -> Vec<Vec<(i64, EventMask)>> {
 async fn rerun(step: &str, subs: &mut [DbSubscription]) -> Vec<String> {
     let n = ANSWERED.load(Ordering::SeqCst);
     assert_eq!(ioc_pause(), 0);
+    // The @init run's posts come before the bus's answer returns; C
+    // makes them before iocRun returns, here they can follow it.
     assert_eq!(ioc_run(), 0);
-    let start = Instant::now();
-    while ANSWERED.load(Ordering::SeqCst) == n && start.elapsed() < Duration::from_secs(2) {
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
-    }
+    answered().await;
     assert!(ANSWERED.load(Ordering::SeqCst) > n, "{step}: no @init run");
-    // the posts follow the readData that made them
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
     let mut lines = Vec::new();
     for (field, got) in FIELDS.iter().zip(drain(subs)) {
         for (m, mask) in MASKS {
@@ -142,20 +153,7 @@ async fn fail(db: &PvDatabase, subs: &mut [DbSubscription]) {
     db.put_record_field_from_ca_no_notify("rec", "PROC", EpicsValue::Long(1))
         .await
         .unwrap();
-    let start = Instant::now();
-    loop {
-        let rec = db.get_record("rec").unwrap();
-        let done = {
-            let r = rec.read();
-            r.common.sevr == AlarmSeverity::Invalid && !r.is_processing()
-        };
-        if done || start.elapsed() > Duration::from_secs(2) {
-            assert!(done, "the process did not fail");
-            break;
-        }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
-    }
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+    common::cycle_ended(db, "rec", |r| r.common.sevr == AlarmSeverity::Invalid).await;
     drain(subs);
 }
 

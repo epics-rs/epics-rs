@@ -11,7 +11,7 @@
 use crate::redirect;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -45,14 +45,6 @@ impl Drop for Watchdog {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
-}
-
-fn dir(test: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("lock_partners_join_with_no_set_held")
-        .join(test);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// Protocol `p` reads `inputs`; `q` only writes.
@@ -96,7 +88,8 @@ fn lock_many(
 
 #[test]
 fn a_reload_against_lock_records_of_a_lower_target() {
-    let file = dir("vs_lock_records").join("p.proto");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%d");
     let _watchdog = Watchdog::arm("reload against lock_records");
     test_block_on(async {
@@ -122,7 +115,8 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
 /// `t0.FLNK = sx` takes both sets up front, as `dbPutFieldLink` does.
 #[test]
 fn a_reload_against_a_link_put_naming_it() {
-    let file = dir("vs_link_put").join("p.proto");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%d");
     let _watchdog = Watchdog::arm("reload against a link put");
     let stop = Arc::new(AtomicBool::new(false));
@@ -180,7 +174,8 @@ record(ai, "sx") {{ field(DTYP, "stream") field(INP, "@{0} p R") }}
 #[test]
 fn a_record_created_after_ioc_init_against_lock_records() {
     const CREATES: usize = 200;
-    let file = dir("created").join("p.proto");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.proto");
     protocol(&file, "%(t0.VAL)d");
     let _watchdog = Watchdog::arm("create against lock_records");
     test_block_on(async {

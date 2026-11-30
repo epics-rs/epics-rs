@@ -1962,6 +1962,51 @@ enum ReplyMinor {
     Circuit(u16),
 }
 
+impl ReplyMinor {
+    /// The reply's minor and the layout its fields follow. A name server's
+    /// reply is read as CA 4.8 lays it out at every minor
+    /// (`tcpiiu::searchRespNotify`).
+    fn read(self, hdr: &CaHeader, body: &[u8]) -> (u16, ReplyLayout) {
+        match self {
+            Self::Payload => {
+                let minor = match body.get(..2) {
+                    Some(b) if hdr.postsize >= 4 => u16::from_be_bytes([b[0], b[1]]),
+                    _ => CA_UKN_MINOR_VERSION,
+                };
+                (minor, ReplyLayout::for_minor(minor))
+            }
+            Self::Circuit(minor) => (minor, ReplyLayout::V48),
+        }
+    }
+}
+
+/// What a SEARCH reply's fields mean, chosen by its minor:
+/// `udpiiu::searchRespAction` reads `m_cid` as the server address only from
+/// CA 4.8 on and dials the reply's UDP source below that (`udpiiu.cpp:713-728`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyLayout {
+    V48,
+    Pre48,
+}
+
+impl ReplyLayout {
+    fn for_minor(minor: u16) -> Self {
+        if minor >= 8 { Self::V48 } else { Self::Pre48 }
+    }
+
+    fn server(self, hdr: &CaHeader, src: SocketAddr) -> SocketAddr {
+        let ip = match self {
+            // 0 (INADDR_ANY) and ~0 (libca's "address unknown") both mean
+            // the reply's source.
+            Self::V48 if hdr.cid != 0 && hdr.cid != u32::MAX => {
+                std::net::IpAddr::V4(Ipv4Addr::from(hdr.cid.to_be_bytes()))
+            }
+            Self::V48 | Self::Pre48 => src.ip(),
+        };
+        SocketAddr::new(ip, hdr.data_type)
+    }
+}
+
 fn handle_search_response(
     state: &mut SearchEngineState,
     data: &[u8],
@@ -2017,20 +2062,10 @@ fn handle_search_response(
             // at the bottom of the loop skips its (empty) body.
             CA_PROTO_VERSION => {}
             CA_PROTO_SEARCH => {
-                let server_port = hdr.data_type;
-                // CA v4.8+: cid contains server IP. Both 0 (INADDR_ANY)
-                // and 0xFFFFFFFF (~0u32, libca's "address unknown" sentinel
-                // — see udpiiu.cpp searchRespAction) mean "use UDP source
-                // address". Without handling both, real C softIoc replies
-                // (cid=~0u32) get rerouted to 255.255.255.255 and the
-                // search appears to fail.
-                let server_ip = if hdr.cid == 0 || hdr.cid == u32::MAX {
-                    src.ip()
-                } else {
-                    std::net::IpAddr::V4(Ipv4Addr::from(hdr.cid.to_be_bytes()))
-                };
+                let (minor, layout) = reply_minor.read(&hdr, &data[offset + CaHeader::SIZE..]);
                 metrics::counter!("ca_client_search_responses_total").increment(1);
-                let server_addr = SocketAddr::new(server_ip, server_port as u16);
+                let server_addr = layout.server(&hdr, src);
+                let server_ip = server_addr.ip();
                 let cid = hdr.available;
 
                 // EPICS_RS_CLIENT_IGNORE: drop SEARCH replies
@@ -2163,15 +2198,6 @@ fn handle_search_response(
                         }
                     }
                     state.resolved.insert(cid, (pv_name, server_addr));
-                    let minor = match reply_minor {
-                        ReplyMinor::Payload if hdr.postsize >= 4 => {
-                            let body = &data[offset + CaHeader::SIZE..];
-                            body.get(..2)
-                                .map_or(CA_UKN_MINOR_VERSION, |b| u16::from_be_bytes([b[0], b[1]]))
-                        }
-                        ReplyMinor::Payload => CA_UKN_MINOR_VERSION,
-                        ReplyMinor::Circuit(minor) => minor,
-                    };
                     let _ = response_tx.send(SearchResponse::Found {
                         cid,
                         server_addr,

@@ -767,6 +767,7 @@ mod mbbi_sdef_follows_init_common;
 mod mbbo_direct_bit_put_posts;
 mod mbbo_direct_bit_put_refused_in_closed_loop;
 mod mbbo_direct_bit_put_stores_the_cast_byte;
+mod mbbo_direct_undefined_writes_its_rval;
 mod mbbo_init_illegal_val_raises_soft;
 mod mbbo_rval_undefined_put_stores;
 mod mbbo_sdef_follows_init_common;

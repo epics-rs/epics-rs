@@ -1089,8 +1089,7 @@ impl ProcessPlan {
         output_stage: false,
         fetches_dol_closed_loop: false,
         soft_channel_skips_convert: true,
-        skips_timestamp_when_undefined: false,
-        skips_forward_convert_when_undefined: false,
+        has_goto_continue: false,
         posts_output_event: false,
         reads_links_at_output: false,
         stamp_point: crate::server::record::StampPoint::BeforeAlarms,
@@ -1131,8 +1130,7 @@ impl ProcessPlan {
             output_stage,
             fetches_dol_closed_loop,
             soft_channel_skips_convert,
-            skips_timestamp_when_undefined,
-            skips_forward_convert_when_undefined,
+            has_goto_continue,
             posts_output_event,
             reads_links_at_output,
             stamp_point,
@@ -1167,8 +1165,7 @@ impl ProcessPlan {
             && output_stage == p.output_stage
             && fetches_dol_closed_loop == p.fetches_dol_closed_loop
             && soft_channel_skips_convert == p.soft_channel_skips_convert
-            && skips_timestamp_when_undefined == p.skips_timestamp_when_undefined
-            && skips_forward_convert_when_undefined == p.skips_forward_convert_when_undefined
+            && has_goto_continue == p.has_goto_continue
             && posts_output_event == p.posts_output_event
             && reads_links_at_output == p.reads_links_at_output
             && stamp_point == p.stamp_point
@@ -1232,8 +1229,7 @@ impl ProcessPlan {
             output_stage,
             fetches_dol_closed_loop: record.fetches_dol_closed_loop(),
             soft_channel_skips_convert: record.soft_channel_skips_convert(),
-            skips_timestamp_when_undefined: record.skips_timestamp_when_undefined(),
-            skips_forward_convert_when_undefined: record.skips_forward_convert_when_undefined(),
+            has_goto_continue: record.has_goto_continue(),
             posts_output_event: field_desc_of(record, "OEVT").is_some(),
             reads_links_at_output: record.declares_output_time_input_links(),
             stamp_point: record.stamp_point(),
@@ -2317,8 +2313,7 @@ pub(crate) struct ProcessPlan {
     /// they are read once here. See the `Record` method of the same name.
     pub(crate) fetches_dol_closed_loop: bool,
     pub(crate) soft_channel_skips_convert: bool,
-    pub(crate) skips_timestamp_when_undefined: bool,
-    pub(crate) skips_forward_convert_when_undefined: bool,
+    pub(crate) has_goto_continue: bool,
     /// The type has an `OEVT` field, the only place
     /// [`Record::output_event`] answers from.
     pub(crate) posts_output_event: bool,

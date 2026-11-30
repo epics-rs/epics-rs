@@ -5380,8 +5380,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ///   OVAL/PVAL/RVAL freeze (an OROC ramp stops advancing).
     /// * longout (:155) / int64out (:146) — same `if (!status) convert(...)`,
     ///   whose convert is the DRVH/DRVL clamp.
-    /// * mbbo (:206) / mbboDirect (:186) — `goto CONTINUE` past `udf = FALSE`,
-    ///   `bitsFromVAL`, `convert` and the pre-output timestamp.
+    /// * mbbo (:206) / mbboDirect (:186) — `goto CONTINUE`, which the
+    ///   framework takes itself ([`Self::has_goto_continue`]).
     /// * bo (:200-204), stringout, lso, dfanout — nothing: bo converts VAL to
     ///   RVAL whether the read succeeded or not, and the other three have no
     ///   convert step at all. They keep the default no-op.
@@ -7039,75 +7039,38 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         false
     }
 
-    /// Whether this output record's forward `VAL → RVAL` `convert()` must be
-    /// SKIPPED on a process cycle where VAL is still undefined (`UDF != 0`) and
-    /// no value source ran.
-    ///
-    /// C's output records take an early `goto CONTINUE` before `convert()` when
-    /// the record is undefined and no value was sourced this cycle:
+    /// Whether this record's `if (!pact)` block carries C's `goto CONTINUE`
+    /// (mbboRecord.c:199-224, mbboDirectRecord.c:179-205):
     ///
     /// ```c
-    /// /* mbboRecord.c:199-217 (and ao/bo/mbboDirect alike) */
     /// if (!pact) {
-    ///     if (!dbLinkIsConstant(&prec->dol) && omsl == closed_loop) {
-    ///         ... prec->val = <DOL>;          /* value sourced -> udf cleared */
+    ///     if (!dbLinkIsConstant(&prec->dol) && prec->omsl == menuOmslclosed_loop) {
+    ///         if (dbGetLink(&prec->dol, DBR_USHORT, &val, 0, 0)) {
+    ///             recGblSetSevr(prec, LINK_ALARM, INVALID_ALARM);
+    ///             goto CONTINUE;
+    ///         }
+    ///         prec->val = val;
     ///     }
     ///     else if (prec->udf) {
     ///         recGblSetSevr(prec, UDF_ALARM, prec->udfs);
-    ///         goto CONTINUE;                  /* skip udf=FALSE AND convert() */
+    ///         goto CONTINUE;
     ///     }
     ///     prec->udf = FALSE;
-    ///     convert(prec);                      /* VAL -> RVAL */
+    ///     convert(prec);
+    ///     recGblGetTimeStampSimm(prec, prec->simm, NULL);
     /// }
+    /// CONTINUE:
     /// ```
     ///
-    /// So a `caput REC.RVAL 1` on a bare `record(mbbo,"M"){}` (UDF still 1, no
-    /// VAL put, no closed-loop DOL) leaves RVAL at the client value: `convert`
-    /// never runs to recompute `RVAL = VAL(=0)`. Verified on the compiled
-    /// softIoc — bare RVAL put reads back the put value; after a VAL put clears
-    /// UDF, the next RVAL put IS overwritten by `convert`.
+    /// The framework takes the jump on a cycle whose closed-loop DOL read
+    /// failed, or whose UDF is still set after the DOL stage (a closed-loop
+    /// read that landed has cleared it). The jump skips the record's UDF
+    /// clear, its forward convert (through [`Self::set_device_did_compute`])
+    /// and the pre-output time stamp, and the async completion pass, C's
+    /// `pact` re-entry, leaves UDF alone as well.
     ///
-    /// The framework consults this before `process()`: an opted-in output record
-    /// with `UDF != 0` and no value source this cycle is told
-    /// [`Self::set_device_did_compute`]`(true)` so its `process()` skips the
-    /// forward convert. A VAL put (UDF cleared in `field_io`) or a closed-loop
-    /// DOL fetch (UDF cleared at the DOL-apply site) leaves `UDF == 0`, so the
-    /// convert runs exactly as C's fall-through does.
-    ///
-    /// Default `false`. The rest of C's output family (ao/bo/mbboDirect) shares
-    /// the same `goto CONTINUE`; they are a separate change and stay opted out
-    /// here.
-    fn skips_forward_convert_when_undefined(&self) -> bool {
-        false
-    }
-
-    /// C `mbboRecord.c:210-221` / `mbboDirectRecord.c:190-202` — the same
-    /// `else if (prec->udf) goto CONTINUE` that skips the forward `convert()`
-    /// ALSO jumps past the pre-output `recGblGetTimeStampSimm` call. So a soft
-    /// (synchronous) mbbo/mbboDirect that is still UNDEFINED never stamps TIME
-    /// on the first-pass output stage: the only other stamp after `CONTINUE:`
-    /// is guarded by `if (pact)` (mbboRecord.c:256-258), which fires on
-    /// ASYNCHRONOUS completion re-entry only. A sync UDF record therefore keeps
-    /// TIME at the EPICS epoch ("never processed") until a VAL put clears UDF.
-    ///
-    /// Contrast ao/bo/longout/int64out/stringout: their `if (!pact)` block
-    /// calls `recGblGetTimeStampSimm` UNCONDITIONALLY (aoRecord.c:192,
-    /// boRecord.c:215), so they stamp even while undefined and do NOT opt in.
-    ///
-    /// The framework consults this at the synchronous output-stage stamp
-    /// (`processing.rs` `process_record_with_links_inner`, the pre-output
-    /// `apply_timestamp`): an opted-in record with `UDF != 0` skips that stamp,
-    /// mirroring C's `goto CONTINUE`. The async-completion stamp
-    /// (`complete_async_record_inner`) stays unconditional, matching C's
-    /// `if (pact)` re-stamp on async devices.
-    ///
-    /// This is a SEPARATE hook from [`Self::skips_forward_convert_when_undefined`]:
-    /// mbboDirect's VAL is bit-derived and does NOT opt into the convert-skip,
-    /// yet it DOES share this timestamp-skip. Do not conflate the two.
-    ///
-    /// Default `false`. Only mbbo/mbboDirect carry the `goto CONTINUE`
-    /// timestamp-skip in C; every other record stays opted out.
-    fn skips_timestamp_when_undefined(&self) -> bool {
+    /// Default `false`: only mbbo and mbboDirect have the jump.
+    fn has_goto_continue(&self) -> bool {
         false
     }
 

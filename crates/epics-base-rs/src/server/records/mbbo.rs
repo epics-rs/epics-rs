@@ -117,11 +117,11 @@ pub struct MbboRecord {
     soft_alarm: bool,
     /// Set by `set_device_did_compute(true)` when a device without the
     /// callback-readback contract read RVAL/VAL ahead of `process()` on a
-    /// driver callback or VAL is still undefined (mbboRecord.c:210-213), and
-    /// by [`Record::closed_loop_dol_read_failed`]; `process()` then skips its
-    /// forward `convert()`. One-shot. An `asyn:READBACK` cycle does not set
-    /// it: the convert runs and the readback overwrites RVAL/VAL after it, in
-    /// the OUT stage, as C's `processMbbo` branch (devAsynInt32.c:1310-1330 /
+    /// driver callback, and on a cycle that takes C's `goto CONTINUE`
+    /// ([`Record::has_goto_continue`]); `process()` then skips its forward
+    /// `convert()`. One-shot. An `asyn:READBACK` cycle does not set it: the
+    /// convert runs and the readback overwrites RVAL/VAL after it, in the OUT
+    /// stage, as C's `processMbbo` branch (devAsynInt32.c:1310-1330 /
     /// devAsynUInt32Digital.c:945-962) runs in `writeValue` after
     /// mbboRecord.c:217's convert.
     #[state]
@@ -550,21 +550,6 @@ impl Record for MbboRecord {
         )
     }
 
-    /// C `mbboRecord.c:199-215`: `process()` clears `udf` to FALSE only when a
-    /// value SOURCE ran this cycle — a successful closed-loop DOL fetch. With no
-    /// DOL (or a constant one), the `else if (prec->udf)` arm raises UDF_ALARM at
-    /// UDFS and `goto CONTINUE`s, leaving `udf` untouched. `udf` is NEVER
-    /// re-derived from the stored VAL every cycle, so the framework's blanket
-    /// per-cycle clear (`processing.rs`) is wrong for mbbo: a bare
-    /// `record(mbbo,"M"){}` with a client put to any PP field (e.g. COSV) must
-    /// stay UDF=1/INVALID, not silently clear to NO_ALARM. The two real definers
-    /// are covered elsewhere — a direct VAL put clears `udf` in `dbPut`
-    /// (`field_io.rs`), and a closed-loop DOL fetch clears it at the DOL-apply
-    /// site (`processing.rs`, C `:213`). So mbbo opts out of the per-cycle clear.
-    fn clears_udf(&self) -> bool {
-        false
-    }
-
     /// `devXxxSoftRaw::init_record`'s mask (see `raw_soft_dset_mask`).
     fn init_soft_dset(&mut self, soft: crate::server::device_support::SoftDtyp) {
         if soft == crate::server::device_support::SoftDtyp::Raw {
@@ -732,16 +717,15 @@ impl Record for MbboRecord {
     /// VAL→RVAL output translation, on every non-pact process that reaches
     /// it, whatever wrote VAL, so a CA put to `mbbo.VAL` must recompute
     /// `RVAL`. `set_device_did_compute` skips it after a device read VAL
-    /// ahead of process() on a driver callback, and while VAL is undefined
-    /// (mbboRecord.c:210-213). `mbbo` is an output record, so it does not
-    /// override `soft_channel_skips_convert` — the soft-channel convert-skip
-    /// applies only to INPUT records (ai/bi/mbbi), where VAL is the
-    /// engineering value.
+    /// ahead of process() on a driver callback, and on a cycle that takes
+    /// `goto CONTINUE` ([`Record::has_goto_continue`]). `mbbo` is an output
+    /// record, so it does not override `soft_channel_skips_convert` — the
+    /// soft-channel convert-skip applies only to INPUT records (ai/bi/mbbi),
+    /// where VAL is the engineering value.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // `skip_convert`: a device read VAL ahead of process(), VAL is
-        // undefined, or a closed-loop DOL read failed. An asyn:READBACK cycle
-        // converts here; its readback overwrites RVAL/VAL later, in the OUT
-        // stage.
+        // `skip_convert`: a device read VAL ahead of process(), or the cycle
+        // took C's `goto CONTINUE`. An asyn:READBACK cycle converts here; its
+        // readback overwrites RVAL/VAL later, in the OUT stage.
         self.soft_alarm = !self.skip_convert && self.convert();
         self.skip_convert = false;
         Ok(ProcessOutcome::complete())
@@ -755,35 +739,8 @@ impl Record for MbboRecord {
         self.skip_convert = did;
     }
 
-    /// C `mbboRecord.c:204-206` — a failed closed-loop DOL read takes
-    /// `goto CONTINUE`, jumping past `prec->udf = FALSE`, `convert(prec)` and
-    /// the pre-output `recGblGetTimeStampSimm`. Suppressing the convert is what
-    /// keeps a `caput REC.RVAL` from being recomputed out of a VAL the dead link
-    /// never refreshed; the timestamp half is gated by
-    /// [`Record::skips_timestamp_when_undefined`], which the framework consults
-    /// on the same jump.
-    fn closed_loop_dol_read_failed(&mut self) {
-        self.skip_convert = true;
-    }
-
-    /// C `mbboRecord.c:210-213` — `else if (prec->udf) goto CONTINUE` skips the
-    /// forward `convert()` when the record is undefined and no value was sourced
-    /// this cycle. So a `caput REC.RVAL <v>` on a bare `record(mbbo,"M"){}`
-    /// (UDF=1, no VAL put, no closed-loop DOL) stores `<v>` and reads it back —
-    /// `convert` never recomputes `RVAL` from `VAL(=0)`. Opts mbbo into the
-    /// framework's undefined-skip so `process()`'s convert is suppressed for
-    /// exactly that cycle. Verified against the compiled softIoc.
-    fn skips_forward_convert_when_undefined(&self) -> bool {
-        true
-    }
-
-    /// C `mbboRecord.c:210-221` — the `else if (prec->udf) goto CONTINUE` that
-    /// skips the forward convert ALSO skips the pre-output
-    /// `recGblGetTimeStampSimm` (mbboRecord.c:221). The only post-`CONTINUE:`
-    /// stamp is `if (pact)`-guarded (mbboRecord.c:256-258), so a soft (sync)
-    /// UDF mbbo never stamps TIME — it stays at the EPICS epoch until a VAL put
-    /// clears UDF. Opts mbbo into the framework's undefined timestamp-skip.
-    fn skips_timestamp_when_undefined(&self) -> bool {
+    /// mbboRecord.c:204-212: the jump leaves RVAL as the record holds it.
+    fn has_goto_continue(&self) -> bool {
         true
     }
 

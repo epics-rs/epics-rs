@@ -62,12 +62,13 @@ pub struct MbboDirectRecord {
     pub sdly: f64,
     /// Set by `set_device_did_compute(true)` when a device without the
     /// callback-readback contract read RVAL/VAL ahead of `process()` on a
-    /// driver callback, and by [`Record::closed_loop_dol_read_failed`];
-    /// `process()` then skips its forward convert. One-shot. An
-    /// `asyn:READBACK` cycle does not set it: the convert runs and the
-    /// readback overwrites RVAL/VAL after it, in the OUT stage, as C's
-    /// `processMbboDirect` branch (devAsynUInt32Digital.c:1084-1090) runs in
-    /// `writeValue` after mbboDirectRecord.c:198's convert.
+    /// driver callback, and on a cycle that takes C's `goto CONTINUE`
+    /// ([`Record::has_goto_continue`]); `process()` then skips its forward
+    /// convert. One-shot. An `asyn:READBACK` cycle does not set it: the
+    /// convert runs and the readback overwrites RVAL/VAL after it, in the OUT
+    /// stage, as C's `processMbboDirect` branch
+    /// (devAsynUInt32Digital.c:1084-1090) runs in `writeValue` after
+    /// mbboDirectRecord.c:198's convert.
     #[state]
     skip_convert: bool,
 }
@@ -544,27 +545,9 @@ impl Record for MbboDirectRecord {
         Ok(())
     }
 
-    /// C `mbboDirectRecord.c:184-186` — a failed closed-loop DOL read takes
-    /// `goto CONTINUE`, jumping past `prec->udf = FALSE`, `bitsFromVAL(prec)`,
-    /// `convert(prec)` and the pre-output `recGblGetTimeStampSimm`. Suppressing
-    /// the convert holds RVAL and the B0..B1F bit fields at what the last
-    /// successful read produced.
-    fn closed_loop_dol_read_failed(&mut self) {
-        self.skip_convert = true;
-    }
-
-    /// C `mbboDirectRecord.c:190-202` — the `else if (prec->udf) goto CONTINUE`
-    /// skips the pre-output `recGblGetTimeStampSimm` (mbboDirectRecord.c:202);
-    /// the only post-`CONTINUE:` stamp is `if (pact)`-guarded
-    /// (mbboDirectRecord.c:234-236), so a soft (sync) UDF mbboDirect never
-    /// stamps TIME — it stays at the EPICS epoch until VAL is defined. Opts
-    /// mbboDirect into the framework's undefined timestamp-skip.
-    ///
-    /// NOTE: unlike mbbo, mbboDirect does NOT override
-    /// `skips_forward_convert_when_undefined` (its VAL is bit-derived, so the
-    /// convert is not suppressed). The timestamp-skip is a SEPARATE hook; the
-    /// two are not tied together.
-    fn skips_timestamp_when_undefined(&self) -> bool {
+    /// mbboDirectRecord.c:184-192: the jump also skips `bitsFromVAL`, so RVAL
+    /// and B0..B1F stay as the record holds them.
+    fn has_goto_continue(&self) -> bool {
         true
     }
 
@@ -611,23 +594,6 @@ impl Record for MbboDirectRecord {
         self.put_field("VAL", ivov)?;
         self.convert();
         Ok(())
-    }
-
-    /// C `mbboDirectRecord.c:190-195`: `process()` clears `udf` to FALSE only
-    /// when a value SOURCE ran this cycle — a successful closed-loop DOL
-    /// fetch. With no DOL (or a constant one), the `else if (prec->udf)` arm
-    /// raises UDF_ALARM at UDFS and `goto CONTINUE`s, leaving `udf`
-    /// untouched. `udf` is NEVER re-derived from the stored VAL every cycle,
-    /// so the framework's blanket per-cycle clear (`processing.rs`) is wrong
-    /// for mbboDirect: a bare `record(mbboDirect,"M"){}` with a client put to
-    /// a PP field must stay UDF=1/INVALID, not silently clear to NO_ALARM.
-    /// The real definers are covered elsewhere — a VAL put clears `udf` in
-    /// `dbPut` (`field_io.rs`), a Bn bit-field put clears it via
-    /// [`Self::is_udf_defining_put`] below, and a closed-loop DOL fetch
-    /// clears it at the DOL-apply site (`processing.rs`, C `:188`). So
-    /// mbboDirect opts out of the per-cycle clear.
-    fn clears_udf(&self) -> bool {
-        false
     }
 
     /// C `mbboDirectRecord.c:191` is the ONE base record that raises UDF
@@ -727,16 +693,16 @@ impl Record for MbboDirectRecord {
     /// C `mbboDirectRecord.c::process` (line 198) calls `convert(prec)`, the
     /// VAL→RVAL output translation, on every non-pact process that reaches
     /// it, so a CA put to `mbboDirect.VAL` must recompute `RVAL`.
-    /// `set_device_did_compute` skips it only for a device that read VAL
-    /// ahead of process() on a driver callback. `mbboDirect` is an output
-    /// record, so it does not override `soft_channel_skips_convert` — the
-    /// soft-channel convert-skip applies only to INPUT records.
+    /// `set_device_did_compute` skips it after a device read VAL ahead of
+    /// process() on a driver callback, and on a cycle that takes
+    /// `goto CONTINUE` ([`Record::has_goto_continue`]). `mbboDirect` is an
+    /// output record, so it does not override `soft_channel_skips_convert` —
+    /// the soft-channel convert-skip applies only to INPUT records.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // [`Self::convert`] is C's `convert(prec)`. Skipped when a device read
-        // VAL ahead of process(), and when a failed closed-loop DOL read took
-        // C's `goto CONTINUE` (`closed_loop_dol_read_failed`). An
-        // asyn:READBACK cycle converts here; its readback overwrites RVAL/VAL
-        // later, in the OUT stage.
+        // VAL ahead of process() and when the cycle took C's `goto CONTINUE`.
+        // An asyn:READBACK cycle converts here; its readback overwrites
+        // RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             // `mbboDirectRecord.c:196-198`.
             self.val_to_bits();

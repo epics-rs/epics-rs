@@ -6799,8 +6799,7 @@ impl PvDatabase {
             });
         // C's `if (status)` on the closed-loop DOL read, read twice below: once
         // by the record's own failure arm at the DOL-apply site, once by the
-        // timestamp gate (mbbo/mbboDirect's `goto CONTINUE` jumps past
-        // `recGblGetTimeStampSimm`, mbboRecord.c:221).
+        // `goto CONTINUE` decision (mbboRecord.c:204-206).
         let dol_read_failed = matches!(
             dol_fetch,
             Some(crate::server::recgbl::simm::LinkFetch::Failed)
@@ -8205,7 +8204,13 @@ impl PvDatabase {
             // `!Send`); each branch re-acquires the data lock as it needs it. The
             // Segment-A mutations were committed under that guard and are visible
             // through this fresh acquisition (same `Arc`).
-            let (process_result, process_actions, result_is_defer_output, result_is_alarm_only) = {
+            let (
+                process_result,
+                process_actions,
+                result_is_defer_output,
+                result_is_alarm_only,
+                goto_continue,
+            ) = {
                 let instance = guard.hold();
 
                 // Tell the record which input link fields actually resolved
@@ -8237,22 +8242,11 @@ impl PvDatabase {
                 // skip their built-in computation (e.g., ai skips RVAL->VAL).
                 // Note: field_io.rs may have already called set_device_did_compute(true)
                 // for CA puts to VAL. We only set true here, never reset to false.
-                if device_did_compute {
-                    instance.record.set_device_did_compute(true);
-                } else if plan.skips_forward_convert_when_undefined && instance.common.udf != 0 {
-                    // C output-record `else if (prec->udf) goto CONTINUE`
-                    // (mbboRecord.c:210-213): an output record whose VAL is still
-                    // undefined and had no value source this cycle (no VAL put —
-                    // which clears UDF in `field_io` — and no closed-loop DOL fetch,
-                    // which clears UDF at the DOL-apply site above) SKIPS the
-                    // forward VAL->RVAL convert. Without this a `caput REC.RVAL 1`
-                    // on a bare mbbo is clobbered by `convert()` recomputing
-                    // `RVAL = VAL(=0)`. Same vehicle as the device-compute skip:
-                    // `set_device_did_compute(true)` sets the record's own
-                    // convert-skip flag, which `process()` consumes and clears. The
-                    // per-cycle UDF clear below stays gated on `clears_udf()` /
-                    // `device_did_compute` (both false here), so UDF stays 1 —
-                    // matching C's `goto CONTINUE` leaving `prec->udf` untouched.
+                // [`Record::has_goto_continue`]. A VAL put and a landed
+                // closed-loop DOL read have both cleared UDF by now.
+                let goto_continue = plan.has_goto_continue
+                    && (instance.common.udf != 0 || links.is_some_and(|l| l.dol_read_failed));
+                if device_did_compute || goto_continue {
                     instance.record.set_device_did_compute(true);
                 }
 
@@ -8357,6 +8351,7 @@ impl PvDatabase {
                     process_actions,
                     result_is_defer_output,
                     result_is_alarm_only,
+                    goto_continue,
                 )
             };
 
@@ -8657,7 +8652,10 @@ impl PvDatabase {
                     // `if (status == 0)` and never reach it.
                     rec.rdes().rederives_udf_on_computed_read(&*instance.record)
                 } else {
-                    plan.clears_udf || (device_did_compute && plan.soft_read_clears_udf)
+                    // A `has_goto_continue` record that did not jump had UDF 0
+                    // before `process()`: C's `udf = FALSE` is already done.
+                    (plan.clears_udf && !plan.has_goto_continue)
+                        || (device_did_compute && plan.soft_read_clears_udf)
                 };
                 if derive_udf {
                     instance.common.udf = instance.record.value_is_undefined() as u8;
@@ -8716,25 +8714,14 @@ impl PvDatabase {
                 // timestamp; the deferred restamp after the forward-link tail
                 // advances TIME for the BUSY post and the next cycle.
                 //
-                // mbbo/mbboDirect are a second exception: C `mbboRecord.c:210-221`
-                // takes `else if (prec->udf) goto CONTINUE`, jumping PAST this
-                // pre-output `recGblGetTimeStampSimm`. So a soft (sync) UDF
-                // mbbo/mbboDirect never stamps here; TIME stays at the epoch until
-                // VAL is defined. Only the SYNC first-pass stamp is skipped — the
-                // async-completion re-entry (`complete_async_record_inner`) stamps
-                // unconditionally, matching C's `if (pact)` re-stamp
-                // (mbboRecord.c:256-258).
+                // `goto_continue` jumps past this stamp (mbboRecord.c:221). The
+                // async completion re-entry still stamps, as C's `if (pact)`
+                // re-stamp does (mbboRecord.c:256-258).
                 let restamps_after = plan.stamp_point == StampPoint::AfterCompletion;
-                // Either way into C's `goto CONTINUE` skips the same
-                // `recGblGetTimeStampSimm`: `else if (prec->udf)`
-                // (mbboRecord.c:210) and the failed closed-loop DOL read
-                // (mbboRecord.c:205) jump to the identical label.
-                let skips_ts_undef = plan.skips_timestamp_when_undefined
-                    && (instance.common.udf != 0 || links.is_some_and(|l| l.dol_read_failed));
                 // The stamp after `checkAlarms` takes the same `begun`: TIME_LAST
                 // was set before the device time landed.
                 let stamp_after_alarms = if plan.stamps_before_alarms {
-                    if !skips_ts_undef {
+                    if !goto_continue {
                         instance.stamp_time_begun(begun, tsel);
                     }
                     None
@@ -10844,9 +10831,9 @@ impl PvDatabase {
                 // UDF update before alarm evaluation (C parity — see the
                 // sync process path). A NaN/undefined value keeps UDF true
                 // so `recGblCheckUDF` raises UDF_ALARM this cycle.
-                let clears_udf = rec.process_plan().clears_udf;
-                debug_assert_eq!(clears_udf, instance.record.clears_udf());
-                if clears_udf {
+                let plan = rec.process_plan();
+                debug_assert_eq!(plan.clears_udf, instance.record.clears_udf());
+                if plan.clears_udf && !plan.has_goto_continue {
                     instance.common.udf = instance.record.value_is_undefined() as u8;
                 }
                 // Any soft flavour: the framework owns the transfer, so there

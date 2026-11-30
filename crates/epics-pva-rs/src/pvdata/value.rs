@@ -1132,13 +1132,14 @@ pub(crate) fn coerce_scalar(
 ) -> Option<ScalarValue> {
     use ScalarValue::*;
     let as_i64: Option<i64> = match sv {
+        // As is, a string's bytes too (`data.cpp:599`).
+        _ if sv.scalar_type() == target => return Some(sv.clone()),
         // The same parse on both sides (`data.cpp:442-463`, `:525`).
         String(s) => {
             return crate::pvdata::convert::scalar_from_str(target, &s.as_str_lossy()).ok();
         }
         // A string target takes the text form and no number.
         _ if target == ScalarType::String => return Some(String(text_form(sv).into())),
-        _ if sv.scalar_type() == target => return Some(sv.clone()),
         Boolean(b) => Some(if *b { 1 } else { 0 }),
         Byte(x) => Some(*x as i64),
         Short(x) => Some(*x as i64),

@@ -11694,15 +11694,14 @@ mod oversize_request_tests {
     /// env value is the ceiling — C floors it at `MAX_TCP` and adds the 24-byte
     /// extended header, so a 4 KiB request really yields a 16 KiB buffer.
     ///
-    /// nextest runs each test in its own process, so the env mutation is
-    /// contained.
+    /// It runs in a process of its own, started with both parameters.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversize_request_draws_eca_tolarge_and_keeps_the_circuit() {
-        // SAFETY: nextest gives each test its own process; no other thread
-        // in it reads the environment concurrently at this point.
-        unsafe {
-            std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO");
-            std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "4096");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_AUTO_ARRAY_BYTES", "NO"),
+            ("EPICS_CA_MAX_ARRAY_BYTES", "4096"),
+        ]) {
+            return;
         }
         let ceiling = crate::protocol::max_frame_body_bytes();
         assert_eq!(
@@ -16085,17 +16084,17 @@ mod destroyed_channel_teardown_tests {
     /// stops reading once its buffer is full, as pcas does
     /// (`casStreamOS::recvCB`), and serves it all when the PV signals.
     ///
-    /// nextest runs each test in its own process, so the env mutation that
-    /// bounds the buffer is contained.
+    /// It runs in a process of its own, started with the parameters that
+    /// bound the buffer.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_sending_on_behind_a_postponed_write_is_kept() {
         use epics_base_rs::server::pv::WriteForward;
-        // SAFETY: nextest gives each test its own process; no other thread
-        // in it reads the environment concurrently at this point.
-        unsafe {
-            std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO");
-            std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "4096");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_AUTO_ARRAY_BYTES", "NO"),
+            ("EPICS_CA_MAX_ARRAY_BYTES", "4096"),
+        ]) {
+            return;
         }
         let (db, pv) = parked_read_db().await;
         pv.make_ready(ready_snapshot());

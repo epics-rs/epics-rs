@@ -1925,12 +1925,10 @@ mod bind_sockets_tests {
     /// listener too, as `rsrv_init`'s `cleanup:` does.
     #[tokio::test]
     async fn an_interface_whose_udp_bind_failed_loses_its_tcp_listener() {
-        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
-        // SAFETY: nextest runs this test alone in its process; the list is
-        // read once, memoized.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2")]) {
+            return;
         }
+        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
         // A stranger may hold the picked number on 127.0.0.1 as well, which
         // fails the start for a reason that says nothing about the rule.
         let (_held, tcp, udp) = {
@@ -1953,8 +1951,8 @@ mod bind_sockets_tests {
     /// and never reaches the UDP bind, so the start serves on the rest.
     #[tokio::test]
     async fn an_address_that_is_no_interface_is_dropped_before_the_udp_bind() {
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1")]) {
+            return;
         }
         let (tcp, udp) = bind_sockets(0, 0).await.expect("127.0.0.1 serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);

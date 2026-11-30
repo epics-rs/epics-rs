@@ -227,6 +227,9 @@ named-port = { path = "../named-port" }
 fact-budget = { path = "../fact-budget" }
 # Dev-only, path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only, path-only: the re-run that gives a test setting the server's
+# environment a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 # Dev-only, path-only: the C reference tools (`softIoc`, `caget`, `caput`)
 # and the raw-socket CA client, shared by several suites. Crates rather than
 # `tests/` modules, so each suite links what it calls and nothing is dead.

@@ -897,8 +897,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let group = "224.0.2.3";
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", group) };
+        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", group)]) {
+            return;
+        }
 
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
@@ -960,8 +961,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         // 224.0.2.4 with a leading zero, and 224.0.2.7 as a raw number.
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903")]) {
+            return;
+        }
 
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);

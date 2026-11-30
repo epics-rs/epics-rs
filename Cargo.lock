@@ -1132,6 +1132,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "own-process",
  "parking_lot",
  "proptest",
  "rand_core 0.6.4",
@@ -2757,6 +2758,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "own-process"
+version = "0.35.0"
 
 [[package]]
 name = "p12"

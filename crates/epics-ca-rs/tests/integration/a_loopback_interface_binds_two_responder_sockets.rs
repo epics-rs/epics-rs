@@ -112,9 +112,8 @@ async fn replies_to_one_search(port: u16) -> usize {
 
 #[tokio::test]
 async fn a_loopback_interface_has_two_responder_sockets_and_one_reply() {
-    // SAFETY: nextest runs this test alone in its process.
-    unsafe {
-        std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
+    if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+        return;
     }
     // A foreign socket on the port joins the responder's fanout group and can
     // take the one search, so both checks run only on a port nobody else

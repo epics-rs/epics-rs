@@ -116,9 +116,10 @@ fn serves_on(db: &std::path::Path, port: u16) -> Option<()> {
     let mut stdin = child.stdin.take().unwrap();
 
     // SAFETY: nextest runs this test alone in its process; the client
-    // reads these at construction.
+    // reads these at construction. The server's half reaches only the IOC
+    // child, at its spawn.
     unsafe {
-        for (k, v) in &ca_env {
+        for (k, v) in ca_env.iter().filter(|(k, _)| !k.starts_with("EPICS_CAS_")) {
             std::env::set_var(k, v);
         }
         std::env::remove_var("EPICS_CA_NAME_SERVERS");

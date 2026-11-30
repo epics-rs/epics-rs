@@ -431,18 +431,22 @@ mod tests {
         use crate::protocol::{CA_PROTO_RSRV_IS_UP, CaHeader};
         use std::time::Duration;
 
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+        ]) {
+            return;
+        }
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
         unsafe {
-            std::env::set_var(
+            own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                rx.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-        }
+                &rx.local_addr().unwrap().to_string(),
+            )
+        };
         let serving = BlockingCaServing::start(
             0,
             0,
@@ -475,17 +479,21 @@ mod tests {
         use super::*;
         use std::net::{TcpStream, UdpSocket};
 
-        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2");
-            std::env::set_var(
-                "EPICS_CAS_BEACON_ADDR_LIST",
-                beacon_sink.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
+        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_CAS_BEACON_ADDR_LIST",
+                &beacon_sink.local_addr().unwrap().to_string(),
+            )
+        };
         let db = Arc::new(PvDatabase::new());
         let acf = epics_base_rs::server::access_security::new_acf_cell(None);
 
@@ -609,17 +617,21 @@ mod tests {
             probe.recv_from(&mut [0u8; 1024]).is_ok()
         }
 
-        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-            std::env::set_var(
-                "EPICS_CAS_BEACON_ADDR_LIST",
-                beacon_sink.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
+        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_CAS_BEACON_ADDR_LIST",
+                &beacon_sink.local_addr().unwrap().to_string(),
+            )
+        };
         let db = Arc::new(PvDatabase::new());
         epics_base_rs::runtime::task::block_on_sync(db.add_pv(PV, EpicsValue::Double(1.0)))
             .expect("no runtime on the test thread")
@@ -707,17 +719,21 @@ mod tests {
         use std::io::Read;
         use std::net::{TcpStream, UdpSocket};
 
-        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2");
-            std::env::set_var(
-                "EPICS_CAS_BEACON_ADDR_LIST",
-                beacon_sink.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
+        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_CAS_BEACON_ADDR_LIST",
+                &beacon_sink.local_addr().unwrap().to_string(),
+            )
+        };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind both interfaces");
         let tcp: Vec<SocketAddr> = sockets
             .listeners
@@ -765,17 +781,21 @@ mod tests {
         use std::net::{TcpStream, UdpSocket};
         use std::time::Duration;
 
-        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-            std::env::set_var(
-                "EPICS_CAS_BEACON_ADDR_LIST",
-                beacon_sink.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
+        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_CAS_BEACON_ADDR_LIST",
+                &beacon_sink.local_addr().unwrap().to_string(),
+            )
+        };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
         let tcp = sockets.listeners[0].local_addr().unwrap();
         // Up to the first connect the full backlog leaves unanswered.
@@ -817,17 +837,21 @@ mod tests {
         use super::*;
         use std::net::UdpSocket;
 
-        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // SAFETY: nextest runs this test alone in its process, before the
-        // memoized `addr_list::from_env` first reads these.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-            std::env::set_var(
-                "EPICS_CAS_BEACON_ADDR_LIST",
-                beacon_sink.local_addr().unwrap().to_string(),
-            );
-            std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
+        let beacon_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: before the memoized `addr_list::from_env` first reads it,
+        // and before the server starts a thread.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_CAS_BEACON_ADDR_LIST",
+                &beacon_sink.local_addr().unwrap().to_string(),
+            )
+        };
         let db = Arc::new(PvDatabase::new());
         let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let stats = Arc::new(ServerStats::default());

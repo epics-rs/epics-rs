@@ -1209,6 +1209,12 @@ impl CallbackHandle {
     }
 }
 
+impl std::fmt::Debug for CallbackHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackHandle").finish_non_exhaustive()
+    }
+}
+
 /// The callback executor pool: three independent priority bands, each with its
 /// own bounded ring and worker thread(s). Port of the `callbackQueue[]` +
 /// `callbackTask` machinery in `callback.c`.

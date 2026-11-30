@@ -930,7 +930,11 @@ pub struct Reactor {
 pub struct Reactor {
     /// Where [`Reactor::spawn`] puts the future. `None` is the process-global
     /// callback pool's middle band — see [`Reactor::with_executor`].
-    exec: Option<Arc<crate::runtime::background::DedicatedExecutor>>,
+    ///
+    /// The executor's submission handle, never the executor: a clone can be
+    /// dropped last on one of the executor's workers, and dropping the
+    /// executor joins every worker.
+    exec: Option<crate::runtime::background::CallbackHandle>,
 }
 
 #[cfg(tokio_backend)]
@@ -974,10 +978,7 @@ impl Reactor {
     /// its band is the runtime's to set, so `exec` is ignored. It exists so a
     /// server that chooses its own band compiles unchanged on both backends —
     /// see the `exec_backend` copy for what it does there.
-    pub fn with_executor(
-        &self,
-        _exec: &Arc<crate::runtime::background::DedicatedExecutor>,
-    ) -> Self {
+    pub fn with_executor(&self, _exec: &crate::runtime::background::DedicatedExecutor) -> Self {
         self.clone()
     }
 }
@@ -1001,9 +1002,9 @@ impl Reactor {
     ///
     /// The `tokio_backend` twin ignores `exec`: there the runtime *is* the
     /// executor, and its band is the runtime's to set.
-    pub fn with_executor(&self, exec: &Arc<crate::runtime::background::DedicatedExecutor>) -> Self {
+    pub fn with_executor(&self, exec: &crate::runtime::background::DedicatedExecutor) -> Self {
         Self {
-            exec: Some(Arc::clone(exec)),
+            exec: Some(exec.handle()),
         }
     }
 
@@ -1016,11 +1017,9 @@ impl Reactor {
         F::Output: Send + 'static,
     {
         match &self.exec {
-            Some(exec) => crate::runtime::background::spawn_future(
-                &exec.handle(),
-                CallbackPriority::Medium,
-                future,
-            ),
+            Some(exec) => {
+                crate::runtime::background::spawn_future(exec, CallbackPriority::Medium, future)
+            }
             None => spawn_background(CallbackPriority::Medium, future),
         }
     }
@@ -4551,6 +4550,59 @@ mod tests {
         // The binding is per-reactor, not global: the one it was derived from
         // is unchanged.
         assert!(worker_name_of(&plain).starts_with("cbMedium"));
+    }
+
+    /// A reactor does not own the executor it is bound to: the owner's drop
+    /// stops it while a future on it still holds a clone, and that clone,
+    /// dropped last on the executor's own worker, joins nothing.
+    #[cfg(exec_backend)]
+    #[test]
+    fn the_last_reactor_clone_dropped_on_its_executors_worker_joins_nothing() {
+        use crate::runtime::background::DedicatedExecutor;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct DropClone {
+            reactor: Option<Reactor>,
+            clean: mpsc::Sender<bool>,
+        }
+        impl Drop for DropClone {
+            fn drop(&mut self) {
+                let reactor = self.reactor.take();
+                let clean =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(reactor)))
+                        .is_ok();
+                let _ = self.clean.send(clean);
+            }
+        }
+
+        let exec = Arc::new(
+            DedicatedExecutor::new("LASTREF", ThreadPriority::Custom(18), 1)
+                .expect("executor starts"),
+        );
+        let reactor = Reactor::default().with_executor(&exec);
+        let (clean_tx, clean_rx) = mpsc::channel();
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<()>();
+        let clone = DropClone {
+            reactor: Some(reactor.clone()),
+            clean: clean_tx,
+        };
+        reactor.spawn(async move {
+            let _clone = clone;
+            parked_tx.send(()).expect("send");
+            let _ = wake_rx.await;
+        });
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the future ran");
+        drop(reactor);
+        drop(exec);
+        let _ = wake_tx.send(());
+        let clean = clean_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the future holding the clone was dropped");
+        assert!(clean, "dropping the last reactor clone panicked");
     }
 
     /// The workspace's one production-slice rule, under this file's old name.

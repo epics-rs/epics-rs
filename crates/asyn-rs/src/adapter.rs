@@ -5724,8 +5724,11 @@ pub fn universal_asyn_factory(
             // (C callbackWfWriteBinary, devAsynOctet.c:1086-1091), unlike
             // asynOctetWrite which trims at the first NUL (my_strnlen, :1071-1076).
             adapter.octet_binary = ctx.dtyp == "asynOctetWriteBinary";
-        } else if dtyp != "asynOctet" {
-            // Output records: read back current driver value on init.
+        } else if matches!(
+            dset,
+            Dset::Int32 { .. } | Dset::UInt32Digital | Dset::Float64 | Dset::Int64
+        ) {
+            // Scalar output records: read back current driver value on init.
             // Mirrors C `initAo` / `initBo` / `initLongout` / `initMbbo`
             // which call `pasynManager->queueRequest(... ASYN_INIT ...)`
             // to pull the driver's current value into the record before
@@ -5735,7 +5738,8 @@ pub fn universal_asyn_factory(
             // read), so a stringout's .db VAL — NDPluginBase.template's
             // NDArrayPort macro among them — survives a driver param that a
             // plugin constructor seeded with "". The tag path stays in
-            // `apply_record_info`.
+            // `apply_record_info`. NOT an array: devAsynXXXArray.cpp:97-200
+            // queues no read at init, so an aao stays undefined with NORD 0.
             adapter = adapter.with_initial_readback();
         }
     }

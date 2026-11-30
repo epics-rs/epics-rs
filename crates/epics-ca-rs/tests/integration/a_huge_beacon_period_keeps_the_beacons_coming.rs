@@ -32,7 +32,7 @@ fn beacon_sink() -> UdpSocket {
     unsafe {
         own_process::set_in_own_process(
             "EPICS_CAS_BEACON_ADDR_LIST",
-            &sink.local_addr().unwrap().to_string(),
+            sink.local_addr().unwrap().to_string(),
         )
     };
     sink

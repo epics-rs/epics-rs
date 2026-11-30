@@ -15,6 +15,7 @@
 //! only the child can know, such as the address of a socket it bound, the
 //! child sets with [`set_in_own_process`], which refuses any other process.
 
+use std::ffi::OsStr;
 use std::process::Command;
 use std::thread;
 
@@ -51,7 +52,7 @@ where
 ///
 /// No other thread of the process may read the environment meanwhile: call
 /// it before the test starts its subject.
-pub unsafe fn set_in_own_process(key: &str, value: &str) {
+pub unsafe fn set_in_own_process(key: &str, value: impl AsRef<OsStr>) {
     assert!(
         in_own_process(),
         "{key} set outside a process of its own: call rerun_with_env first"

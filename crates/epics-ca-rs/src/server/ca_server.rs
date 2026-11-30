@@ -1966,23 +1966,18 @@ mod tls_paths_tests {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_non_utf8_tls_path_keeps_its_bytes() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_TLS_CLIENT_CA_FILE", None)]) {
+            return;
+        }
         let cert = std::ffi::OsStr::from_bytes(b"/c\xff.pem");
         let key = std::ffi::OsStr::from_bytes(b"/k\xff.pem");
-        // SAFETY: single-threaded under the `epics_env` serial group.
+        // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            std::env::set_var("EPICS_CAS_TLS_CERT_FILE", cert);
-            std::env::set_var("EPICS_CAS_TLS_KEY_FILE", key);
-            std::env::remove_var("EPICS_CAS_TLS_CLIENT_CA_FILE");
+            own_process::set_in_own_process("EPICS_CAS_TLS_CERT_FILE", cert);
+            own_process::set_in_own_process("EPICS_CAS_TLS_KEY_FILE", key);
         }
-        let paths = tls_paths_from_env();
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_CAS_TLS_CERT_FILE");
-            std::env::remove_var("EPICS_CAS_TLS_KEY_FILE");
-        }
-        let paths = paths.expect("cert and key are set");
+        let paths = tls_paths_from_env().expect("cert and key are set");
         assert_eq!(paths.cert.as_os_str(), cert);
         assert_eq!(paths.key.as_os_str(), key);
         assert_eq!(paths.client_ca, None);

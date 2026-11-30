@@ -40,7 +40,7 @@ async fn r6_30_tcp_connect_disconnect_does_not_restart_the_beacon_ramp() {
     unsafe {
         own_process::set_in_own_process(
             "EPICS_CAS_BEACON_ADDR_LIST",
-            &format!("127.0.0.1:{sink_port}"),
+            format!("127.0.0.1:{sink_port}"),
         )
     };
 

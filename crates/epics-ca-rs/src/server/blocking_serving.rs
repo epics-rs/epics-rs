@@ -444,7 +444,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &rx.local_addr().unwrap().to_string(),
+                rx.local_addr().unwrap().to_string(),
             )
         };
         let serving = BlockingCaServing::start(
@@ -509,7 +509,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &beacon_sink.local_addr().unwrap().to_string(),
+                beacon_sink.local_addr().unwrap().to_string(),
             )
         };
         let db = Arc::new(PvDatabase::new());
@@ -650,7 +650,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &beacon_sink.local_addr().unwrap().to_string(),
+                beacon_sink.local_addr().unwrap().to_string(),
             )
         };
         let db = Arc::new(PvDatabase::new());
@@ -755,7 +755,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &beacon_sink.local_addr().unwrap().to_string(),
+                beacon_sink.local_addr().unwrap().to_string(),
             )
         };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind both interfaces");
@@ -817,7 +817,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &beacon_sink.local_addr().unwrap().to_string(),
+                beacon_sink.local_addr().unwrap().to_string(),
             )
         };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
@@ -873,7 +873,7 @@ pub(super) mod tests {
         unsafe {
             own_process::set_in_own_process(
                 "EPICS_CAS_BEACON_ADDR_LIST",
-                &beacon_sink.local_addr().unwrap().to_string(),
+                beacon_sink.local_addr().unwrap().to_string(),
             )
         };
         let db = Arc::new(PvDatabase::new());

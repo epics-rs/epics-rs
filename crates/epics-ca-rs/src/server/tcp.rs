@@ -10798,10 +10798,11 @@ mod multi_nic_listener_tests {
     /// IOC that was given an ephemeral port. The port never set it, so
     /// `RSRV_SERVER_PORT` was unset in every Rust IOC that ever ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn the_bound_tcp_port_is_published_as_rsrv_server_port() {
-        // SAFETY: gated by `serial_test::serial`.
-        unsafe { std::env::remove_var("RSRV_SERVER_PORT") };
+        // Every bind in a shared process publishes its own port.
+        if own_process::rerun_with_env(&[("RSRV_SERVER_PORT", None::<&str>)]) {
+            return;
+        }
         let bound = bind_tcp_listeners(0).await.expect("listener bound");
         assert_eq!(
             std::env::var("RSRV_SERVER_PORT").ok(),
@@ -10814,11 +10815,10 @@ mod multi_nic_listener_tests {
     /// which already worked before — the test guards against a
     /// regression in the refactor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn single_specific_intf_binds_and_accepts() {
-        let saved = std::env::var("EPICS_CAS_INTF_ADDR_LIST").ok();
-        // SAFETY: gated by `serial_test::serial`; restored before return.
-        unsafe { std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
 
         let (port, listener_task) = start_listener().await;
         // Connect — TCP handshake completes only if the listener bound
@@ -10834,14 +10834,6 @@ mod multi_nic_listener_tests {
 
         listener_task.abort();
         let _ = listener_task.await;
-
-        // SAFETY: same `serial_test::serial` scope.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_INTF_ADDR_LIST"),
-            }
-        }
     }
 
     /// Two-entry `INTF_ADDR_LIST`: the first valid interface decides
@@ -10852,11 +10844,10 @@ mod multi_nic_listener_tests {
     /// logged-and-skipped (matching C `cleanup: continue;`), and the
     /// listener as a whole still serves the first interface.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn duplicate_intf_subsequent_skipped_not_fatal() {
-        let saved = std::env::var("EPICS_CAS_INTF_ADDR_LIST").ok();
-        // SAFETY: gated by `serial_test::serial`.
-        unsafe { std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.1") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.1")]) {
+            return;
+        }
 
         let (port, listener_task) = start_listener().await;
         // First listener still accepts.
@@ -10871,24 +10862,15 @@ mod multi_nic_listener_tests {
 
         listener_task.abort();
         let _ = listener_task.await;
-
-        // SAFETY: same scope.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", v),
-                None => std::env::remove_var("EPICS_CAS_INTF_ADDR_LIST"),
-            }
-        }
     }
 
     /// Empty list → falls back to single 0.0.0.0 bind (default).
     /// Asserts the empty-list path didn't regress.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn empty_intf_list_binds_wildcard() {
-        let saved = std::env::var("EPICS_CAS_INTF_ADDR_LIST").ok();
-        // SAFETY: gated by `serial_test::serial`.
-        unsafe { std::env::remove_var("EPICS_CAS_INTF_ADDR_LIST") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
 
         let (port, listener_task) = start_listener().await;
         // 0.0.0.0 binds accept connections on every local IP including
@@ -10904,13 +10886,6 @@ mod multi_nic_listener_tests {
 
         listener_task.abort();
         let _ = listener_task.await;
-
-        // SAFETY: same scope.
-        unsafe {
-            if let Some(v) = saved {
-                std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", v);
-            }
-        }
     }
 }
 
@@ -10953,7 +10928,6 @@ mod drain_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
     async fn a_connected_client_keeps_being_served_after_a_connect_during_drain() {
         let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, _) = broadcast::channel::<()>(4);
@@ -14601,7 +14575,8 @@ mod r46_zero_mask_event_add_tests {
 
 #[cfg(test)]
 mod send_tmo_env_tests {
-    //! Per-boundary coverage of the server's env-derived timeouts (R15-16).
+    //! Per-boundary coverage of the server's env-derived timeouts (R15-16),
+    //! one test per value, each reading it in a process of its own.
     //!
     //! `EPICS_CAS_SEND_TMO=inf` used to panic `send_timeout()` on the
     //! FIRST client connect, taking the whole server down — a remotely
@@ -14609,92 +14584,182 @@ mod send_tmo_env_tests {
     use super::resolve_inactivity_timeout;
     #[cfg(tokio_backend)]
     use super::resolve_send_timeout;
+    use epics_base_rs::runtime::time::FAR_FUTURE;
     use std::time::Duration;
 
-    /// SAFETY: gated by `serial_test::serial`; restored before return.
-    fn with_env(name: &str, value: Option<&str>, f: impl FnOnce()) {
-        let saved = std::env::var(name).ok();
-        unsafe {
-            match value {
-                Some(v) => std::env::set_var(name, v),
-                None => std::env::remove_var(name),
-            }
+    #[cfg(tokio_backend)]
+    const SEND_DEFAULT: Duration = Duration::from_secs(5);
+    /// Sub-0.1 s, and NaN, which `f64::max` discards, clamp up to this.
+    #[cfg(tokio_backend)]
+    const SEND_FLOOR: Duration = Duration::from_millis(100);
+
+    #[cfg(tokio_backend)]
+    fn send_tmo_is(raw: Option<&str>, want: Duration) {
+        if own_process::rerun_with_env(&[("EPICS_CAS_SEND_TMO", raw)]) {
+            return;
         }
-        f();
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var(name, v),
-                None => std::env::remove_var(name),
-            }
-        }
+        assert_eq!(
+            resolve_send_timeout(),
+            want,
+            "EPICS_CAS_SEND_TMO={raw:?} must resolve to {want:?}"
+        );
     }
 
     #[cfg(tokio_backend)]
     #[test]
-    #[serial_test::serial]
-    fn send_tmo_boundaries() {
-        let default = Duration::from_secs(5);
-        let cases: &[(Option<&str>, Duration)] = &[
-            (None, default),
-            (Some(""), default),
-            (Some("2.5"), Duration::from_millis(2500)),
-            (Some(" 2.5 "), Duration::from_millis(2500)),
-            (Some("0x10"), Duration::from_secs(16)),
-            // Never-expiring send deadline instead of an abort.
-            (Some("inf"), epics_base_rs::runtime::time::FAR_FUTURE),
-            // Rejected by `epicsScanDouble` → default.
-            (Some("1e400"), default),
-            (Some("abc"), default),
-            (Some("2x"), default),
-            // Floor: sub-0.1 s (and NaN, which `f64::max` discards) clamp up.
-            (Some("0.01"), Duration::from_millis(100)),
-            (Some("0"), Duration::from_millis(100)),
-            (Some("nan"), Duration::from_millis(100)),
-        ];
-        for (raw, want) in cases {
-            with_env("EPICS_CAS_SEND_TMO", *raw, || {
-                assert_eq!(
-                    resolve_send_timeout(),
-                    *want,
-                    "EPICS_CAS_SEND_TMO={raw:?} must resolve to {want:?}"
-                );
-            });
+    fn send_tmo_unset_is_the_default() {
+        send_tmo_is(None, SEND_DEFAULT);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_empty_is_the_default() {
+        send_tmo_is(Some(""), SEND_DEFAULT);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_fraction_is_honoured() {
+        send_tmo_is(Some("2.5"), Duration::from_millis(2500));
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_padded_is_honoured() {
+        send_tmo_is(Some(" 2.5 "), Duration::from_millis(2500));
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_hex_is_honoured() {
+        send_tmo_is(Some("0x10"), Duration::from_secs(16));
+    }
+
+    /// Never-expiring send deadline instead of an abort.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_inf_never_expires() {
+        send_tmo_is(Some("inf"), FAR_FUTURE);
+    }
+
+    // Rejected by `epicsScanDouble` → default.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_out_of_range_is_the_default() {
+        send_tmo_is(Some("1e400"), SEND_DEFAULT);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_letters_are_the_default() {
+        send_tmo_is(Some("abc"), SEND_DEFAULT);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_trailing_junk_is_the_default() {
+        send_tmo_is(Some("2x"), SEND_DEFAULT);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_below_the_floor_is_raised() {
+        send_tmo_is(Some("0.01"), SEND_FLOOR);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_zero_is_raised_to_the_floor() {
+        send_tmo_is(Some("0"), SEND_FLOOR);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn send_tmo_nan_is_raised_to_the_floor() {
+        send_tmo_is(Some("nan"), SEND_FLOOR);
+    }
+
+    // `doc/08-environment.md`: default 600, minimum 30, 0 disables.
+    const INACTIVITY_DEFAULT: Option<Duration> = Some(Duration::from_secs(600));
+    const INACTIVITY_FLOOR: Option<Duration> = Some(Duration::from_secs(30));
+
+    fn inactivity_tmo_is(raw: Option<&str>, want: Option<Duration>) {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INACTIVITY_TMO", raw)]) {
+            return;
         }
+        assert_eq!(
+            resolve_inactivity_timeout(),
+            want,
+            "EPICS_CAS_INACTIVITY_TMO={raw:?} must resolve to {want:?}"
+        );
+    }
+
+    // Unset, empty or unreadable, NaN included: the default.
+    #[test]
+    fn inactivity_tmo_unset_is_the_default() {
+        inactivity_tmo_is(None, INACTIVITY_DEFAULT);
     }
 
     #[test]
-    #[serial_test::serial]
-    fn inactivity_tmo_boundaries() {
-        // `doc/08-environment.md`: default 600, minimum 30, 0 disables.
-        let default = Some(Duration::from_secs(600));
-        let floor = Some(Duration::from_secs(30));
-        let cases: &[(Option<&str>, Option<Duration>)] = &[
-            // Unset, empty or unreadable, NaN included: the default.
-            (None, default),
-            (Some(""), default),
-            (Some("abc"), default),
-            (Some("1e400"), default),
-            (Some("nan"), default),
-            // 0 or below turns the cap off.
-            (Some("0"), None),
-            (Some("-1"), None),
-            // A positive value is honoured, raised to the 30 s floor.
-            (Some("10"), floor),
-            (Some("30"), floor),
-            (Some("60"), Some(Duration::from_secs(60))),
-            (Some("600"), Some(Duration::from_secs(600))),
-            (Some("0x40"), Some(Duration::from_secs(64))),
-            (Some("inf"), Some(epics_base_rs::runtime::time::FAR_FUTURE)),
-        ];
-        for (raw, want) in cases {
-            with_env("EPICS_CAS_INACTIVITY_TMO", *raw, || {
-                assert_eq!(
-                    resolve_inactivity_timeout(),
-                    *want,
-                    "EPICS_CAS_INACTIVITY_TMO={raw:?} must resolve to {want:?}"
-                );
-            });
-        }
+    fn inactivity_tmo_empty_is_the_default() {
+        inactivity_tmo_is(Some(""), INACTIVITY_DEFAULT);
+    }
+
+    #[test]
+    fn inactivity_tmo_letters_are_the_default() {
+        inactivity_tmo_is(Some("abc"), INACTIVITY_DEFAULT);
+    }
+
+    #[test]
+    fn inactivity_tmo_out_of_range_is_the_default() {
+        inactivity_tmo_is(Some("1e400"), INACTIVITY_DEFAULT);
+    }
+
+    #[test]
+    fn inactivity_tmo_nan_is_the_default() {
+        inactivity_tmo_is(Some("nan"), INACTIVITY_DEFAULT);
+    }
+
+    // 0 or below turns the cap off.
+    #[test]
+    fn inactivity_tmo_zero_turns_the_cap_off() {
+        inactivity_tmo_is(Some("0"), None);
+    }
+
+    #[test]
+    fn inactivity_tmo_negative_turns_the_cap_off() {
+        inactivity_tmo_is(Some("-1"), None);
+    }
+
+    // A positive value is honoured, raised to the 30 s floor.
+    #[test]
+    fn inactivity_tmo_below_the_floor_is_raised() {
+        inactivity_tmo_is(Some("10"), INACTIVITY_FLOOR);
+    }
+
+    #[test]
+    fn inactivity_tmo_at_the_floor_is_honoured() {
+        inactivity_tmo_is(Some("30"), INACTIVITY_FLOOR);
+    }
+
+    #[test]
+    fn inactivity_tmo_above_the_floor_is_honoured() {
+        inactivity_tmo_is(Some("60"), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn inactivity_tmo_of_the_default_value_is_honoured() {
+        inactivity_tmo_is(Some("600"), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn inactivity_tmo_hex_is_honoured() {
+        inactivity_tmo_is(Some("0x40"), Some(Duration::from_secs(64)));
+    }
+
+    #[test]
+    fn inactivity_tmo_inf_never_expires() {
+        inactivity_tmo_is(Some("inf"), Some(FAR_FUTURE));
     }
 }
 

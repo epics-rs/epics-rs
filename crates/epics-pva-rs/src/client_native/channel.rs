@@ -163,8 +163,7 @@ pub(crate) struct CachedGet {
     pub(crate) sid: u32,
     pub(crate) ioid: u32,
     pub(crate) intro: Arc<crate::pvdata::FieldDesc>,
-    pub(crate) slot:
-        Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<super::server_conn::Reply>>>>,
+    pub(crate) slot: super::server_conn::WarmArm,
 }
 
 /// A cached op that is not put back is abandoned however it left the

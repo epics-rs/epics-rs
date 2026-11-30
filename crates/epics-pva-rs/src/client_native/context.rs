@@ -2237,14 +2237,18 @@ impl PvaClient {
                 Some(w) => w,
                 None => continue,
             };
-            let server = match warm.server.upgrade() {
-                Some(s) if s.is_alive() => s,
-                _ => {
-                    // Stale — fall back to cold.
-                    match op_get(&channel, &[], self.inner.timeout).await {
-                        Ok((_intro, value)) => results[idx] = Ok(value),
-                        Err(e) => results[idx] = Err(e),
-                    }
+            let armed = match warm.server.upgrade() {
+                Some(s) if s.is_alive() => warm.slot.arm().map(|rx| (s, rx)),
+                _ => Err(PvaError::Disconnected),
+            };
+            let (server, rx) = match armed {
+                Ok(armed) => armed,
+                Err(_) => {
+                    // Stale, or its op went with its channel: run it fresh.
+                    drop(warm);
+                    results[idx] = op_get(&channel, &[], self.inner.timeout)
+                        .await
+                        .map(|(_, v)| v);
                     continue;
                 }
             };
@@ -2253,10 +2257,7 @@ impl PvaClient {
                 big_endian: matches!(order, crate::proto::ByteOrder::Big),
             };
 
-            // Refill the slot with a fresh oneshot, build GET frame,
-            // append to per-server combined buffer.
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            *warm.slot.lock() = Some(tx);
+            // Build the GET frame and append it to the per-server buffer.
             let frame = codec.build_get(warm.sid, warm.ioid);
 
             by_server
@@ -2304,7 +2305,6 @@ impl PvaClient {
             if let Some(indices) = by_server.get(addr) {
                 for &wi in indices {
                     failed_warm.insert(wi);
-                    warm_reqs[wi].warm.slot.lock().take();
                 }
             }
         }
@@ -2360,7 +2360,14 @@ impl PvaClient {
                     },
                     None => Err(PvaError::Protocol("warm GET server gone".into())),
                 },
-                Ok(Err(_)) => Err(PvaError::Protocol("warm GET channel closed".into())),
+                // The op went with its channel or circuit, whose route took
+                // the reply's sender: run the GET again the same way
+                // (clientget.cpp:380-404).
+                Ok(Err(_)) => {
+                    drop(warm);
+                    results[idx] = op_get(&channel, &[], op_timeout).await.map(|(_, v)| v);
+                    continue;
+                }
                 Err(_) => Err(PvaError::Timeout),
             };
             // only restore cache on a successful DATA

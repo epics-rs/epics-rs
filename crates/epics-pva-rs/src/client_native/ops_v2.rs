@@ -622,7 +622,7 @@ async fn op_get_default_attempt(
         let codec = PvaCodec {
             big_endian: matches!(server.byte_order(), ByteOrder::Big),
         };
-        // Refill the slot with a fresh oneshot, send GET, await
+        // Arm the route with a fresh oneshot, send GET, await
         // single response. If anything goes wrong we fall through
         // to the cold path which re-establishes the cache.
         match try_warm_get(&server, &codec, &warm, op_timeout).await {
@@ -738,7 +738,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
 
     /// Cache (sid, ioid, intro) so the next default GET on this channel can
     /// take the warm path: the TwoShot slot becomes a Reusable slot the warm
-    /// path refills, and the server keeps the binding alive for our reuse.
+    /// path arms, and the server keeps the binding alive for our reuse.
     fn keep(
         &self,
         channel: &Arc<Channel>,
@@ -793,13 +793,8 @@ async fn try_warm_get(
     warm: &super::channel::CachedGet,
     op_timeout: Duration,
 ) -> PvaResult<Option<(Arc<FieldDesc>, PvField, BitSet)>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    *warm.slot.lock() = Some(tx);
-    let frame = codec.build_get(warm.sid, warm.ioid);
-    if let Err(e) = server.send_for_channel_sync(warm.sid, frame) {
-        warm.slot.lock().take();
-        return Err(e);
-    }
+    let rx = warm.slot.arm()?;
+    server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
     let data_frame = await_oneshot_frame(rx, op_timeout).await?;
     match decode_op_or_reset(server, &data_frame, Some(&warm.intro))? {
         OpResponse::Data(d) => {

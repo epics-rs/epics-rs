@@ -1021,8 +1021,8 @@ record(calc, "N:n") { field(CALC, "A+1") field(INPA, "N:n NPP") }
 #[tokio::test]
 async fn a_move_completes_while_the_ioc_is_paused() {
     register_controller_port(&open_owner(), "PAUSED", 1, ()).unwrap();
-    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> =
-        Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));
+    let (held, land) = crate::common::held_move::HeldMove::new();
+    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(Mutex::new(held));
     let AxisSetup {
         axis,
         poll_loop,
@@ -1045,6 +1045,7 @@ record(calc, "P:n") { field(CALC, "A+1") field(INPA, "P:n NPP") }
         .await
         .unwrap();
     db.scan_control().pause();
+    land.store(true, std::sync::atomic::Ordering::SeqCst);
     let done = || matches!(field(&db, "P:m.DMOV"), EpicsValue::Short(1));
     for _ in 0..300 {
         if done() {

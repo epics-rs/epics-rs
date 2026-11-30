@@ -1111,10 +1111,17 @@ pub struct DbFieldDef {
 impl DbFieldDef {
     /// A field with no source behind it — a record built programmatically
     /// or by a test, where C has no line either.
+    ///
+    /// The value ends at its first NUL: `dbPutString` takes a C string, so
+    /// its strLen test and its copy both stop there (`dbStaticLib.c:2589-2592`).
     pub fn new(name: impl Into<String>, value: impl Into<PvString>) -> Self {
+        let mut value = value.into().into_bytes();
+        if let Some(nul) = memchr::memchr(0, &value) {
+            value.truncate(nul);
+        }
         Self {
             name: name.into(),
-            value: value.into(),
+            value: PvString::from_bytes(value),
             line: 0,
         }
     }
@@ -2594,9 +2601,8 @@ fn parse_db_items(chars: &mut Feed, items: &mut DbItems) -> CaResult<()> {
                 // the record it lands on — see [`field_name_refusal`].
                 let field_line = line as u32;
                 def.fields.push(DbFieldDef {
-                    name: field_name,
-                    value: field_value,
                     line: field_line,
+                    ..DbFieldDef::new(field_name, field_value)
                 });
             }
         }

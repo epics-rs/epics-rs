@@ -290,6 +290,7 @@ mod autosave_unresolvable_request_file;
 mod autosave_untrusted_sav_fallback;
 mod autosave_use_status_pvs;
 mod autosave_write_it_failure;
+mod b93_string_past_nul;
 mod bad_link_text_prints_its_refusal;
 mod bad_sub_alarm;
 mod bare_database_is_not_running_until_run;

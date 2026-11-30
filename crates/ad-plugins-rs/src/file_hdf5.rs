@@ -6026,6 +6026,9 @@ impl NDPluginProcess for Hdf5FileProcessor {
 }
 
 #[cfg(test)]
+mod b41_gzip_layout;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

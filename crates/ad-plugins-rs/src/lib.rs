@@ -91,6 +91,8 @@ pub mod transform;
 #[cfg(test)]
 mod test_util;
 
+mod xml_file;
+
 #[cfg(feature = "pva")]
 pub mod pva;
 

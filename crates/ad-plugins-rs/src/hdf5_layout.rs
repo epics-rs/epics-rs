@@ -245,14 +245,14 @@ impl Hdf5Layout {
         if Self::is_inline(spec) {
             return Ok(Cow::Borrowed(spec.as_bytes()));
         }
-        std::fs::read(spec)
+        crate::xml_file::read(spec)
             .map(Cow::Owned)
             .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))
     }
 
     /// Parse a layout XML file from disk.
     pub fn from_file(path: &std::path::Path) -> Result<Hdf5Layout, LayoutError> {
-        let bytes = std::fs::read(path)
+        let bytes = crate::xml_file::read(path)
             .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))?;
         Self::from_bytes(&bytes)
     }

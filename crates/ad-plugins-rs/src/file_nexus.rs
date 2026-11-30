@@ -920,7 +920,7 @@ impl NexusFileProcessor {
     /// NDFileNexus::loadTemplateFile); a file that cannot be read or parsed
     /// leaves the last good template in use.
     fn load_template(&self, full: &str) -> bool {
-        std::fs::read(full).is_ok_and(|xml| store_template(&self.template, &xml))
+        crate::xml_file::read(full).is_ok_and(|xml| store_template(&self.template, &xml))
     }
 }
 
@@ -1056,6 +1056,9 @@ impl NDPluginProcess for NexusFileProcessor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod b39_gzip_template;
 
 #[cfg(test)]
 mod tests {

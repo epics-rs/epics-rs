@@ -197,7 +197,7 @@ impl PosPluginState {
         if value.contains("<pos_layout>") {
             return self.load_positions_xml(value.as_bytes());
         }
-        let bytes = std::fs::read(value).map_err(|e| format!("{value}: {e}"))?;
+        let bytes = crate::xml_file::read(value).map_err(|e| format!("{value}: {e}"))?;
         self.load_positions_auto(&bytes)
     }
 
@@ -720,6 +720,9 @@ impl NDPluginProcess for PosPluginProcessor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod b40_gzip_positions;
 
 #[cfg(test)]
 mod tests {

@@ -36,8 +36,7 @@ fn lookups(doc: &str, front: Front) -> Vec<String> {
 type Lines = &'static [&'static str];
 
 /// (document, tree, reader). The reader is not compared where it answers a
-/// prefixed key through the namespace (`p:v`) or reads a defaulted
-/// namespace declaration from nsDef (`xmlns`, `xmlns:p`).
+/// prefixed key through the namespace (`p:v`).
 const CASES: [(&str, Lines, Option<Lines>); 25] = [
     (
         r#"<!DOCTYPE a [<!ATTLIST a v CDATA "1">]><a/>"#,
@@ -130,7 +129,7 @@ const CASES: [(&str, Lines, Option<Lines>); 25] = [
     (
         r#"<!DOCTYPE a [<!ATTLIST a xmlns CDATA "u" xmlns:p CDATA "w">]><a/>"#,
         &["a: v=- w=- :v=- v:=- xmlns=[u] xmlns:p=[w] p:v=-"],
-        None,
+        Some(&["a: v=- w=- :v=- v:=- xmlns=[u] xmlns:p=[w] p:v=-"]),
     ),
     (
         r#"<!DOCTYPE a [<!ATTLIST a v NMTOKENS "&#10;x y " w NMTOKENS "">]><a/>"#,

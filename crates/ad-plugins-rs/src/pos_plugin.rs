@@ -319,7 +319,8 @@ fn parse_positions_xml(xml: &[u8]) -> Result<Vec<HashMap<String, f64>>, String> 
         let Token::Open(e) = token else { continue };
         match e.name() {
             // addDimension and addPosition both stop at
-            // `!xmlTextReaderHasAttributes`, which a DTD default is not.
+            // `!xmlTextReaderHasAttributes`, which counts a defaulted
+            // namespace declaration but no other DTD default.
             "dimension" if e.attrs().next().is_some() => dimensions.extend(e.attr("name")),
             "position" if e.attrs().next().is_some() => positions.extend(
                 dimensions
@@ -740,6 +741,9 @@ impl NDPluginProcess for PosPluginProcessor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod b35_reader_nsdef;
 
 #[cfg(test)]
 mod b40_gzip_positions;

@@ -70,6 +70,7 @@ impl Document {
                 name,
                 attrs: (first, end),
                 self_closing,
+                ..
             } => Token::Open(Element {
                 doc: self,
                 name,
@@ -123,8 +124,10 @@ impl<'a> Element<'a> {
             .map(|(_, v)| v)
     }
 
-    /// The attributes written on the tag, which with parser options 0 is
-    /// all libxml lists: a DTD default is never one.
+    /// The attributes libxml lists with parser options 0: those written on
+    /// the tag, never a DTD default. On a [`Front::Reader`] document they
+    /// start with the element's nsDef, the namespace declarations it keeps,
+    /// which a DTD can default, with their values unexpanded.
     #[inline]
     pub fn attrs(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
         pairs(&self.doc.text, self.attrs)
@@ -210,9 +213,30 @@ enum Tok {
         /// The element's range of `Document::attrs`, which has fewer
         /// entries than `text` has bytes.
         attrs: (u32, u32),
+        /// How many of them, first, are namespace declarations.
+        decls: u32,
         self_closing: bool,
     },
     Close(Span),
+}
+
+/// An `nsPush` in `Parser::text`: the prefix, `None` for the default
+/// namespace, the URI, and the declaration's name as the reader lists it.
+#[derive(Clone, Copy)]
+struct Binding {
+    prefix: Option<Span>,
+    uri: Span,
+    decl: Span,
+}
+
+/// The namespace declarations an ATTLIST defaults for an element.
+struct NsDefaults {
+    /// The element QName's prefix length when split at its first colon.
+    prefix: Option<usize>,
+    /// The element's first default value of any attribute, which a
+    /// prefix's binding in scope is compared against (parser.c:9693).
+    first: Span,
+    decls: Vec<Binding>,
 }
 
 /// An open element: its QName as written, its name in the document's
@@ -270,8 +294,11 @@ pub enum Front {
     Tree,
     /// `xmlTextReader`: a NUL or an unconvertible byte fails the document
     /// wherever it is (parser.c:12087, :12545-12548), and names are QNames
-    /// as written, declarations included, which `xmlTextReaderGetAttribute`
-    /// matches for an unprefixed key (xmlreader.c:2417).
+    /// as written. An element's attributes start with its nsDef, the
+    /// declarations `nsPush` took (parser.c:9445-9580, :9661-9697) less an
+    /// `xml` one to the XML namespace (tree.c:734-737), which
+    /// `xmlTextReaderGetAttribute` reads for `xmlns` and `xmlns:p`
+    /// (xmlreader.c:2402-2431).
     Reader,
 }
 
@@ -414,15 +441,13 @@ struct Parser<const TEXT: bool> {
     defaults: Defaults,
     front: Front,
     open: Vec<OpenTag>,
-    /// The prefixes bound where the parser is, each in `text`.
-    scope: Vec<Span>,
-    /// Element QName -> its prefix length when split at its first colon,
-    /// and the prefixes its DTD-defaulted `xmlns:` attributes bind, in
-    /// `text`; Tree only.
-    ns_defaults: HashMap<String, (Option<usize>, Vec<Span>)>,
-    /// `start_tag`'s per-tag lists, kept to reuse their allocations.
-    tag_plain: Vec<usize>,
-    tag_ns: Vec<Option<String>>,
+    /// nsTab: the bindings in scope where the parser is.
+    scope: Vec<Binding>,
+    /// Element QName as declared -> its defaulted namespace declarations.
+    ns_defaults: HashMap<String, NsDefaults>,
+    /// Element QName as declared -> its first default value.
+    first_default: HashMap<String, Span>,
+    /// `start_tag`'s per-tag list, kept to reuse its allocation.
     tag_prefixed: Vec<(usize, usize)>,
     emit: bool,
     /// Every start tag's QNames and attribute values as libxml keeps them,
@@ -471,13 +496,24 @@ fn document<const TEXT: bool>(p: &mut Parser<TEXT>, bytes: &[u8]) -> Result<Docu
         // copies `defaultValue`), so these do not expand.
         defaults: std::mem::take(&mut p.defaults),
     };
-    for k in 0..doc.attrs.len() {
-        let v = doc.attrs[k].1.of(&doc.text);
-        if v.contains('&') {
-            let v = v.to_string();
-            let start = doc.text.len();
-            p.expand(&v, 0, &mut doc.text, start)?;
-            doc.attrs[k].1 = Span::tail(start, &doc.text).map_err(not_well_formed)?;
+    // An nsDef href is the value as parsed (SAX2.c:2301).
+    for t in &doc.tokens {
+        let Tok::Open {
+            attrs: (first, end),
+            decls,
+            ..
+        } = *t
+        else {
+            continue;
+        };
+        for k in (first + decls) as usize..end as usize {
+            let v = doc.attrs[k].1.of(&doc.text);
+            if v.contains('&') {
+                let v = v.to_string();
+                let start = doc.text.len();
+                p.expand(&v, 0, &mut doc.text, start)?;
+                doc.attrs[k].1 = Span::tail(start, &doc.text).map_err(not_well_formed)?;
+            }
         }
     }
     Ok(doc)
@@ -517,8 +553,7 @@ impl<const TEXT: bool> Parser<TEXT> {
             open: Vec::new(),
             scope: Vec::new(),
             ns_defaults: HashMap::new(),
-            tag_plain: Vec::new(),
-            tag_ns: Vec::new(),
+            first_default: HashMap::new(),
             tag_prefixed: Vec::new(),
             emit: true,
             text: String::new(),
@@ -1149,7 +1184,7 @@ impl<const TEXT: bool> Parser<TEXT> {
                 return fail("Excessive depth in document");
             }
             let scope = self.scope.len();
-            let (qname, name, attrs) = self.start_tag()?;
+            let (qname, name, attrs, decls) = self.start_tag()?;
             let empty = self.looking_at("/>");
             if !empty && self.raw() != '>' {
                 return fail("Couldn't find end of Start Tag");
@@ -1158,6 +1193,7 @@ impl<const TEXT: bool> Parser<TEXT> {
                 self.tokens.push(Tok::Open {
                     name,
                     attrs,
+                    decls,
                     self_closing: empty,
                 });
             }
@@ -1215,9 +1251,9 @@ impl<const TEXT: bool> Parser<TEXT> {
     }
 
     /// `xmlParseStartTag2`: the element QName as written, its name in the
-    /// document's front and its range of `attrs`; pushes the prefixes it
-    /// binds onto `scope`.
-    fn start_tag(&mut self) -> R<(Span, Span, (u32, u32))> {
+    /// document's front, its range of `attrs` and how many of those are
+    /// namespace declarations; pushes the bindings it makes onto `scope`.
+    fn start_tag(&mut self) -> R<(Span, Span, (u32, u32), u32)> {
         self.advance(1);
         let Some(q) = self.qname()? else {
             return fail("StartTag: invalid element name");
@@ -1226,54 +1262,53 @@ impl<const TEXT: bool> Parser<TEXT> {
         self.skip_blanks()?;
         self.grow();
         let first = self.attrs.len();
-        // Indices into `attrs` of the attributes that are not declarations.
-        let mut plain = std::mem::take(&mut self.tag_plain);
-        let mut ns = std::mem::take(&mut self.tag_ns);
-        // (index into `attrs`, colon) of each prefixed non-declaration.
+        let bound = self.scope.len();
+        // (index into `attrs`, colon) of each prefixed attribute.
         let mut prefixed = std::mem::take(&mut self.tag_prefixed);
-        plain.clear();
-        ns.clear();
         prefixed.clear();
         while self.raw() != '>' && !self.looking_at("/>") && byte_char(self.raw()) {
             let (aq, vspan) = self.attribute(elem)?;
             let special = |v: &str| v == XML_NS || v == XMLNS_NS;
             let value = vspan.of(&self.text);
-            let is_plain = match aq.split(&self.text) {
-                (None, "xmlns") => {
-                    if value.is_empty() || !special(value) {
-                        if ns.contains(&None) {
-                            return fail("Attribute xmlns redefined");
-                        }
-                        ns.push(None);
-                    }
-                    false
-                }
-                (Some("xmlns"), p) => {
-                    if !(p == "xml" || p == "xmlns" || value.is_empty() || special(value)) {
-                        let p = Some(p.to_string());
-                        if ns.contains(&p) {
-                            return fail("Attribute xmlns:prefix redefined");
-                        }
-                        ns.push(p);
-                        if self.front == Front::Tree {
-                            self.scope.push(aq.local());
-                        }
-                    }
-                    false
-                }
-                _ => true,
+            // (a declaration, the prefix it binds when nsPush takes it).
+            let (decl, push) = match aq.split(&self.text) {
+                (None, "xmlns") => (true, (value.is_empty() || !special(value)).then_some(None)),
+                (Some("xmlns"), p) => (
+                    true,
+                    (!(p == "xml" || p == "xmlns" || value.is_empty() || special(value)))
+                        .then_some(Some(aq.local())),
+                ),
+                _ => (false, None),
             };
-            if is_plain {
+            if let Some(prefix) = push {
+                let p = prefix.map(|s| s.of(&self.text));
+                if self.scope[bound..]
+                    .iter()
+                    .any(|b| b.prefix.map(|s| s.of(&self.text)) == p)
+                {
+                    return fail(match p {
+                        None => "Attribute xmlns redefined",
+                        Some(_) => "Attribute xmlns:prefix redefined",
+                    });
+                }
+                self.scope.push(Binding {
+                    prefix,
+                    uri: vspan,
+                    decl: aq.span,
+                });
+            } else if !decl {
                 let raw = aq.span.of(&self.text);
-                if plain.iter().any(|&k| self.attrs[k].0.of(&self.text) == raw) {
+                if self.attrs[first..]
+                    .iter()
+                    .any(|a| a.0.of(&self.text) == raw)
+                {
                     return fail("Attribute redefined");
                 }
                 if let (Some(colon), Front::Tree) = (aq.colon, self.front) {
                     prefixed.push((self.attrs.len(), colon));
                 }
-                plain.push(self.attrs.len());
+                self.attrs.push((aq.span, vspan));
             }
-            self.attrs.push((aq.span, vspan));
             self.grow();
             if self.raw() == '>' || self.looking_at("/>") {
                 break;
@@ -1283,43 +1318,84 @@ impl<const TEXT: bool> Parser<TEXT> {
             }
             self.skip_blanks()?;
         }
-        let mut name = elem;
-        if self.front == Front::Tree {
-            // A defaulted `xmlns:p` binds p even where the tag declares it
-            // (parser.c:9683-9697).
-            if !self.ns_defaults.is_empty() {
-                self.bind_ns_defaults(q);
-            }
-            // Names resolve once the tag's own declarations are in scope
-            // (parser.c:9735-9770).
-            name = self.tree_name(q);
-            for &(k, colon) in &prefixed {
-                let span = self.attrs[k].0;
-                self.attrs[k].0 = self.tree_name(QName {
-                    span,
-                    colon: Some(colon),
-                });
-            }
-            if plain.len() < self.attrs.len() - first {
-                for (w, &k) in plain.iter().enumerate() {
-                    self.attrs[first + w] = self.attrs[k];
-                }
-                self.attrs.truncate(first + plain.len());
-            }
+        if !self.ns_defaults.is_empty() {
+            self.bind_ns_defaults(q, bound);
         }
-        (self.tag_plain, self.tag_ns, self.tag_prefixed) = (plain, ns, prefixed);
-        Ok((elem, name, (first as u32, self.attrs.len() as u32)))
+        let (mut name, mut decls) = (elem, 0);
+        match self.front {
+            Front::Tree => {
+                // Names resolve once the tag's own declarations are in scope
+                // (parser.c:9735-9770).
+                name = self.tree_name(q);
+                for &(k, colon) in &prefixed {
+                    let span = self.attrs[k].0;
+                    self.attrs[k].0 = self.tree_name(QName {
+                        span,
+                        colon: Some(colon),
+                    });
+                }
+            }
+            Front::Reader if self.scope.len() > bound => decls = self.list_ns_defs(first, bound)?,
+            Front::Reader => {}
+        }
+        self.tag_prefixed = prefixed;
+        Ok((elem, name, (first as u32, self.attrs.len() as u32), decls))
     }
 
-    /// Brings the prefixes `q`'s DTD-defaulted `xmlns:` attributes bind
-    /// into scope. Cold: only an ATTLIST defaulting `xmlns:` gets here.
+    /// Pushes the declarations an ATTLIST defaults for `q` that nsPush
+    /// takes (parser.c:9661-9697): one the tag did not declare, whose
+    /// prefix is not bound in scope to the value it is compared against.
+    /// Cold: only an ATTLIST defaulting `xmlns` gets here.
     #[cold]
-    fn bind_ns_defaults(&mut self, q: QName) {
-        if let Some((prefix, ps)) = self.ns_defaults.get(q.span.of(&self.text))
-            && *prefix == q.colon.map(|c| c - q.span.start as usize)
-        {
-            self.scope.extend_from_slice(ps);
+    fn bind_ns_defaults(&mut self, q: QName, bound: usize) {
+        let Some(d) = self.ns_defaults.get(q.span.of(&self.text)) else {
+            return;
+        };
+        if d.prefix != q.colon.map(|c| c - q.span.start as usize) {
+            return;
         }
+        let text = &self.text;
+        for b in &d.decls {
+            let p = b.prefix.map(|s| s.of(text));
+            let same = |x: &&Binding| x.prefix.map(|s| s.of(text)) == p;
+            if self.scope[bound..].iter().any(|x| same(&x)) {
+                continue;
+            }
+            // xmlGetNamespace: an empty default namespace is none.
+            let uri = match p {
+                Some("xml") => Some(XML_NS),
+                _ => self.scope.iter().rev().find(same).map(|x| x.uri.of(text)),
+            }
+            .filter(|u| p.is_some() || !u.is_empty());
+            let against = if p.is_some() { d.first } else { b.uri };
+            if uri != Some(against.of(text)) {
+                self.scope.push(*b);
+            }
+        }
+    }
+
+    /// Lists the bindings the tag made, from `scope[bound]` on, ahead of
+    /// its attributes, as its nsDef, which `xmlNewNs` builds without an
+    /// `xml` binding to the XML namespace (SAX2.c:2298-2310).
+    #[cold]
+    fn list_ns_defs(&mut self, first: usize, bound: usize) -> R<u32> {
+        let mut listed = Vec::new();
+        for k in bound..self.scope.len() {
+            let b = self.scope[k];
+            if b.prefix.is_some_and(|s| s.of(&self.text) == "xml") && b.uri.of(&self.text) == XML_NS
+            {
+                continue;
+            }
+            // A default is listed at every tag it applies to; its own copy
+            // of the name keeps `attrs` shorter than `text`.
+            let start = self.text.len();
+            self.text
+                .extend_from_within(b.decl.start as usize..b.decl.end as usize);
+            listed.push((Span::tail(start, &self.text)?, b.uri));
+        }
+        let n = listed.len() as u32;
+        self.attrs.splice(first..first, listed);
+        Ok(n)
     }
 
     /// A tree node's name for `q`: its local part when its prefix is bound,
@@ -1329,7 +1405,12 @@ impl<const TEXT: bool> Parser<TEXT> {
             return q.span;
         };
         let p = &self.text[q.span.start as usize..colon];
-        if p == "xml" || self.scope.iter().any(|s| s.of(&self.text) == p) {
+        if p == "xml"
+            || self
+                .scope
+                .iter()
+                .any(|b| b.prefix.is_some_and(|s| s.of(&self.text) == p))
+        {
             q.local()
         } else {
             q.span
@@ -1615,8 +1696,9 @@ fn valid_default(ty: AttType, v: &str) -> bool {
 /// `xmlGetProp` splits its key with `xmlSplitQName2`, which cuts `p:` that
 /// the declaration's `xmlSplitQName` kept whole, so that one is lost.
 /// `xmlTextReaderGetAttribute` asks the DTD for an unprefixed key other
-/// than `xmlns`; a prefixed one it resolves through the namespace, which
-/// the reader front does not model.
+/// than `xmlns`, reads `xmlns` and `xmlns:p` from nsDef, and resolves any
+/// other prefixed key through the namespace, which the reader front does
+/// not model.
 fn reachable_default(front: Front, attr: &str) -> bool {
     match front {
         Front::Tree => attr.len() == 1 || attr.find(':') != Some(attr.len() - 1),
@@ -2410,20 +2492,32 @@ impl<const TEXT: bool> Parser<TEXT> {
             // the first declaration wins, defaulted or not.
             if let Entry::Vacant(v) = self.special.entry((elem.clone(), attr)) {
                 let attr = v.key().1.as_str();
-                if let (Some(_), Front::Tree, Some(p)) =
-                    (default, self.front, attr.strip_prefix("xmlns:"))
-                {
-                    let start = self.text.len();
-                    self.text.push_str(p);
-                    let span = Span::tail(start, &self.text)?;
-                    // xmlAddDefAttrs keys the element by xmlSplitQName3, the
-                    // start tag looks it up by xmlParseQName (parser.c:1201-1240).
-                    let prefix = elem.find(':').filter(|&i| i > 0);
-                    let d = self
-                        .ns_defaults
-                        .entry(elem.clone())
-                        .or_insert((prefix, Vec::new()));
-                    d.1.push(span);
+                if let Some(value) = default {
+                    let first = *self.first_default.entry(elem.clone()).or_insert(value);
+                    if attr == "xmlns" || attr.starts_with("xmlns:") {
+                        let start = self.text.len();
+                        self.text.push_str(attr);
+                        let decl = Span::tail(start, &self.text)?;
+                        let prefix = (decl.len() > 5).then_some(Span {
+                            start: decl.start + 6,
+                            end: decl.end,
+                        });
+                        // xmlAddDefAttrs keys the element by xmlSplitQName3, the
+                        // start tag looks it up by xmlParseQName (parser.c:1201-1240).
+                        let d =
+                            self.ns_defaults
+                                .entry(elem.clone())
+                                .or_insert_with(|| NsDefaults {
+                                    prefix: elem.find(':').filter(|&i| i > 0),
+                                    first,
+                                    decls: Vec::new(),
+                                });
+                        d.decls.push(Binding {
+                            prefix,
+                            uri: value,
+                            decl,
+                        });
+                    }
                 }
                 // An invalid default is dropped, its declaration kept
                 // (xmlAddAttributeDecl).

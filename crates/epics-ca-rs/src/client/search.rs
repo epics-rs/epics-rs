@@ -48,9 +48,10 @@ use epics_libcom_rs::cfmt::CFloat;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Snippet of a UDP/TCP search-response datagram, plus the address it
-/// arrived from. Used to feed nameserver TCP responses through the same
+/// arrived from and the minor its name-service circuit's server declared
+/// before it. Used to feed nameserver TCP responses through the same
 /// `handle_udp_response` parser as plain UDP search replies.
-type ParsedDatagram = (Vec<u8>, SocketAddr);
+type ParsedDatagram = (Vec<u8>, SocketAddr, u16);
 
 /// Send `buf` toward `addr`, expanding to a per-interface fanout when the
 /// destination is the limited broadcast `255.255.255.255` or an IPv4
@@ -1010,7 +1011,7 @@ pub(crate) async fn run_search_engine(
 /// crate calls it outside the gate tests. It was the sole engine on
 /// `exec_backend` while `SearchTransport` had no UDP variant there.
 #[cfg_attr(
-    any(not(test), exec_backend),
+    not(test),
     expect(
         dead_code,
         reason = "\
@@ -1151,7 +1152,7 @@ async fn run_engine(
             }
 
             tcp_dgram = tcp_response_rx.recv() => {
-                let Some((bytes, src)) = tcp_dgram else { continue };
+                let Some((bytes, src, minor)) = tcp_dgram else { continue };
                 // same ordering guarantee as the UDP arm — drain
                 // queued `SearchRequest`s (notably `Schedule{Reconnect}`)
                 // so a stale `resolved` entry cannot survive into the
@@ -1163,7 +1164,7 @@ async fn run_engine(
                 }
                 // TCP nameserver path uses the libca-equivalent
                 // SEARCH-reply contract (no per-reply VERSION header).
-                handle_tcp_response(&mut state, &bytes, src, &response_tx);
+                handle_tcp_response(&mut state, &bytes, src, minor, &response_tx);
             }
 
             _ = tick.tick() => {
@@ -1321,7 +1322,7 @@ enum NameserverCircuitEnd {
 /// shut the socket down.
 ///
 /// The data circuit gets the same guarantee from a different owner:
-/// `transport::spawn_guarded_pump`'s `CircuitDeathGuard` reports the first half
+/// `transport::close::store`'s pumps' `CircuitDeathGuard` reports the first half
 /// to exit, and the transport manager drops the whole `ServerConnection`, which
 /// aborts the other half.
 async fn serve_nameserver_circuit(
@@ -1363,7 +1364,7 @@ async fn serve_nameserver_circuit(
     // verdict that C's send watchdog defers to. A peer that will not take the
     // handshake inside `EPICS_CA_CONN_TMO` is retired, and the caller redials.
     if !matches!(
-        super::transport::send_on_circuit(&mut writer, &handshake, || {
+        super::transport::send_on_circuit(&mut writer, &handshake, &mut || {
             super::transport::OnStall::Stop
         })
         .await,
@@ -1379,7 +1380,12 @@ async fn serve_nameserver_circuit(
     // bytes out through `write_tx` — and it is why the reader can own the
     // liveness rule without owning the socket's send half.
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<()>();
+    // And the other way: the pump's send tells the reader's watchdog.
+    let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<PumpNotice>();
+    // Dropped with the reader, however it ends; see `pump_send`.
+    let (reader_alive, mut reader_gone) = tokio::sync::oneshot::channel::<()>();
     let read_task = reactor.spawn(async move {
+        let _reader_alive = reader_alive;
         let mut buf = vec![0u8; 8192];
         let mut accumulated: Vec<u8> = Vec::new();
         // The client's one receive-side body limit
@@ -1393,9 +1399,29 @@ async fn serve_nameserver_circuit(
         // toward the announced 4 GiB while the data circuit refused
         // the same frame.
         let mut body_policy = super::transport::RecvBodyPolicy::new();
+        // libca `tcpiiu::minorProtocolVersion` of a name-service circuit,
+        // which `SearchDestTCP::searchRequest` creates with
+        // `CA_UKN_MINOR_VERSION` (`tcpiiu.cpp:2170-2172`).
+        let mut circuit_minor = CA_UKN_MINOR_VERSION;
         loop {
             watchdog.note_iteration();
             let n = tokio::select! {
+                // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
+                // 200-214`), as on the data circuit, but without the
+                // transition's cancel: this circuit is retired on the
+                // watchdog's verdict rather than held unresponsive, so a
+                // cancelled watchdog would hold a dead name server forever.
+                Some(notice) = stall_rx.recv() => {
+                    match notice {
+                        PumpNotice::Stalled => {
+                            if watchdog.send_timeout() && echo_tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        PumpNotice::BacklogMoved => watchdog.send_backlog_progress(),
+                    }
+                    continue;
+                }
                 _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()),
                     if watchdog.is_armed() =>
                 {
@@ -1447,8 +1473,7 @@ async fn serve_nameserver_circuit(
                     Ok(n) => n,
                 },
             };
-            // Any byte proves the peer is alive, an ECHO reply included.
-            watchdog.data_arrived();
+            watchdog.message_arrived();
             accumulated.extend_from_slice(&buf[..n]);
             // Bytes owed to an already-refused oversize message are
             // consumed before framing resumes.
@@ -1480,6 +1505,7 @@ async fn serve_nameserver_circuit(
             // which drops the read_task and lets the reconnect path
             // rebuild.
             let mut bad_frame = None;
+            let mut reprobe = false;
             loop {
                 match super::transport::next_frame(&accumulated[consumed..]) {
                     super::transport::Frame::Incomplete => break,
@@ -1488,7 +1514,9 @@ async fn serve_nameserver_circuit(
                         break;
                     }
                     super::transport::Frame::Header {
-                        hdr_size, body_len, ..
+                        hdr,
+                        hdr_size,
+                        body_len,
                     } => {
                         let msg_size = hdr_size + body_len;
                         // Over-limit message: ignored, never fatal —
@@ -1500,7 +1528,7 @@ async fn serve_nameserver_circuit(
                         if body_policy.refuses(addr, body_len) {
                             if consumed > 0 {
                                 let frame_bytes = accumulated[..consumed].to_vec();
-                                let _ = resp_tx.send((frame_bytes, addr));
+                                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                                 accumulated.drain(..consumed);
                                 consumed = 0;
                             }
@@ -1515,14 +1543,39 @@ async fn serve_nameserver_circuit(
                         if accumulated.len() - consumed < msg_size {
                             break;
                         }
+                        // As on the data circuit, only the ECHO reply (or a
+                        // pre-V4.3 server's READ_SYNC) answers the probe.
+                        if (hdr.cmmd == CA_PROTO_ECHO || hdr.cmmd == CA_PROTO_READ_SYNC)
+                            && matches!(
+                                watchdog.probe_answered(),
+                                super::transport::ProbeAnswer::Late
+                            )
+                        {
+                            reprobe = true;
+                        }
+                        // `versionRespNotify` (`tcpiiu.cpp:2196-2199`): the
+                        // replies before this VERSION go out under the old
+                        // minor, so each batch carries one minor.
+                        if hdr.cmmd == CA_PROTO_VERSION {
+                            if consumed > 0 {
+                                let frame_bytes = accumulated[..consumed].to_vec();
+                                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
+                                accumulated.drain(..consumed);
+                                consumed = 0;
+                            }
+                            circuit_minor = declared_minor(&hdr);
+                        }
                         consumed += msg_size;
                     }
                 }
             }
             if consumed > 0 {
                 let frame_bytes = accumulated[..consumed].to_vec();
-                let _ = resp_tx.send((frame_bytes, addr));
+                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                 accumulated.drain(..consumed);
+            }
+            if reprobe && echo_tx.send(()).is_err() {
+                break;
             }
             if let Some(reason) = bad_frame {
                 tracing::warn!(
@@ -1544,29 +1597,11 @@ async fn serve_nameserver_circuit(
     // skipped the cleanup and leaked the read task per
     // nameserver on every shutdown.
     let mut shutdown = false;
-    // The pump's stall policy, shared by both send sites below. A name server
-    // has no `connectedList` to move, so C falls through the marking block in
-    // `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing
-    // to record here beyond one warning. What the policy is really for is
-    // regaining control: before it, a send to a peer that had stopped reading
-    // parked inside `write_all` with no deadline, so the pump never came back
-    // to look at `read_task`, and the reader's echo-watchdog verdict — the
-    // one thing entitled to retire this circuit — could not end the pump.
-    let mut stall_warned = false;
-    let mut on_stall = || {
-        if read_task.is_finished() {
-            return super::transport::OnStall::Stop;
-        }
-        if !stall_warned {
-            stall_warned = true;
-            tracing::warn!(
-                nameserver = %addr,
-                "EPICS_CA_NAME_SERVERS peer did not drain our send within \
-                 EPICS_CA_CONN_TMO; keeping the circuit while the receive \
-                 watchdog decides"
-            );
-        }
-        super::transport::OnStall::Resume
+    // The pump's send policy, shared by both send sites below.
+    let mut watch = PumpWatch {
+        addr,
+        notices: &stall_tx,
+        stall_warned: false,
     };
     'pump: loop {
         tokio::select! {
@@ -1575,10 +1610,7 @@ async fn serve_nameserver_circuit(
                     shutdown = true;
                     break 'pump;
                 };
-                if !matches!(
-                    super::transport::send_on_circuit(&mut writer, &bytes, &mut on_stall).await,
-                    super::transport::SendEnd::OnWire
-                ) {
+                if !pump_send(&mut writer, &bytes, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1592,16 +1624,8 @@ async fn serve_nameserver_circuit(
                     // below ends the pump.
                     break 'pump;
                 }
-                let echo = CaHeader::new(CA_PROTO_ECHO);
-                if !matches!(
-                    super::transport::send_on_circuit(
-                        &mut writer,
-                        &echo.to_bytes(),
-                        &mut on_stall
-                    )
-                    .await,
-                    super::transport::SendEnd::OnWire
-                ) {
+                let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+                if !pump_send(&mut writer, &echo, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1616,6 +1640,61 @@ async fn serve_nameserver_circuit(
         NameserverCircuitEnd::Shutdown
     } else {
         NameserverCircuitEnd::Retired
+    }
+}
+
+/// One pump send, ended early by the reader's exit: its echo watchdog is the
+/// one thing entitled to retire the circuit, and a send to a peer that has
+/// stopped reading must not hold the pump past that verdict. `true` once the
+/// bytes are on the wire.
+async fn pump_send<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    watch: &mut PumpWatch<'_>,
+    reader_gone: &mut tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    tokio::select! {
+        end = super::transport::send_on_circuit(writer, bytes, watch) => {
+            matches!(end, super::transport::SendEnd::OnWire)
+        }
+        _ = reader_gone => false,
+    }
+}
+
+/// What the name-service pump's send tells its reader's watchdog.
+enum PumpNotice {
+    Stalled,
+    BacklogMoved,
+}
+
+/// The name-service pump's answers to `send_on_circuit`. A name server has
+/// no `connectedList` to move, so C falls through the marking block in
+/// `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing to
+/// mark here: the stall goes to the reader's watchdog and one warning to the
+/// log.
+struct PumpWatch<'a> {
+    addr: SocketAddr,
+    notices: &'a mpsc::UnboundedSender<PumpNotice>,
+    stall_warned: bool,
+}
+
+impl super::transport::SendWatch for PumpWatch<'_> {
+    fn stalled(&mut self) -> super::transport::OnStall {
+        let _ = self.notices.send(PumpNotice::Stalled);
+        if !self.stall_warned {
+            self.stall_warned = true;
+            tracing::warn!(
+                nameserver = %self.addr,
+                "EPICS_CA_NAME_SERVERS peer did not drain our send within \
+                 EPICS_CA_CONN_TMO; keeping the circuit while the receive \
+                 watchdog decides"
+            );
+        }
+        super::transport::OnStall::Wait
+    }
+
+    fn backlog_moved(&mut self) {
+        let _ = self.notices.send(PumpNotice::BacklogMoved);
     }
 }
 
@@ -1839,7 +1918,7 @@ fn handle_udp_response(
     src: SocketAddr,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
-    handle_search_response(state, data, src, response_tx);
+    handle_search_response(state, data, src, ReplyMinor::Payload, response_tx);
 }
 
 /// C `libca/tcpiiu.cpp::searchRespNotify` accepts TCP search replies
@@ -1853,15 +1932,36 @@ fn handle_tcp_response(
     state: &mut SearchEngineState,
     data: &[u8],
     src: SocketAddr,
+    circuit_minor: u16,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
-    handle_search_response(state, data, src, response_tx);
+    handle_search_response(
+        state,
+        data,
+        src,
+        ReplyMinor::Circuit(circuit_minor),
+        response_tx,
+    );
+}
+
+/// Where a SEARCH reply's server minor, which seeds the circuit the reply
+/// finds (`tcpiiu.cpp:697`), comes from.
+#[derive(Clone, Copy)]
+enum ReplyMinor {
+    /// The reply's first two payload bytes, `CA_UKN_MINOR_VERSION` for a
+    /// payload shorter than 4 bytes: `udpiiu::searchRespAction`
+    /// (`udpiiu.cpp:691-705`).
+    Payload,
+    /// The name-service circuit's own minor: `tcpiiu::searchRespNotify`
+    /// (`tcpiiu.cpp:2203-2220`).
+    Circuit(u16),
 }
 
 fn handle_search_response(
     state: &mut SearchEngineState,
     data: &[u8],
     src: SocketAddr,
+    reply_minor: ReplyMinor,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
     if data.len() < CaHeader::SIZE {
@@ -2058,7 +2158,20 @@ fn handle_search_response(
                         }
                     }
                     state.resolved.insert(cid, (pv_name, server_addr));
-                    let _ = response_tx.send(SearchResponse::Found { cid, server_addr });
+                    let minor = match reply_minor {
+                        ReplyMinor::Payload if hdr.postsize >= 4 => {
+                            let body = &data[offset + CaHeader::SIZE..];
+                            body.get(..2)
+                                .map_or(CA_UKN_MINOR_VERSION, |b| u16::from_be_bytes([b[0], b[1]]))
+                        }
+                        ReplyMinor::Payload => CA_UKN_MINOR_VERSION,
+                        ReplyMinor::Circuit(minor) => minor,
+                    };
+                    let _ = response_tx.send(SearchResponse::Found {
+                        cid,
+                        server_addr,
+                        minor,
+                    });
                 }
                 // Duplicate-detect was here; moved above the
                 // penalty / breaker gates.
@@ -3491,6 +3604,7 @@ mod tests {
             Some(SearchResponse::Found {
                 cid: found_cid,
                 server_addr: found_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid, "the reply must resolve the scheduled cid");
                 assert_eq!(
@@ -3537,11 +3651,6 @@ mod tests {
     ///
     /// SAFETY: `std::env::set_var` in a multi-threaded process; every caller
     /// is `#[serial_test::serial]`, the same key `conn_tmo_env_tests` uses.
-    ///
-    /// Carries the callers' own gate: both tests that shrink the timers dial
-    /// a TCP circuit, so they are compiled out under `exec_backend` and this
-    /// helper would be dead code there.
-    #[cfg(tokio_backend)]
     fn shrink_circuit_timers(secs: u64) -> Duration {
         // SAFETY: as above — every caller is `#[serial_test::serial]`.
         unsafe { std::env::set_var("EPICS_CA_CONN_TMO", secs.to_string()) };
@@ -3744,6 +3853,343 @@ mod tests {
         );
     }
 
+    /// A send stall on the name-service circuit puts its receive watchdog on
+    /// the echo window and requests a probe then, as C's
+    /// `tcpRecvWatchdog::sendTimeoutNotify` does (`tcpRecvWatchdog.cpp:
+    /// 200-214`), rather than leaving it on the idle deadline the last byte
+    /// received set.
+    ///
+    /// The peer reads nothing, so the pump stalls about one `CONN_TMO` after
+    /// accept; it sends one header at 0.9 `CONN_TMO`, so the idle deadline
+    /// falls at that header plus `CONN_TMO`, and starts draining at 1.3
+    /// `CONN_TMO`. The probe must arrive before that idle deadline, which is
+    /// the earliest a watchdog that ignores the stall can request it.
+    ///
+    /// Tokio backend only: the thread backend's writer pump ends the circuit
+    /// at its own send deadline (`PumpConfig::send_timeout`, `CONN_TMO` in
+    /// `dial_ca`), so the peer reads EOF before any probe, where C keeps the
+    /// circuit (`tcpiiu::sendTimeoutNotify`, tcpiiu.cpp:879-888).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_send_stall_requests_the_name_server_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let conn_tmo = shrink_circuit_timers(3);
+        let ns_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // More than loopback's send and receive buffers hold, so the pump
+        // stalls; 0xFF never occurs in an ECHO header.
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..32 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let _circuit = tokio::spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+        });
+
+        let (mut stream, _peer) = ns_listener.accept().await.expect("accept");
+        let accepted = tokio::time::Instant::now();
+        tokio::time::sleep(conn_tmo.mul_f64(0.9)).await;
+        stream
+            .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
+            .await
+            .expect("write a header");
+        let idle_deadline = tokio::time::Instant::now() + conn_tmo;
+        tokio::time::sleep_until(accepted + conn_tmo.mul_f64(1.3)).await;
+
+        let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+        let mut seen: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        let probed = tokio::time::timeout(conn_tmo * 4, async {
+            loop {
+                let n = stream.read(&mut buf).await.expect("read");
+                assert_ne!(n, 0, "the circuit closed before probing");
+                let chunk = &buf[..n];
+                if chunk.iter().all(|&b| b == 0xFF) {
+                    seen.clear();
+                    continue;
+                }
+                seen.extend_from_slice(chunk);
+                if seen.windows(echo.len()).any(|w| w == echo) {
+                    return tokio::time::Instant::now();
+                }
+                let keep = seen.len().saturating_sub(echo.len() - 1);
+                seen.drain(..keep);
+            }
+        })
+        .await
+        .expect("the circuit never probed");
+        assert!(
+            probed < idle_deadline,
+            "the probe arrived {:?} after the idle deadline; a send stall at \
+             about {conn_tmo:?} after accept should have requested it",
+            probed - idle_deadline
+        );
+        drop(outgoing_tx);
+    }
+
+    /// A name server that stops reading is retired while the pump is parked
+    /// in a send that can never finish. That send's watchdog reports once and
+    /// then waits, so it is the reader's exit that must end the pump.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_name_server_that_stops_reading_is_retired_mid_send() {
+        use tokio::net::TcpListener;
+
+        let conn_tmo = shrink_circuit_timers(1);
+        let ns_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // More than loopback's send and receive buffers hold.
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..32 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let circuit = tokio::spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+        });
+        // Accepted and never read.
+        let (_stream, _peer) = ns_listener.accept().await.expect("accept");
+
+        let budget = conn_tmo
+            + crate::client::transport::CircuitWatchdog::retire_bound()
+            + Duration::from_secs(2);
+        let end = tokio::time::timeout(budget, circuit)
+            .await
+            .expect("the pump outlived its reader's verdict")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
+        drop(outgoing_tx);
+    }
+
+    /// A name server that keeps taking a long backlog of searches but answers
+    /// nothing keeps its circuit while the backlog moves, since the probe is
+    /// queued behind it, and is retired one echo window after it stops: C's
+    /// `sendBacklogProgressNotify` holds for a name-service `tcpiiu` too.
+    #[epics_macros_rs::epics_test]
+    #[serial_test::serial]
+    async fn a_name_server_taking_a_search_backlog_is_kept_until_it_drains() {
+        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        shrink_circuit_timers(1);
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // Three times what loopback's send and receive buffers can hold.
+        const BACKLOG: usize = 32 << 20;
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..BACKLOG >> 20 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = Reactor::current().expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let circuit_reactor = reactor.clone();
+        let circuit = reactor.spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
+        });
+        // At most 3.2 MiB/s, so the backlog takes ten seconds or more.
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut buf = vec![0u8; 64 << 10];
+            let mut taken = 0;
+            let mut drained_tx = Some(drained_tx);
+            while !halt.load(Ordering::SeqCst) {
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => taken += n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+                if taken >= BACKLOG
+                    && let Some(tx) = drained_tx.take()
+                {
+                    let _ = tx.send(Instant::now());
+                }
+                if drained_tx.is_some() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        sleep_until(start + bound + Duration::from_secs(2)).await;
+        assert!(
+            !circuit.is_finished(),
+            "the circuit was retired while its name server was still taking the backlog"
+        );
+        let drained_at = drained_rx
+            .await
+            .expect("the name server takes the whole backlog");
+        let end = timeout_at(drained_at + bound + Duration::from_secs(1), circuit)
+            .await
+            .expect("the circuit outlived its unanswered probe")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
+        stop.store(true, Ordering::SeqCst);
+        peer.join().expect("the mock name server panicked");
+        drop(outgoing_tx);
+    }
+
+    /// Only the ECHO reply answers a name server's probe, as on the data
+    /// circuit (C `cac.cpp:73-87`, `:841-847`). The peer answers every probe
+    /// for longer than the retire bound, then leaves one unanswered and sends
+    /// VERSION headers every 300 ms: the circuit is retired one echo window
+    /// after that probe, inside the retire bound.
+    #[epics_macros_rs::epics_test]
+    #[serial_test::serial]
+    async fn only_the_echo_reply_answers_a_name_servers_probe() {
+        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use std::io::{Read, Write};
+
+        shrink_circuit_timers(1);
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(1);
+        let reactor = Reactor::current().expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        let answer_until = start + bound + Duration::from_secs(2);
+        let circuit_reactor = reactor.clone();
+        let circuit = reactor.spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
+        });
+        let (unanswered_tx, unanswered_rx) = tokio::sync::oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+            let version = CaHeader::new(CA_PROTO_VERSION).to_bytes();
+            let mut buf = vec![0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut unanswered_tx = Some(unanswered_tx);
+            let mut next_chatter = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return,
+                }
+                // The client sends only standard 16-byte headers.
+                while pending.len() >= 16 {
+                    let cmmd = u16::from_be_bytes([pending[0], pending[1]]);
+                    let len = 16 + usize::from(u16::from_be_bytes([pending[2], pending[3]]));
+                    if pending.len() < len {
+                        break;
+                    }
+                    pending.drain(..len);
+                    if cmmd != CA_PROTO_ECHO {
+                        continue;
+                    }
+                    if Instant::now() < answer_until {
+                        if stream.write_all(&echo).is_err() {
+                            return;
+                        }
+                    } else if let Some(tx) = unanswered_tx.take() {
+                        let now = Instant::now();
+                        let _ = tx.send(now);
+                        next_chatter = Some(now);
+                    }
+                }
+                if let Some(at) = next_chatter
+                    && Instant::now() >= at
+                {
+                    if stream.write_all(&version).is_err() {
+                        return;
+                    }
+                    next_chatter = Some(at + Duration::from_millis(300));
+                }
+            }
+        });
+
+        sleep_until(answer_until).await;
+        assert!(
+            !circuit.is_finished(),
+            "the circuit was retired while its name server answered every probe"
+        );
+        let unanswered_at = unanswered_rx
+            .await
+            .expect("the circuit probes after the answering phase");
+        let end = timeout_at(unanswered_at + bound + Duration::from_secs(1), circuit)
+            .await
+            .expect("a header other than the ECHO reply answered the probe")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
+        peer.join().expect("the mock name server panicked");
+        drop(outgoing_tx);
+    }
+
     /// The name-service circuit reassembles a reply the kernel tore across
     /// read syscalls — the property its reader's framing exists for, and the
     /// one the fold onto `transport::next_frame` had to preserve.
@@ -3842,7 +4288,9 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(20), async {
             while found.len() < 2 {
                 match resp_rx.recv().await {
-                    Some(SearchResponse::Found { cid, server_addr }) => {
+                    Some(SearchResponse::Found {
+                        cid, server_addr, ..
+                    }) => {
                         if !found.iter().any(|(c, _)| *c == cid) {
                             found.push((cid, server_addr));
                         }
@@ -3870,6 +4318,120 @@ mod tests {
             found,
             vec![first, second],
             "each cid must resolve to the server its own message named"
+        );
+    }
+
+    /// A name-service reply seeds its find with the name-service circuit's
+    /// own minor (`tcpiiu::searchRespNotify`, `tcpiiu.cpp:2203-2220`), not the
+    /// reply's payload: `CA_UKN_MINOR_VERSION` before the name server's
+    /// VERSION, its declared minor after (`:2196-2199`). The two replies and
+    /// the VERSION between them arrive in one read.
+    #[epics_macros_rs::epics_test]
+    async fn a_name_server_reply_carries_its_circuit_s_minor() {
+        use std::io::{Read, Write};
+
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let before: (u32, SocketAddr) = (7101, "10.0.0.21:5064".parse().unwrap());
+        let after: (u32, SocketAddr) = (7102, "10.0.0.22:5064".parse().unwrap());
+        let pvs = ["TEST:CA:NSMINOR:BEFORE", "TEST:CA:NSMINOR:AFTER"];
+        const NS_MINOR: u16 = 11;
+
+        // A `std` peer, so the test runs on both backends. It holds the
+        // circuit open after answering, until the client closes it.
+        let _ns = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("mock NS: accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("read timeout");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            let mut buf = vec![0u8; 8192];
+            let mut seen: Vec<u8> = Vec::new();
+            let mut answered = false;
+            while Instant::now() < give_up {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                if answered {
+                    continue;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                if !pvs
+                    .iter()
+                    .all(|pv| seen.windows(pv.len()).any(|w| w == pv.as_bytes()))
+                {
+                    continue;
+                }
+                let mut version = CaHeader::new(CA_PROTO_VERSION);
+                version.count = NS_MINOR;
+                let mut wire = search_reply(before.0, before.1);
+                wire.extend_from_slice(&version.to_bytes());
+                wire.extend_from_slice(&search_reply(after.0, after.1));
+                if stream.write_all(&wire).is_err() {
+                    return;
+                }
+                answered = true;
+            }
+        });
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+        let engine = name_servers_only_search_engine(
+            reactor.clone(),
+            vec![ns_entry(ns_addr)],
+            req_rx,
+            resp_tx,
+            std::sync::Arc::new(dashmap::DashMap::new()),
+        )
+        .expect("name-servers-only engine must build with a non-empty NS list");
+        let engine_handle = reactor.spawn(engine);
+        for ((cid, _), pv) in [before, after].iter().zip(pvs) {
+            req_tx
+                .send(SearchRequest::Schedule {
+                    cid: *cid,
+                    pv_name: pv.into(),
+                    reason: SearchReason::Initial,
+                })
+                .expect("schedule send");
+        }
+
+        let mut found: Vec<(u32, u16)> = Vec::new();
+        let outcome = epics_base_rs::runtime::task::timeout(Duration::from_secs(20), async {
+            while found.len() < 2 {
+                match resp_rx.recv().await {
+                    Some(SearchResponse::Found { cid, minor, .. }) => {
+                        if !found.iter().any(|(c, _)| *c == cid) {
+                            found.push((cid, minor));
+                        }
+                    }
+                    Some(SearchResponse::MultiplyDefined { pv_name, .. }) => {
+                        panic!("{pv_name} resolved as MultiplyDefined; one reply each was sent")
+                    }
+                    None => panic!("search-response channel closed before both replies arrived"),
+                }
+            }
+        })
+        .await;
+        engine_handle.abort();
+        outcome.unwrap_or_else(|_| panic!("both cids must resolve; resolved {found:?}"));
+        found.sort_by_key(|(cid, _)| *cid);
+        assert_eq!(
+            found,
+            vec![(before.0, CA_UKN_MINOR_VERSION), (after.0, NS_MINOR)],
+            "each find carries the minor its circuit held when the reply came"
         );
     }
 
@@ -3935,7 +4497,13 @@ mod tests {
 
         // 1. Channel finds server A and connects.
         schedule_initial(&mut state, cid, pv);
-        handle_tcp_response(&mut state, &search_reply(cid, server_a), server_a, &resp_tx);
+        handle_tcp_response(
+            &mut state,
+            &search_reply(cid, server_a),
+            server_a,
+            CA_MINOR_VERSION,
+            &resp_tx,
+        );
         match resp_rx.try_recv() {
             Ok(SearchResponse::Found { server_addr, .. }) => {
                 assert_eq!(server_addr, server_a);
@@ -3977,7 +4545,13 @@ mod tests {
             "Schedule{{Reconnect}} must invalidate the stale resolved \
              entry before the server-B reply is parsed"
         );
-        handle_tcp_response(&mut state, &search_reply(cid, server_b), src_b, &resp_tx);
+        handle_tcp_response(
+            &mut state,
+            &search_reply(cid, server_b),
+            src_b,
+            CA_MINOR_VERSION,
+            &resp_tx,
+        );
 
         // 4. The server-B reply must resolve as Found, never as a
         //    false MultiplyDefined.
@@ -4032,6 +4606,7 @@ mod tests {
             Ok(SearchResponse::Found {
                 cid: found_cid,
                 server_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid);
                 assert_eq!(server_addr, server);
@@ -4083,6 +4658,7 @@ mod tests {
             Ok(SearchResponse::Found {
                 cid: found_cid,
                 server_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid);
                 assert_eq!(server_addr, server);

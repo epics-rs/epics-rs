@@ -5,6 +5,7 @@
 ### Breaking
 
 - base: `RecordInstance::watchdog_generation` removed; the histogram watchdog is a restartable callback cell, which a re-arm restarts instead of leaving the old tick pending.
+- CA client: `CaChannel::receive_watchdog_delay` returns `Option<Duration>`, the time left before the circuit's receive watchdog acts, and `None` where `ca_receive_watchdog_delay` gives `-DBL_MAX`; it returned the time since the last receive.
 
 ## v0.35.0 — 2026-11-27
 

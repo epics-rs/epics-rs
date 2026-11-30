@@ -13,7 +13,7 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, decode_dbr};
 
-use super::types::TransportCommand;
+use super::types::{CircuitIo, TransportCommand};
 
 /// Producer routing decision for a value snapshot, computed
 /// atomically against the pause flag (see [`CoalesceSlot::route_value`]).
@@ -656,14 +656,15 @@ impl SubscriptionRegistry {
         element_count: u32,
         native_changed: bool,
         server_addr: std::net::SocketAddr,
-        // Minor protocol version of the circuit this restore rides. C
-        // resolves the wire count per request from it
+        // The circuit this restore rides. C resolves the wire count per
+        // request from its minor protocol version
         // (`subscr.getCount(guard, CA_V413(minorProtocolVersion))`,
         // `tcpiiu.cpp:1573`), so a reconnect to a peer with a different
         // version re-resolves rather than replaying the old wire count.
-        peer_minor: u16,
+        circuit: &Arc<CircuitIo>,
         transport_tx: &mpsc::UnboundedSender<TransportCommand>,
     ) -> (u32, u32) {
+        let peer_minor = circuit.server_minor();
         let mut restored = 0u32;
         let mut failed = 0u32;
         // Collect stale subids first (callback receiver dropped)
@@ -721,6 +722,7 @@ impl SubscriptionRegistry {
                     mask: rec.mask,
                     server_addr,
                     priority: rec.priority,
+                    circuit: circuit.clone(),
                 });
                 restored += 1;
             }
@@ -774,6 +776,13 @@ mod tests {
 
     fn addr() -> SocketAddr {
         "127.0.0.1:5064".parse().unwrap()
+    }
+
+    /// A circuit whose server declared CA minor `minor`.
+    fn circuit(minor: u16) -> Arc<CircuitIo> {
+        let io = CircuitIo::new();
+        io.set_server_minor(minor);
+        io
     }
 
     /// Builds a record plus its callback receiver. The caller must keep
@@ -878,7 +887,7 @@ mod tests {
             1,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -894,7 +903,7 @@ mod tests {
             3,
             true,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -936,7 +945,7 @@ mod tests {
             1,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -951,7 +960,7 @@ mod tests {
             1,
             true,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -980,8 +989,16 @@ mod tests {
 
         // Pre-V413 peer: the autosize 0 has no meaning there, so the
         // channel's native count (4) goes on the wire instead.
-        let (restored, _) =
-            reg.restore_for_channel(100, 7, DbFieldType::Short, 4, false, addr(), 12, &tx);
+        let (restored, _) = reg.restore_for_channel(
+            100,
+            7,
+            DbFieldType::Short,
+            4,
+            false,
+            addr(),
+            &circuit(12),
+            &tx,
+        );
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx).1, 4);
         // The cached cap itself is untouched — only the wire count changed.
@@ -989,8 +1006,16 @@ mod tests {
 
         // Same registry, reconnect onto a V413 peer: the 0 travels verbatim.
         reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
-        let (restored, _) =
-            reg.restore_for_channel(100, 8, DbFieldType::Short, 4, false, addr(), 13, &tx);
+        let (restored, _) = reg.restore_for_channel(
+            100,
+            8,
+            DbFieldType::Short,
+            4,
+            false,
+            addr(),
+            &circuit(13),
+            &tx,
+        );
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx).1, 0);
     }
@@ -1006,8 +1031,16 @@ mod tests {
         reg.add(rec);
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        let (restored, _) =
-            reg.restore_for_channel(100, 7, DbFieldType::Short, 4, false, addr(), 13, &tx);
+        let (restored, _) = reg.restore_for_channel(
+            100,
+            7,
+            DbFieldType::Short,
+            4,
+            false,
+            addr(),
+            &circuit(13),
+            &tx,
+        );
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx), (19, 4));
         assert_eq!(reg.get(1).unwrap().kind.request(), Some((19, 99)));
@@ -1030,7 +1063,7 @@ mod tests {
             5,
             true,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1057,7 +1090,7 @@ mod tests {
             5,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1075,7 +1108,7 @@ mod tests {
             1,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx2,
         );
         assert_eq!(restored, 1);
@@ -1100,7 +1133,7 @@ mod tests {
             5,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1114,7 +1147,7 @@ mod tests {
             2,
             true,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1163,7 +1196,7 @@ mod tests {
             4,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1709,7 +1742,7 @@ mod tests {
             1,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1724,7 +1757,7 @@ mod tests {
             3,
             false,
             addr(),
-            crate::protocol::CA_MINOR_VERSION,
+            &circuit(crate::protocol::CA_MINOR_VERSION),
             &tx,
         );
         assert_eq!(restored, 1);

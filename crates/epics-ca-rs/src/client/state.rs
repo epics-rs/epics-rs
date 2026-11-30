@@ -7,7 +7,7 @@ use std::time::Instant;
 use epics_base_rs::runtime::sync::broadcast;
 
 use crate::channel::AccessRights;
-use crate::client::types::ChannelSnapshots;
+use crate::client::types::{ChannelSnapshots, CircuitIo};
 use epics_base_rs::types::{DbFieldType, PvString};
 
 /// Channel lifecycle states
@@ -49,32 +49,74 @@ impl fmt::Display for ChannelState {
 
 /// Where a channel is in its lifecycle, as the coordinator holds it. A
 /// channel installed in its server carries the native type the server
-/// announced, so no installed channel is without one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// announced and the circuit it was installed on, so no installed channel
+/// is without either.
+#[derive(Clone)]
 pub(crate) enum Link {
     Searching,
-    Connecting,
-    Connected(DbFieldType),
-    Unresponsive(DbFieldType),
+    /// Its CreateChannel went to the transport, which has not yet said
+    /// which circuit carries it.
+    Creating,
+    /// Its CREATE_CHAN rides this circuit, as C's `tcpiiu::installChannel`
+    /// puts it on that iiu's create-pending list. The circuit's close sends
+    /// the channel back to search, so the circuit is open.
+    Connecting(Arc<CircuitIo>),
+    Connected(DbFieldType, Arc<CircuitIo>),
+    Unresponsive(DbFieldType, Arc<CircuitIo>),
     Disconnected,
 }
 
 impl Link {
-    pub fn state(self) -> ChannelState {
+    pub fn state(&self) -> ChannelState {
         match self {
             Self::Searching => ChannelState::Searching,
-            Self::Connecting => ChannelState::Connecting,
-            Self::Connected(_) => ChannelState::Connected,
-            Self::Unresponsive(_) => ChannelState::Unresponsive,
+            Self::Creating | Self::Connecting(_) => ChannelState::Connecting,
+            Self::Connected(..) => ChannelState::Connected,
+            Self::Unresponsive(..) => ChannelState::Unresponsive,
             Self::Disconnected => ChannelState::Disconnected,
         }
     }
 
-    /// The native type of a channel installed in its server.
-    pub fn installed(self) -> Option<DbFieldType> {
+    /// The circuit a channel installed in its server rides on.
+    pub fn circuit(&self) -> Option<&Arc<CircuitIo>> {
+        self.circuit_and_type().map(|(_, circuit)| circuit)
+    }
+
+    /// The native type and circuit of a channel installed in its server.
+    pub fn circuit_and_type(&self) -> Option<(DbFieldType, &Arc<CircuitIo>)> {
         match self {
-            Self::Connected(native) | Self::Unresponsive(native) => Some(native),
-            Self::Searching | Self::Connecting | Self::Disconnected => None,
+            Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
+                Some((*native, circuit))
+            }
+            Self::Searching | Self::Creating | Self::Connecting(_) | Self::Disconnected => None,
+        }
+    }
+
+    /// The circuit whose close takes this channel down: the one it is
+    /// installed on, or the one carrying its CREATE_CHAN (C counts both in
+    /// `tcpiiu::channelCount`).
+    pub fn carrier(&self) -> Option<&Arc<CircuitIo>> {
+        match self {
+            Self::Connecting(circuit) => Some(circuit),
+            _ => self.circuit(),
+        }
+    }
+
+    /// Whether this channel is installed on `io`.
+    pub fn installed_on(&self, io: &Arc<CircuitIo>) -> bool {
+        self.circuit().is_some_and(|on| Arc::ptr_eq(on, io))
+    }
+
+    /// Whether a create reply read on `io` answers this channel, as C's
+    /// `tcpiiu::connectNotify` accepts only a channel on that iiu's
+    /// create-pending list. A channel still `Creating` has no circuit to
+    /// compare and takes the reply of any open one, whose server did
+    /// allocate the channel.
+    pub fn awaits_reply_on(&self, io: &Arc<CircuitIo>) -> bool {
+        match self {
+            Self::Creating => io.is_open(),
+            Self::Connecting(on) => Arc::ptr_eq(on, io),
+            _ => false,
         }
     }
 }
@@ -407,6 +449,11 @@ mod announce_tests {
                 server_addr: ch.server_addr.unwrap(),
                 access_rights: GRANTED,
                 state: held_state,
+                writer: crate::client::types::DirectServerWriter {
+                    write_tx: epics_base_rs::runtime::sync::mpsc::unbounded_channel().0,
+                    pending_frames: Default::default(),
+                    io: crate::client::types::CircuitIo::new(),
+                },
                 server_minor: 13,
             },
         );
@@ -448,7 +495,10 @@ mod announce_tests {
             write: false,
         };
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Connected(DbFieldType::Double), revoked),
+            channel(
+                Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                revoked,
+            ),
             ChannelState::Connected,
             |ch, snapshots| {
                 ch.announce(
@@ -471,7 +521,10 @@ mod announce_tests {
     #[test]
     fn an_unresponsive_edge_is_published_before_it_is_announced() {
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Unresponsive(DbFieldType::Double), GRANTED),
+            channel(
+                Link::Unresponsive(DbFieldType::Double, CircuitIo::new()),
+                GRANTED,
+            ),
             ChannelState::Connected,
             |ch, snapshots| ch.announce(snapshots, ConnectionEvent::Disconnected),
         );
@@ -507,7 +560,10 @@ mod announce_tests {
     #[test]
     fn recovery_is_published_before_a_waiter_wakes() {
         let seen = announce_under_a_held_snapshot(
-            channel(Link::Connected(DbFieldType::Double), GRANTED),
+            channel(
+                Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                GRANTED,
+            ),
             ChannelState::Unresponsive,
             |ch, snapshots| ch.announce_connected(snapshots),
         );

@@ -615,6 +615,7 @@ pub(super) struct CircuitWatchdog {
     armed: bool,
     /// libca `tcpRecvWatchdog::beaconAnomaly`: while set, healthy beacons do
     /// not refresh the deadline, so it expires on its own schedule.
+    #[cfg(ca_beacon_monitor)]
     beacon_anomaly: bool,
     /// Wall-clock anchor for suspend detection, refreshed per loop iteration.
     last_iteration_at: std::time::SystemTime,
@@ -634,6 +635,7 @@ impl CircuitWatchdog {
             deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
             echo_pending: false,
             armed: true,
+            #[cfg(ca_beacon_monitor)]
             beacon_anomaly: false,
             last_iteration_at: std::time::SystemTime::now(),
             // 3× idle — large enough to ignore ordinary scheduling jitter,
@@ -674,22 +676,48 @@ impl CircuitWatchdog {
     /// counts, including an ECHO reply and a frame the parser later rejects.
     pub(super) fn data_arrived(&mut self) {
         self.echo_pending = false;
-        self.beacon_anomaly = false;
+        #[cfg(ca_beacon_monitor)]
+        {
+            self.beacon_anomaly = false;
+        }
         self.armed = true;
         self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.idle);
     }
 
     /// libca `beaconAnomalyNotify`: sticky flag, deadline untouched.
+    #[cfg(ca_beacon_monitor)]
     pub(super) fn beacon_anomaly(&mut self) {
         self.beacon_anomaly = true;
     }
 
     /// libca `beaconArrivalNotify`: refresh only when beacons are trusted and
     /// no probe is outstanding.
+    #[cfg(ca_beacon_monitor)]
     pub(super) fn beacon_arrived(&mut self) {
         if !self.beacon_anomaly && !self.echo_pending {
             self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.idle);
         }
+    }
+
+    /// C `recvDog.cancel()` as `unresponsiveCircuitNotify` does it on the
+    /// responsive → unresponsive transition (`tcpiiu.cpp:917`). Data arrival
+    /// re-arms it.
+    pub(super) fn cancel(&mut self) {
+        self.armed = false;
+    }
+
+    /// A send stalled for `EPICS_CA_CONN_TMO` — C
+    /// `tcpRecvWatchdog::sendTimeoutNotify` (`tcpRecvWatchdog.cpp:200-214`).
+    /// With no probe out, start one and put the deadline on the echo window;
+    /// returns whether it did, i.e. whether the caller owes the probe.
+    pub(super) fn send_timeout(&mut self) -> bool {
+        if self.echo_pending {
+            return false;
+        }
+        self.echo_pending = true;
+        self.armed = true;
+        self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.echo);
+        true
     }
 
     /// The deadline fired. Advances the state machine and says what the peer's
@@ -1300,15 +1328,15 @@ struct ServerConnection {
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     io: std::sync::Arc<CircuitIo>,
-    /// Beacon-arrival channel into `read_loop`. `false` = healthy
-    /// beacon (refresh idle watchdog deadline); `true` = anomaly
-    /// classified by `beacon_monitor` (set the in-loop flag so
-    /// subsequent healthy beacons don't refresh the deadline either,
-    /// causing the watchdog to expire on schedule and probe the
-    /// circuit then). Mirrors libca's `tcpRecvWatchdog` model — see
-    /// `TransportCommand::BeaconArrivalNotify` for full rationale.
+    /// Beacon-arrival notices into `read_loop`'s watchdog inbox.
+    /// `BeaconArrival` = healthy beacon (refresh idle watchdog deadline);
+    /// `BeaconAnomaly` = anomaly classified by `beacon_monitor` (set the
+    /// in-loop flag so subsequent healthy beacons don't refresh the
+    /// deadline either, causing the watchdog to expire on schedule and
+    /// probe the circuit then). Mirrors libca's `tcpRecvWatchdog` model —
+    /// see `TransportCommand::BeaconArrivalNotify` for full rationale.
     #[cfg(ca_beacon_monitor)]
-    beacon_arrival_tx: mpsc::UnboundedSender<bool>,
+    beacon_arrival_tx: mpsc::UnboundedSender<WatchdogNotice>,
     // Spawned via `runtime::task::spawn`, so typed as the seam handle.
     // Byte-identical to `tokio::task::JoinHandle` under the hosted default;
     // the executor's `JoinFuture` under `exec_backend`.
@@ -1973,7 +2001,11 @@ fn process_command(cmd: TransportCommand, connections: &mut HashMap<CircuitKey, 
             // each tcpiiu on the bhe's circuit list).
             for (key, conn) in connections.iter() {
                 if key.0 == server_addr {
-                    let _ = conn.beacon_arrival_tx.send(anomaly);
+                    let _ = conn.beacon_arrival_tx.send(if anomaly {
+                        WatchdogNotice::BeaconAnomaly
+                    } else {
+                        WatchdogNotice::BeaconArrival
+                    });
                 }
             }
         }
@@ -2167,14 +2199,14 @@ async fn connect_server(
     // `CircuitResponsive` from the read loop can never be enqueued ahead
     // of a `CircuitUnresponsive` still in flight from the write loop.
     let unresponsive = std::sync::Arc::new(UnresponsiveGate::new(io.clone()));
-    let (beacon_arrival_tx, beacon_arrival_rx) = mpsc::unbounded_channel::<bool>();
-    // A build with no beacon monitor has nothing that will ever send on
-    // this. Dropping the sender here puts `read_loop`'s arrival arm in the
-    // state a shutdown leaves it in — closed on first poll, then disarmed —
-    // rather than leaving a channel alive that no code can feed. (The arm
-    // itself cannot be `cfg`'d: `tokio::select!` does not accept attributes
-    // on a branch.) That is `client-core`, and equally the reactor-free
-    // `exec_backend`, where the monitor's UDP socket cannot exist.
+    let (beacon_arrival_tx, watchdog_notices) = mpsc::unbounded_channel::<WatchdogNotice>();
+    let send_timeout_tx = beacon_arrival_tx.clone();
+    // A build with no beacon monitor has no beacons to send on this, only
+    // `write_loop`'s send timeouts. Dropping the beacon sender here leaves
+    // that clone as the inbox's one sender, so the inbox closes when
+    // `write_loop` ends rather than outliving everything that can feed it.
+    // That is `client-core`, and equally the reactor-free `exec_backend`,
+    // where the monitor's UDP socket cannot exist.
     #[cfg(not(ca_beacon_monitor))]
     drop(beacon_arrival_tx);
 
@@ -2254,6 +2286,7 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                send_timeout_tx,
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2270,7 +2303,7 @@ async fn connect_server(
                     pending_frames: pending_frames.clone(),
                     io: io.clone(),
                 },
-                beacon_arrival_rx,
+                watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
@@ -2293,6 +2326,7 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                send_timeout_tx,
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2309,7 +2343,7 @@ async fn connect_server(
                     pending_frames: pending_frames.clone(),
                     io: io.clone(),
                 },
-                beacon_arrival_rx,
+                watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
@@ -2335,6 +2369,7 @@ async fn connect_server(
                 event_tx.clone(),
                 pending_frames.clone(),
                 unresponsive.clone(),
+                send_timeout_tx,
             ),
         );
         let read_task = spawn_guarded_pump(
@@ -2351,7 +2386,7 @@ async fn connect_server(
                     pending_frames: pending_frames.clone(),
                     io: io.clone(),
                 },
-                beacon_arrival_rx,
+                watchdog_notices,
                 in_flight.clone(),
                 exception_slot.clone(),
                 unresponsive.clone(),
@@ -2392,7 +2427,7 @@ async fn connect_server(
 /// each transition indivisible, so the two events can never be delivered
 /// out of order.
 struct UnresponsiveGate {
-    state: std::sync::Mutex<bool>,
+    state: std::sync::Mutex<Liveness>,
     /// The circuit both events name.
     circuit: std::sync::Arc<CircuitIo>,
     /// C `tcpiiu::_receiveThreadIsBusy` (`tcpiiu.cpp:494/526`): true while
@@ -2410,7 +2445,7 @@ struct UnresponsiveGate {
 impl UnresponsiveGate {
     fn new(circuit: std::sync::Arc<CircuitIo>) -> Self {
         Self {
-            state: std::sync::Mutex::new(false),
+            state: std::sync::Mutex::new(Liveness::default()),
             circuit,
             recv_busy: std::sync::atomic::AtomicBool::new(false),
         }
@@ -2439,16 +2474,71 @@ impl UnresponsiveGate {
         event_tx: &mpsc::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
-    ) {
+    ) -> UnresponsiveMark {
         let mut state = self.state.lock().unwrap();
-        if !*state {
-            *state = true;
+        let newly = !state.unresponsive;
+        if newly {
+            state.unresponsive = true;
+            state.episodes += 1;
             let _ = event_tx.send(TransportEvent::CircuitUnresponsive {
                 server_addr,
                 priority,
                 circuit: self.circuit.clone(),
             });
         }
+        UnresponsiveMark {
+            episode: state.episodes,
+            newly,
+        }
+    }
+
+    /// `write_loop`'s half of C `tcpiiu::sendTimeoutNotify`
+    /// (`tcpiiu.cpp:879-887`): the marking. The receive watchdog belongs to
+    /// `read_loop`, so the rest of C's step — cancel it on the transition,
+    /// then `recvDog.sendTimeoutNotify` — travels to it as a notice.
+    fn send_timeout(
+        &self,
+        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        server_addr: SocketAddr,
+        priority: u8,
+        watchdog_tx: &mpsc::UnboundedSender<WatchdogNotice>,
+    ) {
+        let mark = self.mark_unresponsive(event_tx, server_addr, priority);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.send_timeout = Some(match state.send_timeout {
+                Some(p) if p.episode == mark.episode => UnresponsiveMark {
+                    episode: mark.episode,
+                    newly: p.newly || mark.newly,
+                },
+                _ => mark,
+            });
+        }
+        let _ = watchdog_tx.send(WatchdogNotice::SendTimeout);
+    }
+
+    /// `read_loop`'s half of C `tcpiiu::sendTimeoutNotify` (`tcpiiu.cpp:
+    /// 879-887`): the transition cancels the receive watchdog and requests a
+    /// probe (`:906-918`), then `recvDog.sendTimeoutNotify` restarts it on the
+    /// echo window unless a probe is already out (`tcpRecvWatchdog.cpp:
+    /// 200-214`). Returns whether the caller owes the probe; one at most, as
+    /// `echoRequestPending` is a single flag. A notice whose episode data
+    /// arrival has already closed does nothing: it must not cancel the
+    /// re-armed watchdog of a responsive circuit.
+    #[cold]
+    fn answer_send_timeout(&self, watchdog: &mut CircuitWatchdog) -> bool {
+        let mark = {
+            let mut state = self.state.lock().unwrap();
+            match state.send_timeout.take() {
+                Some(m) if state.unresponsive && state.episodes == m.episode => m,
+                _ => return false,
+            }
+        };
+        if mark.newly {
+            watchdog.cancel();
+        }
+        let probe = watchdog.send_timeout();
+        mark.newly || probe
     }
 
     /// Clear the unresponsive state on data arrival and emit the sole
@@ -2463,8 +2553,8 @@ impl UnresponsiveGate {
         priority: u8,
     ) {
         let mut state = self.state.lock().unwrap();
-        if *state {
-            *state = false;
+        if state.unresponsive {
+            state.unresponsive = false;
             let _ = event_tx.send(TransportEvent::CircuitResponsive {
                 server_addr,
                 priority,
@@ -2478,8 +2568,41 @@ impl UnresponsiveGate {
     /// including the one where the TLS path builds.
     #[cfg(test)]
     fn is_unresponsive(&self) -> bool {
-        *self.state.lock().unwrap()
+        self.state.lock().unwrap().unresponsive
     }
+}
+
+/// [`UnresponsiveGate`]'s state: C `tcpiiu::unresponsiveCircuit`, plus a
+/// count of the episodes it has opened so a stale notice can be told from a
+/// current one.
+#[derive(Default)]
+struct Liveness {
+    unresponsive: bool,
+    episodes: u64,
+    /// The send timeout `write_loop` marked and `read_loop` has yet to answer.
+    send_timeout: Option<UnresponsiveMark>,
+}
+
+/// What [`UnresponsiveGate::mark_unresponsive`] did: the episode the circuit
+/// is now in, and whether this call opened it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnresponsiveMark {
+    episode: u64,
+    newly: bool,
+}
+
+/// What reaches `read_loop`'s receive watchdog from outside its own task.
+#[derive(Debug)]
+pub(super) enum WatchdogNotice {
+    /// libca `beaconArrivalNotify`.
+    #[cfg(ca_beacon_monitor)]
+    BeaconArrival,
+    /// libca `beaconAnomalyNotify`.
+    #[cfg(ca_beacon_monitor)]
+    BeaconAnomaly,
+    /// `write_loop`'s send watchdog expired and marked the circuit; the mark
+    /// waits in [`Liveness::send_timeout`].
+    SendTimeout,
 }
 
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
@@ -2489,14 +2612,15 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     pending_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
+    watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
 ) {
     let (server_addr, priority) = circuit;
     // The send rule itself lives in `send_on_circuit`; what belongs here is
     // only this circuit's recovery from a stall. C `tcpSendWatchdog`
     // (`libca/tcpSendWatchdog.cpp:43-64`) fires after `connTMO` and calls
-    // `iiu.sendTimeoutNotify` → `unresponsiveCircuitNotify`
-    // (`tcpiiu.cpp:879-940`), which marks the circuit, arms an echo probe and
-    // KEEPS the socket. The send side never tears a circuit down — a
+    // `iiu.sendTimeoutNotify` (`tcpiiu.cpp:879-940`), which marks the
+    // circuit, puts the receive watchdog on its probe sequence and KEEPS the
+    // socket. The send side never tears a circuit down — a
     // permanently dead one is closed by the RECEIVE watchdog (echo timeout in
     // `read_loop`).
     let mut batch = Vec::with_capacity(4096);
@@ -2517,7 +2641,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             // the sole owner of declaring a circuit dead, so nothing is lost
             // by deferring here.
             if !unresponsive.recv_busy() {
-                unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
+                unresponsive.send_timeout(&event_tx, server_addr, priority, &watchdog_tx);
             }
             // Never give up on the socket. Recovery (`CircuitResponsive`) and
             // the dead-circuit close both belong to `read_loop`, and on
@@ -2555,7 +2679,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // The circuit's send side and tables, which each channel created on it
     // is handed whole.
     writer: DirectServerWriter,
-    mut beacon_arrival_rx: mpsc::UnboundedReceiver<bool>,
+    mut watchdog_notices: mpsc::UnboundedReceiver<WatchdogNotice>,
     in_flight: super::types::InFlightOps,
     // The client's exception handler, raised on THIS thread. C ref:
     // `cac::exceptionRespAction` (`cac.cpp:1079-1117`) runs inside
@@ -2569,8 +2693,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut watchdog: CircuitWatchdog,
 ) {
     // Helper: emit an echo (or pre-v4.3 READ_SYNC) request. Used on idle
-    // expiry, and again on echo timeout (C `unresponsiveCircuitNotify`
-    // re-arms `echoRequestPending`, `tcpiiu.cpp:908`).
+    // expiry, on a send timeout, and on the unresponsive transition (C
+    // `unresponsiveCircuitNotify` sets `echoRequestPending`, `tcpiiu.cpp:908`).
     fn send_echo(
         write_tx: &mpsc::UnboundedSender<Vec<u8>>,
         server_minor_version: u16,
@@ -2616,7 +2740,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let max_contig_frames = crate::protocol::max_contiguous_frames();
     let mut contig_recv_msg_count: usize = 0;
     let mut flow_control_active = false;
-    let mut beacon_rx_open = true;
+    let mut notices_open = true;
     // C `claim_ciu_reply` (`rsrv/camessage.c:1149-1172`) emits the
     // CA_PROTO_ACCESS_RIGHTS frame BEFORE the CA_PROTO_CREATE_CHAN
     // reply on the same TCP stream. The coordinator's
@@ -2684,7 +2808,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         unresponsive.set_recv_busy(false);
         let n = tokio::select! {
             // No `biased;` — let tokio randomize. With three
-            // branches (beacon arrival, sleep expiry, data read)
+            // branches (watchdog notices, sleep expiry, data read)
             // a fixed priority would risk starving whichever lost
             // — initially we tried `biased` favoring the beacon
             // branch and realized that under a beacon flood it
@@ -2692,9 +2816,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // failure mode we wanted to avoid. tokio's default
             // randomized polling gives uniform fairness without
             // any cleverness on our part.
-            arrival = beacon_arrival_rx.recv(), if beacon_rx_open => {
-                match arrival {
-                    Some(true) => {
+            notice = watchdog_notices.recv(), if notices_open => {
+                match notice {
+                    #[cfg(ca_beacon_monitor)]
+                    Some(WatchdogNotice::BeaconAnomaly) => {
                         // libca beaconAnomalyNotify: set sticky flag,
                         // do NOT touch the deadline. The watchdog
                         // will expire on schedule and probe then —
@@ -2704,18 +2829,26 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // response" comment in tcpRecvWatchdog.cpp.
                         watchdog.beacon_anomaly();
                     }
-                    Some(false) => {
+                    #[cfg(ca_beacon_monitor)]
+                    Some(WatchdogNotice::BeaconArrival) => {
                         // libca beaconArrivalNotify: refresh the
                         // deadline only when we trust beacons (no
                         // anomaly outstanding) and aren't already
                         // probing.
                         watchdog.beacon_arrived();
                     }
+                    Some(WatchdogNotice::SendTimeout) => {
+                        if unresponsive.answer_send_timeout(&mut watchdog)
+                            && send_echo(write_tx, io.server_minor()).is_err()
+                        {
+                            return;
+                        }
+                    }
                     None => {
-                        // Transport manager dropped the sender —
-                        // shutdown in progress. Stop polling this
-                        // branch so we don't busy-loop on Ready(None).
-                        beacon_rx_open = false;
+                        // Every sender is gone — shutdown in progress.
+                        // Stop polling this branch so we don't busy-loop
+                        // on Ready(None).
+                        notices_open = false;
                     }
                 }
                 continue;
@@ -2739,14 +2872,15 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     //
                     // So: perform the one-shot unresponsive transition
                     // (shared with the send watchdog via the gate — only the
-                    // winning transition emits), emit the trailing probe, and
-                    // let the watchdog stay DISARMED. The data-arrival path
+                    // winning transition emits, and only it probes, as only
+                    // C's transition sets `echoRequestPending`), and let the
+                    // watchdog stay DISARMED. The data-arrival path
                     // below is the recovery: it re-arms the deadline and emits
                     // the sole `CircuitResponsive`. A server that goes quiet
                     // for minutes and comes back keeps its circuit, its
                     // channels and its subscriptions, with no re-search.
-                    unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
-                    if send_echo(write_tx, io.server_minor()).is_err() {
+                    let mark = unresponsive.mark_unresponsive(&event_tx, server_addr, priority);
+                    if mark.newly && send_echo(write_tx, io.server_minor()).is_err() {
                         return;
                     }
                     continue;
@@ -3569,13 +3703,13 @@ mod read_loop_tests {
         tokio::io::DuplexStream,                 // server end of pipe
         mpsc::UnboundedReceiver<TransportEvent>, // events emitted
         mpsc::UnboundedReceiver<Vec<u8>>,        // frames the loop wrote
-        mpsc::UnboundedSender<bool>,             // beacon arrival sender
+        mpsc::UnboundedSender<WatchdogNotice>,   // watchdog inbox sender
         tokio::task::JoinHandle<()>,             // the loop task
     ) {
         let (server_end, client_end) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let (beacon_tx, beacon_rx) = mpsc::unbounded_channel::<bool>();
+        let (beacon_tx, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let task = tokio::spawn(read_loop(
             client_end,
             test_addr(),
@@ -3619,9 +3753,17 @@ mod read_loop_tests {
 
         tokio::time::sleep(s(10)).await;
         assert_eq!(io.watchdog_delay(), Some(idle - s(10)));
-        beacon_tx.send(false).expect("beacon channel alive");
-        settle().await;
-        assert_eq!(io.watchdog_delay(), Some(idle), "a healthy beacon");
+        // Only a build with a beacon monitor has beacons to deliver.
+        #[cfg(ca_beacon_monitor)]
+        {
+            beacon_tx
+                .send(WatchdogNotice::BeaconArrival)
+                .expect("beacon channel alive");
+            settle().await;
+            assert_eq!(io.watchdog_delay(), Some(idle), "a healthy beacon");
+        }
+        #[cfg(not(ca_beacon_monitor))]
+        drop(beacon_tx);
 
         tokio::time::sleep(s(10)).await;
         server_end
@@ -3643,6 +3785,7 @@ mod read_loop_tests {
     /// Without the refresh, the loop would echo at t=30 s; with
     /// the refresh at t=20 s, the new deadline is t=50 s and no
     /// echo fires before then.
+    #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn healthy_beacon_extends_idle_deadline() {
         let (_server_end, mut events, mut writes, beacon_tx, task) =
@@ -3656,7 +3799,9 @@ mod read_loop_tests {
         // Advance to t=20 s and push a healthy beacon. Idle
         // deadline was 30 s; after the beacon it becomes 50 s.
         tokio::time::sleep(Duration::from_secs(20)).await;
-        beacon_tx.send(false).expect("beacon channel alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconArrival)
+            .expect("beacon channel alive");
 
         // Advance to t=45 s (still under the new 50-s deadline).
         // No echo must have fired yet.
@@ -3687,6 +3832,7 @@ mod read_loop_tests {
     /// NOT refresh the deadline while the flag is set. Result:
     /// the watchdog expires on its original 30-s schedule even
     /// though healthy beacons kept arriving.
+    #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn anomaly_beacon_suppresses_healthy_refresh() {
         let (_server_end, mut events, mut writes, beacon_tx, task) =
@@ -3695,14 +3841,20 @@ mod read_loop_tests {
 
         // Anomaly at t=5 s — flag set, deadline UNCHANGED at 30 s.
         tokio::time::sleep(Duration::from_secs(5)).await;
-        beacon_tx.send(true).expect("alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconAnomaly)
+            .expect("alive");
 
         // Spurious healthy beacons at t=10, t=20 — must not
         // refresh because the flag is sticky.
         tokio::time::sleep(Duration::from_secs(5)).await;
-        beacon_tx.send(false).expect("alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconArrival)
+            .expect("alive");
         tokio::time::sleep(Duration::from_secs(10)).await;
-        beacon_tx.send(false).expect("alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconArrival)
+            .expect("alive");
 
         // Advance to t=31 s — past the original 30-s deadline.
         // Echo must have fired exactly because the flag prevented
@@ -3723,6 +3875,7 @@ mod read_loop_tests {
     /// clears both `echo_pending` and `beacon_anomaly`, and
     /// refreshes the deadline. After clearing, healthy beacons can
     /// once again refresh.
+    #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn data_arrival_clears_anomaly_flag_and_resumes_refresh() {
         let (mut server_end, mut events, mut writes, beacon_tx, task) =
@@ -3731,7 +3884,9 @@ mod read_loop_tests {
 
         // Anomaly at t=5 s.
         tokio::time::sleep(Duration::from_secs(5)).await;
-        beacon_tx.send(true).expect("alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconAnomaly)
+            .expect("alive");
 
         // Server sends a frame at t=10 s. This is real data → flag
         // clears, deadline pushed to 10+30=40.
@@ -3755,7 +3910,9 @@ mod read_loop_tests {
         // Healthy beacon at t=15 s — flag is cleared so this
         // refreshes the deadline to 15+30=45.
         tokio::time::sleep(Duration::from_secs(5)).await;
-        beacon_tx.send(false).expect("alive");
+        beacon_tx
+            .send(WatchdogNotice::BeaconArrival)
+            .expect("alive");
 
         // Advance to t=42 s (still under 45). No echo yet.
         tokio::time::sleep(Duration::from_secs(27)).await;
@@ -3845,7 +4002,7 @@ mod server_connection_drop_tests {
 
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         #[cfg(ca_beacon_monitor)]
-        let (beacon_arrival_tx, _ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (beacon_arrival_tx, _ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
 
         let io = crate::client::types::CircuitIo::new();
         let conn = ServerConnection {
@@ -4131,7 +4288,7 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
     event_tx: mpsc::UnboundedSender<TransportEvent>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let (write_tx, _) = mpsc::unbounded_channel();
-    let (_, beacon_rx) = mpsc::unbounded_channel::<bool>();
+    let (_, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
     read_loop(
         reader,
         "127.0.0.1:5064".parse().unwrap(),
@@ -4309,7 +4466,7 @@ mod recv_body_limit_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
@@ -4372,7 +4529,7 @@ mod recv_body_limit_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
@@ -4455,13 +4612,13 @@ mod malformed_header_close_tests {
         mpsc::UnboundedReceiver<TransportEvent>,
         mpsc::UnboundedSender<TransportEvent>,
         mpsc::UnboundedSender<Vec<u8>>,
-        mpsc::UnboundedReceiver<bool>,
+        mpsc::UnboundedReceiver<WatchdogNotice>,
         super::super::types::InFlightOps,
     ) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         (server_addr, event_rx, event_tx, write_tx, ba_rx, in_flight)
     }
@@ -4647,7 +4804,7 @@ mod error_echo_dispatch_tests {
         let server_addr: SocketAddr = "127.0.0.1:65001".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
@@ -4762,7 +4919,7 @@ mod error_echo_dispatch_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
         // The user-visible global exception hook, so the test observes what a
@@ -4853,7 +5010,7 @@ mod error_echo_dispatch_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(256);
 
@@ -4955,7 +5112,7 @@ mod error_echo_dispatch_tests {
     async fn error_echoing_a_recovery_re_read_uninstalls_it() {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (mut client, server_io) = tokio::io::duplex(256);
         let io = crate::client::types::CircuitIo::new();
@@ -5053,7 +5210,7 @@ mod write_identity_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, _event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         // The issuer's record: this channel wrote, so its name is bound to
         // its cid before any answer can come back.
@@ -5171,7 +5328,7 @@ mod flow_control_tests {
     fn harness() -> Harness {
         let (event_tx, _events) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, writes) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let busy = Arc::new(AtomicBool::new(false));
         let (evaluated_tx, evaluated) = mpsc::unbounded_channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -5377,7 +5534,7 @@ mod recv_watchdog_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
         // A silent-but-open peer: the duplex never yields a byte, and we hold
         // `client_io` so the read never hits EOF.
@@ -5485,7 +5642,7 @@ mod recv_watchdog_tests {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
 
         let loop_handle = tokio::spawn(read_loop(
@@ -5529,7 +5686,7 @@ mod recv_watchdog_tests {
     ) {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let (client_io, server_io) = tokio::io::duplex(1024);
         let ioid = owner.register_sub_update(&in_flight, 42, 7).unwrap();
@@ -5782,6 +5939,7 @@ mod circuit_send_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            mpsc::unbounded_channel::<WatchdogNotice>().0,
         )
         .await;
 
@@ -5939,6 +6097,7 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            mpsc::unbounded_channel::<WatchdogNotice>().0,
         ));
 
         pending_frames.fetch_add(1, Ordering::SeqCst);
@@ -6005,6 +6164,7 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            mpsc::unbounded_channel::<WatchdogNotice>().0,
         ));
 
         let frame = vec![0xAAu8; 32];
@@ -6073,6 +6233,7 @@ mod write_loop_timeout_tests {
             event_tx,
             pending_frames.clone(),
             unresponsive.clone(),
+            mpsc::unbounded_channel::<WatchdogNotice>().0,
         ));
 
         write_tx
@@ -7808,7 +7969,7 @@ mod reply_fence_tests {
     ) {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<bool>();
+        let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
         let io = super::super::types::CircuitIo::new();
         let (client_io, server_io) = tokio::io::duplex(1024);
@@ -7992,7 +8153,7 @@ mod reply_circuit_isolation_tests {
     fn spawn_loop(io: Arc<CircuitIo>) -> Loop {
         let (event_tx, events) = mpsc::unbounded_channel();
         let (write_tx, _write_rx) = mpsc::unbounded_channel();
-        let (_beacon_tx, beacon_rx) = mpsc::unbounded_channel::<bool>();
+        let (_beacon_tx, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (peer, client_end) = tokio::io::duplex(4096);
         let task = tokio::spawn(read_loop(
             client_end,
@@ -8188,5 +8349,229 @@ mod reply_circuit_isolation_tests {
             assert!(a.pending_reads().is_empty() && a.pending_writes().is_empty());
             circuit_a.stop().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod send_timeout_watchdog_tests {
+    //! C `tcpiiu::sendTimeoutNotify` (`tcpiiu.cpp:879-887`) as the receive
+    //! watchdog sees it: the transition cancels it and requests a probe
+    //! (`unresponsiveCircuitNotify`, `:906-918`), then
+    //! `tcpRecvWatchdog::sendTimeoutNotify` restarts it on the echo window
+    //! unless a probe is already out (`tcpRecvWatchdog.cpp:200-214`). Each
+    //! test drives `write_loop`'s stall arm through the call it makes.
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn addr() -> SocketAddr {
+        "127.0.0.1:5064".parse().unwrap()
+    }
+
+    struct Circuit {
+        io: Arc<CircuitIo>,
+        gate: Arc<UnresponsiveGate>,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        notice_tx: mpsc::UnboundedSender<WatchdogNotice>,
+        /// The probes `read_loop` queued for `write_loop`.
+        writes: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    /// The idle period a circuit runs on unless a test shortens it.
+    fn idle() -> Duration {
+        Duration::from_secs(echo_idle_secs())
+    }
+
+    impl Circuit {
+        /// The circuit on an `idle` receive watchdog, and its peer, which the
+        /// caller holds so the read never sees EOF.
+        fn start(idle: Duration) -> (Self, tokio::io::DuplexStream) {
+            let io = CircuitIo::new();
+            let (server_end, client_end) = tokio::io::duplex(8192);
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let (write_tx, writes) = mpsc::unbounded_channel();
+            let (notice_tx, notices) = mpsc::unbounded_channel::<WatchdogNotice>();
+            let gate = Arc::new(UnresponsiveGate::new(io.clone()));
+            let _task = epics_base_rs::runtime::task::Reactor::current()
+                .expect("the test driver enters an executor")
+                .spawn(read_loop(
+                    client_end,
+                    addr(),
+                    0,
+                    event_tx.clone(),
+                    DirectServerWriter {
+                        write_tx,
+                        pending_frames: Default::default(),
+                        io: io.clone(),
+                    },
+                    notices,
+                    crate::client::types::InFlightOps::new(),
+                    crate::client::types::CaExceptionSlot::default(),
+                    gate.clone(),
+                    drained_socket_probe(),
+                    CircuitWatchdog {
+                        idle,
+                        deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
+                        ..CircuitWatchdog::new()
+                    },
+                ));
+            (
+                Self {
+                    io,
+                    gate,
+                    event_tx,
+                    notice_tx,
+                    writes,
+                },
+                server_end,
+            )
+        }
+
+        /// What `write_loop`'s stall arm does, verbatim.
+        fn send_timeout(&self) {
+            self.gate
+                .send_timeout(&self.event_tx, addr(), 0, &self.notice_tx);
+        }
+
+        fn probes(&mut self) -> usize {
+            std::iter::from_fn(|| self.writes.try_recv().ok()).count()
+        }
+    }
+
+    /// Let `read_loop` handle what was handed to it and park again.
+    async fn settle() {
+        for _ in 0..4 {
+            epics_base_rs::runtime::task::yield_now().await;
+        }
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// With no probe out, a send timeout puts the receive watchdog on the
+    /// echo window, so `ca_receive_watchdog_delay` reads at most that window,
+    /// and requests one probe.
+    #[epics_macros_rs::epics_test]
+    async fn a_send_stall_puts_the_receive_watchdog_on_the_echo_window() {
+        let (mut c, _server_end) = Circuit::start(idle());
+        settle().await;
+        epics_base_rs::runtime::task::sleep(Duration::from_secs(1)).await;
+        c.send_timeout();
+        settle().await;
+        let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
+        let left = c.io.watchdog_delay();
+        assert!(
+            left.is_some_and(|d| d <= echo),
+            "after a send timeout the receive watchdog reads {left:?}, C at most {echo:?}"
+        );
+        assert_eq!(c.probes(), 1, "the transition requests one probe");
+    }
+
+    /// With a probe already out, the transition's cancel stands: C's
+    /// `sendTimeoutNotify` on the watchdog finds `probeResponsePending` and
+    /// does not restart it. The transition still requests its probe, and data
+    /// re-arms the watchdog. A 1 s idle period, shorter than the echo window,
+    /// puts the idle expiry within reach of the wall clock and tells the two
+    /// deadlines apart.
+    #[epics_macros_rs::epics_test]
+    async fn a_send_stall_with_a_probe_out_cancels_the_receive_watchdog() {
+        use tokio::io::AsyncWriteExt;
+        let idle = Duration::from_secs(1);
+        let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
+        let (mut c, mut server_end) = Circuit::start(idle);
+        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
+        assert_eq!(c.probes(), 1, "the idle expiry probes");
+        let left = c.io.watchdog_delay();
+        assert!(
+            left.is_some_and(|d| d > idle && d <= echo),
+            "and waits on the echo window: {left:?}"
+        );
+
+        c.send_timeout();
+        settle().await;
+        assert_eq!(c.io.watchdog_delay(), None, "cancelled as unresponsive");
+        assert_eq!(c.probes(), 1, "the transition requests one probe");
+
+        server_end
+            .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+            .await
+            .expect("write echo");
+        settle().await;
+        assert!(!c.gate.is_unresponsive(), "data ends the episode");
+        let left = c.io.watchdog_delay();
+        assert!(
+            left.is_some_and(|d| d <= idle),
+            "data re-arms it on the idle period: {left:?}"
+        );
+    }
+
+    /// Already unresponsive with a probe out, a further send timeout changes
+    /// nothing, and the echo timeout that follows is not a transition either,
+    /// so it requests no probe of its own.
+    #[epics_macros_rs::epics_test]
+    async fn only_the_transition_requests_a_probe() {
+        let (mut c, _server_end) = Circuit::start(idle());
+        settle().await;
+        c.send_timeout();
+        settle().await;
+        assert_eq!(c.probes(), 1, "the transition requests one probe");
+        let first = c.io.watchdog_delay().expect("on the echo window");
+
+        let gap = Duration::from_secs(1);
+        epics_base_rs::runtime::task::sleep(gap).await;
+        c.send_timeout();
+        settle().await;
+        assert_eq!(c.probes(), 0, "a second send timeout requests none");
+        let left = c.io.watchdog_delay().expect("still on the echo window");
+        assert!(
+            left + gap <= first,
+            "nor restarts the echo window: {left:?} left, {first:?} {gap:?} earlier"
+        );
+
+        epics_base_rs::runtime::task::sleep(left + Duration::from_millis(500)).await;
+        assert_eq!(c.io.watchdog_delay(), None, "the echo timeout cancels it");
+        assert_eq!(c.probes(), 0, "and requests no probe: no transition");
+        assert!(c.gate.is_unresponsive());
+    }
+
+    /// A send timeout acts on the receive watchdog only while the episode it
+    /// marked lasts. Its notice can reach `read_loop` after data has ended
+    /// that episode; it must then leave the responsive circuit's re-armed
+    /// watchdog alone, as cancelling it would leave the circuit with none, and
+    /// it must not keep the next episode's send timeout from acting. The idle
+    /// period, 30 s, is longer than the echo window, which tells them apart.
+    #[epics_macros_rs::epics_test]
+    async fn a_send_timeout_acts_only_in_the_episode_it_marked() {
+        use tokio::io::AsyncWriteExt;
+        let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
+        let (mut c, mut server_end) = Circuit::start(idle());
+        assert!(idle() > echo);
+        settle().await;
+        // `write_loop`'s stall arm, its notice held back.
+        let (held_tx, mut held) = mpsc::unbounded_channel();
+        c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
+        server_end
+            .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+            .await
+            .expect("write echo");
+        settle().await;
+        assert!(!c.gate.is_unresponsive(), "data ends the episode");
+
+        let late = held.try_recv().expect("the stall's notice");
+        c.notice_tx.send(late).expect("notice inbox open");
+        settle().await;
+        let left = c.io.watchdog_delay();
+        assert!(
+            left.is_some_and(|d| d > echo),
+            "a stale notice leaves the watchdog on its idle deadline: {left:?}"
+        );
+        assert_eq!(c.probes(), 0, "and requests no probe");
+
+        c.send_timeout();
+        settle().await;
+        let left = c.io.watchdog_delay();
+        assert!(
+            left.is_some_and(|d| d <= echo),
+            "the next episode's send timeout puts it on the echo window: {left:?}"
+        );
+        assert_eq!(c.probes(), 1, "and requests its probe");
     }
 }

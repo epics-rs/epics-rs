@@ -1379,6 +1379,8 @@ async fn serve_nameserver_circuit(
     // bytes out through `write_tx` — and it is why the reader can own the
     // liveness rule without owning the socket's send half.
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<()>();
+    // And the other way: the pump's send watchdog tells the reader's.
+    let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<()>();
     let read_task = reactor.spawn(async move {
         let mut buf = vec![0u8; 8192];
         let mut accumulated: Vec<u8> = Vec::new();
@@ -1396,6 +1398,17 @@ async fn serve_nameserver_circuit(
         loop {
             watchdog.note_iteration();
             let n = tokio::select! {
+                // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
+                // 200-214`), as on the data circuit, but without the
+                // transition's cancel: this circuit is retired on the
+                // watchdog's verdict rather than held unresponsive, so a
+                // cancelled watchdog would hold a dead name server forever.
+                Some(()) = stall_rx.recv() => {
+                    if watchdog.send_timeout() && echo_tx.send(()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 _ = epics_base_rs::runtime::task::sleep_until(watchdog.deadline()),
                     if watchdog.is_armed() =>
                 {
@@ -1547,7 +1560,8 @@ async fn serve_nameserver_circuit(
     // The pump's stall policy, shared by both send sites below. A name server
     // has no `connectedList` to move, so C falls through the marking block in
     // `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing
-    // to record here beyond one warning. What the policy is really for is
+    // to mark here: the stall goes to the reader's watchdog and one warning to
+    // the log. What the policy is really for is
     // regaining control: before it, a send to a peer that had stopped reading
     // parked inside `write_all` with no deadline, so the pump never came back
     // to look at `read_task`, and the reader's echo-watchdog verdict — the
@@ -1557,6 +1571,7 @@ async fn serve_nameserver_circuit(
         if read_task.is_finished() {
             return super::transport::OnStall::Stop;
         }
+        let _ = stall_tx.send(());
         if !stall_warned {
             stall_warned = true;
             tracing::warn!(
@@ -3742,6 +3757,94 @@ mod tests {
             "the socket outlived its retirement by the reconnect backoff: held \
              {held:?}, bound {bound:?}, backoff {backoff:?}"
         );
+    }
+
+    /// A send stall on the name-service circuit puts its receive watchdog on
+    /// the echo window and requests a probe then, as C's
+    /// `tcpRecvWatchdog::sendTimeoutNotify` does (`tcpRecvWatchdog.cpp:
+    /// 200-214`), rather than leaving it on the idle deadline the last byte
+    /// received set.
+    ///
+    /// The peer reads nothing, so the pump stalls about one `CONN_TMO` after
+    /// accept; it sends one header at 0.9 `CONN_TMO`, so the idle deadline
+    /// falls at that header plus `CONN_TMO`, and starts draining at 1.3
+    /// `CONN_TMO`. The probe must arrive before that idle deadline, which is
+    /// the earliest a watchdog that ignores the stall can request it.
+    ///
+    /// Tokio backend only: the thread backend's writer pump ends the circuit
+    /// at its own send deadline (`PumpConfig::send_timeout`, `CONN_TMO` in
+    /// `dial_ca`), so the peer reads EOF before any probe, where C keeps the
+    /// circuit (`tcpiiu::sendTimeoutNotify`, tcpiiu.cpp:879-888).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_send_stall_requests_the_name_server_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let conn_tmo = shrink_circuit_timers(3);
+        let ns_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // More than loopback's send and receive buffers hold, so the pump
+        // stalls; 0xFF never occurs in an ECHO header.
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..32 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let _circuit = tokio::spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+        });
+
+        let (mut stream, _peer) = ns_listener.accept().await.expect("accept");
+        let accepted = tokio::time::Instant::now();
+        tokio::time::sleep(conn_tmo.mul_f64(0.9)).await;
+        stream
+            .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
+            .await
+            .expect("write a header");
+        let idle_deadline = tokio::time::Instant::now() + conn_tmo;
+        tokio::time::sleep_until(accepted + conn_tmo.mul_f64(1.3)).await;
+
+        let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+        let mut seen: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        let probed = tokio::time::timeout(conn_tmo * 4, async {
+            loop {
+                let n = stream.read(&mut buf).await.expect("read");
+                assert_ne!(n, 0, "the circuit closed before probing");
+                let chunk = &buf[..n];
+                if chunk.iter().all(|&b| b == 0xFF) {
+                    seen.clear();
+                    continue;
+                }
+                seen.extend_from_slice(chunk);
+                if seen.windows(echo.len()).any(|w| w == echo) {
+                    return tokio::time::Instant::now();
+                }
+                let keep = seen.len().saturating_sub(echo.len() - 1);
+                seen.drain(..keep);
+            }
+        })
+        .await
+        .expect("the circuit never probed");
+        assert!(
+            probed < idle_deadline,
+            "the probe arrived {:?} after the idle deadline; a send stall at \
+             about {conn_tmo:?} after accept should have requested it",
+            probed - idle_deadline
+        );
+        drop(outgoing_tx);
     }
 
     /// The name-service circuit reassembles a reply the kernel tore across

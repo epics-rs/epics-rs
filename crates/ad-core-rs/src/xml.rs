@@ -20,11 +20,37 @@ pub struct Document {
     tokens: Vec<Tok>,
     attrs: Vec<(Span, Span)>,
     defaults: Defaults,
+    front: Front,
+    /// Reader: the elements that have an nsDef, which `Tok::Open::frame`
+    /// numbers from 1.
+    frames: Vec<Frame>,
+    decls: Decls,
 }
 
 /// Element QName as declared -> the (attribute, default value) pairs, in
 /// `text`, of its ATTLISTs that the front's lookup reaches.
 type Defaults = HashMap<String, Vec<(Span, Span)>>;
+
+/// Reader: element QName as declared -> every attribute its ATTLISTs
+/// declare, which `xmlGetNsProp` looks up through the namespaces in scope.
+type Decls = HashMap<String, Vec<AttDecl>>;
+
+/// An attribute declaration as `xmlAddAttributeDecl` keys it, its name
+/// split by `xmlSplitQName`, with its default when that is valid.
+#[derive(Clone, Copy)]
+struct AttDecl {
+    prefix: Option<Span>,
+    local: Span,
+    default: Option<Span>,
+}
+
+/// An element's nsDef, its leading range of `Document::attrs`, and the
+/// frame of its nearest ancestor that has one, 0 for none.
+#[derive(Clone, Copy)]
+struct Frame {
+    nsdef: (u32, u32),
+    outer: u32,
+}
 
 /// An element boundary of the outer document.
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +86,8 @@ pub struct Element<'a> {
     doc: &'a Document,
     name: Span,
     attrs: &'a [(Span, Span)],
+    decls: u32,
+    frame: u32,
     self_closing: bool,
 }
 
@@ -69,12 +97,15 @@ impl Document {
             Tok::Open {
                 name,
                 attrs: (first, end),
+                decls,
+                frame,
                 self_closing,
-                ..
             } => Token::Open(Element {
                 doc: self,
                 name,
                 attrs: &self.attrs[first as usize..end as usize],
+                decls,
+                frame,
                 self_closing,
             }),
             Tok::Close(name) => Token::Close(name.of(&self.text)),
@@ -106,15 +137,88 @@ impl<'a> Element<'a> {
 
     /// The value of the first attribute named `key`, else the default the
     /// DTD declares for it on this element: `xmlGetProp` for a
-    /// [`Front::Tree`] document, `xmlTextReaderGetAttribute` with an
-    /// unprefixed key for a [`Front::Reader`] one.
+    /// [`Front::Tree`] document, `xmlTextReaderGetAttribute` for a
+    /// [`Front::Reader`] one, which resolves a prefixed key through the
+    /// namespaces in scope.
     #[inline]
     pub fn attr(&self, key: &str) -> Option<&'a str> {
+        if self.doc.front == Front::Reader
+            && let Some(colon) = key.find(':').filter(|&i| i > 0)
+        {
+            return self.ns_attr(key, colon);
+        }
         match self.attrs().find(|&(k, _)| k == key) {
             Some((_, v)) => Some(v),
             None if self.doc.defaults.is_empty() => None,
             None => self.default(key),
         }
+    }
+
+    /// `xmlTextReaderGetAttribute` for a key `xmlSplitQName2` splits at
+    /// `colon` (xmlreader.c:2402-2431): `xmlns:p` reads this element's
+    /// nsDef; any other prefix resolves to a namespace (`xmlSearchNs`), in
+    /// which `xmlGetNsProp` takes the attribute named by the local part,
+    /// else the first declaration of it under a prefix in scope bound to
+    /// that namespace (tree.c:6000-6110).
+    #[inline(never)]
+    fn ns_attr(&self, key: &str, colon: usize) -> Option<&'a str> {
+        let text = self.doc.text.as_str();
+        let (prefix, local) = (&key[..colon], &key[colon + 1..]);
+        let (nsdef, attrs) = self.attrs.split_at(self.decls as usize);
+        if prefix == "xmlns" {
+            return pairs(text, nsdef).find(|&(k, _)| k == key).map(|(_, v)| v);
+        }
+        let href = self.search_ns(prefix)?;
+        let written = pairs(text, attrs).find(|&(k, _)| {
+            qname_prefix(k).is_some_and(|(p, l)| l == local && self.search_ns(p) == Some(href))
+        });
+        if let Some((_, v)) = written {
+            return Some(v);
+        }
+        let decls = self.doc.decls.get(self.name())?;
+        // xmlGetNsList keeps the innermost binding of each prefix.
+        let mut seen = Vec::new();
+        for (p, h) in self.in_scope() {
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            if h != href {
+                continue;
+            }
+            let decl = decls
+                .iter()
+                .find(|d| d.local.of(text) == local && d.prefix.map(|s| s.of(text)) == p);
+            if let Some(d) = decl {
+                return d.default.map(|v| v.of(text));
+            }
+        }
+        None
+    }
+
+    /// `xmlSearchNs`: the namespace `prefix` is bound to here.
+    fn search_ns(&self, prefix: &str) -> Option<&'a str> {
+        if prefix == "xml" {
+            return Some(XML_NS);
+        }
+        self.in_scope()
+            .find(|&(p, _)| p == Some(prefix))
+            .map(|(_, href)| href)
+    }
+
+    /// The (prefix, href) of every nsDef entry of this element and its
+    /// ancestors, innermost first.
+    fn in_scope(&self) -> impl Iterator<Item = (Option<&'a str>, &'a str)> + use<'a> {
+        let doc = self.doc;
+        let frame = move |k: u32| k.checked_sub(1).map(|i| &doc.frames[i as usize]);
+        std::iter::successors(frame(self.frame), move |f| frame(f.outer))
+            .flat_map(move |f| {
+                pairs(
+                    &doc.text,
+                    &doc.attrs[f.nsdef.0 as usize..f.nsdef.1 as usize],
+                )
+            })
+            .map(|(decl, href)| (decl.get(6..), href))
     }
 
     #[inline(never)]
@@ -215,6 +319,8 @@ enum Tok {
         attrs: (u32, u32),
         /// How many of them, first, are namespace declarations.
         decls: u32,
+        /// The `Document::frames` number of the innermost nsDef in scope.
+        frame: u32,
         self_closing: bool,
     },
     Close(Span),
@@ -240,12 +346,13 @@ struct NsDefaults {
 }
 
 /// An open element: its QName as written, its name in the document's
-/// front, and the length of `Parser::scope` outside it.
+/// front, the length of `Parser::scope` outside it and the frame inside.
 #[derive(Clone, Copy)]
 struct OpenTag {
     qname: Span,
     name: Span,
     scope: usize,
+    frame: u32,
 }
 
 /// An `xmlParseQName` result in `Parser::text`: the QName as written and,
@@ -439,6 +546,8 @@ struct Parser<const TEXT: bool> {
     /// attsSpecial: (element, attribute) QNames -> declared CDATA.
     special: HashMap<(String, String), bool>,
     defaults: Defaults,
+    decls: Decls,
+    frames: Vec<Frame>,
     front: Front,
     open: Vec<OpenTag>,
     /// nsTab: the bindings in scope where the parser is.
@@ -495,6 +604,9 @@ fn document<const TEXT: bool>(p: &mut Parser<TEXT>, bytes: &[u8]) -> Result<Docu
         // A DTD default keeps its references (`xmlGetPropNodeValueInternal`
         // copies `defaultValue`), so these do not expand.
         defaults: std::mem::take(&mut p.defaults),
+        front: p.front,
+        frames: std::mem::take(&mut p.frames),
+        decls: std::mem::take(&mut p.decls),
     };
     // An nsDef href is the value as parsed (SAX2.c:2301).
     for t in &doc.tokens {
@@ -550,6 +662,8 @@ impl<const TEXT: bool> Parser<TEXT> {
             params: HashMap::new(),
             special: HashMap::new(),
             defaults: HashMap::new(),
+            decls: HashMap::new(),
+            frames: Vec::new(),
             open: Vec::new(),
             scope: Vec::new(),
             ns_defaults: HashMap::new(),
@@ -1189,11 +1303,20 @@ impl<const TEXT: bool> Parser<TEXT> {
             if !empty && self.raw() != '>' {
                 return fail("Couldn't find end of Start Tag");
             }
+            let mut frame = self.open.last().map_or(0, |o| o.frame);
             if self.emit {
+                if decls > 0 {
+                    self.frames.push(Frame {
+                        nsdef: (attrs.0, attrs.0 + decls),
+                        outer: frame,
+                    });
+                    frame = self.frames.len() as u32;
+                }
                 self.tokens.push(Tok::Open {
                     name,
                     attrs,
                     decls,
+                    frame,
                     self_closing: empty,
                 });
             }
@@ -1202,7 +1325,12 @@ impl<const TEXT: bool> Parser<TEXT> {
                 self.scope.truncate(scope);
             } else {
                 self.advance(1);
-                self.open.push(OpenTag { qname, name, scope });
+                self.open.push(OpenTag {
+                    qname,
+                    name,
+                    scope,
+                    frame,
+                });
             }
             loop {
                 if self.open.len() == floor {
@@ -1627,7 +1755,9 @@ impl<const TEXT: bool> Parser<TEXT> {
     /// `xmlParseEndTag2`: `</` + the open QName as written, S?, `>`.
     fn end_tag(&mut self) -> R {
         self.skip(2)?;
-        let OpenTag { qname, name, scope } = self.open.pop().expect("an element is open");
+        let OpenTag {
+            qname, name, scope, ..
+        } = self.open.pop().expect("an element is open");
         if !self.looking_at(qname.of(&self.text)) {
             return fail("Opening and ending tag mismatch");
         }
@@ -1653,6 +1783,17 @@ fn name_start(c: char) -> bool {
         | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
         | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
         | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+fn ncname_start(c: char) -> bool {
+    name_start(c) && c != ':'
+}
+
+/// The (prefix, local part) `xmlParseQName` split a name it read into: it
+/// splits only where an NCName follows the first colon.
+fn qname_prefix(name: &str) -> Option<(&str, &str)> {
+    let (p, l) = name.split_once(':')?;
+    (!p.is_empty() && l.chars().next().is_some_and(ncname_start)).then_some((p, l))
 }
 
 fn name_char(c: char) -> bool {
@@ -1695,15 +1836,21 @@ fn valid_default(ty: AttType, v: &str) -> bool {
 /// Whether the front's lookup reaches a default declared for `attr`.
 /// `xmlGetProp` splits its key with `xmlSplitQName2`, which cuts `p:` that
 /// the declaration's `xmlSplitQName` kept whole, so that one is lost.
-/// `xmlTextReaderGetAttribute` asks the DTD for an unprefixed key other
-/// than `xmlns`, reads `xmlns` and `xmlns:p` from nsDef, and resolves any
-/// other prefixed key through the namespace, which the reader front does
-/// not model.
+/// `xmlTextReaderGetAttribute` asks the DTD by name only for an unprefixed
+/// key other than `xmlns`; it reads `xmlns` and `xmlns:p` from nsDef and
+/// resolves any other prefixed key through the namespace
+/// ([`Element::ns_attr`]).
 fn reachable_default(front: Front, attr: &str) -> bool {
     match front {
         Front::Tree => attr.len() == 1 || attr.find(':') != Some(attr.len() - 1),
         Front::Reader => attr != "xmlns" && attr.find(':').is_none_or(|i| i == 0),
     }
+}
+
+/// `xmlSplitQName` on a declared attribute name: its prefix length, unless
+/// the name starts with its first colon or ends there.
+fn decl_prefix(name: &str) -> Option<usize> {
+    name.find(':').filter(|&i| i > 0 && i + 1 < name.len())
 }
 
 fn too_long(s: &str) -> R {
@@ -1867,11 +2014,7 @@ impl<const TEXT: bool> Parser<TEXT> {
             self.grow();
             let i = self.top();
             let rest = &i.buf[i.pos..];
-            if !rest
-                .chars()
-                .next()
-                .is_some_and(|c| name_start(c) && c != ':')
-            {
+            if !rest.chars().next().is_some_and(ncname_start) {
                 return Ok(false);
             }
             n = rest
@@ -2521,8 +2664,8 @@ impl<const TEXT: bool> Parser<TEXT> {
                 }
                 // An invalid default is dropped, its declaration kept
                 // (xmlAddAttributeDecl).
-                if let Some(value) = default
-                    && valid_default(ty, value.of(&self.text))
+                let valid = default.filter(|v| valid_default(ty, v.of(&self.text)));
+                if let Some(value) = valid
                     && reachable_default(self.front, attr)
                 {
                     let start = self.text.len();
@@ -2532,6 +2675,31 @@ impl<const TEXT: bool> Parser<TEXT> {
                         .entry(elem.clone())
                         .or_default()
                         .push((name, value));
+                }
+                if self.front == Front::Reader {
+                    let start = self.text.len();
+                    self.text.push_str(attr);
+                    let name = Span::tail(start, &self.text)?;
+                    let (prefix, local) = match decl_prefix(attr) {
+                        Some(n) => {
+                            let colon = name.start + n as u32;
+                            let prefix = Span {
+                                start: name.start,
+                                end: colon,
+                            };
+                            let local = Span {
+                                start: colon + 1,
+                                end: name.end,
+                            };
+                            (Some(prefix), local)
+                        }
+                        None => (None, name),
+                    };
+                    self.decls.entry(elem.clone()).or_default().push(AttDecl {
+                        prefix,
+                        local,
+                        default: valid,
+                    });
                 }
                 v.insert(ty == AttType::Cdata);
             }

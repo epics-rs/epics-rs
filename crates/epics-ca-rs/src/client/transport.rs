@@ -20,8 +20,9 @@
 // crate was run under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
 // count moved, per the ratchet rule above, and every one of the 14 passes.
 //
-// 14 -> 15 for `error_echoing_a_recovery_re_read_uninstalls_it`, run and
-// passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this count moved.
+// 14 -> 15 for `error_echoing_a_recovery_re_read_reaches_its_subscription`,
+// run and passing under `EPICS_RS_BUILD_EXEC_BACKEND=thread` before this
+// count moved.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(feature = "experimental-rust-tls")]
@@ -71,11 +72,32 @@ fn make_read_reply(
     }
 }
 
-/// Fail the get `ioid` names; a subscription re-read under it leaves the
-/// table with no event.
-fn dispatch_read_error(circuit: &CircuitIo, ioid: u32, error: Answer<ReadReply>) {
-    if let Some(ReadClaim::Get(_, tx)) = circuit.claim_read(ioid) {
-        let _ = tx.send(error);
+/// Hand the server's failure `eca_status` for a `READ_NOTIFY` to the IO it
+/// answers. A subscription's recovery re-read reports to its subscriber, as
+/// C's `netSubscription::exception` (`netSubscription.cpp:109-131`) does for
+/// both a failed reply (`cac.cpp:911-914`) and an ERROR echo
+/// (`cac.cpp:1040-1047`).
+fn fail_read(
+    claim: Option<ReadClaim>,
+    eca_status: u32,
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+) {
+    match claim {
+        Some(ReadClaim::Get(_, tx)) => {
+            let _ = tx.send(Answer::new(
+                Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                fence.point(),
+            ));
+        }
+        Some(ReadClaim::Subscription(subid)) => {
+            let _ = event_tx.send(TransportEvent::MonitorStatusError {
+                subid,
+                eca_status,
+                delivery: fence.forward(),
+            });
+        }
+        None => {}
     }
 }
 
@@ -1952,11 +1974,9 @@ fn process_command(cmd: TransportCommand, connections: &mut close::Circuits) {
             let Some(frame) =
                 read_notify_frame(sid, data_type, count, ioid, circuit.server_minor())
             else {
-                dispatch_read_error(
-                    &circuit,
-                    ioid,
-                    Answer::local(Err(epics_base_rs::error::CaError::BadCount)),
-                );
+                // C's `nciu::sendSubscriptionUpdateRequests` only logs the
+                // throw (`nciu.cpp:554-561`).
+                circuit.remove_read(ioid);
                 return;
             };
             send_frame(connections, (server_addr, priority), frame);
@@ -3293,22 +3313,13 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // result — route it to the monitor callback exactly
                         // as C does by issuing the request under the
                         // subscription's own id.
-                        Some(ReadClaim::Subscription(subid)) => {
-                            let _ = event_tx.send(if hdr.cid == ECA_NORMAL {
-                                TransportEvent::MonitorData {
-                                    subid,
-                                    data_type: hdr.data_type,
-                                    count: hdr.actual_count(),
-                                    data: accumulated[data_start..data_start + actual_post]
-                                        .to_vec(),
-                                    delivery: fence.forward(),
-                                }
-                            } else {
-                                TransportEvent::MonitorStatusError {
-                                    subid,
-                                    eca_status: hdr.cid,
-                                    delivery: fence.forward(),
-                                }
+                        Some(ReadClaim::Subscription(subid)) if hdr.cid == ECA_NORMAL => {
+                            let _ = event_tx.send(TransportEvent::MonitorData {
+                                subid,
+                                data_type: hdr.data_type,
+                                count: hdr.actual_count(),
+                                data: accumulated[data_start..data_start + actual_post].to_vec(),
+                                delivery: fence.forward(),
                             });
                         }
                         Some(ReadClaim::Get(mode, tx)) if hdr.cid == ECA_NORMAL => {
@@ -3318,26 +3329,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 fence.point(),
                             ));
                         }
-                        Some(ReadClaim::Get(_, tx)) => {
-                            // libca `cac::readNotifyRespAction`
-                            // (`cac.cpp`) calls
-                            // `pmiu->exception(hdr.m_cid, "read failed", …)`,
-                            // propagating the server's exact ECA code (the C
-                            // server stamps `m_cid = ECA_GETFAIL` on a GET
-                            // failure via `cas_set_header_cid`). Carry that
-                            // raw code through `ServerError` — matching the
-                            // sibling CA_PROTO_ERROR read path (below) and the
-                            // EVENT_ADD `MonitorStatusError` path. Wrapping it
-                            // in `Protocol` would lose the code: every variant
-                            // that does not carry one is re-derived from the
-                            // direction alone, so `ECA_NORDACCESS` would come
-                            // back out as the generic `ECA_GETFAIL`.
-                            let _ = tx.send(Answer::new(
-                                Err(epics_base_rs::error::CaError::ServerError(hdr.cid)),
-                                fence.point(),
-                            ));
-                        }
-                        None => {}
+                        // libca `cac::readNotifyRespAction` passes the
+                        // server's exact ECA code to `pmiu->exception`
+                        // (the C server stamps `m_cid = ECA_GETFAIL` on a
+                        // GET failure via `cas_set_header_cid`); `Protocol`
+                        // would re-derive every code from the direction
+                        // alone, so `ECA_NORDACCESS` would come back out
+                        // as the generic `ECA_GETFAIL`.
+                        claim => fail_read(claim, hdr.cid, &event_tx, &fence),
                     }
                 }
                 CA_PROTO_WRITE_NOTIFY => {
@@ -3547,14 +3546,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     let ioid = echo.available;
                     match echo.cmmd {
                         CA_PROTO_READ_NOTIFY => {
-                            dispatch_read_error(
-                                io,
-                                ioid,
-                                Answer::new(
-                                    Err(epics_base_rs::error::CaError::ServerError(eca_status)),
-                                    fence.point(),
-                                ),
-                            );
+                            fail_read(io.claim_read(ioid), eca_status, &event_tx, &fence);
                         }
                         CA_PROTO_WRITE_NOTIFY => {
                             if let Some(reply_tx) = io.claim_write(ioid) {
@@ -5234,9 +5226,12 @@ mod error_echo_dispatch_tests {
     }
 
     /// An ERROR echo of a recovery re-read is that IO's reply too: it
-    /// leaves its circuit's table, as the get's does above.
+    /// leaves its circuit's table, as the get's does above, and its status
+    /// reaches the subscription. C's `cac::readExcep` (`cac.cpp:1040-1047`)
+    /// hands it to `netSubscription::exception` (`netSubscription.cpp:109-131`),
+    /// which runs the subscriber's handler (`oldSubscription.cpp:80-92`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn error_echoing_a_recovery_re_read_uninstalls_it() {
+    async fn error_echoing_a_recovery_re_read_reaches_its_subscription() {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
@@ -5272,6 +5267,7 @@ mod error_echo_dispatch_tests {
             .await
             .expect("write");
         client.flush().await.expect("flush");
+        let mut seen = None;
         loop {
             let ev = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
@@ -5280,7 +5276,18 @@ mod error_echo_dispatch_tests {
             if super::read_barrier::is_answer(&ev) {
                 break;
             }
+            if let TransportEvent::MonitorStatusError {
+                subid, eca_status, ..
+            } = ev
+            {
+                seen = Some((subid, eca_status));
+            }
         }
+        assert_eq!(
+            seen,
+            Some((7, 0xC4)),
+            "the subscriber gets the echoed status"
+        );
         assert!(io.pending_sub_updates().is_empty());
 
         drop(client);

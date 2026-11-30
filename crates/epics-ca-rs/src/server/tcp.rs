@@ -380,7 +380,8 @@ pub(crate) use epics_base_rs::server::database::channel_io::ChannelTarget;
 /// libca's own local statuses — `ECA_TIMEOUT`, `ECA_TOLARGE`, `ECA_BADTYPE`
 /// — which by the time rsrv reaches `dbChannel_put` have already been
 /// answered by the gates above it. Every error left at this point is a
-/// database refusal, so this table has only the access gate to distinguish.
+/// database refusal: C's `SPC_NOMOD` refusal is `rsrvCheckPut`'s, above the
+/// put, and here that is the channel's access gate, not this table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PutStatus(u32);
 
@@ -392,21 +393,18 @@ impl PutStatus {
     fn of_failure(err: &epics_base_rs::error::CaError) -> Self {
         use epics_base_rs::error::CaError;
         Self(match err {
-            // C reports the channel's own write refusal from `rsrvCheckPut`,
-            // above the put: measured on the C softIoc, `caput REC.STAT 3`
-            // (a `special(SPC_NOMOD)` field) answers "Write access denied".
-            CaError::ReadOnlyField(_) => ECA_NOWTACCESS,
             // Not an rsrv case — its database is local — but this server also
             // backs the CA gateway, whose shadow PV can be destroyed under a
             // write; its channel is going too.
             CaError::Disconnected | CaError::Shutdown | CaError::Io(_) => ECA_DISCONN,
             // Every way the database can refuse a put — a value the field's
             // converter rejects, a menu string that names no choice, a
-            // record-side veto, the status a plain put's process cycle
-            // returned — is C's `dbStatus < 0`. A second put-callback
-            // for the record is not among them: the database queues it on the
-            // record's restart list, so [`PutNotifySlot`] is this server's only
-            // source of ECA_PUTCBINPROG and it answers a timed-out predecessor.
+            // record-side veto or `S_db_noMod` raised inside `dbPutField`,
+            // the status a plain put's process cycle returned — is C's
+            // `dbStatus < 0`. A second put-callback for the record is not
+            // among them: the database queues it on the record's restart
+            // list, so [`PutNotifySlot`] is this server's only source of
+            // ECA_PUTCBINPROG and it answers a timed-out predecessor.
             _ => ECA_PUTFAIL,
         })
     }
@@ -421,13 +419,11 @@ impl PutStatus {
 mod put_status_tests {
     //! The boundary this type exists to hold: a refusal from INSIDE the
     //! database put is `ECA_PUTFAIL` no matter which error the record layer
-    //! raised, while the refusal from ABOVE it keeps its own status.
+    //! raised.
     //!
     //! Measured on the C softIoc (`record(ai,"MEAS:A") {}`):
     //! `caput MEAS:A.PHAS 32768` and `caput MEAS:A.RVAL notanumber` both print
-    //! "Channel write request failed" (`ECA_PUTFAIL`), while
-    //! `caput MEAS:A.STAT 3` — a `special(SPC_NOMOD)` field — prints
-    //! "Write access denied" (`ECA_NOWTACCESS`).
+    //! "Channel write request failed" (`ECA_PUTFAIL`).
 
     use super::*;
     use epics_base_rs::error::{CaError, DbStatus};
@@ -447,6 +443,9 @@ mod put_status_tests {
             CaError::BadChoice("S_db_badChoice".into()),
             CaError::PutDisabled("DISP".into()),
             CaError::FieldNotFound("NOSUCH".into()),
+            // `S_db_noMod` from inside `dbPutField` (`dbAccess.c:1254-1255`):
+            // only `SPC_NOMOD` is refused above the put.
+            CaError::ReadOnlyField("RTYP".into()),
             // A positive status too: `dbChannel_put` folds every non-zero
             // `dbPutField` status to -1 before rsrv tests `< 0`
             // (`db_access.c:980`).
@@ -466,15 +465,6 @@ mod put_status_tests {
                  ECA_PUTFAIL (camessage.c:781-789)"
             );
         }
-    }
-
-    /// The refusal C reports from `rsrvCheckPut`, above the put.
-    #[test]
-    fn a_field_the_channel_cannot_write_stays_nowtaccess() {
-        assert_eq!(
-            PutStatus::of_failure(&CaError::ReadOnlyField("STAT".into())).eca(),
-            ECA_NOWTACCESS
-        );
     }
 
     /// An accepted put is not a failure status.

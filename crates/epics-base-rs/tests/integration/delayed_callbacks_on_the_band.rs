@@ -8,6 +8,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::types::EpicsValue;
 
 async fn build(db: &str) -> std::sync::Arc<PvDatabase> {
     IocBuilder::new()
@@ -90,4 +91,42 @@ record(ao, "A") { field(VAL, "5") field(SIMM, "YES") field(SIOL, "S") field(SDLY
         Some(5.0),
         "the SDLY pass waited from the band's pick-up, or queued a second request"
     );
+}
+
+/// A fire's `callbackRequest` has queued `myCallbackFunc` by the time a
+/// re-request restarts the bo's one timer (`callback.c:404-418`), so the
+/// queued run still resets VAL (`boRecord.c:115-117`) once the band frees.
+#[epics_macros_rs::epics_test]
+async fn a_bo_rearm_after_its_fire_leaves_the_reset_queued() {
+    const HIGH: Duration = Duration::from_millis(50);
+    let db = build(r#"record(bo, "B") { field(HIGH, "0.05") }"#).await;
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(spawn_background(CallbackPriority::Low, async move {
+        started_tx.send(()).unwrap();
+        let _ = held.recv();
+    }));
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    db.put_record_field_from_ca("B", "VAL", EpicsValue::Enum(1))
+        .await
+        .unwrap();
+    epics_base_rs::runtime::task::sleep(HIGH * 4).await;
+    // The re-request's timer lapses long after the test's budget.
+    db.put_record_field_from_ca("B", "HIGH", EpicsValue::Double(1e5))
+        .await
+        .unwrap();
+    db.put_record_field_from_ca("B", "VAL", EpicsValue::Enum(1))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while val(&db, "B") != Some(0.0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-request dropped the reset its fire had queued"
+        );
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
 }

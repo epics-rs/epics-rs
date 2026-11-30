@@ -103,7 +103,7 @@ impl DbChannel {
     /// The field as `dbGetField(DBR_STRING)` reads it.
     pub async fn get_string(&self) -> String {
         match self.db.get_pv(&self.name) {
-            Ok(v) => self.db.pv_dbr_string(&self.name, &v),
+            Ok(v) => self.db.pv_dbr_string(&self.name, &v).to_string(),
             Err(_) => String::new(),
         }
     }

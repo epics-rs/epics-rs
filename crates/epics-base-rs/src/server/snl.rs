@@ -383,7 +383,10 @@ async fn serve(
                 let _ = reply.send(db.get_pv(&*name));
             }
             Request::GetText { name, reply } => {
-                let _ = reply.send(db.get_pv(&*name).map(|v| db.pv_dbr_string(&name, &v)));
+                let _ = reply.send(
+                    db.get_pv(&*name)
+                        .map(|v| db.pv_dbr_string(&*name, &v).to_string()),
+                );
             }
             Request::Flush { reply } => {
                 let _ = reply.send(());

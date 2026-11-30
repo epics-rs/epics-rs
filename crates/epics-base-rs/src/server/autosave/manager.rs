@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::runtime::time::deadline_after;
 use crate::server::database::PvDatabase;
-use crate::types::{DbFieldType, EpicsValue};
+use crate::types::{DbFieldType, EpicsValue, PvString};
 use epics_libcom_rs::cfmt::CFloat;
 use tokio::sync::watch;
 
@@ -1214,13 +1214,13 @@ pub(super) fn channel_value(
     db: &PvDatabase,
     name: &[u8],
     live: Option<&EpicsValue>,
-) -> (String, Option<i16>) {
+) -> (PvString, Option<i16>) {
     let Some(live) = live else {
         // `DBR_STRING` of a long string's first `DBF_CHAR`.
         let first = super::save_set::long_string_text(db, name)
             .and_then(|t| t.first().copied())
             .unwrap_or(0);
-        return ((first as i8).to_string(), None);
+        return ((first as i8).to_string().into(), None);
     };
     let native = live.dbr_type();
     let value = if matches!(native, DbFieldType::Float | DbFieldType::Double) {
@@ -1230,17 +1230,17 @@ pub(super) fn channel_value(
             _ => 0.0,
         };
         if native == DbFieldType::Float {
-            format!("{:.7}", CFloat(first as f32 as f64).g())
+            format!("{:.7}", CFloat(first as f32 as f64).g()).into()
         } else {
-            format!("{:.14}", CFloat(first).g())
+            format!("{:.14}", CFloat(first).g()).into()
         }
     } else if live.is_array() {
         match live.get_convert(DbFieldType::String) {
-            Ok(EpicsValue::StringArray(a)) => a.first().map(|s| s.to_string()).unwrap_or_default(),
-            _ => String::new(),
+            Ok(EpicsValue::StringArray(a)) => a.first().cloned().unwrap_or_default(),
+            _ => PvString::default(),
         }
     } else {
-        db.pv_dbr_string(&String::from_utf8_lossy(name), live)
+        db.pv_dbr_string(name, live)
     };
     let enum_val = match live {
         EpicsValue::Enum(i) => Some(*i as i16),

@@ -1089,7 +1089,7 @@ impl SaveSet {
                 true => "Connected",
                 false => "Search Issued",
             }
-            .to_string();
+            .into();
             ch.max = max;
             ch.curr = max;
         }
@@ -1154,9 +1154,7 @@ impl SaveSet {
                 _ if f.entry.connected => {
                     let text: PvString = match &f.value {
                         Some(value) if value.is_array() => {
-                            super::manager::channel_value(db, pv.as_bytes(), Some(value))
-                                .0
-                                .into()
+                            super::manager::channel_value(db, pv.as_bytes(), Some(value)).0
                         }
                         _ => epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes(
                             f.entry.value.as_bytes(),
@@ -1373,7 +1371,7 @@ impl FileMacros {
 /// to a directory named by stale stack bytes.
 pub(super) fn file_pv_value(db: &PvDatabase, pv: &str) -> String {
     match super::manager::ca_get(db, pv.as_bytes()) {
-        Ok(live) => db.pv_dbr_string(pv, &live),
+        Ok(live) => db.pv_dbr_string(pv, &live).to_string(),
         Err(_) => String::new(),
     }
 }
@@ -2162,7 +2160,7 @@ pub(super) struct Channel {
     pub(super) chid: Option<Box<u8>>,
     pub(super) max: i64,
     pub(super) curr: i64,
-    pub(super) value: String,
+    pub(super) value: PvString,
     pub(super) enum_val: Option<i16>,
 }
 
@@ -2173,7 +2171,7 @@ impl Default for Channel {
             max: 0,
             curr: 0,
             // save_restore.c:3672.
-            value: "Not Connected".to_string(),
+            value: "Not Connected".into(),
             enum_val: None,
         }
     }

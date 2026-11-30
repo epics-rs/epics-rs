@@ -2396,7 +2396,11 @@ impl PvDatabase {
     /// just read from it: its record renders it (a float at its PREC, an index
     /// as its state label, an array as element 0); a simple PV is rendered by
     /// the value alone.
-    pub(crate) fn pv_dbr_string(&self, name: &str, live: &EpicsValue) -> String {
+    pub(crate) fn pv_dbr_string<N: AsRef<[u8]> + ?Sized>(
+        &self,
+        name: &N,
+        live: &EpicsValue,
+    ) -> PvString {
         let (base, field) = super::parse_pv_name(name);
         match self.get_record(base) {
             Some(rec) => rec
@@ -2405,7 +2409,6 @@ impl PvDatabase {
                 .dbr_string(live.clone()),
             None => crate::server::record::record_instance::value_as_dbr_string(live),
         }
-        .map(|s| s.to_string())
         .unwrap_or_default()
     }
 

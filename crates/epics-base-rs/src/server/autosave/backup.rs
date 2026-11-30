@@ -452,12 +452,6 @@ pub(super) async fn read_sav(path: &Path) -> std::io::Result<Vec<u8>> {
     crate::runtime::fs::blocking(move || std::fs::read(path)).await
 }
 
-/// The text a restore parses from [`read_sav`]'s bytes. A byte that is not
-/// UTF-8 reads as U+FFFD, where C puts the byte itself.
-pub(super) fn sav_text(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
 /// C `checkFile`'s verdict on a file it opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trust {

@@ -5040,8 +5040,12 @@ impl PvDatabase {
     /// `text` converted as a `.db` field value is, with no `special()`, no
     /// processing and no post. A VAL put also clears UDF, as there. A
     /// refusal is `InvalidValue` of the status's `errSymLookup` text alone.
-    pub async fn put_pv_static(&self, name: impl AsRef<[u8]>, text: &str) -> CaResult<()> {
-        let name = name.as_ref();
+    pub async fn put_pv_static(
+        &self,
+        name: impl AsRef<[u8]>,
+        text: impl AsRef<[u8]>,
+    ) -> CaResult<()> {
+        let (name, text) = (name.as_ref(), text.as_ref());
         let (base, field) = super::parse_pv_name(name);
         let rec = self
             .get_record(base)

@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::runtime::log::errlog_vprintf;
 use crate::runtime::stdlib::c_isspace;
-use crate::types::EpicsValue;
+use crate::types::{EpicsValue, PvString};
 use chrono::Local;
 
-use super::backup::{Trust, check_file_bytes, read_sav, sav_text};
+use super::backup::{Trust, check_file_bytes, read_sav};
 use super::error::{AutosaveError, AutosaveResult};
 use super::format::{ARRAY_MARKER, END_MARKER};
 use super::settings::SrSettings;
@@ -18,7 +18,9 @@ use epics_libcom_rs::runtime::epics_string::{print_escaped, raw_from_escaped_byt
 #[derive(Debug, Clone)]
 pub struct SaveEntry {
     pub pv_name: String,
-    pub value: String,
+    /// The value's text as the file holds it, escapes kept: the bytes C's
+    /// `fgets` read, which need not be UTF-8.
+    pub value: PvString,
     pub connected: bool,
     /// Where each `fprintf` C `SR_write_array_data` writes an array with
     /// ends in `value` (see [`save_text`]); empty for a value C writes
@@ -103,7 +105,7 @@ pub async fn write_save_file_with_settings(
     save_file: &str,
 ) -> AutosaveResult<()> {
     let datetime = super::backup::date_str();
-    let mut content = String::new();
+    let mut content = Vec::new();
     // Where each of C's checked `fprintf`s ends in `content`, and its site.
     let mut pieces = Vec::new();
 
@@ -111,10 +113,13 @@ pub async fn write_save_file_with_settings(
     // AUTOSAVE_RELEASE (configure/CONFIG:31, autosave_release.pl:7). It
     // carries no `R` or `V`, so `checkFile` skips the `<END>` check for
     // these files exactly as for C's (dbrestore.c:1162-1180).
-    content.push_str(&format!(
-        "# {}\tAutomatically generated - DO NOT MODIFY - {datetime}\n",
-        *SR_VERSION
-    ));
+    content.extend_from_slice(
+        format!(
+            "# {}\tAutomatically generated - DO NOT MODIFY - {datetime}\n",
+            *SR_VERSION
+        )
+        .as_bytes(),
+    );
     pieces.push((content.len(), Fprintf::Header));
 
     // C's incomplete-set declaration, in C's exact wording because a C
@@ -123,16 +128,19 @@ pub async fn write_save_file_with_settings(
     // `save_restoreIncompleteSetsOk`.
     let not_connected = entries.iter().filter(|e| !e.connected).count();
     if not_connected > 0 {
-        content.push_str(&format!(
-            "! {not_connected} channel(s) not connected - or not all gets were successful\n"
-        ));
+        content.extend_from_slice(
+            format!(
+                "! {not_connected} channel(s) not connected - or not all gets were successful\n"
+            )
+            .as_bytes(),
+        );
         pieces.push((content.len(), Fprintf::NotConnected));
     }
 
     for entry in entries {
         if entry.connected {
-            content.push_str(&entry.pv_name);
-            content.push(' ');
+            content.extend_from_slice(entry.pv_name.as_bytes());
+            content.push(b' ');
             pieces.push((content.len(), Fprintf::Name));
             let start = content.len();
             pieces.extend(
@@ -141,35 +149,35 @@ pub async fn write_save_file_with_settings(
                     .iter()
                     .map(|end| (start + end, Fprintf::Element)),
             );
-            content.push_str(&entry.value);
+            content.extend_from_slice(entry.value.as_bytes());
             if !entry.array_fprintfs.is_empty() {
                 // `}\n`, the array's last `fprintf` (dbrestore.c:1447).
-                content.push('\n');
+                content.push(b'\n');
                 pieces.push((content.len(), Fprintf::ArrayEnd));
                 continue;
             }
         } else if entry.pv_name.ends_with('$') {
             // C `write_it` writes a `$` member from its char buffer, which
             // no get has filled (save_restore.c:1827-1830, :1844-1848).
-            content.push_str(&format!("#{} ", entry.pv_name));
+            content.extend_from_slice(format!("#{} ", entry.pv_name).as_bytes());
             pieces.push((content.len(), Fprintf::Name));
         } else {
             // C `write_it`'s `#name value` for a channel that never
             // connected (save_restore.c:1296, :1835), which `asVerify` counts.
             // A long string writes its buffer whatever `valid` is, empty
             // for one that never connected (:1844-1849).
-            content.push_str(&format!("#{} ", entry.pv_name));
+            content.extend_from_slice(format!("#{} ", entry.pv_name).as_bytes());
             pieces.push((content.len(), Fprintf::Name));
             if !entry.pv_name.ends_with('$') {
-                content.push_str("Search Issued");
+                content.extend_from_slice(b"Search Issued");
             }
         }
-        content.push('\n');
+        content.push(b'\n');
         pieces.push((content.len(), Fprintf::Value));
     }
 
-    content.push_str(END_MARKER);
-    content.push('\n');
+    content.extend_from_slice(END_MARKER.as_bytes());
+    content.push(b'\n');
     pieces.push((content.len(), Fprintf::End));
 
     // Atomic write: open RDWR → write → fsync the SAME fd → rename
@@ -227,7 +235,7 @@ pub async fn write_save_file_with_settings(
                 keep_permissions(&file, &final_path);
             }
             if let Err((site, n, e)) =
-                write_as_stdio(&mut file, content.as_bytes(), &pieces, &datetime)
+                write_as_stdio(&mut file, &content, &pieces, &datetime)
             {
                 let (line, dot) = site.c_site();
                 if dot {
@@ -547,7 +555,7 @@ pub async fn read_partial_save_file(path: &Path) -> AutosaveResult<PartialSaveFi
     let bytes = read_save_bytes(path).await?;
     Ok(PartialSaveFile {
         complete: check_file_bytes(&bytes, None) == Trust::Trusted,
-        contents: parse_save_content(&sav_text(bytes)),
+        contents: parse_save_content(&bytes),
     })
 }
 
@@ -571,23 +579,23 @@ pub async fn validate_save_file(path: &Path) -> AutosaveResult<bool> {
     Ok(check_file_bytes(&read_sav(path).await?, None) == Trust::Trusted)
 }
 
-pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
+pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
     let mut out = SaveFileContents::default();
 
-    for raw in content.lines() {
+    for raw in lines(content) {
         // Leading indentation is framing; a TRAILING space is not. The
         // writer emits `PVNAME<space>VALUE`, so the value of a PV whose
         // value is the empty string is the empty tail after that space —
         // trimming the line first is what used to erase the separator and
         // drop the entry.
-        let line = raw.trim_start_matches(c_isspace);
-        let framing = line.trim_end_matches(c_isspace);
+        let line = trim_c_start(raw);
+        let framing = trim_c_end(line);
         if framing.is_empty() {
             continue;
         }
         // C's `strncmp(PVname, "<END>", 5)` (dbrestore.c:896,
         // save_restore.c:3324) ends on any name the marker begins.
-        if framing.starts_with(END_MARKER) {
+        if framing.starts_with(END_MARKER.as_bytes()) {
             break;
         }
 
@@ -595,16 +603,16 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
         // `! <n> channel(s) not connected - ...`, so a leading `!` never
         // names a PV — parsing it as one produced an entry called `!`
         // that the restore then looked for in the database.
-        if framing.starts_with('!') {
+        if framing.starts_with(b"!") {
             out.error_message.get_or_insert(ErrorMessageLine {
                 at: out.entries.len(),
-                text: raw.to_string(),
+                text: String::from_utf8_lossy(raw).into_owned(),
             });
             continue;
         }
 
         // Header/comment lines
-        if framing.starts_with('#') {
+        if framing.starts_with(b"#") {
             // A PV that had no value to save. `Search Issued` / `Search
             // Failed` are what C's `write_it` leaves in `pchannel->value`
             // for a channel that never connected, and C's own `asVerify`
@@ -612,15 +620,15 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
             // autosave-rs wrote. Matching them keeps the unsaved PVs
             // visible here instead of passing as ordinary comments.
             let inner = &framing[1..];
-            if inner.contains("(not connected)")
-                || inner.contains("Search Issued")
-                || inner.contains("Search Failed")
-            {
-                let pv_name = inner.split(['\t', ' ']).next().unwrap_or("").trim();
+            let has = |text: &[u8]| inner.windows(text.len()).any(|w| w == text);
+            if has(b"(not connected)") || has(b"Search Issued") || has(b"Search Failed") {
+                let name = inner.split(|&c| c == b'\t' || c == b' ').next();
+                let name = String::from_utf8_lossy(name.unwrap_or_default());
+                let pv_name = name.trim();
                 if !pv_name.is_empty() {
                     out.entries.push(SaveEntry {
                         pv_name: pv_name.to_string(),
-                        value: String::new(),
+                        value: PvString::new(),
                         connected: false,
                         array_fprintfs: Vec::new(),
                     });
@@ -637,11 +645,17 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
         // (dbrestore.c:913), whose restore reads on to its `}` (`ArrayWalk`).
         let (pv_name, value) = match first_c_space(line) {
             Some(at) => (&line[..at], &line[at + 1..]),
-            None => (line, ""),
+            None => (line, &b""[..]),
+        };
+        // `from_utf8_lossy` has no ASCII fast path; trying `from_utf8`
+        // first takes 1.6% off the read.
+        let pv_name = match std::str::from_utf8(pv_name) {
+            Ok(name) => name.to_owned(),
+            Err(_) => String::from_utf8_lossy(pv_name).into_owned(),
         };
         out.entries.push(SaveEntry {
-            pv_name: pv_name.to_string(),
-            value: value.to_string(),
+            pv_name,
+            value: value.into(),
             connected: true,
             array_fprintfs: Vec::new(),
         });
@@ -650,15 +664,53 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
     out
 }
 
+/// `content` cut after each `\n`, as `split_inclusive` cuts it.
+pub(super) fn split_lines(content: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = content;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = memchr::memchr(b'\n', rest).map_or(rest.len(), |at| at + 1);
+        let (line, tail) = rest.split_at(end);
+        rest = tail;
+        Some(line)
+    })
+}
+
+/// `content`'s lines as `str::lines` cuts them: at each `\n`, a `\r`
+/// before it dropped with it.
+pub(super) fn lines(content: &[u8]) -> impl Iterator<Item = &[u8]> {
+    split_lines(content).map(|line| match line.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => line,
+    })
+}
+
+/// `b` past its leading C `isspace` bytes.
+pub(super) fn trim_c_start(b: &[u8]) -> &[u8] {
+    let n = b.iter().take_while(|&&c| c_isspace(c as char)).count();
+    &b[n..]
+}
+
+/// `b` short of its trailing C `isspace` bytes.
+pub(super) fn trim_c_end(b: &[u8]) -> &[u8] {
+    let n = b
+        .iter()
+        .rev()
+        .take_while(|&&c| c_isspace(c as char))
+        .count();
+    &b[..b.len() - n]
+}
+
 /// The byte index of `line`'s first C `isspace` character.
 ///
 /// Every such byte is below 0x21, so this tests eight bytes at a time for
 /// one, as fast as the `memchr` of a single separator; a per-char
 /// predicate search costs the parse a fifth more.
-fn first_c_space(line: &str) -> Option<usize> {
+fn first_c_space(b: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_le_bytes([0x01; 8]);
     const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
-    let b = line.as_bytes();
     let mut i = 0;
     while let Some(&word) = b[i..].first_chunk::<8>() {
         let w = u64::from_le_bytes(word);
@@ -692,35 +744,36 @@ fn first_c_space(line: &str) -> Option<usize> {
 /// the round trip. Nothing else in this module may join or split array
 /// text: an element carrying a separator is precisely the case an
 /// ad-hoc `join(",")` / `split(',')` pair loses.
-fn encode_array_text<I, S>(elements: I) -> String
+fn encode_array_text<I, S>(elements: I) -> Vec<u8>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<[u8]>,
 {
-    let mut out = String::from("[");
+    let mut out = vec![b'['];
     for (i, elem) in elements.into_iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push(b',');
         }
         let elem = elem.as_ref();
+        let text = String::from_utf8_lossy(elem);
         let ambiguous = elem.is_empty()
-            || elem.contains([',', ']', '"', '\\'])
-            || elem.starts_with(char::is_whitespace)
-            || elem.ends_with(char::is_whitespace);
+            || elem.iter().any(|c| matches!(c, b',' | b']' | b'"' | b'\\'))
+            || text.starts_with(char::is_whitespace)
+            || text.ends_with(char::is_whitespace);
         if ambiguous {
-            out.push('"');
-            for c in elem.chars() {
-                if c == '"' || c == '\\' {
-                    out.push('\\');
+            out.push(b'"');
+            for &c in elem {
+                if c == b'"' || c == b'\\' {
+                    out.push(b'\\');
                 }
                 out.push(c);
             }
-            out.push('"');
+            out.push(b'"');
         } else {
-            out.push_str(elem);
+            out.extend_from_slice(elem);
         }
     }
-    out.push(']');
+    out.push(b']');
     out
 }
 
@@ -786,7 +839,7 @@ pub(super) fn decode_array_text(s: &str) -> Vec<String> {
 
 /// The elements of an `@array@ { "e1" "e2" }` text as C's walk reads them;
 /// `None` when it has no `{` or ends before its `}`.
-fn c_array_elements(text: &str) -> Option<Vec<String>> {
+fn c_array_elements(text: &[u8]) -> Option<Vec<PvString>> {
     let walk = super::save_set::ArrayWalk::read(None, text, &mut || None, u32::MAX, false, 0);
     (walk.begin && !walk.eof).then(|| walk.texts())
 }
@@ -947,23 +1000,22 @@ pub fn save_text(value: &EpicsValue) -> (String, Vec<usize>) {
 }
 
 /// Parse a save file value string back to EpicsValue, using template for type.
-pub fn parse_save_value(raw: &str, template: &EpicsValue) -> Option<EpicsValue> {
-    let s = raw.trim_matches(c_isspace);
+pub fn parse_save_value(raw: impl AsRef<[u8]>, template: &EpicsValue) -> Option<EpicsValue> {
+    let raw = raw.as_ref();
+    let s = trim_c_end(trim_c_start(raw));
     // [`value_to_save_str`]'s own array text, handed over without a file.
-    if s.starts_with(ARRAY_MARKER) && !template.is_array() {
-        return parse_save_value(&encode_array_text(c_array_elements(s)?), template);
+    if s.starts_with(ARRAY_MARKER.as_bytes()) && !template.is_array() {
+        return parse_save_value(encode_array_text(c_array_elements(s)?), template);
     }
     let elements = || array_element_texts(raw);
     // C unescapes every value before it puts it (dbrestore.c:235,
-    // save_restore.c:3362).
-    let text = String::from_utf8_lossy(&raw_from_escaped_bytes(s.as_bytes())).into_owned();
+    // save_restore.c:3362). Only the numeric arms read it as text.
+    let text = String::from_utf8_lossy(&raw_from_escaped_bytes(s)).into_owned();
     match template {
         // Untrimmed: C `dbrestore` hands everything after the separator to
         // `dbPutString`, so a scalar string's spaces are part of its value.
         // C `scalar_restore`'s `epicsStrnRawFromEscaped` (dbrestore.c:235).
-        EpicsValue::String(_) => Some(EpicsValue::String(
-            raw_from_escaped_bytes(raw.as_bytes()).into(),
-        )),
+        EpicsValue::String(_) => Some(EpicsValue::String(raw_from_escaped_bytes(raw).into())),
         EpicsValue::Double(_) => text.parse::<f64>().ok().map(EpicsValue::Double),
         EpicsValue::Float(_) => text.parse::<f32>().ok().map(EpicsValue::Float),
         EpicsValue::Long(_) => text.parse::<i32>().ok().map(EpicsValue::Long),
@@ -999,39 +1051,47 @@ pub fn parse_save_value(raw: &str, template: &EpicsValue) -> Option<EpicsValue> 
             .map(|v| EpicsValue::ULongArray(v.into())),
         EpicsValue::UCharArray(_) => parse_array_str(&elements()?, |v| v.parse::<u8>().ok())
             .map(|v| EpicsValue::UCharArray(v.into())),
-        EpicsValue::StringArray(_) if s.starts_with(ARRAY_MARKER) => Some(EpicsValue::StringArray(
-            c_array_elements(s)?.into_iter().map(Into::into).collect(),
-        )),
+        EpicsValue::StringArray(_) if s.starts_with(ARRAY_MARKER.as_bytes()) => Some(
+            EpicsValue::StringArray(c_array_elements(s)?.into_iter().collect()),
+        ),
         // Any other text is one element, and an empty one none.
         EpicsValue::StringArray(_) => Some(EpicsValue::StringArray(if raw.is_empty() {
             Vec::new().into()
         } else {
-            vec![raw_from_escaped_bytes(raw.as_bytes()).into()].into()
+            vec![raw_from_escaped_bytes(raw).into()].into()
         })),
     }
 }
 
-fn parse_array_str<T, F>(elements: &[String], parse_elem: F) -> Option<Vec<T>>
+fn parse_array_str<T, F>(elements: &[PvString], parse_elem: F) -> Option<Vec<T>>
 where
     F: Fn(&str) -> Option<T>,
 {
-    elements.iter().map(|v| parse_elem(v)).collect()
+    elements
+        .iter()
+        .map(|v| parse_elem(&v.as_str_lossy()))
+        .collect()
 }
 
 /// A numeric array's element texts: C's `@array@` list, the `[..]` list
 /// an older autosave-rs wrote, or another text as the one element C reads
 /// it as, unescaped first (dbrestore.c:513, save_restore.c:2996), an empty
 /// one as a zero (dbrestore.c:478-536, save_restore.c:2973-3010).
-fn array_element_texts(raw: &str) -> Option<Vec<String>> {
-    let s = raw.trim_matches(c_isspace);
-    Some(if s.starts_with(ARRAY_MARKER) {
+fn array_element_texts(raw: &[u8]) -> Option<Vec<PvString>> {
+    let s = trim_c_end(trim_c_start(raw));
+    Some(if s.starts_with(ARRAY_MARKER.as_bytes()) {
         c_array_elements(s)?
-    } else if s.starts_with('[') {
-        decode_array_text(s)
+    } else if s.starts_with(b"[") {
+        // Only a numeric template reads this form, and its numbers are ASCII.
+        let text = String::from_utf8_lossy(s);
+        decode_array_text(&text)
+            .into_iter()
+            .map(PvString::from)
+            .collect()
     } else if raw.is_empty() {
-        vec!["0".to_string()]
+        vec!["0".into()]
     } else {
-        vec![String::from_utf8_lossy(&raw_from_escaped_bytes(s.as_bytes())).into_owned()]
+        vec![raw_from_escaped_bytes(s).into()]
     })
 }
 
@@ -1053,10 +1113,11 @@ pub enum ArrayRestore {
 /// `epicsParseInt64`, whose refusal leaves the zeroed element. Any other
 /// `template` is [`parse_save_value`]'s.
 pub fn parse_array_value(
-    raw: &str,
+    raw: impl AsRef<[u8]>,
     template: &EpicsValue,
     from: ArrayRestore,
 ) -> Option<EpicsValue> {
+    let raw = raw.as_ref();
     if matches!(template, EpicsValue::StringArray(_)) || !template.is_array() {
         return parse_save_value(raw, template);
     }
@@ -1067,20 +1128,20 @@ pub fn parse_array_value(
 /// element type of `template` ([`parse_array_value`]), an array of them
 /// for a one-element field as much as for an array.
 pub(super) fn array_of_texts(
-    texts: &[String],
+    texts: &[PvString],
     template: &EpicsValue,
     from: ArrayRestore,
 ) -> EpicsValue {
     use crate::types::c_cast::{f64_to_i64, f64_to_u32, f64_to_u64};
     use crate::types::c_parse::{NumericField, atol, parse_base10_units_null, strtoul_auto};
-    fn each<T>(texts: &[String], f: impl Fn(&str) -> T) -> Vec<T> {
-        texts.iter().map(|t| f(t)).collect()
+    fn each<T>(texts: &[PvString], f: impl Fn(&str) -> T) -> Vec<T> {
+        texts.iter().map(|t| f(&t.as_str_lossy())).collect()
     }
     let atof = |t: &str| crate::runtime::stdlib::strtod(t.as_bytes()).value;
     let manual = from == ArrayRestore::Manual;
     match template {
         EpicsValue::StringArray(_) | EpicsValue::String(_) => {
-            EpicsValue::StringArray(texts.iter().map(|t| t.as_str().into()).collect())
+            EpicsValue::StringArray(texts.iter().cloned().collect())
         }
         EpicsValue::CharArray(_) | EpicsValue::Char(_) => {
             EpicsValue::CharArray(each(texts, |t| atol(t) as u8).into())
@@ -1245,7 +1306,7 @@ mod tests {
         for text in [" MF", "MF ", "   "] {
             let v = EpicsValue::String(text.to_string().into());
             let written = value_to_save_str(&v);
-            let contents = parse_save_content(&format!("X:post {written}\n"));
+            let contents = parse_save_content(format!("X:post {written}\n").as_bytes());
             let entry = &contents.entries[0];
             assert_eq!(
                 parse_save_value(&entry.value, &template),
@@ -1313,11 +1374,11 @@ mod tests {
             ("X:a\t 5", " 5"),
             ("X:a\u{0b}5", "5"),
         ] {
-            let contents = parse_save_content(line);
+            let contents = parse_save_content(line.as_bytes());
             assert_eq!(contents.entries.len(), 1, "{line:?}");
             let entry = &contents.entries[0];
             assert_eq!(
-                (entry.pv_name.as_str(), entry.value.as_str()),
+                (entry.pv_name.as_str(), &*entry.value.as_str_lossy()),
                 ("X:a", value),
                 "{line:?}"
             );
@@ -1331,10 +1392,10 @@ mod tests {
                         .map(|i| if i == len / 2 { odd } else { 'n' })
                         .collect();
                     let line = format!("{name}{sep}v");
-                    let contents = parse_save_content(&line);
+                    let contents = parse_save_content(line.as_bytes());
                     let entry = &contents.entries[0];
                     assert_eq!(
-                        (entry.pv_name.as_str(), entry.value.as_str()),
+                        (entry.pv_name.as_str(), &*entry.value.as_str_lossy()),
                         (name.as_str(), "v"),
                         "{line:?}"
                     );
@@ -1351,27 +1412,27 @@ mod tests {
         let longs = EpicsValue::LongArray(vec![0; 4].into());
         // `atol("\xc2\xa05")` is 0 (save_restore.c:3001, dbrestore.c:524).
         assert_eq!(
-            parse_array_value(&format!("{nbsp}5"), &longs, ArrayRestore::Boot),
+            parse_array_value(format!("{nbsp}5"), &longs, ArrayRestore::Boot),
             Some(EpicsValue::LongArray(vec![0].into()))
         );
         // `epicsParseInt64` refuses the trailing byte (dbrestore.c:528).
         assert_eq!(
             parse_array_value(
-                &format!("5{nbsp}"),
+                format!("5{nbsp}"),
                 &EpicsValue::Int64Array(vec![0; 4].into()),
                 ArrayRestore::Boot
             ),
             Some(EpicsValue::Int64Array(vec![0].into()))
         );
         assert_eq!(
-            parse_save_value(&format!("5{nbsp}"), &EpicsValue::Double(0.0)),
+            parse_save_value(format!("5{nbsp}"), &EpicsValue::Double(0.0)),
             None
         );
         // `%s` skips only `isspace`, so the name keeps the no-break space.
-        let contents = parse_save_content(&format!("{nbsp}X:a 5"));
+        let contents = parse_save_content(format!("{nbsp}X:a 5").as_bytes());
         assert_eq!(contents.entries[0].pv_name, format!("{nbsp}X:a"));
         // `\v` is C whitespace, which `is_ascii_whitespace` is not.
-        let contents = parse_save_content("\u{0b}X:a 5");
+        let contents = parse_save_content(b"\x0bX:a 5");
         assert_eq!(contents.entries[0].pv_name, "X:a");
         assert_eq!(
             parse_save_value("5\u{0b}", &EpicsValue::Double(0.0)),
@@ -1384,7 +1445,8 @@ mod tests {
     /// `%s` reads it as a name; Unicode trimming would blank it too.
     #[test]
     fn a_vertical_tab_line_is_blank() {
-        let contents = parse_save_content("X:a 1\n\u{0b}\nX:b 2\n\u{0b} \u{0b}\n\u{a0} \n");
+        let contents =
+            parse_save_content("X:a 1\n\u{0b}\nX:b 2\n\u{0b} \u{0b}\n\u{a0} \n".as_bytes());
         let names: Vec<_> = contents
             .entries
             .iter()
@@ -1400,14 +1462,14 @@ mod tests {
     #[test]
     fn a_name_without_a_value_reads_empty() {
         for text in ["X:a\nX:b 2\n", "X:a\r\nX:b 2\n", "X:b 2\nX:a"] {
-            let contents = parse_save_content(text);
+            let contents = parse_save_content(text.as_bytes());
             let mut entries: Vec<_> = contents
                 .entries
                 .iter()
-                .map(|e| (e.pv_name.as_str(), e.value.as_str()))
+                .map(|e| (e.pv_name.as_str(), e.value.as_bytes()))
                 .collect();
             entries.sort();
-            assert_eq!(entries, [("X:a", ""), ("X:b", "2")], "{text:?}");
+            assert_eq!(entries, [("X:a", &b""[..]), ("X:b", b"2")], "{text:?}");
         }
     }
 
@@ -1416,7 +1478,7 @@ mod tests {
     #[test]
     fn a_name_the_end_marker_begins_ends_the_file() {
         for end in ["<END>\u{a0}", "<END>x", "<END>\t1"] {
-            let contents = parse_save_content(&format!("X:a 1\n{end}\nX:b 2\n"));
+            let contents = parse_save_content(format!("X:a 1\n{end}\nX:b 2\n").as_bytes());
             let names: Vec<&str> = contents
                 .entries
                 .iter()
@@ -1443,13 +1505,13 @@ mod tests {
         let entries = vec![
             SaveEntry {
                 pv_name: "PV:SCALAR".to_string(),
-                value: value_to_save_str(&EpicsValue::Long(42)),
+                value: value_to_save_str(&EpicsValue::Long(42)).into(),
                 connected: true,
                 array_fprintfs: Vec::new(),
             },
             SaveEntry {
                 pv_name: "PV:ARRAY".to_string(),
-                value: value_to_save_str(&EpicsValue::LongArray(vec![10, 20].into())),
+                value: value_to_save_str(&EpicsValue::LongArray(vec![10, 20].into())).into(),
                 connected: true,
                 array_fprintfs: Vec::new(),
             },

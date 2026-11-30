@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::runtime::stdlib::c_isspace;
 use crate::server::database::PvDatabase;
 use crate::server::db_loader::MacroDefs;
-use crate::types::EpicsValue;
+use crate::types::{EpicsValue, PvString};
 use epics_libcom_rs::cfmt::CFloat;
 use tokio::sync::RwLock;
 
@@ -449,7 +449,7 @@ impl SaveSet {
             Fetched {
                 entry: SaveEntry {
                     pv_name: pv,
-                    value: String::new(),
+                    value: PvString::new(),
                     connected: false,
                     array_fprintfs: Vec::new(),
                 },
@@ -474,7 +474,8 @@ impl SaveSet {
                         }
                         Fetched {
                             entry: SaveEntry {
-                                value: epics_libcom_rs::runtime::epics_string::print_escaped(&text),
+                                value: epics_libcom_rs::runtime::epics_string::print_escaped(&text)
+                                    .into(),
                                 pv_name: pv,
                                 connected: true,
                                 array_fprintfs: Vec::new(),
@@ -504,7 +505,7 @@ impl SaveSet {
                     let (value, array_fprintfs) = save_file::save_text(&val);
                     Fetched {
                         entry: SaveEntry {
-                            value,
+                            value: value.into(),
                             pv_name: pv,
                             connected: true,
                             array_fprintfs,
@@ -1154,23 +1155,17 @@ impl SaveSet {
                 // rsrv a refusal by the record comes back as libca's block
                 // on the list's channel, not as this status.
                 _ if f.entry.connected => {
-                    let text = match &f.value {
+                    let text: PvString = match &f.value {
                         Some(value) if value.is_array() => {
-                            super::manager::channel_value(db, pv, Some(value)).0
+                            super::manager::channel_value(db, pv, Some(value)).0.into()
                         }
-                        _ => String::from_utf8_lossy(
-                            &epics_libcom_rs::runtime::epics_string::raw_from_escaped(
-                                &f.entry.value,
-                            ),
+                        _ => epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes(
+                            f.entry.value.as_bytes(),
                         )
-                        .into_owned(),
+                        .into(),
                     };
                     if db
-                        .put_record_field_from_ca_no_notify(
-                            base,
-                            field,
-                            EpicsValue::String(text.into()),
-                        )
+                        .put_record_field_from_ca_no_notify(base, field, EpicsValue::String(text))
                         .await
                         .is_err()
                     {
@@ -1416,18 +1411,14 @@ pub async fn restore_from_entries_with_mode(
             message: "missing <END> marker".to_string(),
         });
     }
-    let text = backup::sav_text(bytes);
     let mut result = RestoreResult::of(path);
     let mut p_data = Vec::new();
-    let mut lines = text.split_inclusive('\n');
+    let mut lines = save_file::split_lines(&bytes);
     while let Some(line) = lines.next() {
-        if line
-            .trim_start_matches(c_isspace)
-            .starts_with(super::format::END_MARKER)
-        {
+        if save_file::trim_c_start(line).starts_with(super::format::END_MARKER.as_bytes()) {
             break;
         }
-        let mut read_on = || lines.next().map(str::to_string);
+        let mut read_on = || lines.next().map(<[u8]>::to_vec);
         match by_name(line, true, settings.debug(), &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1495,22 +1486,22 @@ pub async fn do_manual_restore(
         ManualSource::SaveFile => fopen_and_check(path, settings).await.map(|(file, _)| file),
         ManualSource::AsciiFile => Some(path.to_path_buf()),
     };
-    let text = match &file {
-        Some(file) => backup::read_sav(file).await.ok().map(backup::sav_text),
+    let bytes = match &file {
+        Some(file) => backup::read_sav(file).await.ok(),
         None => None,
     };
-    let (Some(file), Some(text)) = (file, text) else {
+    let (Some(file), Some(bytes)) = (file, bytes) else {
         crate::runtime::log::errlog_vprintf(format_args!(
             "../save_restore.c:do_manual_restore Can't open save file.\n"
         ));
         return -1;
     };
     let text = match from {
-        ManualSource::SaveFile => text
-            .split_once('\n')
-            .map_or("", |(_, rest)| rest)
-            .to_string(),
-        ManualSource::AsciiFile => text,
+        ManualSource::SaveFile => bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(&[][..], |i| &bytes[i + 1..]),
+        ManualSource::AsciiFile => &bytes[..],
     };
     let macros = MacroContext::from_macrostring(macrostring);
     if !macrostring.is_empty() && debug >= 5 {
@@ -1522,15 +1513,16 @@ pub async fn do_manual_restore(
     // C's `p_data`, kept for its trace only (save_restore.c:3466-3470).
     let mut p_data = Vec::new();
     let mut pv_name = String::new();
-    let mut lines = text.split_inclusive('\n');
+    let mut lines = save_file::split_lines(text);
     while let Some(line) = lines.next() {
-        let line = macros.expand(line);
+        let line = macros.expand_bytes(line);
         // C's `sscanf` reads no name from a blank line and leaves `PVname`
         // the line before's (save_restore.c:3322-3326), whose value it then
         // overwrites with "". A C defect: the name is traced, nothing put.
-        let blank = match line.split(c_isspace).find(|word| !word.is_empty()) {
+        let mut words = line.split(|&b| c_isspace(b as char));
+        let blank = match words.find(|word| !word.is_empty()) {
             Some(name) => {
-                pv_name = name.to_string();
+                pv_name = String::from_utf8_lossy(name).into_owned();
                 false
             }
             None => true,
@@ -1545,7 +1537,7 @@ pub async fn do_manual_restore(
             continue;
         }
         // The lines an array reads on into, unexpanded.
-        let mut read_on = || lines.next().map(str::to_string);
+        let mut read_on = || lines.next().map(<[u8]>::to_vec);
         match by_name(&line, false, debug, &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1604,7 +1596,7 @@ pub async fn restore_boot_file(
         crate::runtime::log::errlog_vprintf(format_args!("../dbrestore.c:reboot_restore {line}"))
     };
     let debug = settings.debug();
-    let text = backup::sav_text(backup::read_sav(path).await?);
+    let bytes = backup::read_sav(path).await?;
     let macros = MacroContext::from_macrostring(macrostring);
     if !macrostring.is_empty() && debug >= 5 {
         errlog(format_args!("Current macro definitions:\n"));
@@ -1612,37 +1604,46 @@ pub async fn restore_boot_file(
         errlog(format_args!("--------------------------\n"));
     }
     if debug >= 1 {
-        let header = text.split_inclusive('\n').next().unwrap_or("");
-        errlog(format_args!("header line '{header}'\n"));
+        let header = save_file::split_lines(&bytes).next().unwrap_or(&[]);
+        errlog(format_args!(
+            "header line '{}'\n",
+            String::from_utf8_lossy(header)
+        ));
     }
     let mut result = RestoreResult::of(path);
     // C's `p_data`, kept for its trace only (`:1074-1078`).
     let mut p_data = Vec::new();
-    let mut lines = text.split_inclusive('\n');
+    let mut lines = save_file::split_lines(&bytes);
     while let Some(line) = lines.next() {
         let line = if !macros.has_handle() {
-            line.to_string()
+            line.to_vec()
         } else {
-            let expanded = macros.expand(line);
+            let expanded = macros.expand_bytes(line);
             if debug >= 5 {
-                crate::epics_println!("reboot_restore: buffer='{line}'");
-                crate::epics_println!("                         ebuffer='{expanded}'");
+                crate::epics_println!("reboot_restore: buffer='{}'", String::from_utf8_lossy(line));
+                crate::epics_println!(
+                    "                         ebuffer='{}'",
+                    String::from_utf8_lossy(&expanded)
+                );
             }
             expanded
         };
-        let framing = line.trim_matches(c_isspace);
+        let framing = save_file::trim_c_end(save_file::trim_c_start(&line));
         if framing.is_empty() {
             if debug >= 10 {
-                errlog(format_args!("line (fragment) '{line}' ignored.\n"));
+                errlog(format_args!(
+                    "line (fragment) '{}' ignored.\n",
+                    String::from_utf8_lossy(&line)
+                ));
             }
             continue;
         }
         // `strncmp(PVname, "<END>", 5)` (dbrestore.c:896).
-        if framing.starts_with(super::format::END_MARKER) {
+        if framing.starts_with(super::format::END_MARKER.as_bytes()) {
             break;
         }
         // The lines an array reads on into, unexpanded.
-        let mut read_on = || lines.next().map(str::to_string);
+        let mut read_on = || lines.next().map(<[u8]>::to_vec);
         match by_name(&line, true, debug, &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1740,7 +1741,10 @@ async fn restore_contents(
         }
         // C reads `is_scalar` off the `@array@` marker, then off the field
         // (`:913-928`).
-        let mut is_scalar = !entry.value.starts_with(super::format::ARRAY_MARKER);
+        let mut is_scalar = !entry
+            .value
+            .as_bytes()
+            .starts_with(super::format::ARRAY_MARKER.as_bytes());
         // `SR_get_array_info` of the name as written, a long string's `$`
         // address included.
         let long_string = entry.pv_name.ends_with('$');
@@ -1844,11 +1848,13 @@ async fn restore_contents(
                     ));
                     // `SR_array_restore` gobbling the array (`:995-1000`).
                     if !is_scalar {
-                        let value = &entry.value;
-                        gobble_array(&pv, value, debug, input.read_on);
+                        gobble_array(&pv, entry.value.as_bytes(), debug, input.read_on);
                     }
                 } else if !entry.pv_name.ends_with('$')
-                    && !entry.value.starts_with(super::format::ARRAY_MARKER)
+                    && !entry
+                        .value
+                        .as_bytes()
+                        .starts_with(super::format::ARRAY_MARKER.as_bytes())
                 {
                     // `ca_pend_io` times the search out (save_restore.c:3367);
                     // a long string or an array is counted silently.
@@ -1862,8 +1868,8 @@ async fn restore_contents(
                     if debug >= 1 {
                         manual.entry(&entry.pv_name);
                     }
-                    let walk =
-                        ArrayWalk::read(Some(manual), &entry.value, input.read_on, 0, true, debug);
+                    let value = entry.value.as_bytes();
+                    let walk = ArrayWalk::read(Some(manual), value, input.read_on, 0, true, debug);
                     walk.finish(debug, 0);
                     if debug >= 1 {
                         manual.line(format_args!("Gobbled unused array data.\n"));
@@ -1963,11 +1969,11 @@ async fn manual_store(
         }
         Current::LongString => {
             let (base, field) = crate::server::database::parse_pv_name(&entry.pv_name);
-            let chars = long_string_chars(&entry.value);
+            let chars = long_string_chars(entry.value.as_bytes());
             // `ca_array_put` of more than the `$` channel's element count
             // is ECA_BADCOUNT (save_restore.c:3394-3397).
             if chars.count() > elements {
-                let text = long_string_value(&entry.value);
+                let text = long_string_value(entry.value.as_bytes());
                 let text = text.split(|&c| c == 0).next().unwrap_or_default();
                 crate::epics_println!(
                     "save_restore:do_manual_restore: ca_array_put of '{}' to '{}' failed",
@@ -1990,7 +1996,7 @@ async fn manual_store(
         if debug >= 10 {
             manual.line(format_args!("...field_type is ({field_type})\n"));
         }
-        let value = &entry.value;
+        let value = entry.value.as_bytes();
         let walk = ArrayWalk::read(Some(manual), value, input.read_on, elements, false, debug);
         let parsed = walk.value(value, current, ArrayRestore::Manual);
         if let Some(parsed) = parsed.as_ref().filter(|_| debug >= 10 && walk.begin) {
@@ -2051,7 +2057,7 @@ fn file_put_refused(
     let pv = &entry.pv_name;
     match current {
         Current::LongString => {
-            let text = long_string_value(&entry.value);
+            let text = long_string_value(entry.value.as_bytes());
             let text = text.split(|&c| c == 0).next().unwrap_or_default();
             crate::epics_println!(
                 "save_restore:do_manual_restore: ca_array_put of '{}' to '{pv}' failed",
@@ -2068,7 +2074,9 @@ fn file_put_refused(
         }
         _ => {
             // `value_string[40] = '\0'` (:3363).
-            let mut text = epics_libcom_rs::runtime::epics_string::raw_from_escaped(&entry.value);
+            let mut text = epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes(
+                entry.value.as_bytes(),
+            );
             text.truncate(40);
             let text = text.split(|&c| c == 0).next().unwrap_or_default();
             crate::epics_println!(
@@ -2190,7 +2198,7 @@ enum StoreError {
     /// `scalar_restore`'s refusal of `value`, with the status's
     /// `errSymLookup` text, empty for a status C has no symbol for.
     Scalar {
-        value: String,
+        value: PvString,
         status: String,
     },
 }
@@ -2215,23 +2223,28 @@ async fn boot_store(
     let Some(target) = db.static_restore_target(name.unwrap_or(&entry.pv_name)) else {
         // A PV no record serves has no special() and no processing to skip.
         let parsed = match current {
-            Current::Value(current) if entry.value.starts_with(super::format::ARRAY_MARKER) => {
-                let walk = ArrayWalk::read(None, &entry.value, input.read_on, u32::MAX, false, 0);
+            Current::Value(current)
+                if entry
+                    .value
+                    .as_bytes()
+                    .starts_with(super::format::ARRAY_MARKER.as_bytes()) =>
+            {
+                let value = entry.value.as_bytes();
+                let walk = ArrayWalk::read(None, value, input.read_on, u32::MAX, false, 0);
                 if walk.eof {
                     return Err(StoreError::EndOfFile);
                 }
                 let parsed = walk
-                    .value(&entry.value, current, ArrayRestore::Boot)
+                    .value(value, current, ArrayRestore::Boot)
                     .ok_or(StoreError::Parse)?;
                 let Some(parsed) = into_field(parsed, current) else {
                     return Ok(Stored::Yes);
                 };
                 parsed
             }
-            Current::Value(current) => {
-                save_file::parse_save_value(&entry.value, current).ok_or(StoreError::Parse)?
-            }
-            Current::LongString => long_string_chars(&entry.value),
+            Current::Value(current) => save_file::parse_save_value(entry.value.as_bytes(), current)
+                .ok_or(StoreError::Parse)?,
+            Current::LongString => long_string_chars(entry.value.as_bytes()),
             Current::Unreadable => {
                 return Err(StoreError::Put(crate::error::CaError::BadDbrType(
                     noaccess_put(&entry.pv_name),
@@ -2270,7 +2283,7 @@ async fn boot_store(
         // (`:624-645`); a field kept only by name has no value to convert
         // them by.
         let stores = status == 0 && field_type != DbfCode::NoAccess;
-        let value = &entry.value;
+        let value = entry.value.as_bytes();
         let walk = ArrayWalk::read(
             Some(ArrayFn::Boot),
             value,
@@ -2351,20 +2364,21 @@ async fn boot_store(
         );
     }
     // `value_string` after `epicsStrnRawFromEscaped` (`:235`).
-    let text = match current {
-        Current::LongString => {
-            String::from_utf8_lossy(&long_string_value(&entry.value)).into_owned()
-        }
+    let text: PvString = match current {
+        Current::LongString => long_string_value(entry.value.as_bytes()).into(),
         Current::Value(_) | Current::Unreadable => {
-            match save_file::parse_save_value(&entry.value, &EpicsValue::String("".into())) {
-                Some(EpicsValue::String(s)) => s.to_string(),
+            match save_file::parse_save_value(
+                entry.value.as_bytes(),
+                &EpicsValue::String("".into()),
+            ) {
+                Some(EpicsValue::String(s)) => s,
                 _ => entry.value.clone(),
             }
         }
     };
-    let scalar = |value: &str, r: crate::error::CaResult<()>| {
+    let scalar = |value: &PvString, r: crate::error::CaResult<()>| {
         boot_put(r).map_err(|e| StoreError::Scalar {
-            value: value.to_string(),
+            value: value.clone(),
             status: match e {
                 crate::error::CaError::InvalidValue(status) => status,
                 e => e.to_string(),
@@ -2402,7 +2416,7 @@ async fn boot_store(
                     static_write(
                         &target,
                         &entry.pv_name,
-                        db.put_pv_static(&entry.pv_name, &text),
+                        db.put_pv_static(&entry.pv_name, text.as_bytes()),
                     )
                     .await,
                 ),
@@ -2426,7 +2440,10 @@ async fn boot_store(
                 static_write(
                     &target,
                     &entry.pv_name,
-                    db.put_pv_menu_index(&entry.pv_name, crate::types::c_parse::atol(&text) as i32),
+                    db.put_pv_menu_index(
+                        &entry.pv_name,
+                        crate::types::c_parse::atol(&text.as_str_lossy()) as i32,
+                    ),
                 )
                 .await,
             ),
@@ -2445,8 +2462,8 @@ async fn boot_store(
             // field converts.
             RestorePass::One => {
                 let parsed = match current {
-                    Current::Value(_) => Some(EpicsValue::String(text.as_str().into())),
-                    Current::LongString => Some(long_string_chars(&entry.value)),
+                    Current::Value(_) => Some(EpicsValue::String(text.clone())),
+                    Current::LongString => Some(long_string_chars(entry.value.as_bytes())),
                     Current::Unreadable => None,
                 };
                 match parsed {
@@ -2478,7 +2495,7 @@ async fn boot_store(
             "dbPutString",
             265,
             scalar(
-                "0",
+                &"0".into(),
                 static_write(
                     &target,
                     &entry.pv_name,
@@ -2495,7 +2512,7 @@ async fn boot_store(
                 static_write(
                     &target,
                     &entry.pv_name,
-                    db.put_pv_static(&entry.pv_name, &text),
+                    db.put_pv_static(&entry.pv_name, text.as_bytes()),
                 )
                 .await,
             ),
@@ -2564,14 +2581,14 @@ fn long_string_view(
 
 /// A long-string member's file value as C restores it: at most BUF_SIZE-1
 /// characters (dbrestore.c:944-958, save_restore.c:3378-3387), unescaped.
-fn long_string_value(value: &str) -> Vec<u8> {
-    let cut = &value.as_bytes()[..value.len().min(BUF_SIZE - 1)];
+fn long_string_value(value: &[u8]) -> Vec<u8> {
+    let cut = &value[..value.len().min(BUF_SIZE - 1)];
     epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes(cut)
 }
 
 /// [`long_string_value`] as the `DBR_CHAR` put of `strlen + 1` characters
 /// C makes through the `$` address (dbrestore.c:298-299, save_restore.c:3394).
-fn long_string_chars(value: &str) -> EpicsValue {
+fn long_string_chars(value: &[u8]) -> EpicsValue {
     let mut chars: Vec<u8> = long_string_value(value)
         .into_iter()
         .take_while(|&c| c != 0)
@@ -2628,7 +2645,7 @@ fn trace(func: &str, line: std::fmt::Arguments<'_>) {
 /// `SR_array_restore(pass, inp_fd, pv, value, 1)`: `value`, an `@array@`
 /// text, walked on through `read_on` and dropped, its status unread
 /// (`dbrestore.c:418`, `:720-721`).
-fn gobble_array(pv: &str, value: &str, debug: i32, read_on: &mut ReadOn<'_>) {
+fn gobble_array(pv: &str, value: &[u8], debug: i32, read_on: &mut ReadOn<'_>) {
     if debug >= 1 {
         ArrayFn::Boot.entry(pv);
     }
@@ -2655,25 +2672,26 @@ enum ByName {
 /// [`ByName`] of `line` under the boot (`boot`) or the manual restore's
 /// rules. C's `sscanf` splits the name, one separator and the value up to
 /// `\n`, and `\r` too at boot.
-fn by_name(line: &str, boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByName {
-    let line = line.trim_start_matches(c_isspace);
-    let end = line.find(c_isspace).unwrap_or(line.len());
+fn by_name(line: &[u8], boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByName {
+    let line = save_file::trim_c_start(line);
+    let end = line
+        .iter()
+        .position(|&c| c_isspace(c as char))
+        .unwrap_or(line.len());
     let (name, rest) = line.split_at(end);
-    let first = name.as_bytes().first().copied().unwrap_or(0);
+    let first = name.first().copied().unwrap_or(0);
     if first == b'#' {
-        let mut rest = rest.chars();
-        rest.next();
-        let value = rest.as_str();
-        let stop: &[char] = if boot { &['\n', '\r'] } else { &['\n'] };
-        let value = &value[..value.find(stop).unwrap_or(value.len())];
-        if value.starts_with(super::format::ARRAY_MARKER) {
-            gobble_array(name, value, debug, read_on);
+        let value = rest.get(1..).unwrap_or_default();
+        let stop = |c: &u8| *c == b'\n' || (boot && *c == b'\r');
+        let value = &value[..value.iter().position(stop).unwrap_or(value.len())];
+        if value.starts_with(super::format::ARRAY_MARKER.as_bytes()) {
+            gobble_array(&String::from_utf8_lossy(name), value, debug, read_on);
         }
         return ByName::Next;
     }
     // `%80s` stops at 80 (:887, :906-910).
     if boot && name.len() >= 80 {
-        let name = String::from_utf8_lossy(&name.as_bytes()[..80]);
+        let name = String::from_utf8_lossy(&name[..80]);
         trace(
             "reboot_restore",
             format_args!("'{name}' is too long to be a PV name.\n"),
@@ -2682,7 +2700,7 @@ fn by_name(line: &str, boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByNa
     }
     let restores = match boot {
         true => first.is_ascii_alphanumeric(),
-        false => super::startup::is_valid_first_pv_char(name),
+        false => super::startup::is_valid_first_pv_char(&String::from_utf8_lossy(name)),
     };
     match first {
         _ if restores => ByName::Restore,
@@ -2774,7 +2792,7 @@ impl ArrayFn {
 }
 
 /// The next line of the file, raw, as `fgets` gives it to C's array walk.
-pub(super) type ReadOn<'a> = dyn FnMut() -> Option<String> + Send + 'a;
+pub(super) type ReadOn<'a> = dyn FnMut() -> Option<Vec<u8>> + Send + 'a;
 
 /// C's walk of an array member's value (`SR_array_restore`,
 /// `dbrestore.c:477-713`; `manual_array_restore`, save_restore.c:2984-3170),
@@ -2797,7 +2815,7 @@ impl ArrayWalk {
     /// the field's elements, and a `gobble` walk stores none.
     pub(super) fn read(
         func: Option<ArrayFn>,
-        value: &str,
+        value: &[u8],
         read_on: &mut ReadOn<'_>,
         max: u32,
         gobble: bool,
@@ -2816,7 +2834,10 @@ impl ArrayWalk {
             elements: Vec::new(),
         };
         if debug >= 11 {
-            t(format_args!("parsing buffer '{value}'\n"));
+            t(format_args!(
+                "parsing buffer '{}'\n",
+                String::from_utf8_lossy(value)
+            ));
         }
         if value.is_empty() {
             if debug >= 11 {
@@ -2826,24 +2847,25 @@ impl ArrayWalk {
         }
         // `strchr(value_string, ARRAY_BEGIN)` (dbrestore.c:504,
         // save_restore.c:2987).
-        let Some(mut i) = value.find('{') else {
+        let Some(mut i) = value.iter().position(|&c| c == b'{') else {
             if debug >= 11 {
                 t(format_args!("ARRAY_BEGIN not found\n"));
             }
             if !gobble {
-                walk.elements.push(value.as_bytes().to_vec());
+                walk.elements.push(value.to_vec());
             }
             return walk;
         };
         walk.begin = true;
         if debug >= 10 {
-            t(format_args!("parsing array buffer '{}'\n", &value[i..]));
+            let rest = String::from_utf8_lossy(&value[i..]);
+            t(format_args!("parsing array buffer '{rest}'\n"));
         }
         let dots = match func {
             Some(ArrayFn::Manual) => "...",
             _ => "",
         };
-        let mut buf = value.as_bytes().to_vec();
+        let mut buf = value.to_vec();
         let at = |buf: &[u8], i: usize| buf.get(i).copied().unwrap_or(0);
         let rest = |buf: &[u8], i: usize| {
             String::from_utf8_lossy(buf.get(i..).unwrap_or_default()).into_owned()
@@ -2851,7 +2873,7 @@ impl ArrayWalk {
         // C's `fgets` at the end of the buffer; `false` at the end of the file.
         let mut fgets = |buf: &mut Vec<u8>, i: &mut usize| match read_on() {
             Some(line) => {
-                (*buf, *i) = (line.into_bytes(), 0);
+                (*buf, *i) = (line, 0);
                 true
             }
             None => false,
@@ -2990,19 +3012,19 @@ impl ArrayWalk {
     }
 
     /// The stored elements, each decoded once with `epicsStrnRawFromEscaped`.
-    pub(super) fn texts(&self) -> Vec<String> {
+    pub(super) fn texts(&self) -> Vec<PvString> {
         use epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes;
         self.elements
             .iter()
-            .map(|e| String::from_utf8_lossy(&raw_from_escaped_bytes(e)).into_owned())
+            .map(|e| raw_from_escaped_bytes(e).into())
             .collect()
     }
 
     /// The member's value for a field like `template`: the elements walked
     /// from a `{`, or the one an `@array@` text without one is, which `atof`
     /// reads as 0; another text as [`save_file::parse_array_value`] reads it.
-    fn value(&self, value: &str, template: &EpicsValue, from: ArrayRestore) -> Option<EpicsValue> {
-        if self.begin || value.starts_with(super::format::ARRAY_MARKER) {
+    fn value(&self, value: &[u8], template: &EpicsValue, from: ArrayRestore) -> Option<EpicsValue> {
+        if self.begin || value.starts_with(super::format::ARRAY_MARKER.as_bytes()) {
             Some(save_file::array_of_texts(&self.texts(), template, from))
         } else {
             save_file::parse_array_value(value, template, from)

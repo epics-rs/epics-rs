@@ -56,7 +56,7 @@ async fn first_value(path: &std::path::Path) -> String {
         .expect("has <END>")
         .entries[0]
         .value
-        .clone()
+        .to_string()
 }
 
 /// `.savB` absent, `.sav` absent: the first save of a fresh IOC. The

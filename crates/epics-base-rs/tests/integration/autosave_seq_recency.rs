@@ -31,7 +31,7 @@ async fn slot(sav: &Path, index: usize, secs_ago: u64) {
         &path,
         &[SaveEntry {
             pv_name: "PV1".into(),
-            value: format!("{index}"),
+            value: format!("{index}").into(),
             connected: true,
             array_fprintfs: Vec::new(),
         }],

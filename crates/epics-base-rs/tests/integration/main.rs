@@ -251,6 +251,7 @@ mod autosave_req_file_macros;
 mod autosave_req_file_search;
 mod autosave_request_line_buffer;
 mod autosave_request_parsing;
+mod autosave_restore_bytes;
 mod autosave_restore_is_a_static_put;
 mod autosave_restore_messages;
 mod autosave_restore_target;

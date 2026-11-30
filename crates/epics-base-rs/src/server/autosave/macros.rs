@@ -101,6 +101,19 @@ impl MacroContext {
         }
     }
 
+    /// [`Self::expand`] over a `.sav` line's bytes, which C expands as
+    /// they are (save_restore.c:3601, dbrestore.c:1023).
+    pub fn expand_bytes(&self, input: &[u8]) -> Vec<u8> {
+        let Some(table) = &self.table else {
+            return input.to_vec();
+        };
+        let (expansion, notices) = table.lock().unwrap().expand_bytes_deferred(input);
+        for notice in &notices {
+            crate::runtime::log::errlog_printf(notice);
+        }
+        expansion.text
+    }
+
     /// [`Self::expand`]'s text for part of a line whose own expansion
     /// already reported it, leaving the handle as that expansion did.
     pub(super) fn expand_part(&self, input: &str) -> String {

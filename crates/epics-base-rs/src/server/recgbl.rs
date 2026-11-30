@@ -417,6 +417,24 @@ pub fn check_deadband(
     }
 }
 
+/// The deadband the synApps records open-code in place of
+/// [`check_deadband`], `delta = fabs(last - val); if (delta > del)`
+/// (`swaitRecord.c:624-639`). A NaN on either side, or the same infinity on
+/// both, makes `delta` NaN and the test false whatever `deadband` is.
+#[inline(always)]
+pub fn check_open_coded_deadband(
+    last: &mut f64,
+    val: f64,
+    deadband: f64,
+    monitor_mask: &mut EventMask,
+    add_mask: EventMask,
+) {
+    if (*last - val).abs() > deadband {
+        *monitor_mask |= add_mask;
+        *last = val;
+    }
+}
+
 /// The integer records' deadband, `mdel < 0 || DELTA(mlst, val) >
 /// (epicsUInt64) mdel` (`longinRecord.c:377`, `int64inRecord.c:370`).
 #[inline(always)]

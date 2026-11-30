@@ -1073,18 +1073,18 @@ impl Record for SwaitRecord {
     /// (`:394-397`), so only its marks post there: [`Self::process`] keeps the
     /// input compare on the passes that reach `monitor()`.
     fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
-        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::recgbl::{EventMask, check_open_coded_deadband};
         use crate::server::record::FieldSlot;
         use crate::server::record::dbd_generated::slots::swait;
         let mut mask = m.alarm_mask();
-        check_deadband(
+        check_open_coded_deadband(
             &mut self.mlst,
             self.val,
             self.mdel,
             &mut mask,
             EventMask::VALUE,
         );
-        check_deadband(
+        check_open_coded_deadband(
             &mut self.alst,
             self.val,
             self.adel,

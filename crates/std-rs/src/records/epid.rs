@@ -717,14 +717,14 @@ impl Record for EpidRecord {
     /// alarm mask, then the secondaries `update_monitors` marked.
     fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
         let mut mask = m.alarm_mask();
-        recgbl::check_deadband(
+        recgbl::check_open_coded_deadband(
             &mut self.mlst,
             self.val,
             self.mdel,
             &mut mask,
             EventMask::VALUE,
         );
-        recgbl::check_deadband(
+        recgbl::check_open_coded_deadband(
             &mut self.alst,
             self.val,
             self.adel,

@@ -23,7 +23,7 @@ use crate::client::{CaChannel, ConnectionEvent, DbrType, MonitorHandle};
 impl CaClientService for CaLinkResolver {
     async fn create_channel(
         &self,
-        name: &str,
+        name: &[u8],
         events: &InProcessEvents,
     ) -> Option<Arc<dyn ClientChannel>> {
         let client = self.client().await.ok()?;

@@ -100,7 +100,11 @@ impl LinkSet for Network {
 
 #[async_trait::async_trait]
 impl CaClientService for Network {
-    async fn create_channel(&self, _: &str, _: &InProcessEvents) -> Option<Arc<dyn ClientChannel>> {
+    async fn create_channel(
+        &self,
+        _: &[u8],
+        _: &InProcessEvents,
+    ) -> Option<Arc<dyn ClientChannel>> {
         Some(self.0.clone())
     }
 }

@@ -196,7 +196,7 @@ pub trait CaClientService: Send + Sync {
     /// cannot start.
     async fn create_channel(
         &self,
-        name: &str,
+        name: &[u8],
         events: &InProcessEvents,
     ) -> Option<Arc<dyn ClientChannel>>;
 }
@@ -283,7 +283,8 @@ impl CaClientContext {
     /// context. `None` when neither exists — the database is gone, or the
     /// name is not served here and no network half is registered, a channel
     /// whose search nobody answers.
-    pub async fn create_channel(&self, name: &str) -> Option<Arc<dyn ClientChannel>> {
+    pub async fn create_channel(&self, name: impl AsRef<[u8]>) -> Option<Arc<dyn ClientChannel>> {
+        let name = name.as_ref();
         let db = self.db()?;
         if let Some(chan) = ContextChannel::create(&db, name, &self.events).await {
             return Some(Arc::new(LocalClientChannel {
@@ -306,7 +307,11 @@ impl CaClientContext {
     pub fn create_in_process(&self, name: &str) -> Option<InProcessChannel> {
         let db = self.db()?;
         let bridge = db.inner.link_puts.network()?.clone();
-        let chan = in_caller(&bridge, ContextChannel::create(&db, name, &self.events)).ok()??;
+        let chan = in_caller(
+            &bridge,
+            ContextChannel::create(&db, name.as_bytes(), &self.events),
+        )
+        .ok()??;
         Some(InProcessChannel { chan, bridge })
     }
 
@@ -314,7 +319,7 @@ impl CaClientContext {
     /// [`Self::create_in_process`] did not find.
     pub async fn create_network(&self, name: &str) -> Option<Arc<dyn ClientChannel>> {
         let service = self.db()?.inner.ca_links.client_service()?;
-        service.create_channel(name, &self.events).await
+        service.create_channel(name.as_bytes(), &self.events).await
     }
 
     /// Run `future` on the reactor the database's CA links run on. `None`
@@ -958,10 +963,10 @@ mod context_channel {
         /// database does not serve `name`.
         pub(super) async fn create(
             db: &PvDatabase,
-            name: &str,
+            name: &[u8],
             events: &InProcessEvents,
         ) -> Option<Self> {
-            let channel = LocalChannel::create(db, name.as_bytes()).await?;
+            let channel = LocalChannel::create(db, name).await?;
             Some(Self {
                 channel,
                 events: events.clone(),

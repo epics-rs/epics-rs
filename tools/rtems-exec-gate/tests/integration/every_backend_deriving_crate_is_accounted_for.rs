@@ -481,6 +481,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
     ),
+    ("epics-ca-rs", "tests/integration/b89_pre_v48_reply_cid.rs"),
+    ("epics-ca-rs", "tests/integration/b90_pre_v45_reply_port.rs"),
+    ("epics-ca-rs", "tests/integration/b91_pre_v44_claim.rs"),
+    ("epics-ca-rs", "tests/integration/b92_pre_v42_connect.rs"),
     ("epics-libcom-rs", "src/net/loopback_mcast.rs"),
     (
         "epics-libcom-rs",

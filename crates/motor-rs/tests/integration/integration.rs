@@ -520,6 +520,7 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
         inst.device = Some(Box::new(dev));
     }
     let poll_handle = tokio::spawn(setup.poll_loop.start());
+    crate::common::startup_pass_ended().await;
     // Startup pass, then finishDevSup.
     db.process_record_readback("M", &mut epics_base_rs::server::database::ProcStack::new())
         .await

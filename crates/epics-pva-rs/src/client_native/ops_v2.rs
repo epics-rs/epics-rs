@@ -4728,8 +4728,9 @@ fn json_to_variant(j: &serde_json::Value) -> PvaResult<(FieldDesc, PvField)> {
 /// each assigned leaf in `changed` at its depth-first bit offset
 /// (`base_bit` is `desc`'s own offset). This is the descriptor-driven
 /// counterpart of pvData `parseJSON(strm, dest, assigned)`
-/// (parseinto.cpp): a structure assigns only its named JSON keys and marks
-/// each assigned leaf (not the container — so unmentioned siblings keep
+/// (parseinto.cpp): a structure holds only its named JSON keys, so written
+/// over a field it leaves the other members as they are, and marks each
+/// assigned leaf (not the container — so unmentioned siblings keep
 /// their server value); a scalar / scalar-array / array element marks its
 /// own bit. An unknown JSON key is an error, like pvData's
 /// `getSubFieldT` (parseinto.cpp:212). Union targets are rejected (pvData's
@@ -4776,11 +4777,10 @@ fn parse_json_into_field(
             let mut s = PvStructure::new(struct_id);
             let mut child_bit = base_bit + 1;
             for (name, child) in fields {
-                let cv = match obj.get(name) {
-                    Some(jv) => parse_json_into_field(child, jv, child_bit, changed)?,
-                    None => crate::pvdata::encode::default_value_for(child),
-                };
-                s.fields.push((name.clone(), cv));
+                if let Some(jv) = obj.get(name) {
+                    let cv = parse_json_into_field(child, jv, child_bit, changed)?;
+                    s.fields.push((name.clone(), cv));
+                }
                 child_bit += child.total_bits();
             }
             // The container's own bit stays clear — only assigned leaves are
@@ -4802,7 +4802,9 @@ fn parse_json_into_field(
                 // Element-internal bits are not part of the top BitSet — pvData
                 // pushes structureArray-element frames with a null `assigned`
                 // and marks only the array field's own offset
-                // (parseinto.cpp:191,267). A scratch set absorbs them.
+                // (parseinto.cpp:191,267). A scratch set absorbs them. A
+                // member the element lacks is encoded at its default, as a
+                // new pvData element holds it (parseinto.cpp:189).
                 let mut scratch = BitSet::new();
                 match parse_json_into_field(&elem_desc, e, 0, &mut scratch)? {
                     PvField::Structure(st) => items.push(Some(st)),
@@ -5852,6 +5854,71 @@ mod tests {
             assert!(changed.get(intro.bit_for_path("alarm.severity").unwrap()));
             assert!(!changed.get(intro.bit_for_path("alarm.status").unwrap()));
             assert!(!changed.get(intro.bit_for_path("value").unwrap()));
+        }
+
+        /// A JSON object parses into the field as the earlier pairs left it
+        /// (`pvput.cpp:231-233`, `parseJSON(strm, fld, ...)`), so a member it
+        /// does not name keeps the value an earlier pair gave it.
+        #[test]
+        fn json_object_keeps_a_member_an_earlier_pair_set() {
+            let intro = nt(ScalarType::Double);
+            let (value, changed) = build_put_from_args(
+                &intro,
+                &t(&["alarm.status=3", r#"alarm={"severity":1}"#]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                scalar_at(&value, &["alarm", "status"]),
+                &ScalarValue::Int(3)
+            );
+            assert_eq!(
+                scalar_at(&value, &["alarm", "severity"]),
+                &ScalarValue::Int(1)
+            );
+            assert!(changed.get(intro.bit_for_path("alarm.status").unwrap()));
+            assert!(changed.get(intro.bit_for_path("alarm.severity").unwrap()));
+        }
+
+        /// A structure-array element is a new structure, not one parsed
+        /// into (pvData `createPVStructure`, parseinto.cpp:189): a member
+        /// its JSON leaves out goes out at its default.
+        #[test]
+        fn json_structure_array_element_sends_unnamed_members_at_default() {
+            use crate::pvdata::encode::encode_pv_field_with_bitset;
+            let int = |i| PvField::Scalar(ScalarValue::Int(i));
+            let elem = [
+                ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                ("b".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+            ];
+            let intro = FieldDesc::Structure {
+                struct_id: "top_t".to_string(),
+                fields: vec![(
+                    "value".to_string(),
+                    FieldDesc::StructureArray {
+                        struct_id: "elem_t".to_string(),
+                        fields: elem.to_vec().into(),
+                    },
+                )]
+                .into(),
+            };
+            let (value, changed) =
+                build_put_from_args(&intro, &t(&[r#"value=[{"a":1}]"#]), None).unwrap();
+            let mut whole = PvStructure::new("elem_t");
+            whole
+                .fields
+                .extend([("a".into(), int(1)), ("b".into(), int(0))]);
+            let mut expected = PvStructure::new("top_t");
+            expected
+                .fields
+                .push(("value".into(), PvField::StructureArray(vec![Some(whole)])));
+            let wire = |v: &PvField| {
+                let mut out = Vec::new();
+                encode_pv_field_with_bitset(v, &intro, &changed, 0, ByteOrder::Little, &mut out);
+                out
+            };
+            assert!(changed.get(intro.bit_for_path("value").unwrap()));
+            assert_eq!(wire(&value), wire(&PvField::Structure(expected)));
         }
 
         /// Field-mode JSON array (`pvput.cpp:219-229`, jarray → scalarArray):

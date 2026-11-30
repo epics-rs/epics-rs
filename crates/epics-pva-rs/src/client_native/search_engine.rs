@@ -85,7 +85,9 @@ use crate::proto::{
 };
 
 use super::beacon_throttle::{BeaconAction, BeaconTracker};
-use super::decode::{PeerRole, SegmentAssembler, decode_search_response, try_parse_frame_role};
+use super::decode::{
+    PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
+};
 use super::server_conn::{
     accept_connection_validated, answer_connection_validation, heartbeat_timeout,
     read_handshake_init, wait_for_validated,
@@ -1461,7 +1463,7 @@ async fn run_engine(
     // pvxs `split_addr_into` sort+unique (config.cpp:180-182). See
     // `dedup_name_servers`.
     let name_servers = dedup_name_servers(name_servers);
-    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+    let (ns_response_tx, mut ns_response_rx) = mpsc::channel::<NsReply>(64);
     // pvxs `Connection` pokes the search ring when a name server validates
     // (clientconn.cpp:315-317); one slot, since pokes coalesce anyway.
     let (ns_ready_tx, mut ns_ready_rx) = mpsc::channel::<()>(1);
@@ -1744,7 +1746,7 @@ async fn run_engine(
                         let consumed = handle_search_response(
                             &search_buf[pos..n],
                             &mut pending, &mut by_name, &beacons, &ignore_guids,
-                            &mut subscribers, &mut poke, peer, false,
+                            &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
                             break;
@@ -1770,7 +1772,7 @@ async fn run_engine(
                         let consumed = handle_search_response(
                             &search_buf_v6[pos..n],
                             &mut pending, &mut by_name, &beacons, &ignore_guids,
-                            &mut subscribers, &mut poke, peer, false,
+                            &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
                             break;
@@ -1852,14 +1854,13 @@ async fn run_engine(
             }
 
             ns_rsp = ns_response_rx.recv() => {
-                // SEARCH_RESPONSE received over a TCP name-server connection.
-                // pvxs src/client.cpp:984-995: procSearchReply with istcp=true.
-                // is_tcp=true so the discovery-pong path does not fire here.
-                if let Some((bytes, ns_addr)) = ns_rsp {
+                // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
+                // procSearchReply with istcp=true, so no discovery pong fires here.
+                if let Some(NsReply { resp, version, from }) = ns_rsp {
                     let mut poke = false;
-                    handle_search_response(
-                        &bytes, &mut pending, &mut by_name, &beacons, &ignore_guids,
-                        &mut subscribers, &mut poke, ns_addr, true,
+                    apply_search_response(
+                        resp, version, &mut pending, &mut by_name, &beacons, &ignore_guids,
+                        &mut subscribers, &mut poke, from, true,
                     );
                 }
             }
@@ -2437,8 +2438,6 @@ fn emit_beacon_action(
 
 /// Returns bytes consumed from `bytes` so the caller can advance to
 /// the next chained message in the same datagram.
-/// `is_tcp`: true when the response arrived on a TCP name-server connection;
-/// enables pvxs procSearchReply port-0 rule (src/client.cpp:828-846).
 #[allow(clippy::too_many_arguments)]
 fn handle_search_response(
     bytes: &[u8],
@@ -2449,7 +2448,6 @@ fn handle_search_response(
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
     peer: SocketAddr,
-    is_tcp: bool,
 ) -> usize {
     // Server-originated UDP — enforce direction bit (pvxs `conn.cpp:160`).
     let Ok(Some((frame, consumed))) = try_parse_frame_role(bytes, PeerRole::Client) else {
@@ -2457,15 +2455,45 @@ fn handle_search_response(
     };
     // A UDP SEARCH_RESPONSE must not be segmented — segment bits are a TCP
     // reassembly feature only, so pvxs drops a segmented UDP datagram
-    // before processing (src/client.cpp:973-982). The same handler also serves
-    // the TCP name-server stream (`is_tcp`), where segmentation is legal,
-    // so the rejection is UDP-only.
-    if !is_tcp && !frame.header.flags.unsegmented() {
+    // before processing (src/client.cpp:973-982).
+    if !frame.header.flags.unsegmented() {
         return consumed;
     }
-    let Ok(resp) = decode_search_response(&frame) else {
-        return consumed;
-    };
+    // A datagram that does not decode is dropped (src/client.cpp:998-1004); a
+    // name-server circuit decodes its own and is reset instead (`ns_run_once`).
+    if let Ok(resp) = decode_search_response(&frame) {
+        apply_search_response(
+            resp,
+            frame.header.version,
+            pending,
+            by_name,
+            beacons,
+            ignore_guids,
+            subscribers,
+            poke_request,
+            peer,
+            false,
+        );
+    }
+    consumed
+}
+
+/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply.
+/// `is_tcp`: the reply came over a name-server circuit, which takes the
+/// port-0 rule (:868) and never a discovery pong (:889).
+#[allow(clippy::too_many_arguments)]
+fn apply_search_response(
+    resp: SearchResponse,
+    peer_version: u8,
+    pending: &mut HashMap<u32, Pending>,
+    by_name: &mut HashMap<String, u32>,
+    beacons: &Arc<BeaconTracker>,
+    ignore_guids: &std::collections::HashSet<[u8; 12]>,
+    subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
+    poke_request: &mut bool,
+    peer: SocketAddr,
+    is_tcp: bool,
+) {
     // pvxs src/client.cpp:889 — when a UDP SEARCH_RESPONSE arrives with
     // found=false and no channel IDs it is a discovery pong: the server
     // acknowledged a DiscoverPing (MustReply SEARCH with zero channels).
@@ -2507,8 +2535,7 @@ fn handle_search_response(
             // non-zero counter reads as a Change in both directions. Mirrored
             // rather than corrected: the `Discovered` event stream a discoverer
             // sees is observable behaviour, and this is what pvxs produces.
-            let action =
-                beacons.observe(server, &resp.protocol, resp.guid, frame.header.version, 0);
+            let action = beacons.observe(server, &resp.protocol, resp.guid, peer_version, 0);
             let should_poke = emit_beacon_action(
                 action,
                 server,
@@ -2532,7 +2559,7 @@ fn handle_search_response(
                 *poke_request = true;
             }
         }
-        return consumed;
+        return;
     }
     // pvxs `src/client.cpp:872-904` drops any found SEARCH_RESPONSE whose
     // `proto != "tcp"`. The comparison is exact: pvxs's string decoder
@@ -2546,12 +2573,12 @@ fn handle_search_response(
     // offered. The discovery-pong (found=false) path above is the only
     // place an empty/other protocol is tolerated, matching pvxs.
     if resp.protocol != "tcp" {
-        return consumed;
+        return;
     }
     // pvxs procSearchReply (src/client.cpp:857-863) drops responses whose
     // server GUID is on the blocklist.
     if ignore_guids.contains(&resp.guid) {
-        return consumed;
+        return;
     }
     for cid in resp.cids {
         let mut server = rewrite_loopback(resp.server_addr, peer);
@@ -2566,7 +2593,7 @@ fn handle_search_response(
             server,
             guid: resp.guid,
             proto: resp.protocol.clone(),
-            peer_version: frame.header.version,
+            peer_version,
         };
         let Some(entry) = pending.get_mut(&cid) else {
             continue;
@@ -2608,7 +2635,6 @@ fn handle_search_response(
             }
         }
     }
-    consumed
 }
 
 /// Returns bytes consumed from `bytes` so the caller can advance to
@@ -2908,7 +2934,7 @@ struct NsConnParams {
 async fn ns_task(
     ns_addr: SocketAddr,
     mut search_rx: mpsc::Receiver<Vec<u8>>,
-    response_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    response_tx: mpsc::Sender<NsReply>,
     ready_tx: mpsc::Sender<()>,
     ready: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
@@ -2986,12 +3012,21 @@ async fn ns_write_all<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// A SEARCH_RESPONSE a name-server circuit decoded, with the circuit's
+/// protocol version and peer.
+#[derive(Debug)]
+struct NsReply {
+    resp: SearchResponse,
+    version: u8,
+    from: SocketAddr,
+}
+
 /// One connection attempt to `ns_addr`: TCP connect → PVA handshake → forward
-/// SEARCH frames and route SEARCH_RESPONSE bytes back to the engine.
+/// SEARCH frames and route decoded SEARCH_RESPONSEs back to the engine.
 async fn ns_run_once(
     ns_addr: SocketAddr,
     search_rx: &mut mpsc::Receiver<Vec<u8>>,
-    response_tx: &mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    response_tx: &mpsc::Sender<NsReply>,
     ready_tx: &mpsc::Sender<()>,
     ready: &AtomicBool,
     queued_bytes: &AtomicUsize,
@@ -3163,11 +3198,22 @@ async fn ns_run_once(
                         continue;
                     };
                     if frame.header.command == Command::SearchResponse.code() {
-                        let mut frame_bytes =
-                            Vec::with_capacity(PvaHeader::SIZE + frame.payload.len());
-                        frame.header.write_into(&mut frame_bytes);
-                        frame_bytes.extend_from_slice(&frame.payload);
-                        let _ = response_tx.try_send((frame_bytes, ns_addr));
+                        // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018).
+                        let resp = decode_search_response(&frame).map_err(|e| {
+                            crate::pvxs_log::log(
+                                crate::pvxs_log::CLIENT_IO,
+                                crate::pvxs_log::Level::Crit,
+                                format_args!(
+                                    "Server {ns_addr} sends invalid SEARCH_RESPONSE.  Disconnecting..."
+                                ),
+                            );
+                            std::io::Error::other(e)
+                        })?;
+                        let _ = response_tx.try_send(NsReply {
+                            resp,
+                            version: frame.header.version,
+                            from: ns_addr,
+                        });
                     } else if frame.header.command == Command::ConnectionValidation.code() {
                         // A name server is an ordinary circuit: pvxs answers
                         // a re-validation on it too (clientconn.cpp:215-288).
@@ -3501,7 +3547,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false, // UDP
         );
 
         assert!(consumed > 0, "frame must still be consumed/advanced");
@@ -3543,7 +3588,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false, // UDP
         );
 
         assert!(consumed > 0, "frame must be consumed");
@@ -3600,7 +3644,6 @@ mod tests {
             &mut subscribers,
             &mut poke,
             peer,
-            false,
         );
 
         assert!(consumed > 0, "frame must still be consumed/advanced");
@@ -3760,7 +3803,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             pending.contains_key(&1),
@@ -3789,7 +3831,6 @@ mod tests {
             &mut subs2,
             &mut poke2,
             peer,
-            false,
         );
         let server = SocketAddr::new(peer.ip(), 5075);
         assert!(
@@ -3887,7 +3928,6 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer,
-                false, // UDP
             );
             assert!(consumed > 0, "segmented frame must still be advanced");
             assert!(
@@ -3922,7 +3962,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             !pending.contains_key(&1),
@@ -3993,7 +4032,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false, // UDP
         );
         let hit = rx
             .try_recv()
@@ -4072,7 +4110,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         let hit = rx.try_recv().expect("tcp reply must resolve the channel");
         assert_eq!(
@@ -4151,7 +4188,6 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer_b,
-                false,
             );
         }
         let heard: String = errlog
@@ -4402,7 +4438,6 @@ mod tests {
                 &mut subs,
                 &mut poke,
                 peer,
-                false,
             );
             assert!(
                 pending.contains_key(&1),
@@ -4425,7 +4460,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(
             !pending.contains_key(&1),
@@ -4750,7 +4784,6 @@ mod tests {
             &mut subs,
             &mut poke,
             peer,
-            false,
         );
         assert!(poke, "a New discovery-pong identity must signal a poke");
         let p = pending.get(&1).expect("pending search must survive a poke");
@@ -5937,7 +5970,7 @@ mod tests {
         let _ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
         let (search_tx, search_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (response_tx, mut response_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(64);
+        let (response_tx, mut response_rx) = mpsc::channel::<NsReply>(64);
         let (ready_tx, _ready_rx) = mpsc::channel::<()>(1);
         let ready = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(ns_task(
@@ -5970,11 +6003,10 @@ mod tests {
         // The task must shut down for good, promptly (well under the 10 s
         // reconnect interval a mis-classified shutdown would sleep through).
         let end = tokio::time::timeout(Duration::from_secs(5), response_rx.recv()).await;
-        assert_eq!(
-            end,
-            Ok(None),
+        assert!(
+            matches!(end, Ok(None)),
             "ns_task must drop its response sender by returning; anything else \
-             means it is still looping after the engine dropped the channel"
+             means it is still looping after the engine dropped the channel: {end:?}"
         );
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -6377,7 +6409,7 @@ mod tests {
     /// side finishes first.
     async fn drive_ns_circuit<F, Fut, T>(script: F) -> Result<T, std::io::Result<()>>
     where
-        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<(Vec<u8>, SocketAddr)>) -> Fut,
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         use crate::client_native::server_conn::tests::{
@@ -6499,23 +6531,20 @@ mod tests {
 
     /// Segments are reassembled before dispatch (conn.cpp:228-244): a
     /// re-validation is answered, and a SEARCH_RESPONSE reaches the engine
-    /// as one unsegmented frame.
+    /// as one decoded reply.
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
     // suite (hand-built test runtime, mock TCP name server).
     #[tokio::test]
     async fn a_name_server_reassembles_segmented_messages() {
         use crate::client_native::server_conn::tests::validation_request;
-        // The circuit forwards the response bytes opaquely.
-        let body: Vec<u8> = (0u8..20).collect();
-        let mut response = Vec::new();
-        PvaHeader::application(
-            true,
+        let response = crate::server_native::search::build_search_response_proto(
+            [0x42; 12],
+            7,
+            5075,
+            &[1, 2],
             ByteOrder::Little,
-            Command::SearchResponse.code(),
-            body.len() as u32,
-        )
-        .write_into(&mut response);
-        response.extend_from_slice(&body);
+            "tcp",
+        );
         let sent = response.clone();
         let (auth, forwarded) = drive_ns_circuit(|mut sock, mut response_rx| async move {
             sock.write_all(&ns_segmented(&validation_request(&["ca"]), 3))
@@ -6526,12 +6555,16 @@ mod tests {
                 .unwrap()
                 .unwrap();
             sock.write_all(&ns_segmented(&sent, 5)).await.unwrap();
-            (auth, response_rx.recv().await.unwrap().0)
+            (auth, response_rx.recv().await.unwrap())
         })
         .await
         .expect("the name-server circuit ended");
         assert_eq!(auth, "ca");
-        assert_eq!(forwarded, response);
+        let NsReply { resp, version, .. } = forwarded;
+        assert_eq!(
+            (resp.guid, resp.seq, resp.found, resp.cids, version),
+            ([0x42; 12], 7, true, vec![1, 2], response[1])
+        );
     }
 
     /// Every fault pvxs answers with a forced disconnect (conn.cpp:157-165,
@@ -6562,6 +6595,32 @@ mod tests {
             .await;
             assert!(matches!(end, Err(Err(_))), "{case}: {end:?}");
         }
+    }
+
+    /// pvxs disconnects a name server whose SEARCH_RESPONSE does not decode
+    /// (client.cpp:1007-1018).
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP name server).
+    #[tokio::test]
+    async fn a_name_server_search_response_that_does_not_decode_closes_the_circuit() {
+        // GUID and sequence only: the server address is cut short.
+        let body = [0u8; 16];
+        let mut response = Vec::new();
+        PvaHeader::application(
+            true,
+            ByteOrder::Little,
+            Command::SearchResponse.code(),
+            body.len() as u32,
+        )
+        .write_into(&mut response);
+        response.extend_from_slice(&body);
+        let end = drive_ns_circuit(|mut sock, _response_rx| async move {
+            sock.write_all(&response).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            "the circuit stayed up 2 s after an undecodable SEARCH_RESPONSE"
+        })
+        .await;
+        assert!(matches!(end, Err(Err(_))), "{end:?}");
     }
 
     // ---- search_targets: AUTO_ADDR_LIST gating (pvxs expandAddrList) ----

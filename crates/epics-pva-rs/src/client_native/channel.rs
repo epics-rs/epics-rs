@@ -757,19 +757,17 @@ impl Channel {
     }
 
     pub fn close(&self) {
-        // Through `set_state`, which ends the Active binding on the server.
-        self.set_state(ChannelState::Closed);
+        // Through `set_state`, which ends the Active binding on the server;
+        // entering Closed is never refused.
+        let _ = self.set_state(ChannelState::Closed);
     }
 
     /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
     /// server's DESTROY_CHANNEL ends it, so the SID's ops wake to a destroyed
-    /// channel and their next `ensure_active` connects it again. A closed
-    /// channel stays closed.
+    /// channel and their next `ensure_active` connects it again. Refused on a
+    /// closed channel, which stays closed.
     pub(crate) fn disconnect(&self) {
-        let state = self.state.write();
-        if !matches!(*state, ChannelState::Closed) {
-            self.transition(state, ChannelState::Idle);
-        }
+        let _ = self.set_state(ChannelState::Idle);
     }
 
     /// Ensure the channel is in `Active` state, transitioning through
@@ -837,7 +835,7 @@ impl Channel {
             }
         }
         if force_research {
-            self.set_state(ChannelState::Idle);
+            self.set_state(ChannelState::Idle)?;
             self.alternatives.lock().clear();
         }
 
@@ -909,7 +907,7 @@ impl Channel {
             let candidates = match cached {
                 Some(list) => list,
                 None => {
-                    self.set_state(ChannelState::Searching);
+                    self.set_state(ChannelState::Searching)?;
                     // Pick `Reconnect` once we've ever been Active so the
                     // search lands in the current bucket and waits for the
                     // next 1 Hz tick (pvxs `Channel::disconnect` parity);
@@ -1022,7 +1020,7 @@ impl Channel {
             let mut last_failure: Option<FailureClass> = None;
             let mut saw_connect_failure = false;
             for (idx, cand) in candidates.iter().enumerate() {
-                self.set_state(ChannelState::Connecting);
+                self.set_state(ChannelState::Connecting)?;
                 match self
                     .pool
                     .get_or_connect(
@@ -1065,7 +1063,7 @@ impl Channel {
                                 expected_guid: cand
                                     .guid
                                     .or_else(|| self.resolver.last_guid_for(server.addr)),
-                            });
+                            })?;
                             // Successful Active — clear any pending reconnect
                             // holdoff; the next disconnect re-derives its pacing
                             // from its own failure class.
@@ -1104,17 +1102,32 @@ impl Channel {
         }
     }
 
-    fn set_state(&self, new_state: ChannelState) {
-        self.transition(self.state.write(), new_state);
+    fn set_state(&self, new_state: ChannelState) -> PvaResult<()> {
+        self.transition(self.state.write(), new_state)
     }
 
     /// `state` is held across the whole transition so no reader is handed
     /// the old binding once its release has begun.
+    ///
+    /// `Closed` is terminal: leaving it is refused, and a binding refused so
+    /// (a CREATE_CHANNEL that completed after a close) is ended on the server,
+    /// as pvxs answers a reply for a channel no one holds
+    /// (`clientconn.cpp:341-362`).
     fn transition(
         &self,
         mut state: parking_lot::RwLockWriteGuard<'_, ChannelState>,
         new_state: ChannelState,
-    ) {
+    ) -> PvaResult<()> {
+        if matches!(*state, ChannelState::Closed) && !matches!(new_state, ChannelState::Closed) {
+            if let ChannelState::Active { server, sid, .. } = new_state {
+                let codec = crate::codec::PvaCodec {
+                    big_endian: matches!(server.byte_order(), crate::proto::ByteOrder::Big),
+                };
+                server.try_send(codec.build_destroy_channel(sid, self.cid));
+            }
+            return Err(PvaError::Protocol("channel closed".into()));
+        }
+
         // Leaving a (server, sid) binding ends it on the server too.
         let prev_reg = self.last_close_registration.lock().take();
         if let Some((old_sid, old_server)) = prev_reg {
@@ -1150,6 +1163,7 @@ impl Channel {
         *state = new_state;
         drop(state);
         self.state_changed.notify_waiters();
+        Ok(())
     }
 
     async fn do_create_channel(&self, server: &Arc<ServerConn>) -> PvaResult<u32> {

@@ -43,7 +43,9 @@ async fn subscribe(
 ) -> (ClientSubscription, mpsc::UnboundedReceiver<EpicsValue>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-    let callback = Box::new(move |s: epics_base_rs::server::snapshot::Snapshot| {
+    let callback = Box::new(move |event: epics_base_rs::error::CaResult<_>| {
+        let s: epics_base_rs::server::snapshot::Snapshot =
+            event.expect("an in-process channel has no error event");
         let _ = tx.send(s.value);
     });
     let sub = ch

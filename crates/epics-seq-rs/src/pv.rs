@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use epics_base_rs::error::CaError;
+use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
 use epics_base_rs::runtime::sync::mpsc;
@@ -1100,7 +1100,11 @@ impl Served {
                 let mask = (EventMask::VALUE | EventMask::ALARM).bits();
                 let (monid, ty, count) = (m.monid, m.ty, m.count);
                 let handler = shared.clone();
-                let callback = Box::new(move |snapshot: Snapshot| m.deliver(&handler, &snapshot));
+                let callback = Box::new(move |event: CaResult<Snapshot>| {
+                    if let Ok(snapshot) = event {
+                        m.deliver(&handler, &snapshot)
+                    }
+                });
                 match chan.subscribe(type_to_ca(ty), count, mask, callback).await {
                     Ok(sub) => drop(self.monitor.replace(sub)),
                     Err(e) => subscribe_refused(shared, monid, &e),
@@ -1683,7 +1687,7 @@ mod tests {
             _: u16,
             _: u32,
             _: u16,
-            _: Box<dyn Fn(Snapshot) + Send + Sync>,
+            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
         ) -> Result<ClientSubscription, String> {
             Err("refused".into())
         }
@@ -1800,7 +1804,7 @@ mod tests {
             _: u16,
             _: u32,
             _: u16,
-            _: Box<dyn Fn(Snapshot) + Send + Sync>,
+            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
         ) -> Result<ClientSubscription, String> {
             unreachable!()
         }

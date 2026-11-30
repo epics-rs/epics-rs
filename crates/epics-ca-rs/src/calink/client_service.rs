@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 
+use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
     CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
@@ -115,7 +116,7 @@ impl ClientChannel for NetChannel {
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: Box<dyn Fn(Snapshot) + Send + Sync>,
+        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
         let dbr_type = DbrType::new(dbr_type).map_err(|e| e.to_string())?;
         let handle = self
@@ -146,15 +147,9 @@ impl ClientChannel for NetChannel {
     }
 }
 
-/// Each value of `handle`.
-fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = Snapshot> + Send {
+/// Each event of `handle`, its disconnect's `ECA_DISCONN` among them.
+fn values(handle: MonitorHandle) -> impl futures_util::Stream<Item = CaResult<Snapshot>> + Send {
     futures_util::stream::unfold(handle, |mut handle| async move {
-        loop {
-            // An error event (the disconnect) delivers nothing; the
-            // subscription resumes on the reconnect.
-            if let Ok(snapshot) = handle.recv().await? {
-                return Some((snapshot, handle));
-            }
-        }
+        handle.recv().await.map(|event| (event, handle))
     })
 }

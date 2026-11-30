@@ -114,6 +114,7 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
         std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
     }
+    let _ioc = crate::ioc_ca_context::ioc("").await;
     let client = Arc::new(CaClient::new().await.expect("CA client"));
 
     let hihi = client.create_channel(format!("{ALARM_PV}.HIHI"));
@@ -154,7 +155,6 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client.clone(), tokio::runtime::Handle::current());
     let xml = format!(
         "<Attributes><Attribute name=\"Log\" type=\"EPICS_PV\" source=\"{LOG_PV}\"/>\
          <Attribute name=\"Alarm\" type=\"EPICS_PV\" source=\"{ALARM_PV}\"/></Attributes>"

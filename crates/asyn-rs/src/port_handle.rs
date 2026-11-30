@@ -2471,6 +2471,31 @@ mod tests {
         assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 3);
     }
 
+    /// A step a driver defers from inside a hold runs before that hold's
+    /// step returns, as it does after a queued request's driver call.
+    #[test]
+    fn a_step_deferred_inside_a_hold_runs_before_the_step_returns() {
+        let handle = make_handle(TestDriver::new());
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut hold = handle.hold_driver_blocking::<TestDriver>().unwrap();
+        let r = Arc::clone(&ran);
+        hold.run(move |d| {
+            d.base_mut()
+                .defer_to_driver(move |_| r.lock().unwrap().push("run"))
+        })
+        .unwrap();
+        assert_eq!(*ran.lock().unwrap(), ["run"]);
+        let r = Arc::clone(&ran);
+        drop(hold);
+        handle
+            .lent_driver_blocking(move |d| {
+                d.base_mut()
+                    .defer_to_driver(move |_| r.lock().unwrap().push("lent"))
+            })
+            .unwrap();
+        assert_eq!(*ran.lock().unwrap(), ["run", "lent"]);
+    }
+
     #[test]
     fn a_blocking_request_outside_a_forbid_scope_runs() {
         let handle = make_handle(TestDriver::new());

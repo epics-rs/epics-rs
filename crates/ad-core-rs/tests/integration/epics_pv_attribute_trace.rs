@@ -17,7 +17,6 @@ use asyn_rs::trace::{TraceFile, TraceMask};
 use epics_base_rs::server::access_security::{new_acf_cell, parse_acf};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
-use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::ECA_NORDACCESS;
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
@@ -122,7 +121,7 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         );
         std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
-    let client = Arc::new(CaClient::new().await.expect("CA client"));
+    let _ioc = crate::ioc_ca_context::ioc("").await;
 
     let mut drv = NDArrayDriverBase::new(
         "ADTRACE",
@@ -133,7 +132,6 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         InterfaceMask::NONE,
     )
     .expect("driver");
-    drv.set_ca_client(client, tokio::runtime::Handle::current());
     let xml = format!(
         "<Attributes>\
          <Attribute name=\"Value\" type=\"EPICS_PV\" source=\"{READABLE}\"/>\
@@ -221,5 +219,6 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         !lines.iter().any(|l| l.contains("eha.status=192")),
         "{lines:#?}"
     );
+    assert_eq!(attribute_value(&drv, "Denied"), NDAttrValue::Undefined);
     let _ = std::fs::remove_file(&log);
 }

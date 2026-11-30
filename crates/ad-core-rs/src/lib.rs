@@ -78,6 +78,7 @@ pub mod runtime;
 #[cfg(feature = "simd")]
 pub mod simd;
 pub mod timestamp;
+pub mod xml;
 
 #[cfg(feature = "ioc")]
 pub mod ioc;

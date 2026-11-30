@@ -525,7 +525,7 @@ impl Lend {
         &self,
         f: impl FnOnce(&mut dyn PortDriver) -> R,
     ) -> AsynResult<R> {
-        self.with(|actor| f(actor.driver.as_mut()))
+        self.with(|actor| actor.driver_call(|actor| f(actor.driver.as_mut())))
     }
 
     /// The driver as the holder of a `lock()` reaches it.
@@ -534,8 +534,10 @@ impl Lend {
         f: impl FnOnce(&mut D) -> R,
     ) -> AsynResult<Option<R>> {
         self.with(|actor| {
-            let driver: &mut dyn std::any::Any = actor.driver.as_mut();
-            driver.downcast_mut::<D>().map(f)
+            actor.driver_call(|actor| {
+                let driver: &mut dyn std::any::Any = actor.driver.as_mut();
+                driver.downcast_mut::<D>().map(f)
+            })
         })
     }
 }
@@ -1709,7 +1711,7 @@ impl PortActor {
         let cells = Arc::new(CellQueue::for_port(flags.can_block, flags.multi_device));
         let input_eos = InputEos::of(&*driver);
         let lend = Lend::new(Arc::clone(&driver.base().port_name));
-        Self {
+        let mut actor = Self {
             id: ActorId::new(),
             driver,
             rx,
@@ -1723,7 +1725,11 @@ impl PortActor {
             sync_lock: SyncLock::default(),
             input_eos,
             lend,
-        }
+        };
+        // A step deferred while the driver was built, before it had an actor,
+        // runs here: no request may see it pending.
+        actor.run_deferred();
+        actor
     }
 
     /// This actor's [`ActorLink`]. Hand it to every [`PortHandle`] built
@@ -2024,7 +2030,7 @@ impl PortActor {
         // (:858-863) makes a second attempt, and that one reports
         // (`connectAttempt`, :778-786).
         let held = self.sync_lock.hold();
-        let _ = self.driver.connect(&AsynUser::default().with_addr(-1));
+        let _ = self.driver_call(|actor| actor.driver.connect(&AsynUser::default().with_addr(-1)));
         drop(held);
 
         if !self.driver.base().is_connected() {
@@ -2181,7 +2187,7 @@ impl PortActor {
         // driver's own detail, and only that. A destroyed port's interfaces are
         // gone, so C never reaches it (:1040-1044).
         if !self.driver.base().is_defunct() {
-            self.driver.report(&mut out, details.abs());
+            self.driver_call(|actor| actor.driver.report(&mut out, details.abs()));
         }
         out
     }
@@ -3141,11 +3147,17 @@ impl PortActor {
             // `&pport->dpc`, i.e. no device (:718). A driver that reads the
             // address — prologix branches on it exactly as C's `prologixConnect`
             // does — must not see this as a device 0 connect.
-            Attempt::Port => (-1, self.driver.connect(&AsynUser::default().with_addr(-1))),
+            Attempt::Port => (
+                -1,
+                self.driver_call(|actor| actor.driver.connect(&AsynUser::default().with_addr(-1))),
+            ),
             Attempt::Device { addr, reason } => (
                 addr,
-                self.driver
-                    .connect_addr(&AsynUser::new(reason).with_addr(addr)),
+                self.driver_call(|actor| {
+                    actor
+                        .driver
+                        .connect_addr(&AsynUser::new(reason).with_addr(addr))
+                }),
             ),
         };
         drop(held);
@@ -3332,6 +3344,41 @@ impl PortActor {
     }
 
     fn dispatch_io(
+        &mut self,
+        user: &mut AsynUser,
+        op: &mut RequestOp,
+    ) -> AsynResult<RequestResult> {
+        self.driver_call(|actor| actor.call_driver(user, op))
+    }
+
+    /// `call` into the driver, then the steps it deferred
+    /// ([`crate::port::PortDriverBase::defer_to_driver`]), before the caller
+    /// resumes. Every path that runs driver code runs it here but shutdown,
+    /// whose steps drop with the port.
+    fn driver_call<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
+        let r = call(self);
+        if !self.driver.base().deferred.is_empty() {
+            self.run_deferred();
+        }
+        r
+    }
+
+    #[cold]
+    fn run_deferred(&mut self) {
+        // A deferred step may defer another.
+        let mut deferred = Vec::new();
+        loop {
+            std::mem::swap(&mut deferred, &mut self.driver.base_mut().deferred);
+            if deferred.is_empty() {
+                return;
+            }
+            for f in deferred.drain(..) {
+                f(self.driver.as_mut());
+            }
+        }
+    }
+
+    fn call_driver(
         &mut self,
         user: &mut AsynUser,
         op: &mut RequestOp,
@@ -4178,6 +4225,97 @@ mod tests {
         let msg = ActorMessage::new(op, user, CancelToken::new(), reply_tx);
         tx.send(msg).expect("actor channel closed");
         reply_rx.blocking_recv().expect("actor dropped reply")
+    }
+
+    /// A step a write rule defers runs on the whole driver, through its own
+    /// override, before the write's reply: on the rule's success exit, on its
+    /// failure exit, and for a step the deferred step defers in turn.
+    #[test]
+    fn a_deferred_step_runs_before_the_reply_on_every_exit() {
+        use crate::port::{DrvUserInfo, DrvUserRequest};
+        type Asked = Arc<std::sync::Mutex<Vec<String>>>;
+        struct Deferring {
+            base: PortDriverBase,
+            asked: Asked,
+        }
+        impl PortDriver for Deferring {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn drv_user_create(&mut self, req: &DrvUserRequest) -> AsynResult<DrvUserInfo> {
+                self.asked.lock().unwrap().push(req.drv_info.clone());
+                Ok(DrvUserInfo::from_reason(0))
+            }
+        }
+        fn ask(d: &mut dyn PortDriver, what: String) {
+            let _ = d.drv_user_create(&DrvUserRequest::new(what, 0));
+        }
+        let mut base = PortDriverBase::new(
+            "defer_test",
+            1,
+            PortFlags::default(),
+            InterfaceMask::OCTET,
+            InterfaceMask::NONE,
+        );
+        let ok = base.create_param("OK", ParamType::Octet).unwrap();
+        let bad = base.create_param("BAD", ParamType::Octet).unwrap();
+        base.set_write_octet_rule(
+            ok,
+            Arc::new(|b: &mut PortDriverBase, _, text: &[u8]| {
+                let t = String::from_utf8_lossy(text).into_owned();
+                b.defer_to_driver(move |d| {
+                    ask(d, t.clone());
+                    d.base_mut()
+                        .defer_to_driver(move |d| ask(d, format!("{t} again")));
+                });
+                Ok(())
+            }),
+        );
+        base.set_write_octet_rule(
+            bad,
+            Arc::new(|b: &mut PortDriverBase, _, text: &[u8]| {
+                let t = String::from_utf8_lossy(text).into_owned();
+                b.defer_to_driver(move |d| ask(d, t));
+                Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: "refused".into(),
+                })
+            }),
+        );
+        let asked = Asked::default();
+        let tx = spawn_actor(Deferring {
+            base,
+            asked: Arc::clone(&asked),
+        });
+        let write = |reason, data: &[u8]| {
+            let op = RequestOp::OctetWrite {
+                data: data.to_vec(),
+            };
+            send_and_wait(&tx, op, AsynUser::new(reason))
+        };
+        write(ok, b"a").unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["a", "a again"]);
+        write(bad, b"b").unwrap_err();
+        assert_eq!(*asked.lock().unwrap(), ["a", "a again", "b"]);
+    }
+
+    /// A step deferred while the driver is built, before it has an actor,
+    /// runs as the actor takes the driver, before any message.
+    #[test]
+    fn a_step_deferred_before_the_actor_runs_as_the_actor_takes_the_driver() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut driver = TestDriver::new();
+        let r = Arc::clone(&ran);
+        driver
+            .base_mut()
+            .defer_to_driver(move |_| r.store(true, Ordering::Release));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let _actor = PortActor::new(Box::new(driver), rx);
+        assert!(ran.load(Ordering::Acquire));
     }
 
     #[test]

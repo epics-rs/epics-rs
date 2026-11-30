@@ -22,6 +22,8 @@ mod plugin_interrupt_sources;
 mod pool_throughput;
 mod reference_plugin_asyn_flags;
 mod reference_plugin_configure_arg_count;
+mod review_c3_nexus;
+mod review_c3_r3_layout;
 mod std_arrays_configure_queue_size;
 mod time_series_array_callbacks;
 mod time_series_pool_buffer;

@@ -28,6 +28,7 @@ mod monitor_finish_body;
 mod monitor_stop_destroy_request;
 mod multi_pv_streaming;
 mod put_bench;
+mod put_builder_error_counts_destroy;
 mod put_init_error_sends_destroy;
 mod put_readback_error_fails_the_op;
 mod put_two_phase;

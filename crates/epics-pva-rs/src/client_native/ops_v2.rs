@@ -394,12 +394,14 @@ impl IoidGuard {
         self.server.unregister_ioid(self.ioid);
     }
 
-    /// `reply`, after ending the op when it is the server's refusal.
-    fn done_on_err<T>(&mut self, reply: PvaResult<T>) -> PvaResult<T> {
-        if reply.is_err() {
+    /// `outcome`, after ending the op when it failed as pvxs ends one in
+    /// `Done`: the server's refusal, or a PUT builder's error
+    /// (`clientget.cpp:295-301`).
+    fn done_on_err<T>(&mut self, outcome: PvaResult<T>) -> PvaResult<T> {
+        if outcome.is_err() {
             self.done();
         }
-        reply
+        outcome
     }
 
     /// Leave the router slot and the server op to the warm-GET cache.
@@ -1168,7 +1170,8 @@ async fn one_shot_attempt<O: OneShotOp>(
         None
     };
 
-    let exec = op.exec_frame(&codec, sid, ioid, order, &desc, present.as_ref())?;
+    let exec =
+        ioid_guard.done_on_err(op.exec_frame(&codec, sid, ioid, order, &desc, present.as_ref()))?;
     server.send_for_channel_sync(sid, exec)?;
 
     let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;

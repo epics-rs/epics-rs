@@ -713,7 +713,9 @@ pub(super) struct CircuitWatchdog {
     /// unresponsive flag that `read_loop` also drives from `write_loop`.
     armed: bool,
     /// libca `tcpRecvWatchdog::beaconAnomaly`: while set, healthy beacons do
-    /// not refresh the deadline, so it expires on its own schedule.
+    /// not refresh the deadline, so it expires on its own schedule. Set at
+    /// birth, as in C (`tcpRecvWatchdog.cpp:37`): beacons are trusted only
+    /// after the server's first message.
     #[cfg(ca_beacon_monitor)]
     beacon_anomaly: bool,
     /// Wall-clock anchor for suspend detection, refreshed per loop iteration.
@@ -735,7 +737,7 @@ impl CircuitWatchdog {
             probe: Probe::Idle,
             armed: true,
             #[cfg(ca_beacon_monitor)]
-            beacon_anomaly: false,
+            beacon_anomaly: true,
             last_iteration_at: std::time::SystemTime::now(),
             // 3× idle — large enough to ignore ordinary scheduling jitter,
             // small enough to fire on a real suspend of even a few minutes.
@@ -4031,6 +4033,13 @@ mod read_loop_tests {
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let s = Duration::from_secs;
         assert_eq!(io.watchdog_delay(), Some(idle), "armed at connect");
+        // Beacons count only after the server's first message
+        // (`tcpRecvWatchdog.cpp:37`).
+        server_end
+            .write_all(&read_barrier::frame())
+            .await
+            .expect("write first message");
+        settle().await;
 
         tokio::time::sleep(s(10)).await;
         assert_eq!(io.watchdog_delay(), Some(idle - s(10)));
@@ -4062,20 +4071,26 @@ mod read_loop_tests {
     }
 
     /// Healthy beacon arriving partway through the idle window
-    /// pushes the deadline forward (libca `beaconArrivalNotify`).
+    /// pushes the deadline forward (libca `beaconArrivalNotify`)
+    /// once the server's first message has made beacons trusted.
     /// Without the refresh, the loop would echo at t=30 s; with
     /// the refresh at t=20 s, the new deadline is t=50 s and no
     /// echo fires before then.
     #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn healthy_beacon_extends_idle_deadline() {
-        let (_server_end, mut events, mut writes, beacon_tx, task) =
+        let (mut server_end, mut events, mut writes, beacon_tx, task) =
             spawn_read_loop(crate::client::types::CircuitIo::new());
 
         // Yield once so the spawned read_loop is actually running
         // before we start manipulating time. Without this, the
         // first `sleep` below races the spawn.
         tokio::task::yield_now().await;
+        server_end
+            .write_all(&read_barrier::frame())
+            .await
+            .expect("write first message");
+        settle().await;
 
         // Advance to t=20 s and push a healthy beacon. Idle
         // deadline was 30 s; after the beacon it becomes 50 s.
@@ -4116,9 +4131,16 @@ mod read_loop_tests {
     #[cfg(ca_beacon_monitor)]
     #[tokio::test(start_paused = true)]
     async fn anomaly_beacon_suppresses_healthy_refresh() {
-        let (_server_end, mut events, mut writes, beacon_tx, task) =
+        let (mut server_end, mut events, mut writes, beacon_tx, task) =
             spawn_read_loop(crate::client::types::CircuitIo::new());
         tokio::task::yield_now().await;
+        // The first message clears the flag the watchdog is born with,
+        // so the anomaly below is what sets it.
+        server_end
+            .write_all(&read_barrier::frame())
+            .await
+            .expect("write first message");
+        settle().await;
 
         // Anomaly at t=5 s — flag set, deadline UNCHANGED at 30 s.
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -4150,6 +4172,44 @@ mod read_loop_tests {
 
         task.abort();
         let _ = events.try_recv();
+    }
+
+    /// libca's receive watchdog is born distrusting beacons
+    /// (`tcpRecvWatchdog.cpp:37`): until the server's first message, healthy
+    /// beacons leave the idle deadline alone, so a server whose beacons keep
+    /// coming but whose circuit has said nothing is probed and found
+    /// unresponsive.
+    #[cfg(ca_beacon_monitor)]
+    #[tokio::test(start_paused = true)]
+    async fn beacons_before_the_first_message_do_not_hold_off_the_probe() {
+        let (_server_end, mut events, mut writes, beacon_tx, task) =
+            spawn_read_loop(crate::client::types::CircuitIo::new());
+        settle().await;
+        let idle = Duration::from_secs(echo_idle_secs());
+        let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
+        let beacons = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if beacon_tx.send(WatchdogNotice::BeaconArrival).is_err() {
+                    return;
+                }
+            }
+        });
+
+        tokio::time::sleep(idle + Duration::from_secs(1)).await;
+        let probe = writes
+            .try_recv()
+            .expect("beacons alone must not hold off the idle probe");
+        assert_eq!(probe.len(), CaHeader::SIZE, "the probe is a bare header");
+        tokio::time::sleep(echo).await;
+        let mut unresponsive = false;
+        while let Ok(ev) = events.try_recv() {
+            unresponsive |= matches!(ev, TransportEvent::CircuitUnresponsive { .. });
+        }
+        assert!(unresponsive, "the unanswered probe marks the circuit");
+
+        beacons.abort();
+        task.abort();
     }
 
     /// Data arrival from the server with no probe out (libca

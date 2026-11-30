@@ -1753,11 +1753,13 @@ pub struct SubscriberList<T> {
     /// before the store and lowers it after — so a reader that sees 0 sees an
     /// empty map. A nonzero count does not say the map holds anyone.
     count: AtomicUsize,
-    /// Serialises the copy-modify-store and holds the closed state, so only
-    /// [`Self::close`], inside this section, can close the list and every
-    /// add reads it in the section it publishes in. A cycle thread never
-    /// takes it.
-    writer: parking_lot::Mutex<bool>,
+    /// Serialises the copy-modify-store, so only [`Self::close`], inside
+    /// this section, can close the list and every add reads `closed` in the
+    /// section it publishes in. A cycle thread never takes it.
+    writer: parking_lot::Mutex<()>,
+    /// Stored by [`Self::close`] after its empty map; [`Self::is_closed`]
+    /// reads it without the writer mutex, so a put's test takes no lock.
+    closed: AtomicBool,
 }
 
 /// A [`SubscriberList`] add refused because [`SubscriberList::close`] ran.
@@ -1828,7 +1830,8 @@ impl<T> Default for SubscriberList<T> {
                 entries: Vec::new(),
             })),
             count: AtomicUsize::new(0),
-            writer: parking_lot::Mutex::new(false),
+            writer: parking_lot::Mutex::new(()),
+            closed: AtomicBool::new(false),
         }
     }
 }
@@ -1881,7 +1884,7 @@ impl<T> SubscriberList<T> {
         seed: impl FnOnce() -> R,
     ) -> Result<R, E> {
         let w = self.writer.lock();
-        if *w {
+        if self.closed.load(Ordering::Relaxed) {
             return Err(Closed.into());
         }
         let cur = self.map.load();
@@ -1902,15 +1905,15 @@ impl<T> SubscriberList<T> {
     /// one writer section. The closing call gets the removed monitors, to
     /// drop once every lock is released; a later call gets `None`.
     pub fn close(&self) -> Option<Vec<Arc<T>>> {
-        let mut w = self.writer.lock();
-        if *w {
+        let w = self.writer.lock();
+        if self.closed.load(Ordering::Relaxed) {
             return None;
         }
-        *w = true;
         let cur = self.map.load();
         let gone: Vec<Arc<T>> = cur.entries.iter().map(|(_, s)| s.clone()).collect();
         drop(cur);
         let freed = (!gone.is_empty()).then(|| self.publish(Vec::new(), 0, gone.len()));
+        self.closed.store(true, Ordering::Release);
         drop(w);
         drop(freed);
         Some(gone)
@@ -1918,7 +1921,7 @@ impl<T> SubscriberList<T> {
 
     /// Whether [`Self::close`] has run.
     pub fn is_closed(&self) -> bool {
-        *self.writer.lock()
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Remove every monitor `keep` refuses, returning them so their drops run

@@ -32,13 +32,18 @@ fn the_channel_limit_names_the_record() {
 
 The call goes first, on the test's own thread (an async test's first line):
 libtest names that thread after the test, and the child is filtered by that
-name with `--exact`. A value of `None` removes the variable from the child. The
+name with `--exact`, and runs with `--nocapture`, since the parent holds its
+streams. A value of `None` removes the variable from the child. The
 parent panics with the child's output when the child fails or runs no test.
 
 A value only the child can know, such as the address of a socket it bound at
 port 0, the child sets with `unsafe { set_in_own_process(key, value) }` before
 its subject starts. It panics in any process that is not the child started for
 the calling test, so the variable cannot outlive that test.
+
+A helper that changes or counts what every test of a process shares, such as
+its fds 1 and 2, calls `assert_alone("what")`, which panics in any process
+`rerun_with_env` did not start.
 
 ## Testing
 

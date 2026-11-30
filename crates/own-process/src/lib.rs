@@ -14,6 +14,8 @@
 //! variables applied to the child, and the test returns in the parent. A value
 //! only the child can know, such as the address of a socket it bound, the
 //! child sets with [`set_in_own_process`], which refuses any other process.
+//! A helper that changes or counts what every test of a process shares, such
+//! as its fds 1 and 2, refuses one with [`assert_alone`].
 
 use std::ffi::OsStr;
 use std::process::Command;
@@ -61,6 +63,15 @@ pub unsafe fn set_in_own_process(key: &str, value: impl AsRef<OsStr>) {
     unsafe { std::env::set_var(key, value) };
 }
 
+/// Panics unless this process is a child [`rerun_with_env`] started, which
+/// runs one test and nothing else. `what` names the caller in the message.
+pub fn assert_alone(what: &str) {
+    assert!(
+        std::env::var_os(CHILD).is_some(),
+        "{what} in a process other tests share: call rerun_with_env first"
+    );
+}
+
 /// Whether this is the child started for the test on this thread.
 fn in_own_process() -> bool {
     let thread = thread::current();
@@ -76,8 +87,16 @@ where
 {
     let exe = std::env::current_exe().map_err(|e| format!("the test binary's path: {e}"))?;
     let mut child = Command::new(&exe);
+    // `--nocapture`: the parent holds the child's streams already, and a test
+    // that reads its own fds 1 and 2 needs `print!` to reach them.
     child
-        .args(["--exact", name, "--include-ignored", "--test-threads=1"])
+        .args([
+            "--exact",
+            name,
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(CHILD, name);
     for &(key, value) in vars {
         match value.into() {
@@ -139,6 +158,20 @@ mod tests {
     fn a_shared_process_is_refused() {
         // SAFETY: the call panics before it sets anything.
         unsafe { set_in_own_process(PROBE, "leaked") };
+    }
+
+    #[test]
+    #[should_panic(expected = "probe in a process other tests share")]
+    fn a_shared_process_is_not_alone() {
+        assert_alone("probe");
+    }
+
+    #[test]
+    fn the_child_is_alone() {
+        if rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        assert_alone("probe");
     }
 
     /// Passes when run as itself, fails when run as a child.

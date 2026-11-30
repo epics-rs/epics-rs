@@ -571,10 +571,6 @@ mod tests {
     /// configured out (E0432); carrying it per item left the module's
     /// `use super::*` with nothing to feed there.
     mod stream_capture {
-        /// Serialises the fd-swapping capture below: fds 1 and 2 are
-        /// process-global, so two of these running at once would cross-read.
-        static STREAM_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
         /// Run `f` with fd 1 and fd 2 redirected to pipes, and return what each
         /// received.
         ///
@@ -585,16 +581,17 @@ mod tests {
         /// on stderr. Asserting the bytes alone would not have caught that, so
         /// the tests assert the stream too. The other half was WHETHER it takes
         /// one at all; `repeater_is_silent_at_debug_zero` covers that.
+        ///
+        /// Only in a process of its own: fds 1 and 2 are every thread's, and
+        /// a child another test spawns meanwhile inherits the pipes' write
+        /// ends, so the reads below would wait out that child.
         pub(crate) fn capture_streams<F: FnOnce() -> R, R>(f: F) -> (R, String, String) {
             use std::io::{Read, Write};
             use std::os::fd::FromRawFd;
 
-            let _serial = STREAM_CAPTURE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-            // SAFETY: plain fd bookkeeping on this process's own fds 1 and 2.
-            // The lock above makes this the only thread swapping them.
+            own_process::assert_alone("capture_streams");
+            // SAFETY: plain fd bookkeeping on this process's own fds 1 and 2,
+            // which runs only the calling test.
             let (saved_out, saved_err, mut out_r, mut err_r) = unsafe {
                 let saved_out = libc::dup(1);
                 let saved_err = libc::dup(2);
@@ -646,11 +643,14 @@ mod tests {
     // backend.
     #[test]
     fn second_repeater_says_one_is_already_running_on_stdout() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Hold the port so the daemon's exclusive bind must fail.
         let held = StdUdpSocket::bind("0.0.0.0:0").expect("hold bind");
         let port = held.local_addr().expect("hold addr").port();
-        // SAFETY: nextest runs each test in its own process.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", port.to_string()) };
+        // SAFETY: before the test starts a thread.
+        unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -729,8 +729,10 @@ mod tests {
             // `run_repeater_with_debug` binds `repeater_port()`, C
             // `envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT, …)`, so this
             // is the only way to keep the test off a host repeater on 5065.
-            // SAFETY: nextest runs each test in its own process.
-            unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", free_port.to_string()) };
+            // SAFETY: every task of the previous attempt has returned.
+            unsafe {
+                own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", free_port.to_string())
+            };
 
             let (attempt, out, err) = stream_capture::capture_streams(|| {
                 let client = Arc::clone(&client);
@@ -797,6 +799,9 @@ mod tests {
     /// stay ungated here, so only stdout is asserted.
     #[test]
     fn repeater_is_silent_at_debug_zero() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (confirmed, out, err, _) = registered_repeater(0);
 
         assert!(
@@ -827,6 +832,9 @@ mod tests {
     ///   registration wrapper.
     #[test]
     fn repeater_diagnostics_carry_c_bytes_on_c_streams() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (confirmed, out, err, client_port) = registered_repeater(1);
 
         assert!(
@@ -852,10 +860,14 @@ mod tests {
     }
 
     /// A pipe our parent left us without CLOEXEC reads EOF once we close it,
-    /// though the daemon outlives us.
+    /// though the daemon outlives us. In a process of its own, where no
+    /// other test's child can inherit the write end.
     #[test]
     fn a_detached_daemon_holds_no_descriptor_past_stdio() {
         use std::os::unix::fs::PermissionsExt;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let daemon = dir.path().join("daemon");
         std::fs::write(&daemon, "#!/bin/sh\nexec sleep 3\n").unwrap();

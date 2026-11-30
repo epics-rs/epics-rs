@@ -259,6 +259,7 @@ mod autosave_restore_trust;
 mod autosave_rsrv_first_pass;
 mod autosave_sav_escapes;
 mod autosave_sav_is_c_format;
+mod autosave_sav_non_utf8_name;
 mod autosave_savb_depth;
 mod autosave_save_console;
 mod autosave_save_path_pv;

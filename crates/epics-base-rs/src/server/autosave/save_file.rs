@@ -17,7 +17,9 @@ use epics_libcom_rs::runtime::epics_string::{print_escaped, raw_from_escaped_byt
 /// A single PV entry in a .sav file.
 #[derive(Debug, Clone)]
 pub struct SaveEntry {
-    pub pv_name: String,
+    /// The name as the file holds it: the bytes C's `sscanf` read
+    /// (dbrestore.c:889), which need not be UTF-8, as a record name need not.
+    pub pv_name: PvString,
     /// The value's text as the file holds it, escapes kept: the bytes C's
     /// `fgets` read, which need not be UTF-8.
     pub value: PvString,
@@ -156,19 +158,19 @@ pub async fn write_save_file_with_settings(
                 pieces.push((content.len(), Fprintf::ArrayEnd));
                 continue;
             }
-        } else if entry.pv_name.ends_with('$') {
+        } else if entry.pv_name.as_bytes().ends_with(b"$") {
             // C `write_it` writes a `$` member from its char buffer, which
             // no get has filled (save_restore.c:1827-1830, :1844-1848).
-            content.extend_from_slice(format!("#{} ", entry.pv_name).as_bytes());
+            content.extend_from_slice(&[b"#", entry.pv_name.as_bytes(), b" "].concat());
             pieces.push((content.len(), Fprintf::Name));
         } else {
             // C `write_it`'s `#name value` for a channel that never
             // connected (save_restore.c:1296, :1835), which `asVerify` counts.
             // A long string writes its buffer whatever `valid` is, empty
             // for one that never connected (:1844-1849).
-            content.extend_from_slice(format!("#{} ", entry.pv_name).as_bytes());
+            content.extend_from_slice(&[b"#", entry.pv_name.as_bytes(), b" "].concat());
             pieces.push((content.len(), Fprintf::Name));
-            if !entry.pv_name.ends_with('$') {
+            if !entry.pv_name.as_bytes().ends_with(b"$") {
                 content.extend_from_slice(b"Search Issued");
             }
         }
@@ -623,11 +625,10 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
             let has = |text: &[u8]| inner.windows(text.len()).any(|w| w == text);
             if has(b"(not connected)") || has(b"Search Issued") || has(b"Search Failed") {
                 let name = inner.split(|&c| c == b'\t' || c == b' ').next();
-                let name = String::from_utf8_lossy(name.unwrap_or_default());
-                let pv_name = name.trim();
+                let pv_name = trim_c_end(trim_c_start(name.unwrap_or_default()));
                 if !pv_name.is_empty() {
                     out.entries.push(SaveEntry {
-                        pv_name: pv_name.to_string(),
+                        pv_name: pv_name.into(),
                         value: PvString::new(),
                         connected: false,
                         array_fprintfs: Vec::new(),
@@ -647,14 +648,8 @@ pub(super) fn parse_save_content(content: &[u8]) -> SaveFileContents {
             Some(at) => (&line[..at], &line[at + 1..]),
             None => (line, &b""[..]),
         };
-        // `from_utf8_lossy` has no ASCII fast path; trying `from_utf8`
-        // first takes 1.6% off the read.
-        let pv_name = match std::str::from_utf8(pv_name) {
-            Ok(name) => name.to_owned(),
-            Err(_) => String::from_utf8_lossy(pv_name).into_owned(),
-        };
         out.entries.push(SaveEntry {
-            pv_name,
+            pv_name: pv_name.into(),
             value: value.into(),
             connected: true,
             array_fprintfs: Vec::new(),
@@ -1378,7 +1373,7 @@ mod tests {
             assert_eq!(contents.entries.len(), 1, "{line:?}");
             let entry = &contents.entries[0];
             assert_eq!(
-                (entry.pv_name.as_str(), &*entry.value.as_str_lossy()),
+                (&*entry.pv_name.as_str_lossy(), &*entry.value.as_str_lossy()),
                 ("X:a", value),
                 "{line:?}"
             );
@@ -1395,7 +1390,7 @@ mod tests {
                     let contents = parse_save_content(line.as_bytes());
                     let entry = &contents.entries[0];
                     assert_eq!(
-                        (entry.pv_name.as_str(), &*entry.value.as_str_lossy()),
+                        (&*entry.pv_name.as_str_lossy(), &*entry.value.as_str_lossy()),
                         (name.as_str(), "v"),
                         "{line:?}"
                     );
@@ -1450,7 +1445,7 @@ mod tests {
         let names: Vec<_> = contents
             .entries
             .iter()
-            .map(|e| e.pv_name.as_str())
+            .map(|e| e.pv_name.as_str_lossy())
             .collect();
         assert_eq!(names, ["X:a", "X:b", "\u{a0}"]);
     }
@@ -1466,10 +1461,14 @@ mod tests {
             let mut entries: Vec<_> = contents
                 .entries
                 .iter()
-                .map(|e| (e.pv_name.as_str(), e.value.as_bytes()))
+                .map(|e| (e.pv_name.as_bytes(), e.value.as_bytes()))
                 .collect();
             entries.sort();
-            assert_eq!(entries, [("X:a", &b""[..]), ("X:b", b"2")], "{text:?}");
+            assert_eq!(
+                entries,
+                [(&b"X:a"[..], &b""[..]), (b"X:b", b"2")],
+                "{text:?}"
+            );
         }
     }
 
@@ -1479,10 +1478,10 @@ mod tests {
     fn a_name_the_end_marker_begins_ends_the_file() {
         for end in ["<END>\u{a0}", "<END>x", "<END>\t1"] {
             let contents = parse_save_content(format!("X:a 1\n{end}\nX:b 2\n").as_bytes());
-            let names: Vec<&str> = contents
+            let names: Vec<_> = contents
                 .entries
                 .iter()
-                .map(|e| e.pv_name.as_str())
+                .map(|e| e.pv_name.as_str_lossy())
                 .collect();
             assert_eq!(names, ["X:a"], "{end:?}");
         }
@@ -1504,13 +1503,13 @@ mod tests {
 
         let entries = vec![
             SaveEntry {
-                pv_name: "PV:SCALAR".to_string(),
+                pv_name: "PV:SCALAR".into(),
                 value: value_to_save_str(&EpicsValue::Long(42)).into(),
                 connected: true,
                 array_fprintfs: Vec::new(),
             },
             SaveEntry {
-                pv_name: "PV:ARRAY".to_string(),
+                pv_name: "PV:ARRAY".into(),
                 value: value_to_save_str(&EpicsValue::LongArray(vec![10, 20].into())).into(),
                 connected: true,
                 array_fprintfs: Vec::new(),

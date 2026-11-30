@@ -448,7 +448,7 @@ impl SaveSet {
             }
             Fetched {
                 entry: SaveEntry {
-                    pv_name: pv,
+                    pv_name: pv.into(),
                     value: PvString::new(),
                     connected: false,
                     array_fprintfs: Vec::new(),
@@ -476,7 +476,7 @@ impl SaveSet {
                             entry: SaveEntry {
                                 value: epics_libcom_rs::runtime::epics_string::print_escaped(&text)
                                     .into(),
-                                pv_name: pv,
+                                pv_name: pv.into(),
                                 connected: true,
                                 array_fprintfs: Vec::new(),
                             },
@@ -506,7 +506,7 @@ impl SaveSet {
                     Fetched {
                         entry: SaveEntry {
                             value: value.into(),
-                            pv_name: pv,
+                            pv_name: pv.into(),
                             connected: true,
                             array_fprintfs,
                         },
@@ -1048,7 +1048,7 @@ impl SaveSet {
             if ch.chid.is_none() || !f.entry.connected {
                 continue;
             }
-            let name = &f.entry.pv_name;
+            let name = &*f.entry.pv_name.as_str_lossy();
             if ch.max == 0 {
                 let (count, info) = super::manager::max_elements(db, name);
                 ch.max = info.unwrap_or(i64::from(count));
@@ -1157,7 +1157,9 @@ impl SaveSet {
                 _ if f.entry.connected => {
                     let text: PvString = match &f.value {
                         Some(value) if value.is_array() => {
-                            super::manager::channel_value(db, pv, Some(value)).0.into()
+                            super::manager::channel_value(db, &pv.as_str_lossy(), Some(value))
+                                .0
+                                .into()
                         }
                         _ => epics_libcom_rs::runtime::epics_string::raw_from_escaped_bytes(
                             f.entry.value.as_bytes(),
@@ -1172,7 +1174,7 @@ impl SaveSet {
                         match ca.refused_put() {
                             None => super::manager::write_exception(
                                 db,
-                                pv,
+                                &pv.as_str_lossy(),
                                 crate::types::DbFieldType::String,
                                 1,
                             ),
@@ -1736,7 +1738,7 @@ async fn restore_contents(
             }
         }
         if !entry.connected {
-            result.disconnected_skipped.push(entry.pv_name.clone());
+            result.disconnected_skipped.push(entry.pv_name.to_string());
             continue;
         }
         // C reads `is_scalar` off the `@array@` marker, then off the field
@@ -1747,10 +1749,10 @@ async fn restore_contents(
             .starts_with(super::format::ARRAY_MARKER.as_bytes());
         // `SR_get_array_info` of the name as written, a long string's `$`
         // address included.
-        let long_string = entry.pv_name.ends_with('$');
+        let long_string = entry.pv_name.as_bytes().ends_with(b"$");
         let elements = match boot {
             true => db.restore_target(&entry.pv_name).map_or(0, |t| t.elements),
-            false => super::manager::ca_element_count(db, &entry.pv_name),
+            false => super::manager::ca_element_count(db, &entry.pv_name.as_str_lossy()),
         };
         if !boot {
             if is_scalar && elements > 1 {
@@ -1812,11 +1814,11 @@ async fn restore_contents(
         let current = if long_string {
             let reachable = match boot {
                 true => db
-                    .static_restore_target(&entry.pv_name[..entry.pv_name.len() - 1])
+                    .static_restore_target(&entry.pv_name.as_bytes()[..entry.pv_name.len() - 1])
                     .is_some(),
                 false => {
                     super::manager::ca_connects(db)
-                        && long_string_view(db, &entry.pv_name).is_some()
+                        && long_string_view(db, &entry.pv_name.as_str_lossy()).is_some()
                 }
             };
             reachable.then_some(Current::LongString)
@@ -1830,7 +1832,7 @@ async fn restore_contents(
                     .map(|_| Current::Unreadable),
             }
         } else {
-            super::manager::ca_get(db, &entry.pv_name)
+            super::manager::ca_get(db, &entry.pv_name.as_str_lossy())
                 .ok()
                 .map(Current::Value)
         };
@@ -1850,7 +1852,7 @@ async fn restore_contents(
                     if !is_scalar {
                         gobble_array(&pv, entry.value.as_bytes(), debug, input.read_on);
                     }
-                } else if !entry.pv_name.ends_with('$')
+                } else if !entry.pv_name.as_bytes().ends_with(b"$")
                     && !entry
                         .value
                         .as_bytes()
@@ -1862,7 +1864,7 @@ async fn restore_contents(
                         "save_restore:do_manual_restore: ca_search for {} timeout",
                         entry.pv_name
                     );
-                } else if !is_scalar && !entry.pv_name.ends_with('$') {
+                } else if !is_scalar && !entry.pv_name.as_bytes().ends_with(b"$") {
                     // `manual_array_restore` gobbling the array (:3406-3410).
                     let manual = ArrayFn::Manual;
                     if debug >= 1 {
@@ -1878,10 +1880,10 @@ async fn restore_contents(
                         crate::epics_println!(
                             "save_restore:do_manual_restore: manual_array_restore() returned 1"
                         );
-                        result.parse_failed.push(entry.pv_name.clone());
+                        result.parse_failed.push(entry.pv_name.to_string());
                     }
                 }
-                result.not_found.push(entry.pv_name.clone());
+                result.not_found.push(entry.pv_name.to_string());
                 continue;
             }
         };
@@ -1906,7 +1908,7 @@ async fn restore_contents(
                 if boot {
                     restore_failed(&entry.pv_name);
                 }
-                result.parse_failed.push(entry.pv_name.clone());
+                result.parse_failed.push(entry.pv_name.to_string());
             }
             // The array walk's `end_of_file` status.
             Err(StoreError::EndOfFile) => {
@@ -1916,26 +1918,26 @@ async fn restore_contents(
                         "save_restore:do_manual_restore: manual_array_restore() returned 1"
                     ),
                 }
-                result.parse_failed.push(entry.pv_name.clone());
+                result.parse_failed.push(entry.pv_name.to_string());
             }
             // `scalar_restore` named the value it refused.
             Err(StoreError::Scalar { status, .. }) => {
                 restore_failed(&entry.pv_name);
                 result.failed_puts.push(PvRestoreError {
-                    pv_name: entry.pv_name.clone(),
+                    pv_name: entry.pv_name.to_string(),
                     error: status,
                 });
             }
             Err(StoreError::Refused(error)) => {
                 result.failed_puts.push(PvRestoreError {
-                    pv_name: entry.pv_name.clone(),
+                    pv_name: entry.pv_name.to_string(),
                     error,
                 });
             }
             Err(StoreError::Put(e)) => {
                 restore_failed(&entry.pv_name);
                 result.failed_puts.push(PvRestoreError {
-                    pv_name: entry.pv_name.clone(),
+                    pv_name: entry.pv_name.to_string(),
                     error: e.to_string(),
                 });
             }
@@ -2089,17 +2091,27 @@ fn file_put_refused(
 }
 
 /// `reboot_restore`'s name for a PV, `.VAL` added to a bare record name
-/// (`dbrestore.c:912`).
-fn c_pv_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.contains('.') {
-        name.into()
-    } else {
-        format!("{name}.VAL").into()
+/// (`dbrestore.c:912`). Every entry takes one and few print it, so it is
+/// decoded only when printed.
+fn c_pv_name(name: &PvString) -> CPvName<'_> {
+    CPvName(name)
+}
+
+struct CPvName<'a>(&'a PvString);
+
+impl std::fmt::Display for CPvName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field = if self.0.as_bytes().contains(&b'.') {
+            ""
+        } else {
+            ".VAL"
+        };
+        write!(f, "{}{field}", self.0)
     }
 }
 
 /// `reboot_restore`'s line for a store that returned a status (`:981-984`).
-fn restore_failed(pv_name: &str) {
+fn restore_failed(pv_name: &PvString) {
     crate::runtime::log::errlog_vprintf(format_args!(
         "../dbrestore.c:reboot_restore restore for PV '{}' failed\n",
         c_pv_name(pv_name)
@@ -2121,7 +2133,7 @@ fn boot_put(r: crate::error::CaResult<()>) -> crate::error::CaResult<Stored> {
 
 /// C `dbPut`'s refusal of a DBF_NOACCESS field (dbAccess.c:1340-1347),
 /// its line printed; the status's text.
-fn noaccess_put(pv_name: &str) -> String {
+fn noaccess_put(pv_name: &PvString) -> String {
     use crate::types::DbfCode;
     let (record, field) = crate::server::database::parse_pv_name(pv_name);
     crate::server::recgbl::rec_gbl_bad_dbrtype(
@@ -2172,7 +2184,7 @@ impl Default for Channel {
 /// [`boot_put`] keeps the field silently.
 async fn static_write(
     target: &crate::server::database::RestoreTarget,
-    pv: &str,
+    pv: &PvString,
     write: impl std::future::Future<Output = crate::error::CaResult<()>>,
 ) -> crate::error::CaResult<()> {
     if target.no_mod {
@@ -2219,8 +2231,8 @@ async fn boot_store(
     let pv = c_pv_name(&entry.pv_name);
 
     // C looks the field up without the long-string `$` (`:948-951`).
-    let name = entry.pv_name.strip_suffix('$');
-    let Some(target) = db.static_restore_target(name.unwrap_or(&entry.pv_name)) else {
+    let name = entry.pv_name.as_bytes().strip_suffix(b"$");
+    let Some(target) = db.static_restore_target(name.unwrap_or(entry.pv_name.as_bytes())) else {
         // A PV no record serves has no special() and no processing to skip.
         let parsed = match current {
             Current::Value(current)
@@ -2527,7 +2539,7 @@ async fn boot_store(
         ));
     }
     if debug >= 15 {
-        let text = db_get_string(db, name.unwrap_or(&entry.pv_name), pass);
+        let text = db_get_string(db, name.unwrap_or(entry.pv_name.as_bytes()), pass);
         trace(
             "scalar_restore",
             format_args!("dbGetString() returns '{text}'\n"),
@@ -2613,7 +2625,7 @@ enum Current {
 /// C `dbGetString(pdbentry)` for the field `name` (dbrestore.c:320-322): a
 /// link reads back as it was put until iocInit parses it between the
 /// passes, then as dbStatic renders it.
-fn db_get_string(db: &PvDatabase, name: &str, pass: RestorePass) -> String {
+fn db_get_string(db: &PvDatabase, name: &[u8], pass: RestorePass) -> String {
     let (base, field) = crate::server::database::parse_pv_name(name);
     let Some(rec) = db.get_record(base) else {
         return String::new();
@@ -2645,7 +2657,7 @@ fn trace(func: &str, line: std::fmt::Arguments<'_>) {
 /// `SR_array_restore(pass, inp_fd, pv, value, 1)`: `value`, an `@array@`
 /// text, walked on through `read_on` and dropped, its status unread
 /// (`dbrestore.c:418`, `:720-721`).
-fn gobble_array(pv: &str, value: &[u8], debug: i32, read_on: &mut ReadOn<'_>) {
+fn gobble_array(pv: impl std::fmt::Display, value: &[u8], debug: i32, read_on: &mut ReadOn<'_>) {
     if debug >= 1 {
         ArrayFn::Boot.entry(pv);
     }
@@ -2685,7 +2697,7 @@ fn by_name(line: &[u8], boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByN
         let stop = |c: &u8| *c == b'\n' || (boot && *c == b'\r');
         let value = &value[..value.iter().position(stop).unwrap_or(value.len())];
         if value.starts_with(super::format::ARRAY_MARKER.as_bytes()) {
-            gobble_array(&String::from_utf8_lossy(name), value, debug, read_on);
+            gobble_array(String::from_utf8_lossy(name), value, debug, read_on);
         }
         return ByName::Next;
     }
@@ -2737,7 +2749,7 @@ impl ArrayFn {
     }
 
     /// The walk's first line (`dbrestore.c:418`, save_restore.c:2927).
-    fn entry(self, pv: &str) {
+    fn entry(self, pv: impl std::fmt::Display) {
         match self {
             Self::Boot => self.line(format_args!(":entry: PV = '{pv}'\n")),
             Self::Manual => {
@@ -2763,7 +2775,14 @@ impl ArrayFn {
     /// `:entry:` and the `p_data` bookkeeping of a non-gobble walk
     /// (`dbrestore.c:430-457`, save_restore.c:2927-2952); `p_data` is kept
     /// for the trace only.
-    fn setup(self, pv: &str, elements: u32, field_size: usize, debug: i32, p_data: &mut Vec<u8>) {
+    fn setup(
+        self,
+        pv: impl std::fmt::Display,
+        elements: u32,
+        field_size: usize,
+        debug: i32,
+        p_data: &mut Vec<u8>,
+    ) {
         if debug >= 1 {
             self.entry(pv);
             let need = elements as usize * field_size;

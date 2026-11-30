@@ -1439,8 +1439,9 @@ async fn run_engine(
     // Server-GUID blocklist (pvxs `ignoreServerGUIDs`). Only SEARCH_RESPONSE
     // frames (incl. discovery pongs) with a matching GUID are dropped;
     // BEACONs are not filtered (pvxs onBeacon has no ignore check).
-    // HashSet lookup keeps the steady-state cost negligible.
-    let mut ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+    // HashSet lookup keeps the steady-state cost negligible. The engine is its
+    // only writer; name-server circuits read it to judge their own replies.
+    let ignore_guids: IgnoreGuids = Arc::default();
     // After a `poke()` (fresh server identity discovered) we run one
     // 30-bucket revolution at fast 200 ms cadence so all pending
     // searches retry within 6 s instead of up to 30 s. Counter
@@ -1496,6 +1497,7 @@ async fn run_engine(
                 user: ns_user.clone(),
                 host: ns_host.clone(),
                 tcp_timeout: ns_tcp_timeout,
+                ignore_guids: Arc::clone(&ignore_guids),
             },
         ));
     }
@@ -1717,7 +1719,7 @@ async fn run_engine(
                     // no side effect on beacon tracking, because beacons
                     // from ignored GUIDs are still reported through
                     // discover(). So we do NOT touch the BeaconTracker here.
-                    ignore_guids = guids.into_iter().collect();
+                    *ignore_guids.write() = guids.into_iter().collect();
                 }
                 Some(SearchCommand::DiscoverPing) => {
                     // Every reachable PVA server replies regardless of
@@ -1745,7 +1747,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids,
+                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1771,7 +1773,7 @@ async fn run_engine(
                     while pos < n {
                         let consumed = handle_search_response(
                             &search_buf_v6[pos..n],
-                            &mut pending, &mut by_name, &beacons, &ignore_guids,
+                            &mut pending, &mut by_name, &beacons, &ignore_guids.read(),
                             &mut subscribers, &mut poke, peer,
                         );
                         if consumed == 0 {
@@ -1859,7 +1861,7 @@ async fn run_engine(
                 if let Some(NsReply { resp, version, from }) = ns_rsp {
                     let mut poke = false;
                     apply_search_response(
-                        resp, version, &mut pending, &mut by_name, &beacons, &ignore_guids,
+                        resp, version, &mut pending, &mut by_name, &beacons,
                         &mut subscribers, &mut poke, from, true,
                     );
                 }
@@ -2459,16 +2461,19 @@ fn handle_search_response(
     if !frame.header.flags.unsegmented() {
         return consumed;
     }
-    // A datagram that does not decode is dropped (src/client.cpp:998-1004); a
-    // name-server circuit decodes its own and is reset instead (`ns_run_once`).
-    if let Ok(resp) = decode_search_response(&frame) {
+    // An invalid datagram is dropped (src/client.cpp:998-1004), after the ids
+    // read before a cut channel-id list are used; a name-server circuit
+    // decodes its own and is reset instead (`ns_run_once`). An ignored
+    // server's reply is dropped whole (:879-887).
+    if let Ok(resp) = decode_search_response(&frame)
+        && !ignore_guids.contains(&resp.guid)
+    {
         apply_search_response(
             resp,
             frame.header.version,
             pending,
             by_name,
             beacons,
-            ignore_guids,
             subscribers,
             poke_request,
             peer,
@@ -2478,9 +2483,10 @@ fn handle_search_response(
     consumed
 }
 
-/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply.
-/// `is_tcp`: the reply came over a name-server circuit, which takes the
-/// port-0 rule (:868) and never a discovery pong (:889).
+/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply from a
+/// server that is not ignored. `is_tcp`: the reply came over a name-server
+/// circuit, which takes the port-0 rule (:868) and never a discovery pong
+/// (:889).
 #[allow(clippy::too_many_arguments)]
 fn apply_search_response(
     resp: SearchResponse,
@@ -2488,7 +2494,6 @@ fn apply_search_response(
     pending: &mut HashMap<u32, Pending>,
     by_name: &mut HashMap<String, u32>,
     beacons: &Arc<BeaconTracker>,
-    ignore_guids: &std::collections::HashSet<[u8; 12]>,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
     peer: SocketAddr,
@@ -2517,12 +2522,7 @@ fn apply_search_response(
     // other sequence is some other server's SEARCH_RESPONSE, not a reply to
     // our DiscoverPing, and must NOT be promoted to a fake beacon.
     if !resp.found {
-        if !subscribers.is_empty()
-            && !is_tcp
-            && resp.cids.is_empty()
-            && resp.seq == SEARCH_SEQ
-            && !ignore_guids.contains(&resp.guid)
-        {
+        if !subscribers.is_empty() && !is_tcp && resp.count == 0 && resp.seq == SEARCH_SEQ {
             let server = rewrite_loopback(resp.server_addr, peer);
             // pvxs converts the pong into a fake beacon and runs it through
             // onBeacon (src/client.cpp:889-899); the tracker classifies it and
@@ -2573,11 +2573,6 @@ fn apply_search_response(
     // offered. The discovery-pong (found=false) path above is the only
     // place an empty/other protocol is tolerated, matching pvxs.
     if resp.protocol != "tcp" {
-        return;
-    }
-    // pvxs procSearchReply (src/client.cpp:857-863) drops responses whose
-    // server GUID is on the blocklist.
-    if ignore_guids.contains(&resp.guid) {
         return;
     }
     for cid in resp.cids {
@@ -2908,12 +2903,17 @@ fn ns_forward_frames(handles: &[NsHandle], frames: &[Vec<u8>]) {
     }
 }
 
+/// pvxs `ignoreServerGUIDs`, shared so a name-server circuit can judge a
+/// reply the way `procSearchReply` does before the engine sees it.
+type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+
 /// Client identity and TCP timeout for one name-server connection,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
 struct NsConnParams {
     user: epics_base_rs::types::PvString,
     host: epics_base_rs::types::PvString,
     tcp_timeout: Duration,
+    ignore_guids: IgnoreGuids,
 }
 
 /// Long-running task for one EPICS_PVA_NAME_SERVERS entry.
@@ -3036,6 +3036,7 @@ async fn ns_run_once(
         user,
         host,
         tcp_timeout,
+        ignore_guids,
     } = params;
     let tcp_timeout = *tcp_timeout;
     // The same dial `ServerConn::connect` uses — one seam, two callers. A
@@ -3198,8 +3199,26 @@ async fn ns_run_once(
                         continue;
                     };
                     if frame.header.command == Command::SearchResponse.code() {
-                        // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018).
-                        let resp = decode_search_response(&frame).map_err(|e| {
+                        // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
+                        // an ignored server's reply is dropped whole (:879-887),
+                        // and a cut channel-id list resets the circuit after the
+                        // ids before the cut are used.
+                        let fault = match decode_search_response(&frame) {
+                            Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
+                            Ok(resp) => {
+                                let cut_short = resp.ids_cut_short();
+                                let _ = response_tx.try_send(NsReply {
+                                    resp,
+                                    version: frame.header.version,
+                                    from: ns_addr,
+                                });
+                                cut_short.then(|| {
+                                    PvaError::Decode("channel id list cut short".into())
+                                })
+                            }
+                            Err(e) => Some(e),
+                        };
+                        if let Some(e) = fault {
                             crate::pvxs_log::log(
                                 crate::pvxs_log::CLIENT_IO,
                                 crate::pvxs_log::Level::Crit,
@@ -3207,13 +3226,8 @@ async fn ns_run_once(
                                     "Server {ns_addr} sends invalid SEARCH_RESPONSE.  Disconnecting..."
                                 ),
                             );
-                            std::io::Error::other(e)
-                        })?;
-                        let _ = response_tx.try_send(NsReply {
-                            resp,
-                            version: frame.header.version,
-                            from: ns_addr,
-                        });
+                            return Err(std::io::Error::other(e));
+                        }
                     } else if frame.header.command == Command::ConnectionValidation.code() {
                         // A name server is an ordinary circuit: pvxs answers
                         // a re-validation on it too (clientconn.cpp:215-288).
@@ -3871,6 +3885,52 @@ mod tests {
         assert!(
             matches!(rxb.try_recv(), Ok(Discovered::Online { guid, .. }) if guid == IG),
             "ignored-GUID BEACON must still emit Discovered::Online"
+        );
+    }
+
+    /// pvxs `procSearchReply` uses each channel id it reads before a cut id
+    /// list faults the reply (src/client.cpp:905-912).
+    #[test]
+    fn a_cut_udp_id_list_still_resolves_the_ids_before_the_cut() {
+        let (tx, mut rx) = oneshot::channel::<SearchHit>();
+        let mut pending: HashMap<u32, Pending> = HashMap::new();
+        pending.insert(
+            1,
+            Pending {
+                pv_name: "dut".into(),
+                responder: Responder::Single(tx),
+                n_search: 1,
+                bucket: Some(0),
+            },
+        );
+        let mut by_name: HashMap<String, u32> = std::iter::once(("dut".to_string(), 1)).collect();
+        // Ids 1 and 2 declared, the body ending halfway through id 2.
+        let mut frame = crate::server_native::search::build_search_response_proto(
+            [0x42; 12],
+            0,
+            5075,
+            &[1, 2],
+            ByteOrder::Little,
+            "tcp",
+        );
+        frame.truncate(frame.len() - 2);
+        let body_len = (frame.len() - PvaHeader::SIZE) as u32;
+        frame[4..8].copy_from_slice(&body_len.to_le_bytes());
+        let consumed = handle_search_response(
+            &frame,
+            &mut pending,
+            &mut by_name,
+            &BeaconTracker::new(),
+            &HashSet::new(),
+            &mut Vec::new(),
+            &mut false,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076),
+        );
+        assert_eq!(consumed, frame.len());
+        assert_eq!(
+            rx.try_recv().map(|hit| hit.server.port()),
+            Ok(5075),
+            "id 1 must resolve"
         );
     }
 
@@ -5984,6 +6044,7 @@ mod tests {
                 user: Default::default(),
                 host: Default::default(),
                 tcp_timeout: Duration::from_secs(5),
+                ignore_guids: Default::default(),
             },
         ));
 
@@ -6361,6 +6422,7 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Default::default(),
         };
         let client = ns_run_once(
             ns_addr,
@@ -6412,6 +6474,18 @@ mod tests {
         F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
+        drive_ns_circuit_ignoring(&[], script).await
+    }
+
+    /// [`drive_ns_circuit`] with the servers `ignored` on the ignore list.
+    async fn drive_ns_circuit_ignoring<F, Fut, T>(
+        ignored: &[[u8; 12]],
+        script: F,
+    ) -> Result<T, std::io::Result<()>>
+    where
+        F: FnOnce(tokio::net::TcpStream, mpsc::Receiver<NsReply>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
         use crate::client_native::server_conn::tests::{
             read_validation_reply, validated, validation_request,
         };
@@ -6425,6 +6499,7 @@ mod tests {
             user: "op".into(),
             host: "box".into(),
             tcp_timeout: Duration::from_secs(30),
+            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
         };
         let client = ns_run_once(
             ns_addr,
@@ -6621,6 +6696,70 @@ mod tests {
         })
         .await;
         assert!(matches!(end, Err(Err(_))), "{end:?}");
+    }
+
+    /// pvxs reads a SEARCH_RESPONSE's channel ids only from a found "tcp"
+    /// reply of a server it does not ignore (src/client.cpp:879-912), so only
+    /// there is a cut id list a fault: the ids before the cut are used, then
+    /// the circuit is reset (:1011-1017).
+    // RTEMS-EXEC-MODEL-ALLOW(1): mock TCP name server on a hand-built test
+    // runtime, as the tests above.
+    #[tokio::test]
+    async fn a_name_server_cut_id_list_is_a_fault_only_where_pvxs_reads_ids() {
+        use crate::client_native::server_conn::tests::validation_request;
+        const IGNORED: [u8; 12] = [0x99; 12];
+        // Ids 1 and 2 declared, the body ending halfway through id 2.
+        let cut = |guid: [u8; 12], found: bool, proto: &str| {
+            let mut frame = crate::server_native::search::build_search_response_proto(
+                guid,
+                7,
+                5075,
+                &[1, 2],
+                ByteOrder::Little,
+                proto,
+            );
+            // found, count, id 1, id 2
+            let found_at = frame.len() - (1 + 2 + 4 + 4);
+            frame[found_at] = u8::from(found);
+            frame.truncate(frame.len() - 2);
+            let body_len = (frame.len() - PvaHeader::SIZE) as u32;
+            frame[4..8].copy_from_slice(&body_len.to_le_bytes());
+            frame
+        };
+        for (case, reply) in [
+            ("not found", cut([0x42; 12], false, "tcp")),
+            ("not tcp", cut([0x42; 12], true, "tls")),
+            ("ignored server", cut(IGNORED, true, "tcp")),
+        ] {
+            let end =
+                drive_ns_circuit_ignoring(&[IGNORED], |mut sock, mut response_rx| async move {
+                    sock.write_all(&reply).await.unwrap();
+                    // Answered only if the circuit reads on past the reply.
+                    sock.write_all(&validation_request(&["ca"])).await.unwrap();
+                    ns_next_validation_reply(&mut sock).await;
+                    response_rx
+                        .try_recv()
+                        .map(|r| r.resp.cids)
+                        .unwrap_or_default()
+                })
+                .await;
+            assert!(
+                matches!(&end, Ok(cids) if cids.is_empty()),
+                "{case}: {end:?}"
+            );
+        }
+
+        let (rx_out, rx_in) = std::sync::mpsc::channel();
+        let reply = cut([0x42; 12], true, "tcp");
+        let end = drive_ns_circuit_ignoring(&[IGNORED], |mut sock, response_rx| async move {
+            rx_out.send(response_rx).unwrap();
+            sock.write_all(&reply).await.unwrap();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(matches!(end, Err(Err(_))), "found tcp: {end:?}");
+        let forwarded = rx_in.recv().unwrap().try_recv().map(|r| r.resp.cids);
+        assert_eq!(forwarded.ok(), Some(vec![1]), "id 1 must reach the engine");
     }
 
     // ---- search_targets: AUTO_ADDR_LIST gating (pvxs expandAddrList) ----

@@ -3353,14 +3353,8 @@ mod tests {
     /// with its caller blocked.
     #[test]
     fn a_synchronous_port_refuses_rather_than_parks() {
-        let (handle, _reads) = slow_port(Duration::from_millis(200));
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let (handle, reads) = slow_port(Duration::from_millis(200));
+        let jam = jam(&handle, &reads);
         let _disable = handle
             .try_submit(RequestOp::SetEnable { yes: false }, AsynUser::default())
             .unwrap();
@@ -4870,12 +4864,12 @@ mod tests {
 
     // ===== R10-49: the queue-wait deadline (C queueRequest's `timeout` arg) =====
 
-    /// A port whose reads take `delay` and are counted, so "the request ran" is
-    /// observable.
+    /// A port whose reads hold it for `delay`, or until [`Reads::release`],
+    /// and are counted, so "the request ran" is observable.
     struct SlowDriver {
         base: PortDriverBase,
         delay: Duration,
-        reads: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<Reads>,
     }
 
     impl PortDriver for SlowDriver {
@@ -4886,14 +4880,75 @@ mod tests {
             &mut self.base
         }
         fn read_int32(&mut self, _user: &AsynUser) -> AsynResult<i32> {
-            std::thread::sleep(self.delay);
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.reads.hold(self.delay);
             Ok(7)
         }
     }
 
-    fn slow_port(delay: Duration) -> (PortHandle, Arc<std::sync::atomic::AtomicUsize>) {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    /// The [`SlowDriver`] reads: how many reached the driver, how many
+    /// returned, and whether the test has let them go.
+    #[derive(Default)]
+    struct Reads {
+        counts: Mutex<ReadCounts>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct ReadCounts {
+        entered: usize,
+        done: usize,
+        released: bool,
+    }
+
+    impl Reads {
+        fn hold(&self, delay: Duration) {
+            let mut counts = self.counts.lock().unwrap();
+            counts.entered += 1;
+            self.changed.notify_all();
+            let (mut counts, _) = self
+                .changed
+                .wait_timeout_while(counts, delay, |c| !c.released)
+                .unwrap();
+            counts.done += 1;
+        }
+
+        /// The reads that returned: the requests that ran.
+        fn done(&self) -> usize {
+            self.counts.lock().unwrap().done
+        }
+
+        /// Every read, held or still to come, returns at once.
+        fn release(&self) {
+            self.counts.lock().unwrap().released = true;
+            self.changed.notify_all();
+        }
+
+        fn wait_entered(&self) {
+            let counts = self.counts.lock().unwrap();
+            let (counts, _) = self
+                .changed
+                .wait_timeout_while(counts, fact_budget::FACT_BUDGET, |c| c.entered == 0)
+                .unwrap();
+            assert!(counts.entered > 0, "the jam never reached the driver");
+        }
+    }
+
+    /// Jam the port with a read that carries no queue deadline (C's
+    /// `queueRequest(..., 0.0)` — device support), returning once the driver
+    /// is running it: whatever the test queues next waits behind it.
+    fn jam(handle: &PortHandle, reads: &Reads) -> std::thread::JoinHandle<RequestResult> {
+        let jammer = handle.clone();
+        let jam = std::thread::spawn(move || {
+            jammer
+                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
+                .unwrap()
+        });
+        reads.wait_entered();
+        jam
+    }
+
+    fn slow_port(delay: Duration) -> (PortHandle, Arc<Reads>) {
+        let reads = Arc::<Reads>::default();
         let handle = make_handle(SlowDriver {
             base: PortDriverBase::new(
                 "handle_test",
@@ -4909,8 +4964,8 @@ mod tests {
     }
 
     /// [`slow_port`] with `ASYN_CANBLOCK`, where a SyncIO call queues.
-    fn blocking_slow_port(delay: Duration) -> (PortHandle, Arc<std::sync::atomic::AtomicUsize>) {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fn blocking_slow_port(delay: Duration) -> (PortHandle, Arc<Reads>) {
+        let reads = Arc::<Reads>::default();
         let flags = PortFlags {
             can_block: true,
             ..PortFlags::default()
@@ -4958,11 +5013,10 @@ mod tests {
             PortDriverBase::new("qlp", 1, flags, InterfaceMask::INT32, InterfaceMask::NONE);
         base.init_connected(false);
         base.init_auto_connect(false);
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut handle = make_handle(SlowDriver {
             base,
             delay: Duration::ZERO,
-            reads: reads.clone(),
+            reads: Arc::default(),
         });
         handle.set_can_block(true);
         let err = sync(&handle);
@@ -4987,15 +5041,9 @@ mod tests {
         assert_eq!(err.message(), "port qlp disabled");
 
         // The queue deadline: asynTimeout, never ran.
-        let (handle, reads) = blocking_slow_port(Duration::from_millis(300));
+        let (handle, reads) = blocking_slow_port(fact_budget::FACT_BUDGET);
         handle.set_queue_lock_port_timeout(Duration::from_millis(10));
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let jam = jam(&handle, &reads);
         let err = sync(&handle);
         assert_eq!(err.status(), AsynStatus::Timeout);
         assert_eq!(
@@ -5003,8 +5051,9 @@ mod tests {
             "asynManager::queueLockPort queueRequest timed out"
         );
         assert!(err.is_queue_timeout());
+        reads.release();
         jam.join().unwrap();
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads.done(), 1);
     }
 
     /// C `queueLockPort` on a synchronous port refuses only a disabled port
@@ -5021,7 +5070,7 @@ mod tests {
         );
         base.init_connected(false);
         base.init_auto_connect(false);
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::<Reads>::default();
         let handle = make_handle(SlowDriver {
             base,
             delay: Duration::ZERO,
@@ -5035,7 +5084,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(syncio.read_int32(0).unwrap(), 7);
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads.done(), 1);
 
         handle
             .submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::default())
@@ -5043,7 +5092,7 @@ mod tests {
         let err = syncio.read_int32(0).expect_err("disabled");
         assert_eq!(err.status(), AsynStatus::Disabled);
         assert_eq!(err.message(), "port qlp disabled");
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads.done(), 1);
     }
 
     /// On a synchronous port C `queueLockPort` only takes `synchronousLock`
@@ -5051,7 +5100,7 @@ mod tests {
     /// a long request waits it out instead of timing out.
     #[test]
     fn a_syncio_call_on_a_synchronous_port_has_no_queue_deadline() {
-        let (handle, _reads) = slow_port(Duration::from_millis(300));
+        let (handle, reads) = slow_port(Duration::from_millis(300));
         handle.set_queue_lock_port_timeout(Duration::from_millis(10));
         let syncio = crate::sync_io::SyncIOHandle::from_handle(
             handle.clone(),
@@ -5061,13 +5110,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(syncio.user(0).queue_timeout(), None);
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let jam = jam(&handle, &reads);
         assert_eq!(syncio.read_int32(0).unwrap(), 7);
         jam.join().unwrap();
     }
@@ -5080,20 +5123,10 @@ mod tests {
     /// given.
     #[test]
     fn a_request_that_waited_past_its_queue_deadline_never_runs() {
-        let (handle, reads) = slow_port(Duration::from_millis(300));
-
-        // Jam the port with a request that carries no deadline (C's
-        // `queueRequest(..., 0.0)` — device support).
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let (handle, reads) = slow_port(fact_budget::FACT_BUDGET);
+        let jam = jam(&handle, &reads);
 
         // Queued behind it, with a deadline it cannot possibly meet.
-        let started = std::time::Instant::now();
         let err = handle
             .submit_blocking(
                 RequestOp::Int32Read,
@@ -5103,19 +5136,18 @@ mod tests {
         assert!(err.is_queue_timeout(), "got {err:?}");
         // *When* it learns is the point, and it is the same answer on both
         // backends and on a thread with no runtime at all: the seam's
-        // `timeout` arms a timer this thread can reach. It used to be the
-        // 300 ms jam here and 30 ms of a 600 ms jam in the async test, which
-        // is the actor's dequeue re-check reporting instead of the deadline.
-        let waited = started.elapsed();
-        assert!(
-            waited < Duration::from_millis(150),
-            "the caller wakes at its own deadline, not when the jam clears \
-             (waited {waited:?})"
+        // `timeout` arms a timer this thread can reach. Without it the actor's
+        // dequeue re-check reported the timeout once the jam cleared.
+        assert_eq!(
+            reads.done(),
+            0,
+            "the caller wakes at its own deadline, not when the jam clears"
         );
 
+        reads.release();
         jam.join().unwrap();
         assert_eq!(
-            reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads.done(),
             1,
             "C removes the request from the queue — the driver never sees it"
         );
@@ -5127,14 +5159,7 @@ mod tests {
     #[test]
     fn a_request_with_no_queue_deadline_waits_its_turn_and_runs() {
         let (handle, reads) = slow_port(Duration::from_millis(300));
-
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let jam = jam(&handle, &reads);
 
         let res = handle
             .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
@@ -5142,7 +5167,7 @@ mod tests {
         assert_eq!(res.int_val, Some(7));
 
         jam.join().unwrap();
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(reads.done(), 2);
     }
 
     /// R10-49. The deadline bounds the *queue wait*, never the transfer: C's
@@ -5162,25 +5187,20 @@ mod tests {
             )
             .expect("dequeued at once: the deadline never applies");
         assert_eq!(res.int_val, Some(7));
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads.done(), 1);
     }
 
-    /// A SyncIO read queued behind a `jam`-long read on a port whose SyncIO
-    /// floor is `port_floor`: its result and how long it waited.
+    /// A SyncIO read queued behind a read that holds the port for `hold`, or
+    /// until this one returns, on a port whose SyncIO floor is `port_floor`:
+    /// its result and how long it waited.
     fn syncio_behind_a_jam(
         port_floor: Duration,
         user_timeout: Duration,
-        jam: Duration,
+        hold: Duration,
     ) -> (AsynResult<i32>, Duration) {
-        let (handle, _reads) = blocking_slow_port(jam);
+        let (handle, reads) = blocking_slow_port(hold);
         handle.set_queue_lock_port_timeout(port_floor);
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let jam = jam(&handle, &reads);
         let started = std::time::Instant::now();
         let read = crate::sync_io::SyncIOHandle::from_handle(
             handle,
@@ -5191,6 +5211,7 @@ mod tests {
         .unwrap()
         .read_int32(0);
         let waited = started.elapsed();
+        reads.release();
         jam.join().unwrap();
         (read, waited)
     }
@@ -5223,7 +5244,7 @@ mod tests {
         let (read, waited) = syncio_behind_a_jam(
             Duration::ZERO,
             Duration::from_secs(1),
-            Duration::from_millis(1600),
+            fact_budget::FACT_BUDGET,
         );
         assert_queue_timeout_at(read, waited, Duration::from_secs(1));
     }
@@ -5233,7 +5254,7 @@ mod tests {
         let (read, waited) = syncio_behind_a_jam(
             Duration::from_secs(2),
             Duration::ZERO,
-            Duration::from_millis(2600),
+            fact_budget::FACT_BUDGET,
         );
         assert_queue_timeout_at(read, waited, Duration::from_secs(2));
     }
@@ -5243,7 +5264,7 @@ mod tests {
         let (read, waited) = syncio_behind_a_jam(
             Duration::from_secs(2),
             Duration::from_secs(5),
-            Duration::from_millis(5600),
+            fact_budget::FACT_BUDGET,
         );
         assert_queue_timeout_at(read, waited, Duration::from_secs(5));
     }
@@ -5255,17 +5276,9 @@ mod tests {
     /// after queueing (asynRecord.c:919-927), whatever the port is doing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_async_waiter_reports_the_queue_timeout_at_the_deadline() {
-        let (handle, reads) = slow_port(Duration::from_millis(600));
+        let (handle, reads) = slow_port(fact_budget::FACT_BUDGET);
+        let jam = jam(&handle, &reads);
 
-        let jammer = handle.clone();
-        let jam = tokio::task::spawn_blocking(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let started = std::time::Instant::now();
         let err = handle
             .submit_async(
                 RequestOp::Int32Read,
@@ -5274,16 +5287,16 @@ mod tests {
             .await
             .expect_err("the queue wait outlived the deadline");
         assert!(err.is_queue_timeout(), "got {err:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "the waiter woke at its own deadline, not when the port came free \
-             (waited {:?})",
-            started.elapsed()
+        assert_eq!(
+            reads.done(),
+            0,
+            "the waiter woke at its own deadline, not when the port came free"
         );
 
-        jam.await.unwrap();
+        reads.release();
+        jam.join().unwrap();
         assert_eq!(
-            reads.load(std::sync::atomic::Ordering::SeqCst),
+            reads.done(),
             1,
             "and the timed-out request is still never executed"
         );
@@ -5297,17 +5310,9 @@ mod tests {
     /// reported at 550 ms of a 30 ms deadline, when the port came free.
     #[epics_macros_rs::epics_test]
     async fn the_deadline_is_armed_from_the_backend_s_own_timer() {
-        let (handle, reads) = slow_port(Duration::from_millis(600));
+        let (handle, reads) = slow_port(fact_budget::FACT_BUDGET);
+        let jam = jam(&handle, &reads);
 
-        let jammer = handle.clone();
-        let jam = std::thread::spawn(move || {
-            jammer
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap()
-        });
-        epics_libcom_rs::runtime::task::sleep(Duration::from_millis(50)).await;
-
-        let started = std::time::Instant::now();
         let err = handle
             .submit_async(
                 RequestOp::Int32Read,
@@ -5316,15 +5321,15 @@ mod tests {
             .await
             .expect_err("the queue wait outlived the deadline");
         assert!(err.is_queue_timeout(), "got {err:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "the waiter woke at its own deadline, not when the port came free \
-             (waited {:?})",
-            started.elapsed()
+        assert_eq!(
+            reads.done(),
+            0,
+            "the waiter woke at its own deadline, not when the port came free"
         );
 
+        reads.release();
         jam.join().unwrap();
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reads.done(), 1);
     }
 
     /// Every parameter type the store supports must survive the actor path.

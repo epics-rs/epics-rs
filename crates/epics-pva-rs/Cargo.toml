@@ -219,6 +219,9 @@ fact-budget = { path = "../fact-budget" }
 rcgen = "0.13"
 tempfile = "3"
 serial_test = "3"
+# test-util for `start_paused`: the search engine's schedule tests run on
+# tokio's virtual clock, which a loaded runner cannot stretch.
+tokio = { version = "1", features = ["test-util"] }
 # Dev-only, path-only: `pvalink`'s interop tests boot softIocPVX through it.
 # It depends on this crate; a dev-dependency cycle is legal, and those tests
 # hand it no type of this crate's.

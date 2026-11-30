@@ -425,6 +425,7 @@ pub struct AsynDeviceSupport {
     /// latest-only mailbox in between kept one value per record-process and
     /// dropped the rest silently, which is not the ring's overflow count.
     interrupt_sub: Option<crate::interrupt::SyncCallbackSubscription>,
+    io_intr_output_refused: bool,
     /// Per-record ring buffer of interrupt values, FIFO-ordered. The
     /// I/O Intr forwarding task pushes; `read()` pops the oldest
     /// entry. C parity: `devAsynInt32.c::ringBuffer` (DEFAULT 10,
@@ -1077,6 +1078,7 @@ impl AsynDeviceSupport {
             time_series_sub: None,
             time_series_wake: None,
             interrupt_sub: None,
+            io_intr_output_refused: false,
             scan_io_rx: Some(scan_io_rx),
             interrupt_fifo: Arc::new(std::sync::Mutex::new(InterruptFifo::new(bell))),
             fifo_tag: None,
@@ -4958,6 +4960,16 @@ impl DeviceSupport for AsynDeviceSupport {
                 // decimation count it now reads matters (devAsynInt32.c:385).
                 if self.average.is_some() {
                     self.refresh_average_decimation_threshold(record);
+                } else if self.output && !self.asyn_readback && self.dset != Dset::Array {
+                    // C requests `outputCallback`, which only asyn:READBACK sets
+                    // (devAsynInt32.c:325-345, :607-614), and callbackRequest
+                    // refuses it (callback.c:351-353); arrays use scanOnce.
+                    if !std::mem::replace(&mut self.io_intr_output_refused, true) {
+                        epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                            "{rec} {driver}::getIoIntInfo output record without asyn:READBACK, \
+                             driver callbacks will not process it\n"
+                        ));
+                    }
                 } else if self.interrupt_sub.is_none() {
                     // An `asyn:READBACK` output already holds its `initCommon`
                     // client. C registers a second one on the same ring

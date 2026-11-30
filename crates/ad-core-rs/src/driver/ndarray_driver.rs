@@ -61,8 +61,7 @@ pub const ATTR_STATUS_FILE_NOT_FOUND: i32 = 1;
 /// (C++ `NDAttributesXMLSyntaxError`).
 pub const ATTR_STATUS_XML_SYNTAX_ERROR: i32 = 2;
 /// `ND_ATTRIBUTES_STATUS` code: macro expansion failed
-/// (C++ `NDAttributesMacroError`). Reserved — macro substitution is not
-/// implemented in the Rust port.
+/// (C++ `NDAttributesMacroError`).
 pub const ATTR_STATUS_MACRO_ERROR: i32 = 3;
 
 /// Normalize a FilePath in place and report whether the directory exists.
@@ -973,7 +972,13 @@ impl DriverAttributes {
         let macros = port_base
             .get_string_param(params.attributes_macros, 0)
             .unwrap_or_default();
-        let xml = expand_attribute_macros(port_base, xml, macros);
+        let Some(xml) = expand_attribute_macros(port_base, xml, macros) else {
+            port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_MACRO_ERROR)?;
+            return Err(asyn_rs::error::AsynError::Status {
+                status: asyn_rs::error::AsynStatus::Error,
+                message: "readNDAttributesFile: error expanding macros".into(),
+            });
+        };
 
         let mut read = Vec::new();
         let parsed = parse_attributes_xml(&xml, &self.functions, &mut read);
@@ -1243,19 +1248,25 @@ fn read_as(
 
 /// The macro pass of C++ `readNDAttributesFile` (asynNDArrayDriver.cpp:345-381):
 /// `macParseDefns` on `NDAttributesMacros`, then `macExpandString` over the
-/// whole file against a handle with no environment behind it. Any failure is
-/// traced and the text goes on to the XML parser unexpanded; for an
-/// undefined macro C instead fails the load with NDAttributesMacroError
-/// (:382-384). `macExpandString` reads `buffer.c_str()`, so only the bytes
-/// before the first NUL are expanded and passed on.
-fn expand_attribute_macros(port_base: &PortDriverBase, xml: Vec<u8>, macros: &[u8]) -> Vec<u8> {
+/// whole file against a handle with no environment behind it.
+/// `macExpandString` reads `buffer.c_str()`, so only the bytes before the
+/// first NUL are expanded and passed on. `None` where it returns less than
+/// zero, which C turns into NDAttributesMacroError before parsing (:382-384):
+/// for an undefined macro (macCore.c:220), and for an empty file, whose
+/// buffer of ten times its length (asynNDArrayDriver.cpp:361) is below the
+/// capacity of 2 any expansion needs (macCore.c:200).
+fn expand_attribute_macros(
+    port_base: &PortDriverBase,
+    xml: Vec<u8>,
+    macros: &[u8],
+) -> Option<Vec<u8>> {
     use epics_libcom_rs::runtime::log::errlog_printf;
     use epics_libcom_rs::runtime::mac_lib::{
         MacroDefs, MacroExpandOptions, MacroTable, macro_defn_pairs_bytes,
     };
 
     if macros.is_empty() {
-        return xml;
+        return Some(xml);
     }
     // A name with no `=` is a deletion, which has nothing to delete in a
     // handle created for this one call.
@@ -1266,19 +1277,24 @@ fn expand_attribute_macros(port_base: &PortDriverBase, xml: Vec<u8>, macros: &[u
         }
     }
     let c_str = &xml[..xml.iter().position(|&b| b == 0).unwrap_or(xml.len())];
-    let (expansion, notices) =
-        MacroTable::new(defs, MacroExpandOptions::default()).expand_bytes_deferred(c_str);
-    for notice in &notices {
-        errlog_printf(notice);
+    let expansion = (!xml.is_empty()).then(|| {
+        let (expansion, notices) =
+            MacroTable::new(defs, MacroExpandOptions::default()).expand_bytes_deferred(c_str);
+        for notice in &notices {
+            errlog_printf(notice);
+        }
+        expansion
+    });
+    match expansion {
+        Some(expansion) if !expansion.errored() => Some(expansion.text),
+        _ => {
+            port_base.trace_print(
+                asyn_rs::trace::TraceMask::ERROR,
+                format_args!("asynNDArrayDriver::readNDAttributesFile, error expanding macros\n"),
+            );
+            None
+        }
     }
-    if expansion.errored() {
-        port_base.trace_print(
-            asyn_rs::trace::TraceMask::ERROR,
-            format_args!("asynNDArrayDriver::readNDAttributesFile, error expanding macros\n"),
-        );
-        return xml;
-    }
-    expansion.text
 }
 
 /// C++ `asynNDArrayDriver::checkPath()` on a port's `FilePath`; see
@@ -3649,11 +3665,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// Boundary: a reference the macro string does not define leaves the
-    /// file unexpanded, the defined macro included. C fails the load with
-    /// NDAttributesMacroError here (asynNDArrayDriver.cpp:382-384).
+    /// NDAttributesStatus and the number of attributes loaded.
+    fn macro_outcome(drv: &NDArrayDriverBase) -> (i32, usize) {
+        let status = drv
+            .port_base
+            .get_int32_param(drv.params.attributes_status, 0)
+            .unwrap();
+        (status, drv.attributes().len())
+    }
+
+    /// Boundary: a reference the macro string does not define fails the
+    /// load before parsing, the defined macro's attribute included
+    /// (asynNDArrayDriver.cpp:369-384).
     #[test]
-    fn test_an_undefined_attributes_macro_leaves_the_file_unexpanded() {
+    fn test_an_undefined_attributes_macro_fails_the_load_with_macro_error() {
         let drv = load_with_macros(
             r#"<Attributes>
                 <Attribute name="A" type="CONST" source="$(X)"/>
@@ -3661,27 +3686,53 @@ pub(crate) mod tests {
             </Attributes>"#,
             "X=1",
         );
-        assert_eq!(
-            drv.attributes().get("A").unwrap().source.source_string(),
-            "$(X)"
-        );
-        assert_eq!(
-            drv.attributes().get("B").unwrap().source.source_string(),
-            "$(MISSING)"
-        );
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_MACRO_ERROR, 0));
     }
 
-    /// The environment is not behind the handle (C `macCreateHandle(&h, 0)`).
+    /// The environment is not behind the handle (C `macCreateHandle(&h, 0)`),
+    /// so `$(PATH)` is undefined.
     #[test]
     fn test_attributes_macros_do_not_read_the_environment() {
         let drv = load_with_macros(
             r#"<Attributes><Attribute name="A" type="CONST" source="$(PATH)"/></Attributes>"#,
             "X=1",
         );
-        assert_eq!(
-            drv.attributes().get("A").unwrap().source.source_string(),
-            "$(PATH)"
-        );
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_MACRO_ERROR, 0));
+    }
+
+    /// Boundary: an empty file. With macros, C's `10*0`-byte expansion buffer
+    /// is below `macExpandString`'s capacity floor (asynNDArrayDriver.cpp:361,
+    /// macCore.c:200) and the load is a macro error; without, the empty text
+    /// fails to parse.
+    #[test]
+    fn test_an_empty_attributes_file_is_a_macro_error_only_with_macros() {
+        let file =
+            std::env::temp_dir().join(format!("ad_core_rs_empty_attrs_{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let name = file.to_str().unwrap();
+        let with = load_with_macros(name, "X=1");
+        let without = load_with_macros(name, "");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(macro_outcome(&with), (ATTR_STATUS_MACRO_ERROR, 0));
+        assert_eq!(macro_outcome(&without), (ATTR_STATUS_XML_SYNTAX_ERROR, 0));
+    }
+
+    /// `macExpandString` reads `buffer.c_str()` (asynNDArrayDriver.cpp:362),
+    /// so a reference after a NUL in the file is never expanded and cannot
+    /// fail the load.
+    #[test]
+    fn test_attributes_macros_stop_at_a_nul_in_the_file() {
+        let file =
+            std::env::temp_dir().join(format!("ad_core_rs_nul_attrs_{}", std::process::id()));
+        std::fs::write(
+            &file,
+            b"<Attributes><Attribute name=\"$(N)\" type=\"CONST\" source=\"x\"/></Attributes>\n\0$(MISSING)",
+        )
+        .unwrap();
+        let drv = load_with_macros(file.to_str().unwrap(), "N=A");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(macro_outcome(&drv), (ATTR_STATUS_OK, 1));
+        assert!(drv.attributes().get("A").is_some());
     }
 
     #[test]

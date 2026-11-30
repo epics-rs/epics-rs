@@ -3,6 +3,7 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
 mod attributes_file_encoding;
+mod attributes_macro_error;
 mod capture_flush_frees_the_buffer;
 mod codec_compressor_states_front_every_codec;
 mod common_plugins_c_plugin_set;

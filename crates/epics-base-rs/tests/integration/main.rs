@@ -429,6 +429,7 @@ mod compress_matches_softioc;
 mod compress_monitor_posts_from_its_own_copies;
 mod compress_n_clamp_is_written_back;
 mod compress_n_to_1_extremum_nan;
+mod compress_nuse_above_nsam_reads_nsam;
 mod const_link_refusals_are_lnkconsts;
 mod constant_dol_seed_defines_record;
 mod constant_dol_seed_owner;

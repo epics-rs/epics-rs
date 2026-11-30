@@ -707,9 +707,15 @@ fn ca_modifier_link_classifies_as_ca() {
 /// the runner. A custom protocol runner (in place of `run_ca_ioc`) hands
 /// back the VAL it saw and returns `Ok(())`, so `run` completes instead of
 /// serving forever, and the test asserts on what it handed back.
+///
+/// In a process of its own: its `iocInit` is the process's one, and the
+/// `iocShutdown` the run ends in stops the callback bands every other test
+/// of the process uses.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn calink_warms_cp_holder_via_iocapplication_run_seam() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
     let server = CaServer::builder()

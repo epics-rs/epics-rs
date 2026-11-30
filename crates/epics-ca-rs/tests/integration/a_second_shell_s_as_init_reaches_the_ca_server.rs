@@ -17,7 +17,6 @@ use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::iocsh::registry::CommandOutcome;
 use epics_ca_rs::client::{CaChannel, CaClient};
 use epics_ca_rs::server::CaServerBuilder;
-use serial_test::serial;
 
 fn acf_file(text: &str) -> tempfile::NamedTempFile {
     let file = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
@@ -51,9 +50,12 @@ async fn await_write_bit(ch: &CaChannel, want: bool) {
     }
 }
 
+/// In a process of its own: `build_ioc` is the process's one `iocBuild`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn a_second_shell_s_as_init_reaches_the_ca_server() {
+    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+        return;
+    }
     let writable = acf_file("ASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) }\n");
     let read_only = acf_file("ASG(DEFAULT) { RULE(1, READ) }\n");
     let ioc = IocBuilder::new()
@@ -73,12 +75,9 @@ async fn a_second_shell_s_as_init_reaches_the_ca_server() {
     let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    // SAFETY: this test is `#[serial]` and sets the env before
-    // `CaClient::new()` snapshots its resolver configuration.
-    unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-    }
+    // SAFETY: the server reads the environment only through `std::env`,
+    // whose lock orders those reads with this write.
+    unsafe { own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}")) };
     let client = CaClient::new().await.expect("client");
     let x = client.create_channel("X");
     x.wait_connected(fact_budget::FACT_BUDGET)

@@ -12,21 +12,24 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 use epics_base_rs::server::record::{OpenLatch, ParsedLink};
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::{CaLinkResolver, install_calink_resolver, register_calink_commands};
-use serial_test::serial;
 
-/// Run `db_text` through iocInit with the `ca` link set installed and the
-/// CA address list pointed at TEST-NET-1, where nothing answers, then hand
-/// the database and the resolver to `body`.
+/// The CA address list a test reruns with: TEST-NET-1, where nothing
+/// answers.
+const NOBODY: &[(&str, &str)] = &[
+    ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+    ("EPICS_CA_ADDR_LIST", "192.0.2.1"),
+];
+
+/// Run `db_text` through iocInit with the `ca` link set installed, then
+/// hand the database and the resolver to `body`. Only in a process of its
+/// own: the iocInit is the process's one, and the `iocShutdown` the run ends
+/// in stops the callback bands every other test of the process uses.
 async fn with_ioc<F, Fut>(db_text: &str, body: F)
 where
     F: FnOnce(Arc<PvDatabase>, CaLinkResolver) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
-    unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", "192.0.2.1");
-    }
+    own_process::assert_alone("an IOC");
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("local.db");
     std::fs::write(&db_path, db_text).expect("write db");
@@ -92,8 +95,10 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// connected, and an INP read left VAL 0 / SEVR INVALID. C serves the name
 /// from `dbContext` and reads 5 with no alarm.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_ca_link_to_a_local_record_connects_with_no_server_reachable() {
+    if own_process::rerun_with_env(NOBODY) {
+        return;
+    }
     with_ioc(
         "record(ai, \"RPRO:B\") { field(VAL, \"5\") }\n\
          record(ai, \"RPRO:A\") { field(INP, \"RPRO:B CA\") }\n",
@@ -124,8 +129,10 @@ async fn a_ca_link_to_a_local_record_connects_with_no_server_reachable() {
 /// source, `dbSubscriptionIO` delivering it as `dbCa`'s `eventCallback`
 /// would, the first event being the current value.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_local_ca_link_follows_the_source_through_the_in_process_monitor() {
+    if own_process::rerun_with_env(NOBODY) {
+        return;
+    }
     with_ioc(
         "record(ai, \"LMON:SRC\") { field(VAL, \"1\") }\n",
         |db, resolver| async move {
@@ -150,8 +157,10 @@ async fn a_local_ca_link_follows_the_source_through_the_in_process_monitor() {
 /// The in-process put: a plain put is `dbChannel_put`, a put callback
 /// completes only once the target's processing has (`dbPutNotifyBlocker`).
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_local_ca_put_writes_the_target_plain_and_with_callback() {
+    if own_process::rerun_with_env(NOBODY) {
+        return;
+    }
     with_ioc(
         "record(ao, \"LPUT:TGT\") { field(VAL, \"0\") }\n",
         |db, resolver| async move {
@@ -181,8 +190,10 @@ async fn a_local_ca_put_writes_the_target_plain_and_with_callback() {
 /// serves: C opens the new link its own `caLink`, whose first event
 /// processes `RL:H` once (`dbCa.c:958-962`).
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_cp_link_added_to_a_served_name_processes_its_holder_once() {
+    if own_process::rerun_with_env(NOBODY) {
+        return;
+    }
     with_ioc(
         "record(ao, \"RL:X\") {}\n\
          record(calc, \"RL:HP\") { field(INPA, \"RL:X CP\") field(CALC, \"VAL+1\") }\n\
@@ -218,8 +229,10 @@ async fn a_cp_link_added_to_a_served_name_processes_its_holder_once() {
 /// `dbChannel_create` refuses it, so its link takes the network path, and
 /// `RI:X` is opened by two `RI:X CP` links.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn iocinit_completes_over_refused_and_shared_local_names() {
+    if own_process::rerun_with_env(NOBODY) {
+        return;
+    }
     let ioc = with_ioc(
         "record(ao, \"RI:R\") {}\n\
          record(ao, \"RI:X\") { field(VAL, \"4\") }\n\

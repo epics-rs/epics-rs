@@ -1782,9 +1782,9 @@ mod tests {
 
     /// Input contract: a MONITOR DATA frame
     /// truncated before its trailing overrun bitset must decode as an
-    /// `Err`, so the typed monitor loop's `Err` arm fires and returns
-    /// `MonitorEnd::Fatal` (matching pvxs `clientmon.cpp:601-605`, which
-    /// resets the connection on an invalid MONITOR). If the decoder ever
+    /// `Err`, so the typed monitor loop's `Err` arm fires and resets the
+    /// circuit (matching pvxs `clientmon.cpp:601-605`, which resets the
+    /// connection on an invalid MONITOR). If the decoder ever
     /// became lenient here (e.g. defaulting the missing overrun to empty)
     /// the loop would silently skip the corrupt frame under the same
     /// IOID — the exact defect this finding closed.
@@ -1909,7 +1909,7 @@ mod tests {
     /// typed loop is only entered AFTER the initial INIT, so any Init
     /// here is a second INIT on a running subscription — a state-machine
     /// violation pvxs rejects (clientmon.cpp:568-605). The loop's `Init`
-    /// arm now returns `MonitorEnd::Fatal` rather than ignoring it.
+    /// arm resets the circuit rather than ignoring it.
     #[test]
     fn monitor_init_frame_decodes_as_init_response() {
         use crate::proto::WriteExt;

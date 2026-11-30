@@ -76,7 +76,7 @@ fn decode_op_or_reset(
     decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
 }
 
-/// The one way a GET/PUT/RPC/GET_FIELD reply faults its circuit: pvxs `M.fault()` and
+/// The one way a reply or MONITOR frame faults its circuit: pvxs `M.fault()` and
 /// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
 /// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
 /// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
@@ -2099,9 +2099,10 @@ pub enum MonitorConnEvent {
     /// endpoint (pvxs `tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
     /// The subscription left Active without a clean end-of-stream: the
-    /// circuit died, the channel closed, or the loop hit a fatal/remote
-    /// error. The loop re-subscribes transparently unless the channel is
-    /// closed for good.
+    /// circuit died (an invalid MONITOR frame resets it), the channel
+    /// closed, or the loop hit a remote error. The loop re-subscribes
+    /// transparently after a lost circuit unless the channel is closed for
+    /// good.
     Disconnected,
     /// The server signalled a clean end-of-stream (subcmd `0x10`); no
     /// further updates arrive on this subscription.
@@ -2124,8 +2125,8 @@ pub enum MonitorTermination {
     /// end-of-stream, the channel closed, or [`SubscriptionHandle::stop`]
     /// was called.
     Ended,
-    /// The loop died on a fatal (circuit-level) or remote (per-subscription)
-    /// error and will not re-subscribe.
+    /// The loop died on a remote (per-subscription) error and will not
+    /// re-subscribe.
     Failed(PvaError),
 }
 
@@ -2175,7 +2176,7 @@ impl<C: FnMut(MonitorConnEvent)> ConnEventOwner<C> {
     }
 
     /// The subscription left Active for any reason other than a clean
-    /// end-of-stream (circuit lost, channel closed, fatal/remote error).
+    /// end-of-stream (circuit lost, channel closed, remote error).
     fn leave_disconnected(&mut self) {
         if !self.connected {
             return;
@@ -2424,7 +2425,7 @@ impl SubscriptionHandle {
         }
     }
 
-    /// True if the inner task has finished (channel closed, fatal
+    /// True if the inner task has finished (channel closed, remote
     /// error, or `stop()` was called and the loop drained). Use to
     /// drive an auto-restart wrapper without consuming the handle.
     pub fn is_done(&self) -> bool {
@@ -2750,7 +2751,7 @@ trait MonitorCycle {
 
 /// Drives one monitor subscription across connections: resubscribe after a
 /// lost circuit, end on a closed channel, a clean FINISH, `stop()` (when
-/// `state` is a handle's) or a fatal/remote error.
+/// `state` is a handle's) or a remote error.
 async fn run_monitor_session<M>(
     channel: Arc<Channel>,
     state: Option<Arc<SubscriptionState>>,
@@ -2803,11 +2804,10 @@ where
                 }
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
             }
-            // Both end the subscription for good — no resubscribe. They differ
-            // only in what already happened to the circuit: `Fatal` closed it
-            // (pvxs `bev.reset()`), `Remote` left it serving its other
-            // channels (pvxs `RemoteError`).
-            Err(MonitorEnd::Fatal(e) | MonitorEnd::Remote(e)) => {
+            // The only error that ends the subscription: pvxs `RemoteError`
+            // sets it Done (`clientmon.cpp:612-614`); an invalid frame took the
+            // lost-circuit arm above.
+            Err(MonitorEnd::Remote(e)) => {
                 cycle.failed();
                 return Err(e);
             }
@@ -3792,17 +3792,14 @@ where
 ///   invalid MONITOR.  Disconnecting..." and drops the whole virtual circuit
 ///   — `bev.reset()` (`clientmon.cpp:601-605`) — because the frame was
 ///   decoded against the connection's shared `rxRegistry` type cache, which a
-///   half-decoded frame may already have mutated. Every other channel on that
-///   circuit dies with it. → [`MonitorEnd::Fatal`].
+///   half-decoded frame may already have mutated. Every subscription on that
+///   circuit, this one included, then sees a lost circuit and resubscribes
+///   (`SubscriptionImpl::disconnected`, `:379-416`). → [`MonitorEnd::ConnectionLost`].
 /// * A non-success `Status` inside a well-formed reply is *data*, not a
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
 ///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
 ///   after its DESTROY ([`MonitorTeardown::untyped`]).
-///
-/// `Fatal` is constructible only through [`MonitorTeardown::invalid`], so the
-/// invariant *`Fatal` ⟹ the circuit has been closed* holds by construction
-/// rather than by each exit path remembering to close.
 #[derive(Debug)]
 #[allow(dead_code)]
 enum MonitorEnd {
@@ -3811,9 +3808,6 @@ enum MonitorEnd {
     /// Op-local: the peer reported an error `Status` on a well-formed frame.
     /// The circuit is intact and still serving its other channels.
     Remote(PvaError),
-    /// Circuit-fatal: an invalid MONITOR frame closed the virtual circuit
-    /// (pvxs `bev.reset()`).
-    Fatal(PvaError),
 }
 
 /// The single teardown owner for one MONITOR subscription.
@@ -3822,12 +3816,6 @@ enum MonitorEnd {
 /// clean end, cancel, connection loss, remote error, invalid frame — passes
 /// through exactly one method here, which unregisters the IOID and drops the
 /// handle's `active` tuple.
-///
-/// MUST NOT: any other site produce a [`MonitorEnd::Fatal`]. Only
-/// [`Self::invalid`] does, and it closes the circuit first — that is what
-/// makes the pvxs `bev.reset()` rule (`clientmon.cpp:601-605`) hold for the
-/// MONITOR loops the way [`decode_op_or_reset`] already holds it for
-/// GET/PUT/RPC/GET_FIELD.
 struct MonitorTeardown<'a> {
     server: &'a ServerConn,
     ioid: u32,
@@ -3886,13 +3874,12 @@ impl MonitorTeardown<'_> {
         MonitorEnd::Remote(e)
     }
 
-    /// Circuit-fatal: an undecodable or out-of-state MONITOR frame. pvxs
-    /// resets the connection (`clientmon.cpp:601-605`); so do we, before
-    /// releasing this subscription.
+    /// An undecodable or out-of-state MONITOR frame faults the circuit
+    /// (`clientmon.cpp:601-605`), which this subscription then loses like
+    /// every other on it.
     fn invalid(&self, e: PvaError) -> MonitorEnd {
-        self.server.close();
-        self.release();
-        MonitorEnd::Fatal(e)
+        fault_circuit(self.server, e);
+        self.lost()
     }
 }
 

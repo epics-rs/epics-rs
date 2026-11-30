@@ -10,6 +10,7 @@ mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod b80_get_field_fault;
+mod b81_monitor_fault;
 mod blocking_resolver_pause;
 mod channel_counts_its_traffic;
 mod cli_missing_pv_name_exit;

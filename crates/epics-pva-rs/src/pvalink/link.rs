@@ -806,7 +806,7 @@ impl PvaLink {
                     )
                     .await;
                 // The subscription future returned — the stream ended
-                // for good (`Fatal`/`Remote`, or the channel closed),
+                // for good (`Remote`, or the channel closed),
                 // rather than dropping a circuit it re-subscribes to
                 // itself. Same transition, same owner: idempotent
                 // because it is gated on the prior `connected` state,

@@ -45,7 +45,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
     Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadReply, ReadReplyMode,
-    SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
+    ReplySetUp, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -690,6 +690,49 @@ impl ProbeFrame {
             Self::ReadSync => CA_PROTO_READ_SYNC,
         })
         .to_bytes()
+    }
+}
+
+/// How a circuit claims a channel, chosen by its peer's minor version: C
+/// `tcpiiu::createChannelRequest` names the channel by its cid from CA 4.4,
+/// and below it sends the sid its search reply set up with no name
+/// (`tcpiiu.cpp:1501-1510`), which `cac::createChannelRespAction` then keeps
+/// over the reply's `m_available` (`cac.cpp:1147-1152`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Claim {
+    ByName,
+    BySid,
+}
+
+impl Claim {
+    fn for_minor(minor: u16) -> Self {
+        if minor >= 4 {
+            Self::ByName
+        } else {
+            Self::BySid
+        }
+    }
+
+    fn frame(self, cid: u32, pv_name: &[u8], set_up: ReplySetUp) -> Vec<u8> {
+        let (identity, name) = match self {
+            Self::ByName => (cid, pad_bytes(pv_name)),
+            Self::BySid => (set_up.sid, Vec::new()),
+        };
+        let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        hdr.postsize = name.len() as u16;
+        hdr.cid = identity;
+        hdr.available = CA_MINOR_VERSION as u32;
+        let mut frame = hdr.to_bytes().to_vec();
+        frame.extend_from_slice(&name);
+        frame
+    }
+
+    /// The sid a claim reply installs; `None` keeps the search reply's.
+    fn reply_sid(self, hdr: &CaHeader) -> Option<u32> {
+        match self {
+            Self::ByName => Some(hdr.available),
+            Self::BySid => None,
+        }
     }
 }
 
@@ -1892,7 +1935,7 @@ pub(crate) async fn run_transport_manager(
                 // present or silently no-op via send_frame, which
                 // matches pre-refactor behaviour for the rare
                 // case where a command races a circuit teardown.
-                if let TransportCommand::CreateChannel { minor, .. } = &cmd {
+                if let TransportCommand::CreateChannel { set_up, .. } = &cmd {
                     let alive = connections
                         .get(&circuit)
                         .map(|c| !c._read_task.is_finished() && !c._write_task.is_finished())
@@ -1914,7 +1957,7 @@ pub(crate) async fn run_transport_manager(
                         let in_flight_clone = in_flight.clone();
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
-                        let io = CircuitIo::with_minor(*minor);
+                        let io = CircuitIo::with_minor(set_up.minor);
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
                         let exception_slot_clone = exception_slot.clone();
@@ -2106,16 +2149,15 @@ fn process_command(cmd: TransportCommand, connections: &mut close::Circuits) {
             pv_name,
             server_addr,
             priority,
-            ..
+            set_up,
         } => {
-            let pv_payload = pad_bytes(pv_name.as_bytes());
-            let mut create_hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
-            create_hdr.postsize = pv_payload.len() as u16;
-            create_hdr.cid = cid;
-            create_hdr.available = CA_MINOR_VERSION as u32;
-            let mut frame = create_hdr.to_bytes().to_vec();
-            frame.extend_from_slice(&pv_payload);
-            send_frame(connections, (server_addr, priority), frame);
+            let circuit = (server_addr, priority);
+            let Some(conn) = connections.get(&circuit) else {
+                return;
+            };
+            let claim = Claim::for_minor(conn.io.server_minor());
+            let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
+            send_frame(connections, circuit, frame);
         }
         TransportCommand::SubscriptionUpdate {
             sid,
@@ -3445,6 +3487,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     let access = pending_access
                         .remove(&hdr.cid)
                         .unwrap_or(AccessRights::from_u32(0));
+                    let sid = Claim::for_minor(io.server_minor()).reply_sid(&hdr);
                     // C `nciu::connect` refuses a type outside
                     // `dbf_type_is_valid` (`nciu.cpp:120-122`).
                     let event = match DbFieldType::from_u16(hdr.data_type) {
@@ -3456,7 +3499,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             known_cids.insert(hdr.cid);
                             TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
                                 cid: hdr.cid,
-                                sid: hdr.available,
+                                sid,
                                 native_type,
                                 element_count: hdr.actual_count(),
                                 access,
@@ -3467,7 +3510,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         }
                         Err(_) => TransportEvent::ChannelRefused {
                             cid: hdr.cid,
-                            sid: hdr.available,
+                            sid,
                             data_type: hdr.data_type,
                             server_addr,
                             priority,
@@ -7578,7 +7621,10 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         cmd_tx
@@ -7587,7 +7633,10 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 7,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
 
@@ -7638,7 +7687,10 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         cmd_tx
@@ -7647,7 +7699,10 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 5,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
 
@@ -7937,7 +7992,10 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
 
@@ -7984,7 +8042,10 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
 
@@ -8029,7 +8090,10 @@ mod circuit_retirement_tests {
             pv_name: "PANIC:PV".into(),
             server_addr: addr,
             priority: 0,
-            minor: crate::protocol::CA_MINOR_VERSION,
+            set_up: ReplySetUp {
+                minor: crate::protocol::CA_MINOR_VERSION,
+                sid: 0,
+            },
         };
         cmd_tx.send(create(1)).unwrap();
         cmd_tx.send(create(2)).unwrap();
@@ -8093,7 +8157,10 @@ mod circuit_retirement_tests {
                 pv_name: "HELD:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
 
@@ -8128,7 +8195,10 @@ mod circuit_retirement_tests {
             pv_name: "REFUSED:PV".into(),
             server_addr: addr,
             priority: 0,
-            minor: crate::protocol::CA_MINOR_VERSION,
+            set_up: ReplySetUp {
+                minor: crate::protocol::CA_MINOR_VERSION,
+                sid: 0,
+            },
         };
         cmd_tx.send(create(1)).unwrap();
         cmd_tx.send(create(2)).unwrap();

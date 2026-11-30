@@ -43,7 +43,7 @@ use epics_base_rs::runtime::task::{Period, interval};
 use crate::protocol::*;
 
 use super::circuit_breaker::CircuitBreakerRegistry;
-use super::types::{SearchAttempts, SearchReason, SearchRequest, SearchResponse};
+use super::types::{ReplySetUp, SearchAttempts, SearchReason, SearchRequest, SearchResponse};
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -2212,7 +2212,10 @@ fn handle_search_response(
                     let _ = response_tx.send(SearchResponse::Found {
                         cid,
                         server_addr,
-                        minor,
+                        set_up: ReplySetUp {
+                            minor,
+                            sid: hdr.cid,
+                        },
                     });
                 }
                 // Duplicate-detect was here; moved above the
@@ -4492,9 +4495,9 @@ mod tests {
         let outcome = epics_base_rs::runtime::task::timeout(Duration::from_secs(20), async {
             while found.len() < 2 {
                 match resp_rx.recv().await {
-                    Some(SearchResponse::Found { cid, minor, .. }) => {
+                    Some(SearchResponse::Found { cid, set_up, .. }) => {
                         if !found.iter().any(|(c, _)| *c == cid) {
-                            found.push((cid, minor));
+                            found.push((cid, set_up.minor));
                         }
                     }
                     Some(SearchResponse::MultiplyDefined { pv_name, .. }) => {

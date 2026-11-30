@@ -1736,13 +1736,22 @@ pub(crate) enum SearchRequest {
     SetAddressList(Vec<SocketAddr>),
 }
 
+/// What a search reply sets up on its channel, as C
+/// `nciu::searchReplySetUp` (`nciu.h:314-322`) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplySetUp {
+    /// The server minor the reply carried, which seeds only a circuit the
+    /// find creates (`cac::findOrCreateVirtCircuit`, `cac.cpp:542-559`).
+    pub(crate) minor: u16,
+    /// The reply's `m_cid`, which a circuit below CA 4.4 claims by.
+    pub(crate) sid: u32,
+}
+
 pub(crate) enum SearchResponse {
     Found {
         cid: u32,
         server_addr: SocketAddr,
-        /// The server minor the reply carried, which seeds a circuit the
-        /// find creates.
-        minor: u16,
+        set_up: ReplySetUp,
     },
     /// dispatched when a second SEARCH reply for the same cid
     /// names a different server (the libca
@@ -1765,9 +1774,7 @@ pub(crate) enum TransportCommand {
         pv_name: PvString,
         server_addr: SocketAddr,
         priority: u8,
-        /// [`SearchResponse::Found`]'s `minor`: C `cac::findOrCreateVirtCircuit`
-        /// seeds only a circuit it creates (`cac.cpp:542-559`).
-        minor: u16,
+        set_up: ReplySetUp,
     },
     /// The READ_NOTIFY a subscription re-issues under its own id when its
     /// circuit recovers. C `tcpiiu::subscriptionUpdateRequest`
@@ -1843,7 +1850,9 @@ pub(crate) enum TransportCommand {
 /// moves at the size of the largest variant.
 pub(crate) struct ChannelCreated {
     pub(crate) cid: u32,
-    pub(crate) sid: u32,
+    /// `None` on a circuit below CA 4.4, whose reply names no sid: the
+    /// channel keeps the one its search reply set up.
+    pub(crate) sid: Option<u32>,
     pub(crate) native_type: DbFieldType,
     pub(crate) element_count: u32,
     pub(crate) access: AccessRights,
@@ -1877,7 +1886,8 @@ pub(crate) enum TransportEvent {
     /// not created, though the server allocated `sid` for it.
     ChannelRefused {
         cid: u32,
-        sid: u32,
+        /// As [`ChannelCreated::sid`].
+        sid: Option<u32>,
         data_type: u16,
         server_addr: SocketAddr,
         priority: u8,

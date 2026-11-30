@@ -3446,7 +3446,7 @@ async fn run_coordinator(
 ) {
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
     let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
-    let mut pending_found: HashMap<u32, (SocketAddr, u16)> = HashMap::new();
+    let mut pending_found: HashMap<u32, (SocketAddr, types::ReplySetUp)> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
     // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
     // CA message, so the outstanding-event count and the on/off gate
@@ -3478,16 +3478,17 @@ async fn run_coordinator(
                             last_connected_at: None,
                         });
                         // Process any Found response that arrived before registration.
-                        if let Some((server_addr, minor)) = pending_found.remove(&cid) {
+                        if let Some((server_addr, set_up)) = pending_found.remove(&cid) {
                             let ch = channels.get_mut(&cid).unwrap();
                             ch.link = Link::Creating;
                             ch.server_addr = Some(server_addr);
+                            ch.sid = set_up.sid;
                             let _ = transport_tx.send(TransportCommand::CreateChannel {
                                 cid,
                                 pv_name,
                                 server_addr,
                                 priority,
-                                minor,
+                                set_up,
                             });
                         }
                     }
@@ -3802,24 +3803,25 @@ async fn run_coordinator(
             resp = search_rx.recv() => {
                 let Some(resp) = resp else { return };
                 match resp {
-                    SearchResponse::Found { cid, server_addr, minor } => {
+                    SearchResponse::Found { cid, server_addr, set_up } => {
                         if let Some(ch) = channels.get_mut(&cid) {
                             if ch.state() == ChannelState::Searching || ch.state() == ChannelState::Disconnected {
                                 let priority = ch.priority;
                                 ch.link = Link::Creating;
                                 ch.server_addr = Some(server_addr);
+                                ch.sid = set_up.sid;
                                 let _ = transport_tx.send(TransportCommand::CreateChannel {
                                     cid,
                                     pv_name: ch.pv_name.clone(),
                                     server_addr,
                                     priority,
-                                    minor,
+                                    set_up,
                                 });
                             }
                         } else {
                             // Channel not registered yet — stash the Found
                             // response so RegisterChannel can process it.
-                            pending_found.insert(cid, (server_addr, minor));
+                            pending_found.insert(cid, (server_addr, set_up));
                         }
                     }
                     // deliver ECA_DBLCHNL via the registered
@@ -3890,6 +3892,7 @@ async fn run_coordinator(
                             // that sent none is framed for as pre-V49.
                             let circuit = writer.io.clone();
                             let server_minor = circuit.server_minor();
+                            let sid = sid.unwrap_or(ch.sid);
                             ch.link = Link::Connected(native_type, circuit.clone());
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
@@ -4004,7 +4007,10 @@ async fn run_coordinator(
                                 success: true,
                                 server_addr,
                             });
-                        } else {
+                        } else if let Some(sid) = sid {
+                            // Below CA 4.4 the reply names no sid to clear
+                            // (`cac.cpp:1164-1168`).
+                            //
                             // CREATE_CHAN response arrived for
                             // an unknown CID — the user dropped the
                             // channel after CREATE_CHAN went out but
@@ -4043,13 +4049,16 @@ async fn run_coordinator(
                         let answers = channels
                             .get(&cid)
                             .is_some_and(|ch| ch.link.awaits_reply_on(&circuit));
-                        let _ = transport_tx.send(TransportCommand::ClearChannel {
-                            cid,
-                            sid,
-                            server_addr,
-                            priority,
-                            circuit,
-                        });
+                        let kept = channels.get(&cid).filter(|_| answers).map(|ch| ch.sid);
+                        if let Some(sid) = sid.or(kept) {
+                            let _ = transport_tx.send(TransportCommand::ClearChannel {
+                                cid,
+                                sid,
+                                server_addr,
+                                priority,
+                                circuit,
+                            });
+                        }
                         if let Some(ch) = channels.get_mut(&cid).filter(|_| answers) {
                             epics_libcom_rs::stderr_println!(
                                 "CA client library: Ignored conn resp with bad native data type {data_type} for \"{}\"",
@@ -6349,7 +6358,10 @@ mod receive_watchdog_delay_tests {
             .send(SearchResponse::Found {
                 cid: ch.cid,
                 server_addr: addr,
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -6361,7 +6373,7 @@ mod receive_watchdog_delay_tests {
             .send(TransportEvent::ChannelCreated(Box::new(
                 types::ChannelCreated {
                     cid: ch.cid,
-                    sid: 9,
+                    sid: Some(9),
                     native_type: DbFieldType::Double,
                     element_count: 1,
                     access: AccessRights::from_u32(3),
@@ -6669,7 +6681,10 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -6680,7 +6695,7 @@ mod disconnect_transition_tests {
         let created = |io: &Arc<CircuitIo>| {
             TransportEvent::ChannelCreated(Box::new(types::ChannelCreated {
                 cid: 1,
-                sid: 9,
+                sid: Some(9),
                 native_type: DbFieldType::Double,
                 element_count: 1,
                 access: AccessRights::from_u32(3),
@@ -6722,7 +6737,10 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -7729,7 +7747,7 @@ mod review_race_tests {
     fn created(io: &Arc<CircuitIo>, sid: u32) -> TransportEvent {
         TransportEvent::ChannelCreated(Box::new(types::ChannelCreated {
             cid: 1,
-            sid,
+            sid: Some(sid),
             native_type: DbFieldType::Double,
             element_count: 1,
             access: AccessRights::from_u32(3),
@@ -7774,7 +7792,10 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -7827,7 +7848,10 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         settle().await;
@@ -7863,7 +7887,10 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -7919,7 +7946,10 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                minor: crate::protocol::CA_MINOR_VERSION,
+                set_up: types::ReplySetUp {
+                    minor: crate::protocol::CA_MINOR_VERSION,
+                    sid: 0,
+                },
             })
             .unwrap();
         assert!(matches!(
@@ -8025,7 +8055,7 @@ mod review_race_tests {
         r.event_tx
             .send(TransportEvent::ChannelRefused {
                 cid: 1,
-                sid: 5,
+                sid: Some(5),
                 data_type: 0xffff,
                 server_addr: addr(),
                 priority: 0,

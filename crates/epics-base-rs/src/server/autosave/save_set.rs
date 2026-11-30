@@ -2455,7 +2455,7 @@ async fn boot_store(
                     &entry.pv_name,
                     db.put_pv_menu_index(
                         &entry.pv_name,
-                        crate::types::c_parse::atol(&text.as_str_lossy()) as i32,
+                        crate::types::c_parse::strtol(text.as_bytes(), 10).0 as i32,
                     ),
                 )
                 .await,

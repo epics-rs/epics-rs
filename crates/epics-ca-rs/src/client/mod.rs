@@ -6358,10 +6358,7 @@ mod receive_watchdog_delay_tests {
             .send(SearchResponse::Found {
                 cid: ch.cid,
                 server_addr: addr,
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(
@@ -6681,10 +6678,7 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(
@@ -6737,10 +6731,7 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(
@@ -7792,10 +7783,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(
@@ -7848,10 +7836,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         settle().await;
@@ -7887,10 +7872,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(
@@ -7946,10 +7928,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
-                set_up: types::ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
         assert!(matches!(

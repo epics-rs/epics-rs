@@ -1987,12 +1987,15 @@ impl ReplyMinor {
 /// What a SEARCH reply's fields mean, chosen by its minor:
 /// `udpiiu::searchRespAction` reads `m_cid` as the server address only from
 /// CA 4.8 on and `m_dataType` as its port only from CA 4.5 on, and otherwise
-/// dials the reply's UDP source at EPICS_CA_SERVER_PORT (`udpiiu.cpp:713-728`).
+/// dials the reply's UDP source at EPICS_CA_SERVER_PORT (`udpiiu.cpp:713-728`);
+/// below CA 4.2 `m_dataType` and `m_count` are the channel's native type and
+/// count (`udpiiu.cpp:730-740`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReplyLayout {
     V48,
     V45,
     Pre45,
+    Pre42,
 }
 
 impl ReplyLayout {
@@ -2000,7 +2003,21 @@ impl ReplyLayout {
         match minor {
             8.. => Self::V48,
             5.. => Self::V45,
-            _ => Self::Pre45,
+            2.. => Self::Pre45,
+            _ => Self::Pre42,
+        }
+    }
+
+    fn set_up(self, minor: u16, hdr: &CaHeader) -> ReplySetUp {
+        let (type_code, count) = match self {
+            Self::Pre42 => (hdr.data_type, u32::from(hdr.count)),
+            Self::V48 | Self::V45 | Self::Pre45 => (u16::MAX, 0),
+        };
+        ReplySetUp {
+            minor,
+            sid: hdr.cid,
+            type_code,
+            count,
         }
     }
 
@@ -2013,7 +2030,7 @@ impl ReplyLayout {
                 hdr.data_type,
             ),
             Self::V48 | Self::V45 => SocketAddr::new(src.ip(), hdr.data_type),
-            Self::Pre45 => SocketAddr::new(src.ip(), server_port),
+            Self::Pre45 | Self::Pre42 => SocketAddr::new(src.ip(), server_port),
         }
     }
 }
@@ -2212,10 +2229,7 @@ fn handle_search_response(
                     let _ = response_tx.send(SearchResponse::Found {
                         cid,
                         server_addr,
-                        set_up: ReplySetUp {
-                            minor,
-                            sid: hdr.cid,
-                        },
+                        set_up: layout.set_up(minor, &hdr),
                     });
                 }
                 // Duplicate-detect was here; moved above the

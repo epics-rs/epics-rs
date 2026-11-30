@@ -697,26 +697,36 @@ impl ProbeFrame {
 /// `tcpiiu::createChannelRequest` names the channel by its cid from CA 4.4,
 /// and below it sends the sid its search reply set up with no name
 /// (`tcpiiu.cpp:1501-1510`), which `cac::createChannelRespAction` then keeps
-/// over the reply's `m_available` (`cac.cpp:1147-1152`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// over the reply's `m_available` (`cac.cpp:1147-1152`). Below CA 4.2 no
+/// reply comes: the send thread connects the channel as it sends the claim
+/// (`tcpiiu.cpp:117-135`), with read and write access below CA 4.1, whose
+/// server sends no access rights (`nciu.cpp:131-145`).
+#[derive(Clone, Copy, Debug)]
 enum Claim {
     ByName,
     BySid,
+    /// The access the channel connects with.
+    Connects(AccessRights),
 }
 
 impl Claim {
     fn for_minor(minor: u16) -> Self {
-        if minor >= 4 {
-            Self::ByName
-        } else {
-            Self::BySid
+        match minor {
+            4.. => Self::ByName,
+            2.. => Self::BySid,
+            1 => Self::Connects(AccessRights::from_u32(0)),
+            0 => Self::Connects(AccessRights::from_u32(3)),
         }
+    }
+
+    fn awaits_reply(self) -> bool {
+        !matches!(self, Self::Connects(_))
     }
 
     fn frame(self, cid: u32, pv_name: &[u8], set_up: ReplySetUp) -> Vec<u8> {
         let (identity, name) = match self {
             Self::ByName => (cid, pad_bytes(pv_name)),
-            Self::BySid => (set_up.sid, Vec::new()),
+            Self::BySid | Self::Connects(_) => (set_up.sid, Vec::new()),
         };
         let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
         hdr.postsize = name.len() as u16;
@@ -731,8 +741,41 @@ impl Claim {
     fn reply_sid(self, hdr: &CaHeader) -> Option<u32> {
         match self {
             Self::ByName => Some(hdr.available),
-            Self::BySid => None,
+            Self::BySid | Self::Connects(_) => None,
         }
+    }
+}
+
+/// A channel's connect, as C `nciu::connect` takes it: a native type outside
+/// `dbf_type_is_valid` refuses the channel (`nciu.cpp:120-122`).
+fn connect_event(
+    cid: u32,
+    sid: Option<u32>,
+    data_type: u16,
+    element_count: u32,
+    access: AccessRights,
+    (server_addr, priority): CircuitKey,
+    writer: &DirectServerWriter,
+) -> TransportEvent {
+    match DbFieldType::from_u16(data_type) {
+        Ok(native_type) => TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
+            cid,
+            sid,
+            native_type,
+            element_count,
+            access,
+            server_addr,
+            priority,
+            writer: writer.clone(),
+        })),
+        Err(_) => TransportEvent::ChannelRefused {
+            cid,
+            sid,
+            data_type,
+            server_addr,
+            priority,
+            circuit: writer.io.clone(),
+        },
     }
 }
 
@@ -1917,7 +1960,7 @@ pub(crate) async fn run_transport_manager(
                 // handles the fan-out). It never starts or waits on a
                 // connect, so it skips the per-circuit queue entirely.
                 let Some(circuit) = cmd_circuit_key(&cmd) else {
-                    process_command(cmd, &mut connections);
+                    process_command(cmd, &mut connections, &event_tx);
                     continue;
                 };
 
@@ -2010,7 +2053,7 @@ pub(crate) async fn run_transport_manager(
                     note_create_queued(&event_tx, &cmd, &connections[&circuit].io);
                 }
 
-                process_command(cmd, &mut connections);
+                process_command(cmd, &mut connections, &event_tx);
             }
             Some(joined) = pending_connects.join_next() => {
                 let (circuit, io, result) = match joined {
@@ -2035,7 +2078,7 @@ pub(crate) async fn run_transport_manager(
                         #[cfg(feature = "client")]
                         let _ = event_tx.send(TransportEvent::ServerConnected { server_addr: circuit.0 });
                         for queued_cmd in queued {
-                            process_command(queued_cmd, &mut connections);
+                            process_command(queued_cmd, &mut connections, &event_tx);
                         }
                     }
                     None => {
@@ -2142,7 +2185,11 @@ fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
 /// a CA frame and handing it to `send_frame`, except
 /// `BeaconArrivalNotify` which forwards to the per-circuit
 /// watchdog channel.
-fn process_command(cmd: TransportCommand, connections: &mut close::Circuits) {
+fn process_command(
+    cmd: TransportCommand,
+    connections: &mut close::Circuits,
+    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+) {
     match cmd {
         TransportCommand::CreateChannel {
             cid,
@@ -2156,6 +2203,17 @@ fn process_command(cmd: TransportCommand, connections: &mut close::Circuits) {
                 return;
             };
             let claim = Claim::for_minor(conn.io.server_minor());
+            // Ahead of the claim, so ahead of any frame its server answers.
+            if let Claim::Connects(access) = claim {
+                let writer = DirectServerWriter {
+                    write_tx: conn.write_tx.clone(),
+                    pending_frames: conn.pending_frames.clone(),
+                    io: conn.io.clone(),
+                };
+                let (type_code, count) = (set_up.type_code, set_up.count);
+                let event = connect_event(cid, None, type_code, count, access, circuit, &writer);
+                let _ = event_tx.send(event);
+            }
             let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
             send_frame(connections, circuit, frame);
         }
@@ -3432,7 +3490,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // to the coordinator as an update event; the
                     // pre-create path stashes for the CREATE_CHAN
                     // consumer (which folds it into ChannelCreated).
-                    if known_cids.contains(&hdr.cid) {
+                    if known_cids.contains(&hdr.cid)
+                        || !Claim::for_minor(io.server_minor()).awaits_reply()
+                    {
                         let _ = event_tx.send(TransportEvent::AccessRightsChanged(Box::new(
                             super::types::AccessRightsUpdate {
                                 cid: hdr.cid,
@@ -3488,35 +3548,22 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         .remove(&hdr.cid)
                         .unwrap_or(AccessRights::from_u32(0));
                     let sid = Claim::for_minor(io.server_minor()).reply_sid(&hdr);
-                    // C `nciu::connect` refuses a type outside
-                    // `dbf_type_is_valid` (`nciu.cpp:120-122`).
-                    let event = match DbFieldType::from_u16(hdr.data_type) {
-                        Ok(native_type) => {
-                            // now that the server has named this cid,
-                            // subsequent ACCESS_RIGHTS frames for it are
-                            // legitimate post-create updates that must fire
-                            // AccessRightsChanged.
-                            known_cids.insert(hdr.cid);
-                            TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
-                                cid: hdr.cid,
-                                sid,
-                                native_type,
-                                element_count: hdr.actual_count(),
-                                access,
-                                server_addr,
-                                priority,
-                                writer: writer.clone(),
-                            }))
-                        }
-                        Err(_) => TransportEvent::ChannelRefused {
-                            cid: hdr.cid,
-                            sid,
-                            data_type: hdr.data_type,
-                            server_addr,
-                            priority,
-                            circuit: writer.io.clone(),
-                        },
-                    };
+                    let event = connect_event(
+                        hdr.cid,
+                        sid,
+                        hdr.data_type,
+                        hdr.actual_count(),
+                        access,
+                        (server_addr, priority),
+                        &writer,
+                    );
+                    if matches!(event, TransportEvent::ChannelCreated(_)) {
+                        // now that the server has named this cid,
+                        // subsequent ACCESS_RIGHTS frames for it are
+                        // legitimate post-create updates that must fire
+                        // AccessRightsChanged.
+                        known_cids.insert(hdr.cid);
+                    }
                     let _ = event_tx.send(event);
                 }
                 CA_PROTO_READ_NOTIFY => {
@@ -4573,9 +4620,10 @@ mod circuit_bound_command_tests {
     #[tokio::test]
     async fn a_command_of_a_dead_circuit_is_not_sent_on_its_successor() {
         let (mut connections, b_io, mut frames_b) = established();
+        let (event_tx, _events) = mpsc::unbounded_channel();
 
         for cmd in commands(&CircuitIo::new()) {
-            process_command(cmd, &mut connections);
+            process_command(cmd, &mut connections, &event_tx);
         }
         let sent = frames_b.try_recv().ok();
         assert!(
@@ -4585,7 +4633,7 @@ mod circuit_bound_command_tests {
         );
 
         for cmd in commands(&b_io) {
-            process_command(cmd, &mut connections);
+            process_command(cmd, &mut connections, &event_tx);
         }
         let mut sent = Vec::new();
         while let Ok(f) = frames_b.try_recv() {
@@ -7621,10 +7669,7 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
         cmd_tx
@@ -7633,10 +7678,7 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 7,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
 
@@ -7687,10 +7729,7 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
         cmd_tx
@@ -7699,10 +7738,7 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 5,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
 
@@ -7992,10 +8028,7 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
 
@@ -8042,10 +8075,7 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
 
@@ -8090,10 +8120,7 @@ mod circuit_retirement_tests {
             pv_name: "PANIC:PV".into(),
             server_addr: addr,
             priority: 0,
-            set_up: ReplySetUp {
-                minor: crate::protocol::CA_MINOR_VERSION,
-                sid: 0,
-            },
+            set_up: ReplySetUp::CURRENT,
         };
         cmd_tx.send(create(1)).unwrap();
         cmd_tx.send(create(2)).unwrap();
@@ -8157,10 +8184,7 @@ mod circuit_retirement_tests {
                 pv_name: "HELD:PV".into(),
                 server_addr: addr,
                 priority: 0,
-                set_up: ReplySetUp {
-                    minor: crate::protocol::CA_MINOR_VERSION,
-                    sid: 0,
-                },
+                set_up: ReplySetUp::CURRENT,
             })
             .unwrap();
 
@@ -8195,10 +8219,7 @@ mod circuit_retirement_tests {
             pv_name: "REFUSED:PV".into(),
             server_addr: addr,
             priority: 0,
-            set_up: ReplySetUp {
-                minor: crate::protocol::CA_MINOR_VERSION,
-                sid: 0,
-            },
+            set_up: ReplySetUp::CURRENT,
         };
         cmd_tx.send(create(1)).unwrap();
         cmd_tx.send(create(2)).unwrap();

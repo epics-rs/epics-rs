@@ -1745,6 +1745,21 @@ pub(crate) struct ReplySetUp {
     pub(crate) minor: u16,
     /// The reply's `m_cid`, which a circuit below CA 4.4 claims by.
     pub(crate) sid: u32,
+    /// The native type and count a reply below CA 4.2 carries, with which
+    /// the channel connects on such a circuit; `0xffff` and 0 otherwise.
+    pub(crate) type_code: u16,
+    pub(crate) count: u32,
+}
+
+#[cfg(test)]
+impl ReplySetUp {
+    /// A current server's reply.
+    pub(crate) const CURRENT: Self = Self {
+        minor: crate::protocol::CA_MINOR_VERSION,
+        sid: 0,
+        type_code: u16::MAX,
+        count: 0,
+    };
 }
 
 pub(crate) enum SearchResponse {

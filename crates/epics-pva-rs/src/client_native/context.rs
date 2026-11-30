@@ -2304,15 +2304,7 @@ impl PvaClient {
             if let Some(indices) = by_server.get(addr) {
                 for &wi in indices {
                     failed_warm.insert(wi);
-                    let req = &warm_reqs[wi];
-                    req.warm.slot.lock().take();
-                    // the cached warm GET this `warm` was
-                    // taken from already became stale (server send
-                    // failed). Restoring it later would re-use the
-                    // dead (sid, ioid) on the next pvget_many call,
-                    // so the loop below drops it instead, which ends
-                    // its op.
-                    results[req.idx] = Err(PvaError::Protocol("server send failed".into()));
+                    warm_reqs[wi].warm.slot.lock().take();
                 }
             }
         }
@@ -2333,15 +2325,13 @@ impl PvaClient {
                 rx,
                 intro,
             } = req;
-            // Skip await + DO NOT restore cache only for
-            // warm reqs whose Phase-2 send actually failed. The skip
-            // predicate is the dedicated `failed_warm` set — using
-            // `results[idx].is_err()` here would skip every warm request
-            // because the result vector starts as `Err(Timeout)`.
-            // Phase-2 already cleared the oneshot slot for these failed
-            // reqs; the cache is not restored and dropping `warm` here
-            // ends its op.
+            // The circuit died after Phase 1 took this warm GET: drop it,
+            // which ends its op, and run the GET again as a fresh one that
+            // re-queues, as pvxs puts a GET back on its channel when the
+            // circuit drops (clientget.cpp:392-396).
             if failed_warm.contains(&wi) {
+                drop(warm);
+                results[idx] = op_get(&channel, &[], op_timeout).await.map(|(_, v)| v);
                 continue;
             }
             let frame_res = epics_base_rs::runtime::task::timeout(op_timeout, async {

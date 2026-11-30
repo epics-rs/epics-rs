@@ -786,9 +786,9 @@ async fn try_warm_get(
     let (tx, rx) = tokio::sync::oneshot::channel();
     *warm.slot.lock() = Some(tx);
     let frame = codec.build_get(warm.sid, warm.ioid);
-    if server.send_for_channel_sync(warm.sid, frame).is_err() {
+    if let Err(e) = server.send_for_channel_sync(warm.sid, frame) {
         warm.slot.lock().take();
-        return Err(PvaError::Protocol("warm GET send failed".into()));
+        return Err(e);
     }
     let data_frame = await_oneshot_frame(rx, op_timeout).await?;
     match decode_op_or_reset(server, &data_frame, Some(&warm.intro))? {

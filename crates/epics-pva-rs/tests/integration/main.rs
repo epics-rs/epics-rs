@@ -33,6 +33,7 @@ mod put_readback_error_fails_the_op;
 mod put_two_phase;
 mod pv_request_follows_reconnect_order;
 mod pva_server_builder_resolves_a_pva_link;
+mod pvget_many_send_requeues;
 mod pvxs_registrar_binds_before_the_script;
 mod qsrv2_decision;
 mod report_info;

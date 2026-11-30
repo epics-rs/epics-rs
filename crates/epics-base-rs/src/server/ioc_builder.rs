@@ -15,11 +15,10 @@ use crate::types::EpicsValue;
 use super::RecordFactory;
 use super::cvt_bpt::BrkTable;
 use super::database::PvDatabase;
-use super::db_server::ServerInits;
 use super::device_support;
 use super::ioc_app::{
-    BoundServerInit, BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller,
-    Registrations,
+    BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller, Registrations,
+    ServerInitArgs,
 };
 use super::{autosave, db_loader};
 
@@ -46,8 +45,8 @@ pub struct IocBuilder {
     /// port can be registered to its `interruptAccept` before the records
     /// load.
     database: Option<Arc<PvDatabase>>,
-    /// [`Self::register_server_init`], in registration order.
-    server_inits: ServerInits<BoundServerInit>,
+    /// [`Self::server_args`].
+    server_args: ServerInitArgs,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
     /// [`Self::as_set_filename`], for the database's cell.
@@ -123,7 +122,11 @@ impl IocBuilder {
             registrations: Registrations::default(),
             autosave_config: None,
             database: None,
-            server_inits: ServerInits::default(),
+            // The SERVER-side port, as `IocApplication::new` resolves it.
+            server_args: ServerInitArgs {
+                port: crate::runtime::net::cas_server_port(),
+                tcp_port: None,
+            },
             build_mode: crate::server::ioc_app::BuildMode::Servers,
             as_filename: None,
             as_substitutions: None,
@@ -131,42 +134,20 @@ impl IocBuilder {
     }
 
     /// How [`Self::build_ioc`] builds: C `iocBuild` (the default) or
-    /// `iocBuildIsolated`, whose IOC runs no [`Self::register_server_init`]
-    /// server and can be shut down and built again in the same process.
+    /// `iocBuildIsolated`, whose IOC initialises no server and can be shut
+    /// down and built again in the same process.
     pub fn build_mode(mut self, mode: crate::server::ioc_app::BuildMode) -> Self {
         self.build_mode = mode;
         self
     }
 
-    /// A server's `dbServer.init`, which [`Self::build_ioc`] runs at C's
-    /// `dbInitServers()` (`iocInit.c:222`), after `initialProcess`; an `Err`
-    /// fails the build. [`BareIoc::servers`] hands back what it returned
-    /// under `name`.
-    ///
-    /// # Panics
-    ///
-    /// When `name` is already registered.
-    pub fn register_server_init<F, Fut, T>(
-        mut self,
-        name: &'static str,
-        args: crate::server::ioc_app::ServerInitArgs,
-        init: F,
-    ) -> Self
-    where
-        F: FnOnce(crate::server::ioc_app::ServerInitArgs) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = CaResult<T>> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.server_inits.register(
-            name,
-            Box::new(move || {
-                Box::pin(async move {
-                    init(args)
-                        .await
-                        .map(|state| Box::new(state) as Box<dyn std::any::Any + Send>)
-                })
-            }),
-        );
+    /// The ports [`Self::build_ioc`] hands each listed server's
+    /// [`DbServer::init`](super::db_server::DbServer::init) at C's
+    /// `dbInitServers()` (`iocInit.c:222`); [`BareIoc::servers`] hands back
+    /// what each returned. Defaults to the CA server port, as
+    /// `IocApplication`'s.
+    pub fn server_args(mut self, args: ServerInitArgs) -> Self {
+        self.server_args = args;
         self
     }
 
@@ -422,8 +403,8 @@ impl IocBuilder {
     /// policy cell ([`PvDatabase::acf`]), which every server and shell of
     /// the IOC is handed. A failed `asInit` fails the build, with C's two
     /// lines already printed.
-    pub async fn build_ioc(mut self) -> CaResult<BareIoc> {
-        let server_inits = std::mem::take(&mut self.server_inits);
+    pub async fn build_ioc(self) -> CaResult<BareIoc> {
+        let server_args = self.server_args;
         let mode = self.build_mode;
         let out = |line: &str| crate::epics_println!("{line}");
         let (db, autosave_config, build) = self
@@ -439,7 +420,7 @@ impl IocBuilder {
         if !crate::server::ioc_app::build_as_init(&db, &out, &err) {
             return Err(crate::server::ioc_app::as_init_failed());
         }
-        let servers = build.finish(&db, server_inits).await?;
+        let servers = build.finish(&db, Some(server_args)).await?;
         Ok(BareIoc {
             db,
             autosave_config,
@@ -652,7 +633,8 @@ impl BareIoc {
         self.autosave_config.as_ref().map(|(c, _)| c)
     }
 
-    /// What the [`IocBuilder::register_server_init`] inits bound.
+    /// What each listed server's
+    /// [`DbServer::init`](super::db_server::DbServer::init) bound.
     pub fn servers(&mut self) -> &mut crate::server::ioc_app::InitializedServers {
         &mut self.servers
     }
@@ -685,18 +667,89 @@ mod tests {
             .register_link_type("ca", |_db| async { Vec::new() });
     }
 
-    /// A second init under a taken server name is refused at the call, as
-    /// C `dbRegisterServer` can't redefine one, not left to bind twice.
-    #[test]
-    #[should_panic(expected = "server 'probe' already has its init")]
-    fn a_second_init_for_one_server_is_refused() {
-        let args = crate::server::ioc_app::ServerInitArgs {
+    /// A listed probe whose init counts its runs into `ran` and returns `id`.
+    fn probe(
+        name: &'static str,
+        ran: &'static std::sync::atomic::AtomicUsize,
+        id: usize,
+    ) -> crate::server::db_server::DbServer {
+        crate::server::db_server::DbServer {
+            name,
+            report: None,
+            client: None,
+            init: Some(crate::server::db_server::server_init(move |_| async move {
+                ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(id)
+            })),
+        }
+    }
+
+    fn port_zero() -> ServerInitArgs {
+        ServerInitArgs {
             port: 0,
             tcp_port: None,
-        };
-        let _ = IocBuilder::new()
-            .register_server_init("probe", args, |_| async { Ok(()) })
-            .register_server_init("probe", args, |_| async { Ok(()) });
+        }
+    }
+
+    /// A second layer under a taken name is refused, as C `dbRegisterServer`
+    /// can't redefine one, and only the first is initialised.
+    #[epics_macros_rs::epics_test]
+    async fn a_second_server_under_one_name_is_refused() {
+        use crate::server::db_server::db_register_server;
+        static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        assert!(db_register_server(probe("probe", &RAN, 1)));
+        assert!(!db_register_server(probe("probe", &RAN, 2)));
+        let mut ioc = IocBuilder::new()
+            .server_args(port_zero())
+            .build_ioc()
+            .await
+            .expect("build");
+        assert_eq!(RAN.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ioc.servers().take::<usize>("probe"), Some(1));
+    }
+
+    /// `EPICS_IOC_IGNORE_SERVERS` keeps a layer off the list, so its init
+    /// does not run either: C's ignored server never reaches `dbInitServers`.
+    #[epics_macros_rs::epics_test]
+    async fn an_ignored_server_is_not_initialised() {
+        use crate::server::db_server::db_register_server;
+        static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // SAFETY: this test's own process; nothing else here reads it.
+        unsafe { std::env::set_var("EPICS_IOC_IGNORE_SERVERS", "probe") };
+        assert!(
+            db_register_server(probe("probe", &RAN, 1)),
+            "C's ignore is a success"
+        );
+        let mut ioc = IocBuilder::new()
+            .server_args(port_zero())
+            .build_ioc()
+            .await
+            .expect("build");
+        assert_eq!(
+            RAN.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "ignored server's init ran"
+        );
+        assert_eq!(ioc.servers().take::<usize>("probe"), None);
+    }
+
+    /// A name with a space is refused, so its init does not run either.
+    #[epics_macros_rs::epics_test]
+    async fn a_space_named_server_is_not_initialised() {
+        use crate::server::db_server::db_register_server;
+        static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        assert!(!db_register_server(probe("bad name", &RAN, 1)));
+        let mut ioc = IocBuilder::new()
+            .server_args(port_zero())
+            .build_ioc()
+            .await
+            .expect("build");
+        assert_eq!(
+            RAN.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "space-named server's init ran"
+        );
+        assert_eq!(ioc.servers().take::<usize>("bad name"), None);
     }
 
     /// An inline record's `init_record` runs after `iocBuild_1`, as a `.db`

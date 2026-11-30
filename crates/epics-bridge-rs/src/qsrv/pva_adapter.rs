@@ -1081,7 +1081,6 @@ async fn serve_ca_pva_qsrv(
     use epics_base_rs::error::CaError;
 
     let db = config.db.clone();
-    let ca_port = config.port;
 
     // ── QSRV bridge ──
     // Built by `build_qsrv_mount` at `initHookAfterInitDatabase` — the one
@@ -1125,17 +1124,14 @@ async fn serve_ca_pva_qsrv(
         store.provider().clone(),
     ));
 
-    // ── CA server (background) ──
-    let ca_serving = epics_ca_rs::server::RsrvServing::start(
-        db.clone(),
-        ca_port,
-        config.tcp_port,
+    // ── CA server (background), unless rsrv is off the server list ──
+    let ca_serving = match epics_ca_rs::server::take_rsrv_sockets(&mut config.servers) {
         // Autosave is the PVA server's below: C has one save task per IOC.
-        None,
-        None,
-        &mut config.servers,
-    )
-    .await?;
+        Some(sockets) => {
+            Some(epics_ca_rs::server::RsrvServing::start(db.clone(), sockets, None, None).await?)
+        }
+        None => None,
+    };
 
     // ── PVA server (foreground with iocsh) ──
     let pva_server = epics_pva_rs::server::PvaServer::from_parts(
@@ -1154,7 +1150,9 @@ async fn serve_ca_pva_qsrv(
         })
         .await
         .map_err(|e| CaError::InvalidValue(e.to_string()));
-    ca_serving.shutdown();
+    if let Some(ca_serving) = ca_serving {
+        ca_serving.shutdown();
+    }
     result
 }
 

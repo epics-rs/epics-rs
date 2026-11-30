@@ -13,21 +13,20 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 /// initialised.
 #[epics_macros_rs::epics_test]
 async fn an_isolated_build_initialises_no_server() {
+    use epics_base_rs::server::db_server::{DbServer, db_register_server, server_init};
     let inits = Arc::new(AtomicUsize::new(0));
     let counted = inits.clone();
+    assert!(db_register_server(DbServer {
+        name: "probe",
+        report: None,
+        client: None,
+        init: Some(server_init(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })),
+    }));
     let mut ioc = IocBuilder::new()
         .build_mode(BuildMode::Isolated)
-        .register_server_init(
-            "probe",
-            epics_base_rs::server::ioc_app::ServerInitArgs {
-                port: 0,
-                tcp_port: None,
-            },
-            move |_| async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            },
-        )
         .build_ioc()
         .await
         .unwrap();

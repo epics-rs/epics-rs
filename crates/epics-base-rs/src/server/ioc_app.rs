@@ -31,7 +31,6 @@ use crate::runtime::net::cas_server_port;
 use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 
 use crate::server::database::PvDatabase;
-use crate::server::db_server::ServerInits;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
 use crate::server::{DeviceSupportFactory, access_security, autosave};
@@ -797,56 +796,40 @@ impl Registrations {
     }
 }
 
-/// The ports a server init binds ([`IocApplication::register_server_init`]),
-/// as the protocol runner would be given them in [`IocRunConfig`].
+/// The ports a server's [`DbServer::init`](crate::server::db_server::DbServer::init)
+/// binds, as the protocol runner is given them in [`IocRunConfig`].
 #[derive(Debug, Clone, Copy)]
 pub struct ServerInitArgs {
     pub port: u16,
     pub tcp_port: Option<u16>,
 }
 
-/// C `dbServer.init` (`dbServer.h`), which `dbInitServers()` calls inside
-/// `iocBuild` (`iocInit.c:222`): the server binds here, so a port it cannot
-/// have fails `iocInit` instead of a later `iocRun`. What it returns is handed
-/// to the protocol runner through [`IocRunConfig::servers`].
-type ServerInit = Box<
-    dyn FnOnce(
-            ServerInitArgs,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = CaResult<Box<dyn std::any::Any + Send>>>
-                    + Send
-                    + 'static,
-            >,
-        > + Send
-        + 'static,
->;
-
-/// A [`ServerInit`] with its ports bound, as [`BuildSequence::finish`] runs
-/// it at `dbInitServers`.
-pub(crate) type BoundServerInit = Box<
-    dyn FnOnce() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = CaResult<Box<dyn std::any::Any + Send>>> + Send>,
-        > + Send,
->;
-
-/// What each [`IocApplication::register_server_init`] init produced, by the
-/// name it was registered under.
+/// What each listed server's [`DbServer::init`](crate::server::db_server::DbServer::init)
+/// produced at `dbInitServers`, and what [`IocApplication::hand_to_runner`]
+/// handed over, by name.
 #[derive(Default)]
 pub struct InitializedServers(Vec<(&'static str, Box<dyn std::any::Any + Send>)>);
 
 impl InitializedServers {
+    /// # Panics
+    ///
+    /// When `name` already holds state.
     pub(crate) fn push(&mut self, name: &'static str, state: Box<dyn std::any::Any + Send>) {
+        assert!(
+            !self.0.iter().any(|&(n, _)| n == name),
+            "'{name}' already holds state for the runner"
+        );
         self.0.push((name, state));
     }
 
-    /// The layer each init that ran belongs to.
+    /// The layer each entry belongs to.
     pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.0.iter().map(|&(name, _)| name)
     }
 
-    /// Take the state `name`'s init produced. `None` when no such init ran —
-    /// a runner given an `IocRunConfig` by hand binds for itself.
+    /// Take the state `name`'s init produced. `None` when there is none: the
+    /// layer is not on the server list (never registered, refused, or named
+    /// in `EPICS_IOC_IGNORE_SERVERS`), or the build initialised no server.
     pub fn take<T: 'static>(&mut self, name: &str) -> Option<T> {
         let at = self
             .0
@@ -880,8 +863,9 @@ pub struct IocRunConfig {
     /// (doing so is a no-op on the empty vec, but the hooks have
     /// already run).
     pub after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// What the [`IocApplication::register_server_init`] inits bound at
-    /// `dbInitServers`.
+    /// What each listed server's
+    /// [`DbServer::init`](crate::server::db_server::DbServer::init) bound at
+    /// `dbInitServers`, and what [`IocApplication::hand_to_runner`] handed.
     pub servers: InitializedServers,
 }
 
@@ -1499,8 +1483,8 @@ struct IocBuild {
     link_set_installers: Vec<LinkSetInstaller>,
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// Run at `dbInitServers`, in registration order.
-    server_inits: ServerInits<ServerInit>,
+    /// [`IocApplication::hand_to_runner`], joined to the inits' state.
+    handed: InitializedServers,
     protocol: ProtocolStart,
 }
 
@@ -1513,7 +1497,7 @@ struct BuiltIoc {
     autosave_startup: Option<Arc<Mutex<AutosaveStartupConfig>>>,
     /// Drained by the run half, at C's `initHookAfterIocRunning` point.
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// The [`ServerInit`]s' state: C's servers are initialised by
+    /// The listed servers' `init` state: C's servers are initialised by
     /// `dbInitServers()` in `iocBuild` (`iocInit.c:222`), which
     /// [`IocBuild::perform_build`] ran, and only *started* by `dbRunServers()`
     /// in `iocRun` (`:265-267`), which is the runner's.
@@ -1864,21 +1848,22 @@ impl BuildSequence {
     /// has none of (`:233-247`) — then `iocBuilt` and
     /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build that
     /// fails before `iocBuilt`, a server init among them, leaves
-    /// `iocBuilding`, as C's does.
+    /// `iocBuilding`, as C's does. `server_args` is `None` for the bare
+    /// shell's build, which has no runner to hand a bound server to.
     pub(crate) async fn finish(
         mut self,
         db: &Arc<PvDatabase>,
-        server_inits: ServerInits<BoundServerInit>,
+        server_args: Option<ServerInitArgs>,
     ) -> CaResult<InitializedServers> {
         self.reach(InitHookState::AfterScanInit);
         initial_process(db);
         self.reach(InitHookState::AfterInitialProcess);
-        let mut servers = InitializedServers::default();
-        if self.mode == BuildMode::Servers {
-            for (name, init) in server_inits {
-                servers.push(name, init().await?);
+        let servers = match server_args {
+            Some(args) if self.mode == BuildMode::Servers => {
+                crate::server::db_server::db_init_servers(args).await?
             }
-        }
+            _ => InitializedServers::default(),
+        };
         self.reach(InitHookState::AfterCaServerInit);
         set_ioc_state(IocState::Built);
         self.reach(InitHookState::AfterIocBuilt);
@@ -2177,7 +2162,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
     )
     .await;
     // With no hook and no server init, only `asInit` can stop the build.
-    build_as_init(db, &out, &err) && build.finish(db, ServerInits::default()).await.is_ok()
+    build_as_init(db, &out, &err) && build.finish(db, None).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -2290,7 +2275,7 @@ impl IocBuild {
             link_set_installers,
             after_init_database_hooks,
             after_init_hooks,
-            server_inits,
+            handed,
             protocol,
         } = self;
 
@@ -2383,10 +2368,12 @@ impl IocBuild {
             port: protocol.port,
             tcp_port: protocol.tcp_port,
         };
-        let server_inits = server_inits.map(|init| Box::new(move || init(args)) as BoundServerInit);
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
-        let servers = build.finish(&db, server_inits).await?;
+        let mut servers = build.finish(&db, Some(args)).await?;
+        for (name, state) in handed.0 {
+            servers.push(name, state);
+        }
 
         // The manager the script's first `create_*_set` started, if one ran
         // before `iocInit`; C has no save task until then.
@@ -2552,8 +2539,8 @@ pub struct IocApplication {
     /// ([`Self::before_ioc_init`]). `None` is a custom `main`: the script's
     /// own `iocInit` is the only build, or `run` builds when there is no script.
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
-    /// [`Self::register_server_init`].
-    server_inits: ServerInits<ServerInit>,
+    /// [`Self::hand_to_runner`].
+    handed: InitializedServers,
 }
 
 impl IocApplication {
@@ -2575,7 +2562,7 @@ impl IocApplication {
             after_init_hooks: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
-            server_inits: ServerInits::default(),
+            handed: InitializedServers::default(),
         }
     }
 
@@ -2716,29 +2703,18 @@ impl IocApplication {
         self
     }
 
-    /// Register a server's `dbServer.init`, run by `iocInit` at C's
-    /// `dbInitServers()` point; an `Err` fails `iocInit`. The runner takes
-    /// what it returned from [`IocRunConfig::servers`] under `name`.
+    /// Hand the protocol runner `state` under `name`, for it to take from
+    /// [`IocRunConfig::servers`]: a server the registrar bound that is not a
+    /// `dbServer` layer — pvxs, which C starts from an init hook, not
+    /// `dbRegisterServer`. A layer's own state comes from its
+    /// [`DbServer::init`](crate::server::db_server::DbServer::init). `iocInit`
+    /// waits for the runner to announce `name`, as for a listed layer.
     ///
     /// # Panics
     ///
-    /// When `name` is already registered.
-    pub fn register_server_init<F, Fut, T>(mut self, name: &'static str, init: F) -> Self
-    where
-        F: FnOnce(ServerInitArgs) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = CaResult<T>> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.server_inits.register(
-            name,
-            Box::new(move |args| {
-                Box::pin(async move {
-                    init(args)
-                        .await
-                        .map(|state| Box::new(state) as Box<dyn std::any::Any + Send>)
-                })
-            }),
-        );
+    /// When `name` already holds state.
+    pub fn hand_to_runner<T: Send + 'static>(mut self, name: &'static str, state: T) -> Self {
+        self.handed.push(name, Box::new(state));
         self
     }
 
@@ -3009,7 +2985,7 @@ impl IocApplication {
             after_init_hooks,
             after_init_database_hooks,
             ioc_init_gate,
-            server_inits,
+            handed,
         } = self;
 
         // The configured ACF goes into the IOC's own cell BEFORE the startup
@@ -3093,7 +3069,7 @@ impl IocApplication {
                 link_set_installers,
                 after_init_database_hooks,
                 after_init_hooks,
-                server_inits,
+                handed,
                 // C parity (`caservertask.c:492-500`): the server-side env var
                 // EPICS_CAS_SERVER_PORT sets `ca_server_port`, and `ca_udp_port =
                 // ca_server_port` — so UDP and TCP bind the same value unless the
@@ -5210,7 +5186,7 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, ServerInits::default()).await.unwrap();
+        build.finish(&db, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
         drop(db);
@@ -5242,7 +5218,7 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(db, Vec::new()).await;
-        build.finish(db, ServerInits::default()).await.unwrap();
+        build.finish(db, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }

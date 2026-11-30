@@ -13,16 +13,23 @@
 //! it a different command; the port's `dbsr` used to print the database's own
 //! record/alias/PV population, which is a number no C `dbsr` has ever shown.
 //!
+//! The list is the one record of which layers this IOC has: `iocBuild`'s
+//! `dbInitServers` runs the `init` of each layer on it, `dbsr` reports
+//! them and [`db_server_client`] asks them, so a layer `dbRegisterServer`
+//! refused or ignored is neither initialised nor served.
+//!
 //! Deliberately not ported, because nothing in this workspace calls them:
-//! `dbUnregisterServer` and `dbServerStats` (C's iocStats hook), and the
-//! `initialized` phase. `dbInitServers`'s bind is
-//! [`crate::server::ioc_app::IocApplication::register_server_init`], run at
-//! the same point of `iocBuild`; nothing reads the phase it would mark. The
-//! `paused` phase IS ported: `iocPause` reaches it (see
-//! [`crate::server::ioc_app::ioc_pause`]), so a `Server state: paused` line
-//! now names a phase this IOC can be in.
+//! `dbUnregisterServer` and `dbServerStats` (C's iocStats hook). Every phase
+//! is: `paused` is what `iocPause` reaches (see
+//! [`crate::server::ioc_app::ioc_pause`]).
 
-use std::sync::{Mutex, OnceLock};
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::error::CaResult;
+use crate::server::ioc_app::{InitializedServers, ServerInitArgs};
 
 /// What a server layer prints for `dbsr <level>` — C's `dbServer.report`
 /// (`dbServer.h:96`), which RSRV fills with `casr`.
@@ -37,6 +44,33 @@ pub type ReportFn = Box<dyn Fn(u32, &dyn Fn(&str)) + Send + Sync>;
 /// calling thread is running, named as the layer names it, or `None`.
 pub type ClientFn = fn() -> Option<String>;
 
+/// C `dbServer.init` (`dbServer.h:88`), made by [`server_init`]. Shared, not
+/// boxed once: `dbInitServers` calls it with the registry unlocked.
+pub type InitFn = Arc<
+    dyn Fn(ServerInitArgs) -> Pin<Box<dyn Future<Output = CaResult<Box<dyn Any + Send>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A [`DbServer::init`] from `init`, whose `Ok` value the protocol runner
+/// takes from [`IocRunConfig::servers`](crate::server::ioc_app::IocRunConfig::servers)
+/// under the layer's name.
+pub fn server_init<F, Fut, T>(init: F) -> InitFn
+where
+    F: Fn(ServerInitArgs) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = CaResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    Arc::new(move |args| {
+        let bound = init(args);
+        Box::pin(async move {
+            bound
+                .await
+                .map(|state| Box::new(state) as Box<dyn Any + Send>)
+        })
+    })
+}
+
 /// One registered protocol server layer — C `struct dbServer`
 /// (`dbServer.h:73-113`), less the members no caller here uses.
 pub struct DbServer {
@@ -47,6 +81,9 @@ pub struct DbServer {
     pub report: Option<ReportFn>,
     /// C `dbServer.client`, asked by [`db_server_client`].
     pub client: Option<ClientFn>,
+    /// C `dbServer.init`, run by `iocInit`'s `dbInitServers`: the layer binds here,
+    /// so a port it cannot have fails `iocInit`.
+    pub init: Option<InitFn>,
 }
 
 /// The phase the whole server set is in — C's `state` and the `stateNames[]`
@@ -54,6 +91,7 @@ pub struct DbServer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServerState {
     Registering,
+    Initialized,
     Running,
     Paused,
     Stopped,
@@ -64,6 +102,7 @@ impl ServerState {
     fn name(self) -> &'static str {
         match self {
             ServerState::Registering => "registering",
+            ServerState::Initialized => "initialized",
             ServerState::Running => "running",
             ServerState::Paused => "paused",
             ServerState::Stopped => "stopped",
@@ -136,64 +175,39 @@ fn admit(reg: &mut Registry, server: DbServer) -> bool {
     true
 }
 
-/// Each registered server's `dbServer.init`, in registration order, one per
-/// name as [`admit`] keeps the layers. A closure has no identity, so C's
-/// "already registered identically" has no counterpart here.
-pub(crate) struct ServerInits<I>(Vec<(&'static str, I)>);
-
-impl<I> Default for ServerInits<I> {
-    fn default() -> Self {
-        Self(Vec::new())
+/// C `dbInitServers` (`dbServer.c:168`, the `STARTSTOP` macro): each
+/// listed layer's `init`, in registration order, at `iocBuild`'s
+/// `dbInitServers()` point. The first `Err` fails the build and leaves the
+/// phase as it was; what each returned is the runner's, under its name.
+pub(crate) async fn db_init_servers(args: ServerInitArgs) -> CaResult<InitializedServers> {
+    let inits: Vec<(&'static str, InitFn)> = {
+        let reg = registry().lock().unwrap();
+        (reg.servers.iter())
+            .filter_map(|s| Some((s.name, s.init.clone()?)))
+            .collect()
+    };
+    let mut servers = InitializedServers::default();
+    for (name, init) in inits {
+        servers.push(name, init(args).await?);
     }
+    registry().lock().unwrap().state = ServerState::Initialized;
+    Ok(servers)
 }
 
-impl<I> ServerInits<I> {
-    /// # Panics
-    ///
-    /// When `name` is already registered: unlike C's printed refusal, which
-    /// would leave the caller's second server unbound with the build going on.
-    pub(crate) fn register(&mut self, name: &'static str, init: I) {
-        assert!(
-            !self.0.iter().any(|(n, _)| *n == name),
-            "server '{name}' already has its init"
-        );
-        self.0.push((name, init));
-    }
-
-    /// The same servers, each with `f` of its init.
-    pub(crate) fn map<J>(self, mut f: impl FnMut(I) -> J) -> ServerInits<J> {
-        ServerInits(
-            self.0
-                .into_iter()
-                .map(|(name, init)| (name, f(init)))
-                .collect(),
-        )
-    }
-}
-
-impl<I> IntoIterator for ServerInits<I> {
-    type Item = (&'static str, I);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-/// C `dbRunServers` (`dbServer.c:157-169`, the `STARTSTOP` macro) — the phase
+/// C `dbRunServers` (`dbServer.c:169`, the `STARTSTOP` macro) — the phase
 /// `dbsr` needs before it will call any layer's report.
 pub fn db_run_servers() {
     registry().lock().unwrap().state = ServerState::Running;
 }
 
-/// C `dbPauseServers` (`dbServer.c:157-169`) — the phase `iocPause` leaves
+/// C `dbPauseServers` (`dbServer.c:170`) — the phase `iocPause` leaves
 /// the set in, and the one `dbsr` suppresses layer reports in alongside
 /// `registering` and `stopped`.
 pub fn db_pause_servers() {
     registry().lock().unwrap().state = ServerState::Paused;
 }
 
-/// C `dbStopServers` (`dbServer.c:157-169`).
+/// C `dbStopServers` (`dbServer.c:171`).
 pub fn db_stop_servers() {
     registry().lock().unwrap().state = ServerState::Stopped;
 }
@@ -257,9 +271,10 @@ pub fn serving_mark(layers: impl IntoIterator<Item = &'static str>) -> ServingMa
 /// `run_with_source_inner` start callback. Announcing there and nowhere else is
 /// what keeps "a layer is serving" and "its counter moved" from coming
 /// apart: a caller cannot start a server by another route, because there is no
-/// other route to accepting a client. The one other announcement is that same
-/// entry's when pvxs's registrar bound no server: the layer's `iocRun` work is
-/// then done with nothing to serve, as pvxs's start hook returns.
+/// other route to accepting a client. The other announcements are for a layer
+/// with nothing to serve, whose `iocRun` work is then done, as pvxs's start
+/// hook returns: pvxs's when its registrar bound no server, and RSRV's when it
+/// is not on the server list (`epics_ca_rs::server::take_rsrv_sockets`).
 pub fn announce_serving(layer: &'static str) {
     {
         let mut now = serving().0.lock().unwrap();
@@ -396,6 +411,7 @@ mod tests {
                     o("Channel Access Server");
                 })),
                 client: None,
+                init: None,
             }],
             state: ServerState::Paused,
         };
@@ -424,6 +440,7 @@ mod tests {
                     }
                 })),
                 client: None,
+                init: None,
             }],
             state: ServerState::Registering,
         };
@@ -468,6 +485,7 @@ mod tests {
             name,
             report: None,
             client: Some(client),
+            init: None,
         };
         let mut reg = Registry {
             servers: vec![
@@ -495,7 +513,8 @@ mod tests {
             DbServer {
                 name: "rsrv",
                 report: None,
-                client: None
+                client: None,
+                init: None,
             }
         ));
         assert!(
@@ -504,7 +523,8 @@ mod tests {
                 DbServer {
                     name: "rsrv",
                     report: None,
-                    client: None
+                    client: None,
+                    init: None,
                 }
             ),
             "a duplicate name is refused"
@@ -515,7 +535,8 @@ mod tests {
                 DbServer {
                     name: "two words",
                     report: None,
-                    client: None
+                    client: None,
+                    init: None,
                 }
             ),
             "a name with a space is refused"
@@ -527,7 +548,8 @@ mod tests {
                 DbServer {
                     name: "qsrv2",
                     report: None,
-                    client: None
+                    client: None,
+                    init: None,
                 }
             ),
             "registration closes once the set is running"

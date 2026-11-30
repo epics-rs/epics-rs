@@ -977,13 +977,25 @@ async fn run_ioc_app(args: Args) -> Result<(), Failure> {
     });
     app.run_phased(
         move |mut config: epics_base_rs::server::ioc_app::IocRunConfig| async move {
+            let Some(sockets) = epics_ca_rs::server::take_rsrv_sockets(&mut config.servers) else {
+                // RSRV off the server list: nothing to serve, as C's softIoc
+                // with `EPICS_IOC_IGNORE_SERVERS=rsrv`.
+                return match after_startup {
+                    AfterStartup::Shell => {
+                        config
+                            .run_shell(epics_ca_rs::server::iocsh::ca_server_commands())
+                            .await
+                    }
+                    AfterStartup::Serve => std::future::pending().await,
+                };
+            };
             let mut builder = epics_ca_rs::server::CaServerBuilder::serving(
                 config.db,
                 config.autosave_config,
                 config.autosave_manager,
             )
             .port(config.port)
-            .bound_at_init(&mut config.servers);
+            .bound(sockets);
             if let Some(tcp_port) = config.tcp_port {
                 builder = builder.tcp_port(tcp_port);
             }

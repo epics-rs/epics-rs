@@ -249,6 +249,7 @@ mod autosave_remove_data_set;
 mod autosave_req_build;
 mod autosave_req_file_macros;
 mod autosave_req_file_search;
+mod autosave_req_non_utf8_name;
 mod autosave_request_line_buffer;
 mod autosave_request_parsing;
 mod autosave_restore_bytes;

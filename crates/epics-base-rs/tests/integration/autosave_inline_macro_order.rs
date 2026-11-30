@@ -25,6 +25,7 @@ use std::collections::HashMap;
 
 use epics_base_rs::server::autosave::macros::MacroContext;
 use epics_base_rs::server::autosave::request::{load_request_file_with_search_paths, pv_names};
+use epics_base_rs::types::PvString;
 
 /// Build a two-file request set: `main.req` includes `sub.req`, passing
 /// `defns` through as its inline macro text.
@@ -35,7 +36,7 @@ fn write_set(dir: &std::path::Path, defns: &str, sub_body: &str) -> std::path::P
     main
 }
 
-async fn members(main: &std::path::Path, parent: &[(&str, &str)]) -> Vec<String> {
+async fn members(main: &std::path::Path, parent: &[(&str, &str)]) -> Vec<PvString> {
     let map: HashMap<String, String> = parent
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

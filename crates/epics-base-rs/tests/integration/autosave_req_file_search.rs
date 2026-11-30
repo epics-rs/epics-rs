@@ -22,7 +22,7 @@ async fn an_include_beside_its_includer_but_off_the_path_does_not_open() {
     )
     .await
     .unwrap();
-    let names: Vec<_> = list.entries.iter().map(|e| e.pv_name.as_str()).collect();
+    let names: Vec<_> = list.entries.iter().map(|e| &e.pv_name).collect();
     assert_eq!(names, ["TOP", "MID"]);
     assert!(list.include_unopened);
 }

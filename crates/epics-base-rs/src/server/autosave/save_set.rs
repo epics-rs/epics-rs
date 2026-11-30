@@ -262,8 +262,8 @@ pub struct ListStatus {
 /// member as its chars. `None` for a member no channel serves. The create
 /// is the read's own, as C's channel was made at `connect_list`, so it
 /// prints nothing.
-pub(crate) fn read_member(db: &PvDatabase, name: &str) -> Option<EpicsValue> {
-    crate::server::database::filters::channel::db_channel_create_unreported(db, name.as_bytes())
+pub(crate) fn read_member(db: &PvDatabase, name: &[u8]) -> Option<EpicsValue> {
+    crate::server::database::filters::channel::db_channel_create_unreported(db, name)
         .ok()?
         .get(db)
 }
@@ -345,10 +345,7 @@ impl SaveSet {
         request::concatenated(&config.save_path.to_string_lossy(), &settings);
         let (entries, list_status, file_macros) = Self::load_entries(&config, &settings).await?;
         let created_at = std::time::Instant::now();
-        let channels = request::pv_names(&entries)
-            .iter()
-            .map(|_| Channel::default())
-            .collect();
+        let channels = entries.iter().map(|_| Channel::default()).collect();
         Ok(Self {
             save_path: std::sync::Mutex::new(config.save_path.clone()),
             config,
@@ -421,7 +418,7 @@ impl SaveSet {
         // Add inline PVs
         for pv in &config.request_pvs {
             entries.push(RequestEntry {
-                pv_name: pv.clone(),
+                pv_name: pv.into(),
                 source_file: PathBuf::from("<inline>"),
                 line_no: 0,
                 expanded_from: None,
@@ -442,13 +439,13 @@ impl SaveSet {
     /// each read value kept beside its text.
     fn fetch(&self, db: &PvDatabase, searching: &[usize]) -> Vec<Fetched> {
         let debug = self.settings.debug();
-        let not_connected = |pv: String| {
+        let not_connected = |pv: &PvString| {
             if debug > 1 {
                 crate::epics_println!("save_restore:get_channel_values: {pv} not connected");
             }
             Fetched {
                 entry: SaveEntry {
-                    pv_name: pv.into(),
+                    pv_name: pv.clone(),
                     value: PvString::new(),
                     connected: false,
                     array_fprintfs: Vec::new(),
@@ -457,13 +454,14 @@ impl SaveSet {
             }
         };
         let entries: Vec<Fetched> = self
-            .pv_names()
-            .into_iter()
+            .entries
+            .iter()
+            .map(|e| &e.pv_name)
             .enumerate()
-            .map(|(i, pv)| match super::manager::ca_get(db, &pv) {
+            .map(|(i, pv)| match super::manager::ca_get(db, pv.as_bytes()) {
                 _ if searching.contains(&i) => not_connected(pv),
                 // C `write_it`'s long-string member (save_restore.c:1844).
-                _ if pv.ends_with('$') => match long_string_text(db, &pv)
+                _ if pv.as_bytes().ends_with(b"$") => match long_string_text(db, pv.as_bytes())
                     .filter(|_| super::manager::ca_connects(db))
                 {
                     Some(text) => {
@@ -476,7 +474,7 @@ impl SaveSet {
                             entry: SaveEntry {
                                 value: epics_libcom_rs::runtime::epics_string::print_escaped(&text)
                                     .into(),
-                                pv_name: pv.into(),
+                                pv_name: pv.clone(),
                                 connected: true,
                                 array_fprintfs: Vec::new(),
                             },
@@ -489,7 +487,7 @@ impl SaveSet {
                     // C `SR_get_array` for a member of more than one element
                     // (save_restore.c:1576-1579, dbrestore.c:1357-1360).
                     if self.settings.debug() >= 10
-                        && db.restore_target(&pv).is_some_and(|t| t.elements > 1)
+                        && db.restore_target(pv).is_some_and(|t| t.elements > 1)
                     {
                         crate::runtime::log::errlog_vprintf(format_args!(
                             "../dbrestore.c:SR_get_array '{pv}' currently has {} elements\n",
@@ -506,7 +504,7 @@ impl SaveSet {
                     Fetched {
                         entry: SaveEntry {
                             value: value.into(),
-                            pv_name: pv.into(),
+                            pv_name: pv.clone(),
                             connected: true,
                             array_fprintfs,
                         },
@@ -1048,7 +1046,7 @@ impl SaveSet {
             if ch.chid.is_none() || !f.entry.connected {
                 continue;
             }
-            let name = &*f.entry.pv_name.as_str_lossy();
+            let name = f.entry.pv_name.as_bytes();
             if ch.max == 0 {
                 let (count, info) = super::manager::max_elements(db, name);
                 ch.max = info.unwrap_or(i64::from(count));
@@ -1061,8 +1059,7 @@ impl SaveSet {
                     // channel's filters (save_restore.c:1575-1578).
                     ch.curr = db
                         .get_pv(
-                            crate::server::database::filters::parse_channel_name(name.as_bytes())
-                                .record_path,
+                            crate::server::database::filters::parse_channel_name(name).record_path,
                         )
                         .map_or(ch.max, |v| i64::from(v.count()));
                 }
@@ -1157,7 +1154,7 @@ impl SaveSet {
                 _ if f.entry.connected => {
                     let text: PvString = match &f.value {
                         Some(value) if value.is_array() => {
-                            super::manager::channel_value(db, &pv.as_str_lossy(), Some(value))
+                            super::manager::channel_value(db, pv.as_bytes(), Some(value))
                                 .0
                                 .into()
                         }
@@ -1174,7 +1171,7 @@ impl SaveSet {
                         match ca.refused_put() {
                             None => super::manager::write_exception(
                                 db,
-                                &pv.as_str_lossy(),
+                                pv.as_bytes(),
                                 crate::types::DbFieldType::String,
                                 1,
                             ),
@@ -1273,7 +1270,7 @@ impl SaveSet {
         &self.config
     }
 
-    pub fn pv_names(&self) -> Vec<String> {
+    pub fn pv_names(&self) -> Vec<PvString> {
         request::pv_names(&self.entries)
     }
 }
@@ -1375,7 +1372,7 @@ impl FileMacros {
 /// leaves unset (save_restore.c:2020, :2033), which the oracle IOC wrote
 /// to a directory named by stale stack bytes.
 pub(super) fn file_pv_value(db: &PvDatabase, pv: &str) -> String {
-    match super::manager::ca_get(db, pv) {
+    match super::manager::ca_get(db, pv.as_bytes()) {
         Ok(live) => db.pv_dbr_string(pv, &live),
         Err(_) => String::new(),
     }
@@ -1514,7 +1511,7 @@ pub async fn do_manual_restore(
     let mut r = RestoreResult::of(&file);
     // C's `p_data`, kept for its trace only (save_restore.c:3466-3470).
     let mut p_data = Vec::new();
-    let mut pv_name = String::new();
+    let mut pv_name = Vec::new();
     let mut lines = save_file::split_lines(text);
     while let Some(line) = lines.next() {
         let line = macros.expand_bytes(line);
@@ -1524,16 +1521,20 @@ pub async fn do_manual_restore(
         let mut words = line.split(|&b| c_isspace(b as char));
         let blank = match words.find(|word| !word.is_empty()) {
             Some(name) => {
-                pv_name = String::from_utf8_lossy(name).into_owned();
+                pv_name.clear();
+                pv_name.extend_from_slice(name);
                 false
             }
             None => true,
         };
-        if pv_name.starts_with(super::format::END_MARKER) {
+        if pv_name.starts_with(super::format::END_MARKER.as_bytes()) {
             break;
         }
         if debug >= 5 {
-            crate::epics_println!("save_restore:do_manual_restore: PVname='{pv_name}'");
+            crate::epics_println!(
+                "save_restore:do_manual_restore: PVname='{}'",
+                String::from_utf8_lossy(&pv_name)
+            );
         }
         if blank {
             continue;
@@ -1752,7 +1753,7 @@ async fn restore_contents(
         let long_string = entry.pv_name.as_bytes().ends_with(b"$");
         let elements = match boot {
             true => db.restore_target(&entry.pv_name).map_or(0, |t| t.elements),
-            false => super::manager::ca_element_count(db, &entry.pv_name.as_str_lossy()),
+            false => super::manager::ca_element_count(db, entry.pv_name.as_bytes()),
         };
         if !boot {
             if is_scalar && elements > 1 {
@@ -1818,7 +1819,7 @@ async fn restore_contents(
                     .is_some(),
                 false => {
                     super::manager::ca_connects(db)
-                        && long_string_view(db, &entry.pv_name.as_str_lossy()).is_some()
+                        && long_string_view(db, entry.pv_name.as_bytes()).is_some()
                 }
             };
             reachable.then_some(Current::LongString)
@@ -1832,7 +1833,7 @@ async fn restore_contents(
                     .map(|_| Current::Unreadable),
             }
         } else {
-            super::manager::ca_get(db, &entry.pv_name.as_str_lossy())
+            super::manager::ca_get(db, entry.pv_name.as_bytes())
                 .ok()
                 .map(Current::Value)
         };
@@ -2552,7 +2553,7 @@ async fn boot_store(
 /// channel's `DBR_CHAR` read of at most BUF_SIZE characters
 /// (save_restore.c:1580-1588), to its NUL and cut at BUF_SIZE-1 (:1846).
 /// `None` is a field the `$` channel cannot connect to.
-pub(super) fn long_string_text(db: &PvDatabase, pv: &str) -> Option<Vec<u8>> {
+pub(super) fn long_string_text(db: &PvDatabase, pv: &[u8]) -> Option<Vec<u8>> {
     let view = long_string_view(db, pv)?;
     let n = view.no_elements.min(BUF_SIZE);
     let chars = view.get(crate::types::DbFieldType::Char, n)?;
@@ -2576,9 +2577,9 @@ use super::format::BUF_SIZE;
 /// `None` where C refuses the modifier.
 fn long_string_view(
     db: &PvDatabase,
-    pv: &str,
+    pv: &[u8],
 ) -> Option<crate::server::database::char_view::CharView> {
-    let parts = crate::server::database::DbNameParts::of(pv.as_bytes());
+    let parts = crate::server::database::DbNameParts::of(pv);
     if !parts.tail.starts_with(b"$") {
         return None;
     }
@@ -2712,7 +2713,7 @@ fn by_name(line: &[u8], boot: bool, debug: i32, read_on: &mut ReadOn<'_>) -> ByN
     }
     let restores = match boot {
         true => first.is_ascii_alphanumeric(),
-        false => super::startup::is_valid_first_pv_char(&String::from_utf8_lossy(name)),
+        false => super::startup::is_valid_first_pv_char(name),
     };
     match first {
         _ if restores => ByName::Restore,

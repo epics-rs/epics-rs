@@ -6,15 +6,18 @@ use super::macros::MacroContext;
 use super::save_set::FileMacros;
 use super::settings::SrSettings;
 use super::startup::is_valid_first_pv_char;
+use crate::types::PvString;
 
 /// A single entry parsed from a .req file.
 #[derive(Debug, Clone)]
 pub struct RequestEntry {
-    pub pv_name: String,
+    /// The name's bytes as the file holds them, which C reads with
+    /// `fgets` and connects by (save_restore.c:3576-3650).
+    pub pv_name: PvString,
     pub source_file: PathBuf,
     pub line_no: usize,
     /// Original text before macro expansion (if different from pv_name).
-    pub expanded_from: Option<String>,
+    pub expanded_from: Option<PvString>,
 }
 
 /// A parsed request file: its entries, and whether a `file` include in it
@@ -143,7 +146,7 @@ fn open_req_file(
     search_paths: &[PathBuf],
     want: bool,
     settings: &SrSettings,
-) -> Option<(PathBuf, String)> {
+) -> Option<(PathBuf, Vec<u8>)> {
     let debug = settings.debug();
     let mut opened = None;
     if debug > 5 {
@@ -179,8 +182,8 @@ fn open_req_file(
     opened
 }
 
-fn read_req(path: PathBuf) -> Option<(PathBuf, String)> {
-    let content = std::fs::read_to_string(&path).ok()?;
+fn read_req(path: PathBuf) -> Option<(PathBuf, Vec<u8>)> {
+    let content = std::fs::read(&path).ok()?;
     Some((path, content))
 }
 
@@ -224,12 +227,12 @@ pub fn parse_request_string(
         }
 
         let expanded = macros.expand(line);
-        let Some(name) = request_pv_name(&expanded) else {
+        let Some(name) = request_pv_name(expanded.as_bytes()) else {
             continue;
         };
         entries.push(RequestEntry {
-            pv_name: name.to_string(),
-            expanded_from: (name != line).then(|| line.to_string()),
+            pv_name: name.into(),
+            expanded_from: (name != line.as_bytes()).then(|| line.into()),
             source_file: source.clone(),
             line_no,
         });
@@ -263,9 +266,9 @@ impl FgetsLines<'_> {
 }
 
 impl Iterator for FgetsLines<'_> {
-    type Item = String;
+    type Item = Vec<u8>;
 
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<Vec<u8>> {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut line = self.fgets()?;
         if line.last() != Some(&b'\n') {
@@ -296,7 +299,7 @@ impl Iterator for FgetsLines<'_> {
                 crate::epics_println!("save_restore:readReqFile: line='{}'", text(&line));
             }
         }
-        Some(text(&line))
+        Some(line)
     }
 }
 
@@ -345,13 +348,12 @@ fn read_req_file(
     let mut entries = Vec::new();
 
     let lines = FgetsLines {
-        rest: content.as_bytes(),
+        rest: &content,
         debug,
     };
     for (idx, raw_line) in lines.enumerate() {
-        let raw_line = raw_line.as_str();
         let line_no = idx + 1;
-        let line = raw_line.trim();
+        let line = trim_c_space(&raw_line);
 
         // C expands only with definitions (`handle && pairs`).
         if !macrostring.is_empty() && debug > 5 {
@@ -368,11 +370,17 @@ fn read_req_file(
             }
         }
         // Once per line, the line as read, so macLib names it in a notice.
-        let eline = macros.expand(raw_line);
+        let eline = macros.expand_bytes(&raw_line);
         if debug >= 2 {
-            let name = eline.split_ascii_whitespace().next().unwrap_or("");
+            let name = eline
+                .split(|&b| c_isspace(b as char))
+                .find(|t| !t.is_empty())
+                .unwrap_or_default();
             crate::epics_println!(
-                "save_restore:readReqFile: line='{raw_line}', eline='{eline}', name='{name}'"
+                "save_restore:readReqFile: line='{}', eline='{}', name='{}'",
+                String::from_utf8_lossy(&raw_line),
+                String::from_utf8_lossy(&eline),
+                String::from_utf8_lossy(name)
             );
         }
 
@@ -380,10 +388,14 @@ fn read_req_file(
             continue;
         }
 
-        if line.starts_with("file ") || line.starts_with("file\t") {
+        if line.starts_with(b"file ") || line.starts_with(b"file\t") {
+            // An include's file name and definitions are read as text; only
+            // a PV line's name is kept as the file's bytes.
+            let line = String::from_utf8_lossy(line);
+            let eline = String::from_utf8_lossy(&eline);
             // C opens the name it splits from the expanded line.
             let (template_file, new_macro) = c_include_args(eline.trim_start());
-            let inline_macros = include_macro_text(line);
+            let inline_macros = include_macro_text(&line);
 
             // Merge inline macros in macLib's order: split the RAW text into
             // definitions, THEN expand each value through the parent context
@@ -432,8 +444,8 @@ fn read_req_file(
             continue;
         };
         entries.push(RequestEntry {
-            pv_name: name.to_string(),
-            expanded_from: (name != line).then(|| line.to_string()),
+            pv_name: name.into(),
+            expanded_from: (name != line).then(|| line.into()),
             source_file: canonical.clone(),
             line_no,
         });
@@ -450,6 +462,14 @@ fn read_req_file(
 /// C `isspace`, which takes the `\v` that `char::is_ascii_whitespace` does not.
 fn c_isspace(c: char) -> bool {
     matches!(c, ' ' | '\t'..='\r')
+}
+
+/// `line` without the C `isspace` bytes at either end.
+fn trim_c_space(line: &[u8]) -> &[u8] {
+    let space = |b: &u8| !c_isspace(*b as char);
+    let start = line.iter().position(space).unwrap_or(line.len());
+    let end = line.iter().rposition(space).map_or(start, |i| i + 1);
+    &line[start..end]
 }
 
 /// C `readReqFile`'s split of a `file` line (save_restore.c:3622-3634):
@@ -503,11 +523,11 @@ fn include_macro_text(line: &str) -> &str {
 /// C `readReqFile`'s channel name (save_restore.c:3605-3650): the expanded
 /// line's first token, kept only when it starts with a PV character or `$`,
 /// so a `#` token is a comment and anything after the name is ignored.
-fn request_pv_name(expanded: &str) -> Option<&str> {
+fn request_pv_name(expanded: &[u8]) -> Option<&[u8]> {
     let name = expanded
-        .split([' ', '\t', '\n', '\x0B', '\x0C', '\r'])
+        .split(|&b| c_isspace(b as char))
         .find(|t| !t.is_empty())?;
-    (is_valid_first_pv_char(name) || name.starts_with('$')).then_some(name)
+    (is_valid_first_pv_char(name) || name.starts_with(b"$")).then_some(name)
 }
 
 #[cfg(test)]
@@ -546,7 +566,7 @@ mod tests {
             parse_request_string("$(P)a 0.5\n*bad\n$(C) note\n$(UNDEF)x\n", &macros, "t.req")
                 .unwrap();
         assert_eq!(pv_names(&entries), ["IOC:a", "$(UNDEF,undefined)x"]);
-        assert_eq!(entries[0].expanded_from.as_deref(), Some("$(P)a 0.5"));
+        assert_eq!(entries[0].expanded_from, Some("$(P)a 0.5".into()));
     }
 
     /// The name ends where C's does; the definitions follow it.
@@ -591,6 +611,6 @@ mod tests {
 }
 
 /// Extract just PV names from entries.
-pub fn pv_names(entries: &[RequestEntry]) -> Vec<String> {
+pub fn pv_names(entries: &[RequestEntry]) -> Vec<PvString> {
     entries.iter().map(|e| e.pv_name.clone()).collect()
 }

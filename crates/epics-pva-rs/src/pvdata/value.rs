@@ -1136,6 +1136,9 @@ pub(crate) fn coerce_scalar(
         String(s) => {
             return crate::pvdata::convert::scalar_from_str(target, &s.as_str_lossy()).ok();
         }
+        // A string target takes the text form and no number.
+        _ if target == ScalarType::String => return Some(String(text_form(sv).into())),
+        _ if sv.scalar_type() == target => return Some(sv.clone()),
         Boolean(b) => Some(if *b { 1 } else { 0 }),
         Byte(x) => Some(*x as i64),
         Short(x) => Some(*x as i64),
@@ -1169,21 +1172,6 @@ pub(crate) fn coerce_scalar(
         ULong(x) => Some(*x as f64),
         _ => as_i64.map(|i| i as f64),
     };
-    let as_string: std::string::String = match sv {
-        Boolean(b) => b.to_string(),
-        Byte(x) => x.to_string(),
-        Short(x) => x.to_string(),
-        Int(x) => x.to_string(),
-        Long(x) => x.to_string(),
-        UByte(x) => x.to_string(),
-        UShort(x) => x.to_string(),
-        UInt(x) => x.to_string(),
-        ULong(x) => x.to_string(),
-        // `SB()<<double` (`data.cpp:602`).
-        Float(x) => crate::pvdata::fmt::render_real(f64::from(*x)),
-        Double(x) => crate::pvdata::fmt::render_real(*x),
-        String(s) => s.as_str_lossy().into_owned(),
-    };
     Some(match target {
         // pvxs `copyIn` into a bool takes a bool or an integer; a real has no
         // arm (`data.cpp:579-593`). `copyOut` casts it, `bool(src)`
@@ -1204,8 +1192,28 @@ pub(crate) fn coerce_scalar(
         ScalarType::ULong => ULong(as_u64?),
         ScalarType::Float => Float(as_f64? as f32),
         ScalarType::Double => Double(as_f64?),
-        ScalarType::String => String(as_string.into()),
+        ScalarType::String => String(text_form(sv).into()),
     })
+}
+
+/// `SB()<<` of `sv`, the text a scalar takes in a string field.
+fn text_form(sv: &ScalarValue) -> std::string::String {
+    use ScalarValue::*;
+    match sv {
+        Boolean(b) => b.to_string(),
+        Byte(x) => x.to_string(),
+        Short(x) => x.to_string(),
+        Int(x) => x.to_string(),
+        Long(x) => x.to_string(),
+        UByte(x) => x.to_string(),
+        UShort(x) => x.to_string(),
+        UInt(x) => x.to_string(),
+        ULong(x) => x.to_string(),
+        // `SB()<<double` (`data.cpp:602`).
+        Float(x) => crate::pvdata::fmt::render_real(f64::from(*x)),
+        Double(x) => crate::pvdata::fmt::render_real(*x),
+        String(s) => s.as_str_lossy().into_owned(),
+    }
 }
 
 // ── from/into conversion traits ──────────────────────────────────────────

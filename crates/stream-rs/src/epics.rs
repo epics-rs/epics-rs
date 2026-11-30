@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
-use epics_base_rs::runtime::task::spawn_background_after;
+use epics_base_rs::runtime::task::{background_arm, start_cell_background};
 use epics_base_rs::server::database::{
     AsyncDbHandle, DbAddr, DeviceDone, DeviceDoneSource, FieldPut, HeldInstance, InitHold,
     ProcessCallback, RecordBand, UnheldLinkPut,
@@ -544,9 +544,8 @@ struct Shared {
     process_callback: OnceLock<Arc<CallbackCell<RecordProcess>>>,
     /// The record's re-entry, an input's completing pass.
     reprocess: OnceLock<ProcessCallback>,
-    /// The timer's current start; an earlier start's expiry is dropped, as
-    /// C's `epicsTimer::start` replaces it.
-    timer_start: AtomicU64,
+    /// The `timer`, made with the stream: a start restarts it.
+    timer: Arc<CallbackCell<TimerExpiry>>,
     /// `initDone`, set by the finish of an `@init` run.
     init_done: Mutex<bool>,
     init_signal: Condvar,
@@ -938,6 +937,23 @@ impl CallbackBody for RecordProcess {
                 }
             }
         });
+    }
+}
+
+/// `expire(currentTime)` (StreamEpics.cc:950-954): the timer's expiry,
+/// unless a start came after the fire.
+struct TimerExpiry(Weak<Shared>);
+
+impl CallbackBody for TimerExpiry {
+    fn run(&self) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        if shared.timer.take_due_unless_restarted()
+            && let Some(lock) = shared.lock.get().and_then(Weak::upgrade)
+        {
+            lock.timer_callback();
+        }
     }
 }
 
@@ -1519,21 +1535,14 @@ impl StreamCoreHooks for StreamHooks {
             core.name(),
             CFloat(timeout_ms as f64 * 0.001)
         ));
-        let start = self.shared.timer_start.fetch_add(1, Ordering::AcqRel) + 1;
-        let Some(lock) = self.shared.lock.get().cloned() else {
-            return;
-        };
-        let shared = Arc::downgrade(&self.shared);
-        let prio = self.shared.band.priority();
-        let delay = Duration::from_millis(timeout_ms);
-        drop(spawn_background_after(prio, delay, async move {
-            let current = shared
-                .upgrade()
-                .is_some_and(|s| s.timer_start.load(Ordering::Acquire) == start);
-            if let (true, Some(lock)) = (current, lock.upgrade()) {
-                lock.timer_callback();
-            }
-        }));
+        // A stream no `iocBuild` ran for arms bands still in `cbInit`, or
+        // the expiry would be refused.
+        background_arm();
+        start_cell_background(
+            self.shared.band.priority(),
+            Duration::from_millis(timeout_ms),
+            &self.shared.timer,
+        );
     }
 
     fn format_value(
@@ -2016,7 +2025,7 @@ impl Stream {
             device_done: Mutex::new(None),
             process_callback: OnceLock::from(CallbackCell::new(RecordProcess(me.clone()))),
             reprocess: OnceLock::new(),
-            timer_start: AtomicU64::new(0),
+            timer: CallbackCell::new(TimerExpiry(me.clone())),
             init_done: Mutex::new(false),
             init_signal: Condvar::new(),
             init_pass: Mutex::new(()),
@@ -2836,6 +2845,66 @@ mod tests {
         stream.shared.request_process();
         assert_eq!(inner.close().process, None, "issued under the outer hold");
         assert_eq!(outer.close().process, Some(1));
+    }
+
+    /// `Stream::startTimer` restarts the stream's one timer
+    /// (StreamEpics.cc:1066-1072, timer.cpp:65-126): a restarted `wait`
+    /// leaves none of the starts it replaced pending.
+    #[test]
+    fn a_restarted_protocol_timer_keeps_one_pending_expiry() {
+        let stream = Stream::new("timer", RecordBand::default(), None, Arc::new(NoRecordType));
+        let core = stream.lock.lock();
+        core.hooks.start_timer(&core, 1_000_000);
+        let held = Arc::weak_count(&stream.shared);
+        for _ in 0..1000 {
+            core.hooks.start_timer(&core, 1_000_000);
+        }
+        assert_eq!(
+            Arc::weak_count(&stream.shared),
+            held,
+            "a superseded start is still pending"
+        );
+    }
+
+    /// Boundary: a `wait` started after the fire and before the run it
+    /// requested. That expiry was the replaced wait's, so its run never
+    /// reaches `timerCallback`, which here, with no wait pending, would
+    /// complain.
+    #[test]
+    fn a_start_after_the_fire_revokes_its_expiry() {
+        use epics_base_rs::runtime::task::spawn_background;
+        let budget = fact_budget::FACT_BUDGET;
+        let capture = crate::error::capture_process_stderr();
+        let stream = Stream::new("timer", RecordBand::default(), None, Arc::new(NoRecordType));
+        let band = stream.shared.band.priority();
+        background_arm();
+        let (started_tx, started) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(budget).unwrap();
+        let core = stream.lock.lock();
+        core.hooks.start_timer(&core, 1);
+        let fired_by = std::time::Instant::now() + budget;
+        while !stream.shared.timer.is_queued() {
+            assert!(
+                std::time::Instant::now() < fired_by,
+                "the timer never fired"
+            );
+            std::thread::yield_now();
+        }
+        core.hooks.start_timer(&core, 1_000_000);
+        drop(core);
+        let (ran_tx, ran) = mpsc::channel();
+        drop(spawn_background(band, async move {
+            ran_tx.send(()).unwrap();
+        }));
+        release.send(()).unwrap();
+        ran.recv_timeout(budget).unwrap();
+        let printed = String::from_utf8_lossy(&capture.take()).into_owned();
+        assert!(!printed.contains("timerCallback"), "{printed:?}");
     }
 
     #[test]

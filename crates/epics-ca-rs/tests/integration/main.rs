@@ -115,6 +115,7 @@ mod qtime_tag_monitor_serves_the_raw_stamp;
 mod queued_refused_put_callback_fails;
 mod rate_limit_parity;
 mod realtime_ca_ioc_boots;
+mod record_seam_gate;
 mod refused_put_callback_answers_after_its_process;
 mod remote_async_put_completes_on_the_records_band;
 mod rsrv_error_ctx_is_the_record_name;

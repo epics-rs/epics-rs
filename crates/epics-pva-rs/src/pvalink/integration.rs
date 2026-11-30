@@ -713,7 +713,9 @@ impl PvaLinkResolver {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            task::sleep(std::time::Duration::from_millis(50)).await;
+            // The background timer exists on every thread; a tokio timer does
+            // not exist on a callback band or anywhere on the RTEMS target.
+            task::sleep_background(std::time::Duration::from_millis(50)).await;
         }
     }
 }

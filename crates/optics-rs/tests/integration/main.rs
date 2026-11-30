@@ -23,6 +23,7 @@ mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;
 mod pf4_runs_the_c_states;
+mod record_seam_gate;
 mod sncqxbpm_runs_the_c_states;
 mod table_init_counts_a_pva_limit_axis;
 mod table_init_reads_its_motors;

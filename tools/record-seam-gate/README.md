@@ -19,20 +19,25 @@ does not get one. Three callers reach it without a runtime:
 Naming the ambient seam there panics with "there is no reactor running" and
 kills that thread. The `_background` counterparts — `spawn_background`,
 `sleep_background`, `interval_background`, `spawn_blocking_background` — land on
-the process-global background executor on every backend, the one executor whose
-existence does not depend on the caller's thread.
+the process-global background executor and its timer on every backend, the one
+executor whose existence does not depend on the caller's thread.
 
 ## The rule
 
-> In the production scope of every source under a crate's census roots, none of
-> `BANNED` may appear.
+> In the production scope of every source under a crate's census roots, no path
+> may reach an item of `BANNED`, and no `use` may bring one into scope.
 
-The seam is always named by path at the call site, so a textual census is exact
-for it: `runtime::task::spawn(` matches whether the path is spelled `crate::`,
-`epics_base_rs::` or `epics_libcom_rs::`, and does not match
-`spawn_background(`, which is the whole point. `tokio::task::yield_now` is
+A path is compared after the `use` declarations that reach it are applied, the
+file's own and every other file's in the crate, so `use
+epics_base_rs::runtime::task; task::sleep(d)` is caught as
+`runtime::task::sleep` whether the crate is spelled `crate::`,
+`epics_base_rs::` or `epics_libcom_rs::`. Method calls, literals, a crate's own
+`mod task` and every `_background` counterpart do not match. A dependency
+renamed in `Cargo.toml` is out of sight. `tokio::task::yield_now` is
 deliberately *not* banned — it wakes the waker immediately when polled off a
-runtime, so it is correct on either executor.
+runtime, so it is correct on either executor. Nor are `runtime::task::timeout`
+and `timeout_at`: no record path's bounded wait misfires on the tokio wheel, and
+the background timer would wake its thread for every wait not ready at once.
 
 ## Roots, not lists
 
@@ -84,8 +89,9 @@ source guard in the workspace.
 cargo nextest run -p record-seam-gate
 ```
 
-11 tests over the rule's boundaries, including that a stale exemption is
-rejected and that `_background` spellings pass.
+18 tests over the rule's boundaries, including that a stale exemption is
+rejected, that `_background` spellings pass and that a seam reached through an
+import, a glob or another file of the crate is caught.
 
 ## License
 

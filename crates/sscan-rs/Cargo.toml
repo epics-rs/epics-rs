@@ -22,6 +22,7 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 [features]
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }
 tempfile = "3"
 epics-ca-rs = { workspace = true }

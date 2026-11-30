@@ -16,6 +16,7 @@ mod dbstatic_dumps_list_mca;
 mod device_passes_on_both_port_kinds;
 mod mca_posts_what_its_cycle_marked;
 mod one_declaration_per_record_type;
+mod record_seam_gate;
 mod rset_metadata_reaches_mca;
 mod served_spectrum_length;
 mod siml_is_read_at_dbr_enum;

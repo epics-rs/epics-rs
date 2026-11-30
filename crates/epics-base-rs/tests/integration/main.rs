@@ -608,6 +608,7 @@ mod histogram_invalid_limits_alarm;
 mod histogram_mdel_count_deadband;
 mod histogram_monitor_posts_from_its_own_copies;
 mod histogram_sdel_full_double_range;
+mod histogram_sdel_zero_lets_the_pending_tick_fire;
 mod histogram_soft_read_keeps_udf;
 mod histogram_svl_input_link;
 mod histogram_watchdog_runs_on_the_low_band;

@@ -1137,6 +1137,7 @@ dependencies = [
  "rand_core 0.6.4",
  "raw-ca",
  "rcgen",
+ "record-seam-gate",
  "rtems-exec-gate",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -1244,6 +1245,7 @@ dependencies = [
  "parking_lot",
  "pkcs5",
  "rcgen",
+ "record-seam-gate",
  "rtems-exec-gate",
  "rustls",
  "rustls-pemfile",
@@ -1308,6 +1310,7 @@ dependencies = [
  "fact-budget",
  "libc",
  "parking_lot",
+ "record-seam-gate",
  "serde_json",
  "serial_test",
  "tempfile",
@@ -1325,6 +1328,7 @@ dependencies = [
  "fact-budget",
  "libc",
  "parking_lot",
+ "record-seam-gate",
  "stream-pcre-sys",
  "tempfile",
 ]
@@ -2293,6 +2297,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-seq-rs",
+ "record-seam-gate",
  "tokio",
 ]
 
@@ -2438,6 +2443,7 @@ dependencies = [
  "fact-budget",
  "libc",
  "parking_lot",
+ "record-seam-gate",
  "tempfile",
  "tokio",
 ]
@@ -2753,6 +2759,7 @@ dependencies = [
  "epics-libcom-rs",
  "epics-seq-rs",
  "motor-rs",
+ "record-seam-gate",
  "tokio",
  "tracing",
 ]
@@ -3607,6 +3614,7 @@ version = "0.35.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
+ "record-seam-gate",
  "tokio",
  "tracing",
 ]
@@ -3943,6 +3951,7 @@ dependencies = [
  "futures-util",
  "libc",
  "parking_lot",
+ "record-seam-gate",
  "tempfile",
  "tokio",
 ]

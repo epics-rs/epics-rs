@@ -1,5 +1,7 @@
 use asyn_rs::interfaces::motor::MotorStatus;
 use asyn_rs::trace::TraceMask;
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::device_support::{IoIntrAction, IoIntrRun};
 use epics_libcom_rs::cfmt::CFloat;
@@ -93,6 +95,8 @@ pub struct MotorDeviceState {
     pub pending_actions: Option<DeviceActions>,
 
     pub callbacks: Callbacks,
+    /// The record's settle delay, made by its first request.
+    settle: Option<SettleDelay>,
 }
 
 /// devMotorAsyn's per-record callback state (`motorAsynPvt`): the single
@@ -205,6 +209,88 @@ pub(crate) fn request_callback_after(
             ));
         }
     }
+}
+
+/// C `dly_callback` (motorRecord.cc:456, :632-634): the record's settle
+/// delay, one cell that each request restarts, as `callbackRequestDelayed`
+/// restarts the pending timer (timer.cpp:65-126). A wait a later request
+/// rescinded leaves nothing pending.
+struct SettleDelay {
+    cell: Arc<CallbackCell<SettleExpiry>>,
+    /// The request the cell was last started for.
+    id: u64,
+}
+
+impl std::fmt::Debug for SettleDelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettleDelay")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The settle delay's `callbackFunc` (motorRecord.cc:460-480).
+struct SettleExpiry {
+    /// Weak: the state holds the cell.
+    state: std::sync::Weak<Mutex<MotorDeviceState>>,
+    io_intr_tx: tokio::sync::mpsc::Sender<()>,
+}
+
+impl CallbackBody for SettleExpiry {
+    /// The expiry's `callbackRequest` is judged against the database bound
+    /// by now, so none made after its `scanStop` runs; a record bound to none
+    /// has no scan to stop. Judged here rather than in `admits`, since the
+    /// database is behind the state's lock, which the timer thread must not
+    /// wait for. A full io_intr queue already holds a pass that reads it.
+    fn run(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Ok(mut ds) = state.lock() else {
+            return;
+        };
+        let due = ds.settle.as_ref().filter(|s| s.cell.take_due());
+        let Some(id) = due.map(|s| s.id) else {
+            return;
+        };
+        let bound = ds.callbacks.db.as_ref();
+        if bound.is_some_and(|db| !db.0.admits_callback_request()) {
+            return;
+        }
+        if ds.delay_expired(id) {
+            drop(ds);
+            let _ = self.io_intr_tx.try_send(());
+        }
+    }
+}
+
+/// C `callbackRequestDelayed(&pcallback->dly_callback, pmr->dly)`
+/// (motorRecord.cc:1437, :1448) for `request`, on `priority`'s band. A
+/// record no `iocBuild` ran on arms bands still in `cbInit`, as the
+/// database's own timers do, or the expiry would be refused.
+pub(crate) fn start_settle_delay(
+    state: &SharedDeviceState,
+    io_intr_tx: &tokio::sync::mpsc::Sender<()>,
+    priority: CallbackPriority,
+    request: &DelayRequest,
+) {
+    let cell = {
+        let Ok(mut ds) = state.lock() else {
+            return;
+        };
+        let settle = ds.settle.get_or_insert_with(|| SettleDelay {
+            cell: CallbackCell::new(SettleExpiry {
+                state: Arc::downgrade(state),
+                io_intr_tx: io_intr_tx.clone(),
+            }),
+            id: request.id,
+        });
+        settle.id = request.id;
+        settle.cell.clone()
+    };
+    // Started once the state unlocks: the expiry it may wake takes that lock.
+    background_arm();
+    start_cell_background(priority, request.duration, &cell);
 }
 
 /// C `asynCallback`'s tail for a finished move-class command
@@ -1184,5 +1270,50 @@ mod tests {
         };
         a.merge_newer(b);
         assert_eq!(a.schedule_delay.as_ref().unwrap().id, 7);
+    }
+
+    /// C restarts the one `dly_callback` timer (timer.cpp:65-126): a settle
+    /// delay requested again before it expires leaves no superseded expiry
+    /// holding the record's state, and the last request is the one that
+    /// expires.
+    #[tokio::test]
+    async fn a_settle_delay_requested_again_keeps_one_pending_expiry() {
+        use crate::device_support::MotorDeviceSupport;
+        use epics_base_rs::server::device_support::DeviceSupport;
+        const REQUESTS: u64 = 1000;
+        let state = accepting();
+        let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (motor_cmd_tx, _motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dev = MotorDeviceSupport::new(
+            Default::default(),
+            Duration::from_secs(1),
+            poll_cmd_tx,
+            motor_cmd_tx,
+            state.clone(),
+        );
+        let mut pulse = dev.io_intr_receiver().unwrap();
+        let mut rec = crate::MotorRecord::new();
+        let mut request = |id, duration| {
+            state.lock().unwrap().pending_actions = Some(DeviceActions {
+                schedule_delay: Some(DelayRequest { id, duration }),
+                ..Default::default()
+            });
+            dev.write(&mut rec).unwrap();
+        };
+        let held = Arc::strong_count(&state);
+        for id in 0..REQUESTS {
+            request(id, Duration::from_secs(1000));
+        }
+        assert_eq!(
+            Arc::strong_count(&state),
+            held,
+            "a superseded request holds the state"
+        );
+        request(REQUESTS, Duration::from_millis(1));
+        tokio::time::timeout(fact_budget::FACT_BUDGET, pulse.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.lock().unwrap().expired_delay_id, Some(REQUESTS));
     }
 }

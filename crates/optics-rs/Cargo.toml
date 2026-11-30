@@ -22,5 +22,6 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 [features]
 
 [dev-dependencies]
+record-seam-gate = { path = "../../tools/record-seam-gate" }
 tokio = { version = "1", features = ["full", "test-util"] }
 motor-rs = { workspace = true }

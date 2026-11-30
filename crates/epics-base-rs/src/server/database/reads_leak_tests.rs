@@ -106,3 +106,65 @@ async fn input_stage_reads_are_freed_every_cycle_body() {
         EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0, 4.0].into())
     );
 }
+
+const TIMER_DB: &str = r#"
+record(bo, "BO") { field(HIGH, "100000") }
+record(histogram, "H") { field(SDEL, "100000") }
+"#;
+
+const REARMS: usize = 1000;
+
+/// C `callbackRequestDelayed` on a pending `CALLBACK` restarts its one timer
+/// (`timer.cpp:65-126`), so re-arming a delayed callback N times leaves one
+/// pending entry, not N: neither the heap nor the database's references grow
+/// with the re-arms.
+#[test]
+fn delayed_callback_rearms_keep_one_timer_entry() {
+    crate::runtime::task::test_ioc_thread(|| {
+        crate::runtime::task::test_block_on(delayed_callback_rearms_keep_one_timer_entry_body())
+    });
+}
+
+async fn delayed_callback_rearms_keep_one_timer_entry_body() {
+    let (db, _) = IocBuilder::new()
+        .db_string(TIMER_DB, &HashMap::new())
+        .expect("db")
+        .build()
+        .await
+        .expect("ioc");
+    // bo `VAL=1` with HIGH > 0 arms its one-shot (`boRecord.c:257-262`); a
+    // histogram SDEL put re-arms its watchdog (`histogramRecord.c:282-285`).
+    let rearm = |field: &'static str, value: EpicsValue| {
+        let db = db.clone();
+        async move {
+            let rec = if field == "VAL" { "BO" } else { "H" };
+            db.put_record_field_from_ca(rec, field, value)
+                .await
+                .expect("put");
+        }
+    };
+    let arms = [
+        ("VAL", EpicsValue::Enum(1)),
+        ("SDEL", EpicsValue::Double(1e5)),
+    ];
+    for (field, value) in arms.clone() {
+        rearm(field, value).await;
+    }
+    for (field, value) in arms {
+        let refs = std::sync::Arc::strong_count(&db.inner);
+        let before = LIVE.with(Cell::get);
+        for _ in 0..REARMS {
+            rearm(field, value.clone()).await;
+        }
+        let grown = LIVE.with(Cell::get) - before;
+        assert!(
+            grown < REARMS as isize,
+            "{field}: {grown} B of heap grown over {REARMS} re-arms"
+        );
+        assert_eq!(
+            std::sync::Arc::strong_count(&db.inner),
+            refs,
+            "{field}: the re-arms left pending timers holding the database"
+        );
+    }
+}

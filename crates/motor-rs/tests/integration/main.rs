@@ -52,6 +52,7 @@ mod poll_params;
 mod poll_period;
 mod port_sets;
 mod rbv_deadband_at_move_start;
+mod record_seam_gate;
 mod rlnk_status_is_the_process_status;
 mod sim_motor_create;
 mod stored_accel;

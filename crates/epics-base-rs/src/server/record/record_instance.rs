@@ -5437,14 +5437,6 @@ pub struct RecordInstance {
     /// Bumped each process cycle. Spawned timers check this to avoid
     /// stale re-processes from accumulated timers.
     pub reprocess_generation: Arc<std::sync::atomic::AtomicU64>,
-    /// Generation counter for the monitor watchdog
-    /// ([`Record::watchdog_interval`] / [`Record::watchdog_fire`]), bumped by
-    /// each `PvDatabase::arm_watchdog` so a re-arm supersedes the tick already
-    /// in flight — C `callbackRequestDelayed` replacing an outstanding delayed
-    /// callback. Deliberately NOT `reprocess_generation`: C's histogram wdog is
-    /// its own `epicsCallback`, independent of the record's SDLY/async
-    /// re-entry, so an SDLY defer must not cancel the watchdog nor vice versa.
-    pub watchdog_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The fields no process cycle reads; see [`RecordCold`].
     cold: Box<RecordCold>,
     /// Test knob: run every cycle as [`CyclePlan::General`], the reference a
@@ -5698,8 +5690,9 @@ pub(crate) struct RecordCold {
     /// cycle's [`crate::server::record::ProcessAction::PutAfterEpilogue`], so
     /// no other cycle pays for it.
     alarm_reset: crate::server::recgbl::EventMask,
-    /// The timers [`crate::server::record::ProcessAction::DelayedCallbackAfter`]
-    /// arms, apart from `reprocess_generation`.
+    /// The record's delayed `CALLBACK`s: each
+    /// [`crate::server::record::ProcessAction::DelayedCallbackAfter`] one, the
+    /// re-entry and the monitor watchdog.
     delayed_callbacks: crate::server::database::DelayedCallbackTimers,
 }
 
@@ -8888,7 +8881,6 @@ impl RecordInstance {
             simpvt: false,
             suppress_subroutine_run: false,
             reprocess_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            watchdog_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             plan_rev: 1,
             cycle_plan: (0, CyclePlan::General, CycleFacts::default()),
             #[cfg(test)]
@@ -14569,7 +14561,6 @@ mod record_cell_layout_tests {
             dpvt,
             subroutine,
             reprocess_generation,
-            watchdog_generation,
             cold,
             plan_forced_general,
             ran_arm,

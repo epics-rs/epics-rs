@@ -268,31 +268,15 @@ impl Value {
             // arrays copy with element conversion, and Struct/Union/Any
             // (and their array forms) copy through.
             match &dst_desc {
-                FieldDesc::Scalar(t) => {
-                    if let PvField::Scalar(sv) = src_field {
-                        if let Some(coerced) = coerce_scalar(sv, *t, ScalarCopy::In) {
-                            let _ = self.write_scalar(&path, coerced);
-                        }
-                    }
-                }
-                FieldDesc::ScalarArray(t) => {
-                    let elems: Vec<ScalarValue> = match src_field {
-                        PvField::ScalarArray(v) => v.clone(),
-                        PvField::ScalarArrayTyped(a) => a.to_scalar_values(),
-                        _ => continue,
-                    };
-                    // pvxs converts element types and faults when a value
-                    // does not fit; we surface that as an error rather
-                    // than returning Ok after dropping the array.
-                    let converted = elems
-                        .iter()
-                        .map(|e| coerce_scalar(e, *t, ScalarCopy::In))
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| ValueError::NoConvert {
+                // pvxs rethrows the leaf's NoConvert (`data.cpp:750-752`).
+                FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_) => {
+                    let converted = copy_in_field(&dst_desc, src_field).ok_or_else(|| {
+                        ValueError::NoConvert {
                             path: path.clone(),
-                            target: format!("{t:?}[]"),
-                        })?;
-                    let _ = self.write_field(&path, PvField::ScalarArray(converted));
+                            target: dst_desc.to_string(),
+                        }
+                    })?;
+                    let _ = self.write_field(&path, converted);
                 }
                 // pvxs `copyIn` for a `Struct[]` destination enforces the
                 // destination element schema (data.cpp:617-642): any
@@ -623,13 +607,8 @@ impl Value {
         self.desc.bit_for_path(prefix)
     }
 
-    fn write_scalar(&mut self, path: &str, value: ScalarValue) -> Result<(), ValueError> {
-        self.write_field(path, PvField::Scalar(value))
-    }
-
     /// Replace the whole [`PvField`] at a dotted path, descending only
-    /// through structure nodes. Used by both scalar writes and the
-    /// compound-payload copy in [`Self::assign`].
+    /// through structure nodes, for [`Self::assign`].
     fn write_field(&mut self, path: &str, value: PvField) -> Result<(), ValueError> {
         let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
         Self::write_field_in(&mut self.field, &segs, value, path)
@@ -1113,6 +1092,159 @@ fn walk_leaf_paths(desc: &FieldDesc, prefix: &str) -> Vec<String> {
     out
 }
 
+/// pvxs `Value::copyIn` of `src` into an empty field of type `dst`, not a
+/// structure (`data.cpp:544-723`); `None` is its `NoConvert`. A
+/// structure, union, `any` or null is copied in as the value it holds
+/// ([`held`]): a union takes it as its member of that type, an `any`
+/// holds it, and no scalar or array field takes it (`:526-529`, `:659`).
+pub(crate) fn copy_in_field(dst: &FieldDesc, src: &PvField) -> Option<PvField> {
+    if let PvField::Structure(_) | PvField::Union { .. } | PvField::Variant(_) | PvField::Null = src
+    {
+        return match dst {
+            FieldDesc::Union { variants, .. } => {
+                let (ty, value) = held(src);
+                union_member_of_type(variants, &ty?, value)
+            }
+            FieldDesc::Variant if matches!(src, PvField::Union { .. }) => match held(src) {
+                (_, PvField::Null) => Some(PvField::Null),
+                (Some(ty), value) => Some(PvField::Variant(Box::new(VariantValue {
+                    desc: Some(ty),
+                    value: value.clone(),
+                }))),
+                (None, _) => None,
+            },
+            FieldDesc::Variant => Some(src.clone()),
+            _ => None,
+        };
+    }
+    match (dst, src) {
+        (FieldDesc::Scalar(t), PvField::Scalar(sv)) => {
+            coerce_scalar(sv, *t, ScalarCopy::In).map(PvField::Scalar)
+        }
+        // An empty array clears, whatever it held (`data.cpp:614-616`).
+        (FieldDesc::ScalarArray(_), src) if is_empty_array(src) => {
+            Some(PvField::ScalarArray(Vec::new()))
+        }
+        // As is (`data.cpp:646-648`).
+        (FieldDesc::ScalarArray(t), PvField::ScalarArrayTyped(a)) if a.scalar_type() == *t => {
+            Some(src.clone())
+        }
+        // `convertArr` casts each element, a real into a bool too
+        // (`sharedarray.cpp:161-167`): copyOut's rule, not copyIn's.
+        (FieldDesc::ScalarArray(t), PvField::ScalarArray(v)) => cast_elems(v, *t),
+        (FieldDesc::ScalarArray(t), PvField::ScalarArrayTyped(a)) => {
+            cast_elems(&a.to_scalar_values(), *t)
+        }
+        (FieldDesc::StructureArray { .. }, src) if is_empty_array(src) => {
+            Some(PvField::StructureArray(Vec::new()))
+        }
+        (FieldDesc::UnionArray { .. }, src) if is_empty_array(src) => {
+            Some(PvField::UnionArray(Vec::new()))
+        }
+        (FieldDesc::VariantArray, src) if is_empty_array(src) => {
+            Some(PvField::VariantArray(Vec::new()))
+        }
+        // An array of compounds of the same kind, as is: pvxs converts a
+        // structure or union element of another type (`data.cpp:617-642`),
+        // which this does not.
+        (FieldDesc::StructureArray { .. }, PvField::StructureArray(_))
+        | (FieldDesc::UnionArray { .. }, PvField::UnionArray(_))
+        | (FieldDesc::VariantArray, PvField::VariantArray(_)) => Some(src.clone()),
+        // An unselected union takes the first member that converts
+        // `src` (`data.cpp:704-721`).
+        (FieldDesc::Union { variants, .. }, _) => {
+            variants.iter().enumerate().find_map(|(i, (name, d))| {
+                copy_in_field(d, src).map(|v| PvField::Union {
+                    selector: i as i32,
+                    variant_name: name.clone(),
+                    value: Box::new(v),
+                })
+            })
+        }
+        (FieldDesc::Variant, _) => Some(src.clone()),
+        _ => None,
+    }
+}
+
+fn cast_elems(elems: &[ScalarValue], t: ScalarType) -> Option<PvField> {
+    elems
+        .iter()
+        .map(|e| coerce_scalar(e, t, ScalarCopy::Out))
+        .collect::<Option<Vec<_>>>()
+        .map(PvField::ScalarArray)
+}
+
+fn is_empty_array(f: &PvField) -> bool {
+    match f {
+        PvField::ScalarArray(v) => v.is_empty(),
+        PvField::ScalarArrayTyped(a) => a.is_empty(),
+        PvField::StructureArray(v) => v.is_empty(),
+        PvField::UnionArray(v) => v.is_empty(),
+        PvField::VariantArray(v) => v.is_empty(),
+        _ => false,
+    }
+}
+
+/// The type and value compound `pv` is copied in as: a union its
+/// selected member and an `any` its value, the `Value` its store holds,
+/// which pvxs's PutBuilder copies in (`clientget.cpp:33-34`,
+/// `data.cpp:663-687`); null none; a structure itself, as `Value::assign`
+/// copies one (`data.cpp:158-160`).
+fn held(pv: &PvField) -> (Option<FieldDesc>, &PvField) {
+    static NULL: PvField = PvField::Null;
+    match pv {
+        PvField::Union {
+            selector, value, ..
+        } if *selector >= 0 => match &**value {
+            // A null `any` member is still of type `any`.
+            PvField::Variant(_) => (Some(FieldDesc::Variant), value),
+            v => (v.wire_descriptor(), v),
+        },
+        PvField::Variant(v) if v.desc.is_some() => (v.desc.clone(), &v.value),
+        PvField::Union { .. } | PvField::Variant(_) | PvField::Null => (None, &NULL),
+        _ => (pv.wire_descriptor(), pv),
+    }
+}
+
+/// `value` of type `ty` as the member of union `variants` of that type,
+/// the first in member order: pvxs `copyIn` compares types with `_equal`
+/// (`data.cpp:325-370`, `:683-702`), which ignores structure ids.
+fn union_member_of_type(
+    variants: &[(String, FieldDesc)],
+    ty: &FieldDesc,
+    value: &PvField,
+) -> Option<PvField> {
+    let i = variants.iter().position(|(_, d)| same_type(ty, d))?;
+    Some(PvField::Union {
+        selector: i as i32,
+        variant_name: variants[i].0.clone(),
+        value: Box::new(value.clone()),
+    })
+}
+
+/// pvxs `Value::_equal` (`data.cpp:325-370`): the same kinds and member
+/// names in the same order at every depth, ids not compared.
+fn same_type(a: &FieldDesc, b: &FieldDesc) -> bool {
+    let members = |x: &[(String, FieldDesc)], y: &[(String, FieldDesc)]| {
+        x.len() == y.len()
+            && x.iter()
+                .zip(y)
+                .all(|((n, d), (m, e))| n == m && same_type(d, e))
+    };
+    match (a, b) {
+        (FieldDesc::Structure { fields: x, .. }, FieldDesc::Structure { fields: y, .. })
+        | (
+            FieldDesc::StructureArray { fields: x, .. },
+            FieldDesc::StructureArray { fields: y, .. },
+        ) => members(x, y),
+        (FieldDesc::Union { variants: x, .. }, FieldDesc::Union { variants: y, .. })
+        | (FieldDesc::UnionArray { variants: x, .. }, FieldDesc::UnionArray { variants: y, .. }) => {
+            members(x, y)
+        }
+        _ => a == b,
+    }
+}
+
 /// Which way a scalar crosses a pvxs `Value`: `In` is `copyIn`, a store into
 /// a field (`set`, `assign`, a put); `Out` is `copyOut`, a read of one
 /// (`get_as`, pvxs `as<T>()`).
@@ -1132,10 +1264,14 @@ pub(crate) fn coerce_scalar(
 ) -> Option<ScalarValue> {
     use ScalarValue::*;
     let as_i64: Option<i64> = match sv {
+        // As is, a string's bytes too (`data.cpp:599`).
+        _ if sv.scalar_type() == target => return Some(sv.clone()),
         // The same parse on both sides (`data.cpp:442-463`, `:525`).
         String(s) => {
             return crate::pvdata::convert::scalar_from_str(target, &s.as_str_lossy()).ok();
         }
+        // A string target takes the text form and no number.
+        _ if target == ScalarType::String => return Some(String(text_form(sv).into())),
         Boolean(b) => Some(if *b { 1 } else { 0 }),
         Byte(x) => Some(*x as i64),
         Short(x) => Some(*x as i64),
@@ -1169,21 +1305,6 @@ pub(crate) fn coerce_scalar(
         ULong(x) => Some(*x as f64),
         _ => as_i64.map(|i| i as f64),
     };
-    let as_string: std::string::String = match sv {
-        Boolean(b) => b.to_string(),
-        Byte(x) => x.to_string(),
-        Short(x) => x.to_string(),
-        Int(x) => x.to_string(),
-        Long(x) => x.to_string(),
-        UByte(x) => x.to_string(),
-        UShort(x) => x.to_string(),
-        UInt(x) => x.to_string(),
-        ULong(x) => x.to_string(),
-        // `SB()<<double` (`data.cpp:602`).
-        Float(x) => crate::pvdata::fmt::render_real(f64::from(*x)),
-        Double(x) => crate::pvdata::fmt::render_real(*x),
-        String(s) => s.as_str_lossy().into_owned(),
-    };
     Some(match target {
         // pvxs `copyIn` into a bool takes a bool or an integer; a real has no
         // arm (`data.cpp:579-593`). `copyOut` casts it, `bool(src)`
@@ -1204,8 +1325,28 @@ pub(crate) fn coerce_scalar(
         ScalarType::ULong => ULong(as_u64?),
         ScalarType::Float => Float(as_f64? as f32),
         ScalarType::Double => Double(as_f64?),
-        ScalarType::String => String(as_string.into()),
+        ScalarType::String => String(text_form(sv).into()),
     })
+}
+
+/// `SB()<<` of `sv`, the text a scalar takes in a string field.
+fn text_form(sv: &ScalarValue) -> std::string::String {
+    use ScalarValue::*;
+    match sv {
+        Boolean(b) => b.to_string(),
+        Byte(x) => x.to_string(),
+        Short(x) => x.to_string(),
+        Int(x) => x.to_string(),
+        Long(x) => x.to_string(),
+        UByte(x) => x.to_string(),
+        UShort(x) => x.to_string(),
+        UInt(x) => x.to_string(),
+        ULong(x) => x.to_string(),
+        // `SB()<<double` (`data.cpp:602`).
+        Float(x) => crate::pvdata::fmt::render_real(f64::from(*x)),
+        Double(x) => crate::pvdata::fmt::render_real(*x),
+        String(s) => s.as_str_lossy().into_owned(),
+    }
 }
 
 // ── from/into conversion traits ──────────────────────────────────────────

@@ -909,27 +909,7 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<crate::client_native::ops_v2::MarkedRead> {
         let ch = self.channel(pv_name).await?;
-        let bytes = self.encode_pv_request(&ch, pv_request).await?;
-        crate::client_native::ops_v2::op_get_raw_marked(&ch, &bytes, self.inner.timeout).await
-    }
-
-    /// Serialize a decoded pvRequest in the channel connection's negotiated
-    /// byte order — the INIT-time encoding every request-carrying op shares.
-    async fn encode_pv_request(
-        &self,
-        ch: &std::sync::Arc<crate::client_native::channel::Channel>,
-        pv_request: &crate::pvdata::PvField,
-    ) -> PvaResult<Vec<u8>> {
-        let order =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order();
-        let mut bytes = Vec::new();
-        let desc = pv_request.descriptor();
-        crate::pvdata::encode::encode_type_desc(&desc, order, &mut bytes);
-        crate::pvdata::encode::encode_pv_field(pv_request, &desc, order, &mut bytes);
-        Ok(bytes)
+        crate::client_native::ops_v2::op_get_raw_marked(&ch, pv_request, self.inner.timeout).await
     }
 
     /// GET carrying the caller's decoded pvRequest (e.g. a PVA gateway's
@@ -952,8 +932,7 @@ impl PvaClient {
         pv_request: &crate::pvdata::PvField,
     ) -> PvaResult<(FieldDesc, PvField)> {
         let ch = self.channel(pv_name).await?;
-        let bytes = self.encode_pv_request(&ch, pv_request).await?;
-        crate::client_native::ops_v2::op_get_raw(&ch, &bytes, self.inner.timeout).await
+        crate::client_native::ops_v2::op_get_raw(&ch, pv_request, self.inner.timeout).await
     }
 
     /// I-3: explicit "connect, then return" — wait for the named
@@ -1151,16 +1130,8 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<PvGetResult> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
         let (introspection, value) =
-            crate::client_native::ops_v2::op_get_raw(&ch, &bytes, self.inner.timeout).await?;
+            crate::client_native::ops_v2::op_get_raw(&ch, request, self.inner.timeout).await?;
         let server_addr = match ch.current_state() {
             super::channel::ChannelState::Active { server, .. } => server.addr,
             _ => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -1379,32 +1350,13 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        match request {
-            None => {
-                crate::client_native::ops_v2::op_put_tokens(&ch, tokens, None, self.inner.timeout)
-                    .await
-            }
-            Some(req) => {
-                let big_endian = matches!(
-                    crate::client_native::ops_v2::ensure_active_with_op_timeout(
-                        &ch,
-                        self.inner.timeout
-                    )
-                    .await?
-                    .0
-                    .byte_order(),
-                    crate::proto::ByteOrder::Big
-                );
-                let bytes = req.encode(big_endian);
-                crate::client_native::ops_v2::op_put_tokens(
-                    &ch,
-                    tokens,
-                    Some(&bytes),
-                    self.inner.timeout,
-                )
-                .await
-            }
-        }
+        crate::client_native::ops_v2::op_put_tokens(
+            &ch,
+            tokens,
+            request.map(|r| r as _),
+            self.inner.timeout,
+        )
+        .await
     }
 
     /// PUT the raw `pvput` CLI value tokens, deferring every
@@ -1425,32 +1377,13 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        match request {
-            None => {
-                crate::client_native::ops_v2::op_put_args(&ch, tokens, None, self.inner.timeout)
-                    .await
-            }
-            Some(req) => {
-                let big_endian = matches!(
-                    crate::client_native::ops_v2::ensure_active_with_op_timeout(
-                        &ch,
-                        self.inner.timeout
-                    )
-                    .await?
-                    .0
-                    .byte_order(),
-                    crate::proto::ByteOrder::Big
-                );
-                let bytes = req.encode(big_endian);
-                crate::client_native::ops_v2::op_put_args(
-                    &ch,
-                    tokens,
-                    Some(&bytes),
-                    self.inner.timeout,
-                )
-                .await
-            }
-        }
+        crate::client_native::ops_v2::op_put_args(
+            &ch,
+            tokens,
+            request.map(|r| r as _),
+            self.inner.timeout,
+        )
+        .await
     }
 
     /// Value-only read-modify-write — fetch the channel's `.value`
@@ -1534,12 +1467,6 @@ impl PvaClient {
     /// `record[process=true]` to request a synchronous PROC after the
     /// PUT — RPC-like semantics for IOCs that have side effects on
     /// process. pvxs `Context::put(name).pvRequest(...)` parity.
-    ///
-    /// **Endian caveat**: the pvRequest is encoded once against the
-    /// current server's byte order. PUT is a one-shot op so reconnect
-    /// to a different-endian server isn't possible mid-call, but the
-    /// monitor variant inherits this constraint — see
-    /// [`Self::pvmonitor_with_request`].
     pub async fn pvput_with_request(
         &self,
         pv_name: &str,
@@ -1547,15 +1474,7 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
-        crate::client_native::ops_v2::op_put_raw(&ch, &bytes, value_str, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_raw(&ch, request, value_str, self.inner.timeout).await
     }
 
     /// PUT that writes no field — an empty changed bitset under
@@ -1570,15 +1489,7 @@ impl PvaClient {
         request: &crate::pv_request::PvRequestExpr,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
-        crate::client_native::ops_v2::op_put_empty(&ch, &bytes, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_empty(&ch, request, self.inner.timeout).await
     }
 
     /// PUT a dotted-path sub-field using a custom pvRequest. Combines
@@ -1595,18 +1506,10 @@ impl PvaClient {
         value_str: &str,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
         crate::client_native::ops_v2::op_put_field_with_request(
             &ch,
             field_path,
-            &bytes,
+            request,
             value_str,
             self.inner.timeout,
         )
@@ -1626,26 +1529,10 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let req_bytes = match request {
-            Some(req) => {
-                let big_endian = matches!(
-                    crate::client_native::ops_v2::ensure_active_with_op_timeout(
-                        &ch,
-                        self.inner.timeout
-                    )
-                    .await?
-                    .0
-                    .byte_order(),
-                    crate::proto::ByteOrder::Big
-                );
-                Some(req.encode(big_endian))
-            }
-            None => None,
-        };
         crate::client_native::ops_v2::op_put_fields(
             &ch,
             assignments,
-            req_bytes.as_deref(),
+            request.map(|r| r as _),
             self.inner.timeout,
         )
         .await
@@ -1670,26 +1557,10 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let req_bytes = match request {
-            Some(req) => {
-                let big_endian = matches!(
-                    crate::client_native::ops_v2::ensure_active_with_op_timeout(
-                        &ch,
-                        self.inner.timeout
-                    )
-                    .await?
-                    .0
-                    .byte_order(),
-                    crate::proto::ByteOrder::Big
-                );
-                Some(req.encode(big_endian))
-            }
-            None => None,
-        };
         crate::client_native::ops_v2::op_put_fields_typed(
             &ch,
             assignments,
-            req_bytes.as_deref(),
+            request.map(|r| r as _),
             self.inner.timeout,
         )
         .await
@@ -1741,15 +1612,8 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
-        crate::client_native::ops_v2::op_put_value_raw(&ch, &bytes, value, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value_raw(&ch, request, value, self.inner.timeout)
+            .await
     }
 
     /// Like [`Self::pvput_pv_field_with_request`] but takes the PUT INIT
@@ -1767,16 +1631,8 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let order =
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order();
-        let mut bytes = Vec::new();
-        let desc = pv_request.descriptor();
-        crate::pvdata::encode::encode_type_desc(&desc, order, &mut bytes);
-        crate::pvdata::encode::encode_pv_field(pv_request, &desc, order, &mut bytes);
-        crate::client_native::ops_v2::op_put_value_raw(&ch, &bytes, value, self.inner.timeout).await
+        crate::client_native::ops_v2::op_put_value_raw(&ch, pv_request, value, self.inner.timeout)
+            .await
     }
 
     /// PUT a pre-built [`PvField`] into a single dotted-path sub-field
@@ -1800,18 +1656,10 @@ impl PvaClient {
         value: &crate::pvdata::PvField,
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
-        let big_endian = matches!(
-            crate::client_native::ops_v2::ensure_active_with_op_timeout(&ch, self.inner.timeout)
-                .await?
-                .0
-                .byte_order(),
-            crate::proto::ByteOrder::Big
-        );
-        let bytes = request.encode(big_endian);
         crate::client_native::ops_v2::op_put_value_field_with_request(
             &ch,
             field_path,
-            &bytes,
+            request,
             value,
             self.inner.timeout,
         )
@@ -1926,17 +1774,6 @@ impl PvaClient {
         F: FnMut(&PvField) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        // Distinct from the one-shot pre-reads: a monitor's
-        // resolve is NOT bounded by `op_timeout`. `pvmonitor*` stays
-        // pending until the server answers (or the caller drops the
-        // future); its natural cancel path is `SubscriptionHandle` drop,
-        // matching the reconnect loop inside `op_monitor_raw`. Bounding
-        // it would fail a live-but-slow monitor at `op_timeout` instead
-        // of retrying — wrong for a long-lived subscription.
-        let big_endian = matches!(
-            ch.ensure_active().await?.0.byte_order(),
-            crate::proto::ByteOrder::Big
-        );
         // Flow control comes from the SAME request the wire bytes are
         // built from: `record._options.{pipeline,queueSize,ackAny}`
         // drive the INIT pipeline bit / `nack` trailer and the ACK
@@ -1948,10 +1785,12 @@ impl PvaClient {
             &request.record_options,
             self.inner.pipeline_size,
         );
-        let bytes = request.encode(big_endian);
-        crate::client_native::ops_v2::op_monitor_raw(&ch, bytes, flow, move |_desc, value| {
-            callback(value)
-        })
+        crate::client_native::ops_v2::op_monitor_raw(
+            &ch,
+            Box::new(request.clone()),
+            flow,
+            move |_desc, value| callback(value),
+        )
         .await
     }
 
@@ -2044,24 +1883,23 @@ impl PvaClient {
         F: FnMut(MonitorEvent) + Send + 'static,
     {
         let ch = self.channel(pv_name).await?;
-        let (raw_pv_req, flow) = match request {
+        let (request, flow): (
+            Option<Box<dyn crate::client_native::ops_v2::EncodePvRequest>>,
+            _,
+        ) = match request {
             Some(req) => {
-                let big_endian = matches!(
-                    ch.ensure_active().await?.0.byte_order(),
-                    crate::proto::ByteOrder::Big
-                );
                 let flow = crate::client_native::ops_v2::MonitorFlow::from_record_options(
                     &req.record_options,
                     self.inner.pipeline_size,
                 );
-                (Some(req.encode(big_endian)), flow)
+                (Some(Box::new(req.clone())), flow)
             }
             None => (
                 None,
                 crate::client_native::ops_v2::MonitorFlow::window(self.inner.pipeline_size),
             ),
         };
-        op_monitor_events(&ch, raw_pv_req, flow, mask, callback).await
+        op_monitor_events(&ch, request, flow, mask, callback).await
     }
 
     /// Fetch the channel's introspection (FieldDesc) using PVA's
@@ -2471,15 +2309,9 @@ impl PvaClient {
                     // the cached warm GET this `warm` was
                     // taken from already became stale (server send
                     // failed). Restoring it later would re-use the
-                    // dead (sid, ioid) on the next pvget_many call.
-                    // Mark the cache as gone here so the loop below
-                    // skips the restore. Mirror pvxs `clientget.cpp:
-                    // 188-200`: on send failure, clear the reusable
-                    // slot so the next call falls back to a cold
-                    // INIT.
-                    let _ = req.warm.server.upgrade().map(|srv| {
-                        srv.unregister_ioid(req.warm.ioid);
-                    });
+                    // dead (sid, ioid) on the next pvget_many call,
+                    // so the loop below drops it instead, which ends
+                    // its op.
                     results[req.idx] = Err(PvaError::Protocol("server send failed".into()));
                 }
             }
@@ -2506,9 +2338,9 @@ impl PvaClient {
             // predicate is the dedicated `failed_warm` set — using
             // `results[idx].is_err()` here would skip every warm request
             // because the result vector starts as `Err(Timeout)`.
-            // Phase-2 already cleared the oneshot slot and unregistered
-            // the IOID for these failed reqs, so the cache is correctly
-            // not restored (the `warm` is dropped here).
+            // Phase-2 already cleared the oneshot slot for these failed
+            // reqs; the cache is not restored and dropping `warm` here
+            // ends its op.
             if failed_warm.contains(&wi) {
                 continue;
             }
@@ -2550,17 +2382,6 @@ impl PvaClient {
             // implicit abandon.
             if value.is_ok() {
                 *channel.cached_get.lock() = Some(warm);
-            } else {
-                // Tear down the abandoned (sid, ioid) — best effort.
-                let order = warm.server.upgrade().map(|srv| srv.byte_order());
-                if let (Some(srv), Some(order)) = (warm.server.upgrade(), order) {
-                    let codec = crate::codec::PvaCodec {
-                        big_endian: matches!(order, crate::proto::ByteOrder::Big),
-                    };
-                    let dr = codec.build_destroy_request(warm.sid, warm.ioid);
-                    let _ = srv.send_sync(dr);
-                    srv.unregister_ioid(warm.ioid);
-                }
             }
             results[idx] = value;
         }
@@ -3398,8 +3219,8 @@ mod tests {
     /// against a never-resolving server must fail at the operation-level
     /// timeout, NOT hang. This is the bypass the 200 ms
     /// `MULTI_SERVER_WINDOW` removal exposed — `pvconnect` (connect-and-
-    /// return) and `pvget*`/`pvput*` (byte-order pre-read before encoding
-    /// the pvRequest) each awaited a bare `ensure_active()`, which has no
+    /// return) and `pvget*`/`pvput*` (then a byte-order pre-read before
+    /// encoding the pvRequest) each awaited a bare `ensure_active()`, which has no
     /// timeout once the inner cap is gone. The fix routes every one-shot
     /// resolve through `ops_v2::ensure_active_with_op_timeout`. Pre-fix
     /// these hung indefinitely (the original symptom was four pvalink
@@ -3451,8 +3272,7 @@ mod tests {
             "pvconnect must wait the op timeout, got {connect_elapsed:?}"
         );
 
-        // 2) byte-order pre-read path (pvget_with_request resolves the
-        //    channel's byte order before encoding the pvRequest).
+        // 2) a request-carrying GET.
         let req = crate::pv_request::PvRequestBuilder::new()
             .field("value")
             .build();
@@ -3463,7 +3283,7 @@ mod tests {
         )
         .await
         .expect(
-            "pvget_with_request hung past 20 s — the byte-order pre-read \
+            "pvget_with_request hung past 20 s — the request-carrying GET \
              bypassed the op-timeout owner",
         );
         let get_elapsed = t1.elapsed();

@@ -167,6 +167,17 @@ pub(crate) struct CachedGet {
         Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<super::server_conn::Reply>>>>,
 }
 
+/// A cached op that is not put back is abandoned however it left the
+/// cache, so it ends here, as pvxs `_cancel` ends an op
+/// (`clientget.cpp:198-209`).
+impl Drop for CachedGet {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.upgrade() {
+            server.cancel_op(self.ioid);
+        }
+    }
+}
+
 /// How a channel resolves its PV name to a server address.
 enum Resolver {
     /// Use the SearchEngine — full UDP search + retry + beacon listener.

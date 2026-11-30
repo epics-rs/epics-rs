@@ -4600,23 +4600,18 @@ fn typed_into_field(
 /// structure, as `linkBuildPut` does (`pvalink_channel.cpp:147-178`): an
 /// array field takes the array, a scalar field the first element
 /// converted (`data.cpp:535-593`), and `None` for an empty array, which
-/// pvxs skips. A scalar field takes no other compound and an array field
-/// no structure (`data.cpp:518-532`, `:659`); a union takes a structure as
-/// its member of that type ([`union_member_of_type`]); an `any` holds
-/// anything.
+/// pvxs skips. A scalar field takes no compound (`data.cpp:518-532`);
+/// any other field takes `pv` as pvxs `copyIn` copies it
+/// ([`copy_in_field`](crate::pvdata::copy_in_field)), a scalar into an
+/// array field as a one-element array.
 fn typed_leaf_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
-        return match (desc, pv) {
-            (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) => {
-                Ok(Some(PvField::ScalarArray(vec![sv.clone()])))
-            }
-            (FieldDesc::Union { variants, .. }, PvField::Structure(_)) => {
-                union_member_of_type(variants, pv).map(Some)
-            }
-            (FieldDesc::Variant, _) => Ok(Some(pv.clone())),
-            (_, PvField::Structure(_)) => Err(refused(desc, pv)),
-            _ => Ok(Some(pv.clone())),
-        };
+        if let (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) = (desc, pv) {
+            return Ok(Some(PvField::ScalarArray(vec![sv.clone()])));
+        }
+        return crate::pvdata::copy_in_field(desc, pv)
+            .map(Some)
+            .ok_or_else(|| refused(desc, pv));
     };
     let sv = match pv {
         PvField::Scalar(sv) => sv.clone(),
@@ -4646,51 +4641,14 @@ fn typed_leaf_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvF
         })
 }
 
-/// pvxs `NoConvert` for compound `pv` into field `desc`.
+/// pvxs `NoConvert` for `pv` into field `desc`, worded as `copyIn`
+/// words it (`data.cpp:659`, `:702`, `:721`).
 #[cold]
 fn refused(desc: &FieldDesc, pv: &PvField) -> PvaError {
-    PvaError::InvalidValue(format!("Unable to assign {desc} with {}", pv.descriptor()))
-}
-
-/// Structure `pv` as the member of union `variants` of its type, the
-/// first in member order: pvxs `copyIn` compares types with `_equal`
-/// (`data.cpp:325-370`, `:683-702`), which ignores structure ids; none is
-/// an error.
-fn union_member_of_type(variants: &[(String, FieldDesc)], pv: &PvField) -> PvaResult<PvField> {
-    let ty = pv.wire_descriptor();
-    variants
-        .iter()
-        .enumerate()
-        .find(|(_, (_, d))| ty.as_ref().is_some_and(|ty| same_type(ty, d)))
-        .map(|(i, (name, _))| PvField::Union {
-            selector: i as i32,
-            variant_name: name.clone(),
-            value: Box::new(pv.clone()),
-        })
-        .ok_or_else(|| PvaError::InvalidValue("Unsupported assignment to unselected union".into()))
-}
-
-/// pvxs `Value::_equal` (`data.cpp:325-370`): the same kinds and member
-/// names in the same order at every depth, ids not compared.
-fn same_type(a: &FieldDesc, b: &FieldDesc) -> bool {
-    let members = |x: &[(String, FieldDesc)], y: &[(String, FieldDesc)]| {
-        x.len() == y.len()
-            && x.iter()
-                .zip(y)
-                .all(|((n, d), (m, e))| n == m && same_type(d, e))
-    };
-    match (a, b) {
-        (FieldDesc::Structure { fields: x, .. }, FieldDesc::Structure { fields: y, .. })
-        | (
-            FieldDesc::StructureArray { fields: x, .. },
-            FieldDesc::StructureArray { fields: y, .. },
-        ) => members(x, y),
-        (FieldDesc::Union { variants: x, .. }, FieldDesc::Union { variants: y, .. })
-        | (FieldDesc::UnionArray { variants: x, .. }, FieldDesc::UnionArray { variants: y, .. }) => {
-            members(x, y)
-        }
-        _ => a == b,
-    }
+    PvaError::InvalidValue(match desc {
+        FieldDesc::Union { .. } => "Unsupported assignment to unselected union".into(),
+        _ => format!("Unable to assign {desc} with {}", pv.descriptor()),
+    })
 }
 
 /// The descriptor at a dotted field path inside `desc`, or `None` when a
@@ -7313,6 +7271,124 @@ mod tests {
             matches!(err, PvaError::InvalidValue(ref m) if m.contains("unselected union")),
             "{err:?}"
         );
+    }
+
+    /// A typed leaf into an array or union field of another kind is not
+    /// sent as an empty array or a null union: pvxs `copyIn` refuses the
+    /// first two (data.cpp:659) and stores the third into the first union
+    /// member it converts into (data.cpp:704-721).
+    #[test]
+    fn b109_typed_put_into_a_mismatched_compound_is_not_sent_empty() {
+        use crate::pvdata::encode::encode_pv_field;
+        let s = |n: &str| n.to_string();
+        let union_desc = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                (s("d"), FieldDesc::Scalar(ScalarType::Double)),
+                (s("s"), FieldDesc::Scalar(ScalarType::String)),
+            ],
+        };
+        let fields = vec![
+            (
+                s("sa"),
+                FieldDesc::StructureArray {
+                    struct_id: String::new(),
+                    fields: vec![(s("a"), FieldDesc::Scalar(ScalarType::Int))].into(),
+                },
+            ),
+            (s("arr"), FieldDesc::ScalarArray(ScalarType::Double)),
+            (s("u"), union_desc.clone()),
+        ];
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields.clone().into(),
+        };
+        let desc_of = |name: &str| fields.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        // The bytes `name` goes out as in the delta built from `leaf`.
+        let wire = |name: &str, leaf: PvField| -> PvaResult<Vec<u8>> {
+            let (v, _) = build_field_delta(&intro, &[(s(name), PutLeaf::Typed(leaf))])?;
+            let PvField::Structure(st) = v else {
+                panic!("delta is not a structure")
+            };
+            let mut out = Vec::new();
+            encode_pv_field(
+                st.get_field(name).unwrap(),
+                &desc_of(name),
+                ByteOrder::Little,
+                &mut out,
+            );
+            Ok(out)
+        };
+        let int7 = || PvField::Scalar(ScalarValue::Int(7));
+        let union_val = PvField::Union {
+            selector: 0,
+            variant_name: s("d"),
+            value: Box::new(PvField::Scalar(ScalarValue::Double(1.0))),
+        };
+        let mut wrong = Vec::new();
+        for (name, leaf) in [("sa", int7()), ("arr", union_val)] {
+            if let Ok(bytes) = wire(name, leaf) {
+                wrong.push(format!("{name}: Ok, sent as {bytes:02x?}, want NoConvert"));
+            }
+        }
+        let mut want = vec![0x00];
+        want.extend_from_slice(&7.0f64.to_le_bytes());
+        match wire("u", int7()) {
+            Ok(bytes) if bytes == want => {}
+            other => wrong.push(format!(
+                "u: {other:02x?}, want {want:02x?} (member d = 7.0)"
+            )),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A union takes the first member a value converts into
+    /// (data.cpp:704-721): the text "2" selects `d` as 2.0, and a
+    /// double[] converts into neither scalar member, so NoConvert.
+    #[test]
+    fn b109_scalar_or_array_into_a_union_selects_the_first_member_it_converts_into() {
+        use crate::pvdata::encode::encode_pv_field;
+        let s = |n: &str| n.to_string();
+        let union_desc = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![
+                (s("d"), FieldDesc::Scalar(ScalarType::Double)),
+                (s("s"), FieldDesc::Scalar(ScalarType::String)),
+            ],
+        };
+        let intro = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(s("u"), union_desc.clone())].into(),
+        };
+        let wire = |leaf: PvField| -> PvaResult<Vec<u8>> {
+            let (v, _) = build_field_delta(&intro, &[(s("u"), PutLeaf::Typed(leaf))])?;
+            let PvField::Structure(st) = v else {
+                panic!("delta is not a structure")
+            };
+            let mut out = Vec::new();
+            encode_pv_field(
+                st.get_field("u").unwrap(),
+                &union_desc,
+                ByteOrder::Little,
+                &mut out,
+            );
+            Ok(out)
+        };
+        let mut wrong = Vec::new();
+        let mut want = vec![0x00];
+        want.extend_from_slice(&2.0f64.to_le_bytes());
+        match wire(PvField::Scalar(ScalarValue::String("2".into()))) {
+            Ok(bytes) if bytes == want => {}
+            other => wrong.push(format!(
+                "\"2\": {other:02x?}, want {want:02x?} (member d = 2.0)"
+            )),
+        }
+        if let Ok(bytes) = wire(PvField::ScalarArray(vec![ScalarValue::Double(1.0)])) {
+            wrong.push(format!(
+                "double[]: Ok, sent as {bytes:02x?}, want NoConvert"
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A PUT applies its assignments in key order whatever their call

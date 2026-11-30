@@ -1092,10 +1092,31 @@ fn walk_leaf_paths(desc: &FieldDesc, prefix: &str) -> Vec<String> {
     out
 }
 
-/// pvxs `Value::copyIn` of `src` into a scalar or scalar-array field of
-/// type `dst` (`data.cpp:544-659`); `None` is its `NoConvert`. A compound
-/// field takes a compound value by descriptor, which `src` does not carry.
+/// pvxs `Value::copyIn` of `src` into an empty field of type `dst`, not a
+/// structure (`data.cpp:544-723`); `None` is its `NoConvert`. A
+/// structure, union, `any` or null is copied in as the value it holds
+/// ([`held`]): a union takes it as its member of that type, an `any`
+/// holds it, and no scalar or array field takes it (`:526-529`, `:659`).
 pub(crate) fn copy_in_field(dst: &FieldDesc, src: &PvField) -> Option<PvField> {
+    if let PvField::Structure(_) | PvField::Union { .. } | PvField::Variant(_) | PvField::Null = src
+    {
+        return match dst {
+            FieldDesc::Union { variants, .. } => {
+                let (ty, value) = held(src);
+                union_member_of_type(variants, &ty?, value)
+            }
+            FieldDesc::Variant if matches!(src, PvField::Union { .. }) => match held(src) {
+                (_, PvField::Null) => Some(PvField::Null),
+                (Some(ty), value) => Some(PvField::Variant(Box::new(VariantValue {
+                    desc: Some(ty),
+                    value: value.clone(),
+                }))),
+                (None, _) => None,
+            },
+            FieldDesc::Variant => Some(src.clone()),
+            _ => None,
+        };
+    }
     match (dst, src) {
         (FieldDesc::Scalar(t), PvField::Scalar(sv)) => {
             coerce_scalar(sv, *t, ScalarCopy::In).map(PvField::Scalar)
@@ -1114,6 +1135,33 @@ pub(crate) fn copy_in_field(dst: &FieldDesc, src: &PvField) -> Option<PvField> {
         (FieldDesc::ScalarArray(t), PvField::ScalarArrayTyped(a)) => {
             cast_elems(&a.to_scalar_values(), *t)
         }
+        (FieldDesc::StructureArray { .. }, src) if is_empty_array(src) => {
+            Some(PvField::StructureArray(Vec::new()))
+        }
+        (FieldDesc::UnionArray { .. }, src) if is_empty_array(src) => {
+            Some(PvField::UnionArray(Vec::new()))
+        }
+        (FieldDesc::VariantArray, src) if is_empty_array(src) => {
+            Some(PvField::VariantArray(Vec::new()))
+        }
+        // An array of compounds of the same kind, as is: pvxs converts a
+        // structure or union element of another type (`data.cpp:617-642`),
+        // which this does not.
+        (FieldDesc::StructureArray { .. }, PvField::StructureArray(_))
+        | (FieldDesc::UnionArray { .. }, PvField::UnionArray(_))
+        | (FieldDesc::VariantArray, PvField::VariantArray(_)) => Some(src.clone()),
+        // An unselected union takes the first member that converts
+        // `src` (`data.cpp:704-721`).
+        (FieldDesc::Union { variants, .. }, _) => {
+            variants.iter().enumerate().find_map(|(i, (name, d))| {
+                copy_in_field(d, src).map(|v| PvField::Union {
+                    selector: i as i32,
+                    variant_name: name.clone(),
+                    value: Box::new(v),
+                })
+            })
+        }
+        (FieldDesc::Variant, _) => Some(src.clone()),
         _ => None,
     }
 }
@@ -1134,6 +1182,66 @@ fn is_empty_array(f: &PvField) -> bool {
         PvField::UnionArray(v) => v.is_empty(),
         PvField::VariantArray(v) => v.is_empty(),
         _ => false,
+    }
+}
+
+/// The type and value compound `pv` is copied in as: a union its
+/// selected member and an `any` its value, the `Value` its store holds,
+/// which pvxs's PutBuilder copies in (`clientget.cpp:33-34`,
+/// `data.cpp:663-687`); null none; a structure itself, as `Value::assign`
+/// copies one (`data.cpp:158-160`).
+fn held(pv: &PvField) -> (Option<FieldDesc>, &PvField) {
+    static NULL: PvField = PvField::Null;
+    match pv {
+        PvField::Union {
+            selector, value, ..
+        } if *selector >= 0 => match &**value {
+            // A null `any` member is still of type `any`.
+            PvField::Variant(_) => (Some(FieldDesc::Variant), value),
+            v => (v.wire_descriptor(), v),
+        },
+        PvField::Variant(v) if v.desc.is_some() => (v.desc.clone(), &v.value),
+        PvField::Union { .. } | PvField::Variant(_) | PvField::Null => (None, &NULL),
+        _ => (pv.wire_descriptor(), pv),
+    }
+}
+
+/// `value` of type `ty` as the member of union `variants` of that type,
+/// the first in member order: pvxs `copyIn` compares types with `_equal`
+/// (`data.cpp:325-370`, `:683-702`), which ignores structure ids.
+fn union_member_of_type(
+    variants: &[(String, FieldDesc)],
+    ty: &FieldDesc,
+    value: &PvField,
+) -> Option<PvField> {
+    let i = variants.iter().position(|(_, d)| same_type(ty, d))?;
+    Some(PvField::Union {
+        selector: i as i32,
+        variant_name: variants[i].0.clone(),
+        value: Box::new(value.clone()),
+    })
+}
+
+/// pvxs `Value::_equal` (`data.cpp:325-370`): the same kinds and member
+/// names in the same order at every depth, ids not compared.
+fn same_type(a: &FieldDesc, b: &FieldDesc) -> bool {
+    let members = |x: &[(String, FieldDesc)], y: &[(String, FieldDesc)]| {
+        x.len() == y.len()
+            && x.iter()
+                .zip(y)
+                .all(|((n, d), (m, e))| n == m && same_type(d, e))
+    };
+    match (a, b) {
+        (FieldDesc::Structure { fields: x, .. }, FieldDesc::Structure { fields: y, .. })
+        | (
+            FieldDesc::StructureArray { fields: x, .. },
+            FieldDesc::StructureArray { fields: y, .. },
+        ) => members(x, y),
+        (FieldDesc::Union { variants: x, .. }, FieldDesc::Union { variants: y, .. })
+        | (FieldDesc::UnionArray { variants: x, .. }, FieldDesc::UnionArray { variants: y, .. }) => {
+            members(x, y)
+        }
+        _ => a == b,
     }
 }
 

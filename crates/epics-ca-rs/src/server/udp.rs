@@ -1854,6 +1854,9 @@ mod responder_bind_tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_udp_name_server_is_listed_by_the_task_watchdog() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             epics_base_rs::runtime::taskwd::taskwd_show(1, &|line| {

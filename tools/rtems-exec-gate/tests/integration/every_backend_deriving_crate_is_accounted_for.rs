@@ -491,6 +491,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/b77_cache_disconnect_re_searches.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/b78_destroyed_sid_is_not_reused.rs",
     ),
     (

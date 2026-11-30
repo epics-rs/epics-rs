@@ -463,8 +463,8 @@ impl CacheEntry {
 }
 
 /// Apply a [`CacheAction`] to the channel map, returning the channels that were
-/// removed so the caller can close `Disconnect`ed ones after releasing the map
-/// lock. An empty `pv_name` is the pvxs wildcard over every cached name
+/// removed so the caller can disconnect `Disconnect`ed ones after releasing the
+/// map lock. An empty `pv_name` is the pvxs wildcard over every cached name
 /// (src/client.cpp:1341-1348). `Clean` keeps channels that still have a live
 /// external reference (`Arc::strong_count > 1`, the analog of pvxs
 /// `use_count > 1`); `Drop`/`Disconnect` remove unconditionally
@@ -520,10 +520,10 @@ pub enum CacheAction {
     /// any in-progress operations running on the detached channel
     /// (src/client.cpp:1358-1366).
     Drop,
-    /// Like [`CacheAction::Drop`], and additionally close each removed channel
-    /// so its operation waiters, connect watchers, and monitor loops observe a
-    /// disconnect transition — the analog of pvxs `trash->disconnect(trash)`
-    /// (src/client.cpp:1367-1369).
+    /// Like [`CacheAction::Drop`], and additionally disconnect each removed
+    /// channel, as pvxs `trash->disconnect(trash)` does (src/client.cpp:1367-1369):
+    /// its operations see the disconnect and run again on that channel, which
+    /// connects anew; a monitor resubscribes.
     Disconnect,
 }
 
@@ -1177,23 +1177,20 @@ impl PvaClient {
     /// search map (pvxs `cacheClean` skips the name filter when `name.empty()`,
     /// src/client.cpp:1341-1348). The channel-map effect is governed by `action`:
     /// `Clean` keeps in-use channels, `Drop` removes unconditionally, and
-    /// `Disconnect` additionally closes each removed channel so in-progress
-    /// operations observe the disconnect (src/client.cpp:1350-1369). The pending
+    /// `Disconnect` additionally disconnects each removed channel so in-progress
+    /// operations observe the disconnect and run again (src/client.cpp:1350-1369). The pending
     /// search for the name(s) is always cancelled regardless of `action`.
     pub async fn cache_clear_action(&self, pv_name: &str, action: CacheAction) {
         // Collect the channels to remove under the map lock, then release it
-        // before closing any of them: `Channel::close()` takes the channel's
-        // own state lock, and we must not hold the map write-lock across that.
-        let closed: Vec<Arc<Channel>> = {
+        // before disconnecting any of them: that takes the channel's own state
+        // lock, and we must not hold the map write-lock across it.
+        let removed: Vec<Arc<Channel>> = {
             let mut chans = self.inner.channels.write();
             apply_cache_action(&mut chans, pv_name, action)
         };
         if action == CacheAction::Disconnect {
-            // Route the disconnect through the channel owner so operation
-            // waiters, connect watchers, and monitor loops observe the same
-            // Closed transition as a server-side detach.
-            for ch in &closed {
-                ch.close();
+            for ch in &removed {
+                ch.disconnect();
             }
         }
         if let Ok(engine) = self.search_engine().await {
@@ -2960,8 +2957,7 @@ mod tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn cache_action_disconnect_removes_and_closes() {
-        use crate::client_native::channel::ChannelState;
+    async fn cache_action_disconnect_removes_the_channel() {
         let mut chans: HashMap<String, CacheEntry> = HashMap::new();
         let in_use = cache_test_channel("pv");
         chans.insert("pv".into(), CacheEntry::new(Arc::clone(&in_use)));
@@ -2969,15 +2965,6 @@ mod tests {
         let removed = apply_cache_action(&mut chans, "pv", CacheAction::Disconnect);
         assert!(!chans.contains_key("pv"), "Disconnect removes the channel");
         assert_eq!(removed.len(), 1);
-        // The owner closes Disconnected channels after releasing the map lock;
-        // closing drives the channel into the Closed disconnect transition.
-        for ch in &removed {
-            ch.close();
-        }
-        assert!(
-            matches!(in_use.current_state(), ChannelState::Closed),
-            "Disconnect close() drives the channel to the Closed transition"
-        );
     }
 
     #[epics_macros_rs::epics_test]

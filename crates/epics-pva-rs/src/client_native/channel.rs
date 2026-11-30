@@ -761,6 +761,17 @@ impl Channel {
         self.set_state(ChannelState::Closed);
     }
 
+    /// pvxs `Channel::disconnect` (`client.cpp:151-228`): end the binding as a
+    /// server's DESTROY_CHANNEL ends it, so the SID's ops wake to a destroyed
+    /// channel and their next `ensure_active` connects it again. A closed
+    /// channel stays closed.
+    pub(crate) fn disconnect(&self) {
+        let state = self.state.write();
+        if !matches!(*state, ChannelState::Closed) {
+            self.transition(state, ChannelState::Idle);
+        }
+    }
+
     /// Ensure the channel is in `Active` state, transitioning through
     /// Searching → Connecting as needed. Returns the live `(ServerConn, sid)`
     /// pair.
@@ -1095,9 +1106,16 @@ impl Channel {
     }
 
     fn set_state(&self, new_state: ChannelState) {
-        // Held across the whole transition so no reader is handed the old
-        // binding once its release has begun.
-        let mut state = self.state.write();
+        self.transition(self.state.write(), new_state);
+    }
+
+    /// `state` is held across the whole transition so no reader is handed
+    /// the old binding once its release has begun.
+    fn transition(
+        &self,
+        mut state: parking_lot::RwLockWriteGuard<'_, ChannelState>,
+        new_state: ChannelState,
+    ) {
         // Leaving a (server, sid) binding ends it on the server too.
         let prev_reg = self.last_close_registration.lock().take();
         if let Some((old_sid, old_server)) = prev_reg {
@@ -1330,6 +1348,14 @@ mod tests {
             res,
             Err(PvaError::Protocol(ref m)) if m.contains("closed")
         ));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn disconnect_leaves_a_closed_channel_closed() {
+        let ch = make_channel();
+        ch.close();
+        ch.disconnect();
+        assert!(matches!(*ch.state.read(), ChannelState::Closed));
     }
 
     /// pvxs 4d12da87205e — `ConnectionPool::clear` (called by

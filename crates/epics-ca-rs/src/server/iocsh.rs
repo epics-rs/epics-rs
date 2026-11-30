@@ -576,10 +576,13 @@ mod tests {
     /// up by the Phase-3 protocol runner. The command must therefore have an
     /// empty report, not an invented "no server" line.
     ///
-    /// nextest runs each test in its own process, so the process-global cell
-    /// this publishes into is private to this case.
+    /// In a process of its own: every CA server the process builds publishes
+    /// into the one cell, as into C's statics.
     #[test]
     fn casr_reports_nothing_until_a_server_publishes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(
             casr_report_lines(0).is_empty(),
             "no CA server has published; C prints nothing here"
@@ -602,6 +605,10 @@ mod tests {
     #[tokio::test]
     async fn building_a_server_publishes_the_casr_source() {
         use epics_base_rs::server::database::PvDatabase;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let server = crate::server::ca_server::CaServer::from_parts(
             Arc::new(PvDatabase::new()),
@@ -632,6 +639,10 @@ mod tests {
     fn starting_blocking_serving_publishes_the_casr_source() {
         use crate::server::blocking_serving::BlockingCaServing;
         use epics_base_rs::server::database::PvDatabase;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let stats = Arc::new(ServerStats::default());
         let serving = BlockingCaServing::start(0, 0, Arc::new(PvDatabase::new()), stats.clone())
@@ -674,11 +685,15 @@ mod tests {
     /// as `dbRegisterServer refused 'rsrv': state=Running`, and read by an
     /// operator as "No server layers registered with IOC" on a running IOC.
     ///
-    /// nextest runs each test in its own process, so the process-global
-    /// registry this touches is private to this case.
+    /// In a process of its own: the `dbServer` list and its phase are the
+    /// process's, and every `run_with_shell` joins and runs them.
     #[test]
     fn the_ca_server_registers_as_the_rsrv_layer() {
         use epics_base_rs::server::db_server::{db_run_servers, dbsr};
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let out = std::cell::RefCell::new(Vec::<String>::new());
         let sink = |s: &str| out.borrow_mut().push(s.to_string());

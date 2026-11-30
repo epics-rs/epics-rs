@@ -667,12 +667,18 @@ record(sscan, "S") {
     connected(&db, "S", &["P1NV", "R1NV", "D01NV"]).await;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // DET processes, under its own lock, and its OUT puts into S, while the
-    // scan holds S and reads DET.
+    // scan holds S and reads DET. The scan starts once the first PROC is
+    // past the stop check, so that PROC runs however late the thread does.
+    let (begun, first) = tokio::sync::oneshot::channel();
     let hammer = {
         let (db, stop) = (db.clone(), stop.clone());
         std::thread::spawn(move || {
             epics_base_rs::runtime::task::test_block_on(async move {
+                let mut begun = Some(begun);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(begun) = begun.take() {
+                        begun.send(()).unwrap();
+                    }
                     db.put_record_field_from_ca("DET", "PROC", EpicsValue::Short(1))
                         .await
                         .unwrap();
@@ -680,6 +686,10 @@ record(sscan, "S") {
             })
         })
     };
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, first)
+        .await
+        .expect("the hammer never began a PROC")
+        .unwrap();
     start(&db, "S").await;
     finished(&db, "S").await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

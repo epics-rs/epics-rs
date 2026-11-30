@@ -1,13 +1,13 @@
-//! B99: a warm GET whose channel the server destroys waits out its op timeout.
+//! B99: a warm GET whose channel the server destroys runs again at once.
 //!
-//! The warm GET's reply sender is shared by `CachedGet` and its
-//! `IoidSlot::Reusable` entry in `by_ioid`. A server DESTROY_CHANNEL makes
-//! `detach_sid` remove the entry, but the `CachedGet` copy keeps the
-//! sender alive, so the GET's receiver never sees `Disconnected` and waits
-//! the client's whole op timeout before it fails or reruns. pvxs
+//! The warm GET's reply sender lives only in its op's
+//! `IoidSlot::Reusable` entry in `by_ioid` (`arm_ioid_reusable`). A server
+//! DESTROY_CHANNEL makes `end_sid` remove that entry, which drops the
+//! sender, so the GET reads `Disconnected` and runs again on the channel's
+//! next binding instead of waiting out its op timeout, as pvxs
 //! `GPROp::disconnected` puts the op back to pending (clientget.cpp:392-396)
-//! and the channel's re-search re-creates it (client.cpp:151-200), so the
-//! GET completes on the new channel at once.
+//! and the channel's re-search re-creates it (client.cpp:151-200).
+//! `pvget` and `pvget_many` take the warm path alike.
 
 #![cfg(tokio_backend)]
 #![cfg(feature = "client")]

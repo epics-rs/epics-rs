@@ -369,6 +369,11 @@ async fn a_header_echo_carries_the_request_s_count() {
 async fn a_pre_v49_client_draws_no_0xffff_echo() {
     const LOST: &str =
         "../rsrv/camessage.c at 2138: should always get sufficient space for search fail reply?\n";
+
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = server().await;
     let (closed, search) = blocking(move || {
         // Each circuit opens a channel first, which also reads past the
@@ -969,6 +974,10 @@ async fn the_per_pv_subscriber_cap_names_the_failed_install() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn an_empty_pv_name_is_logged_at_each_refusal() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let server = CaServer::builder()
         .port(0)
         .db_string(DB, &Default::default())
@@ -1028,6 +1037,7 @@ async fn an_empty_pv_name_is_logged_at_each_refusal() {
 
 /// Every errlog line `f` produces, in order.
 fn errlog_lines(f: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     f();
     errlog.finish()
@@ -1071,6 +1081,10 @@ async fn an_unframeable_put_notify_error_reply_is_logged_not_sent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_failed_db_install_logs_the_header_and_closes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = server().await;
     let (got, lines, peer, sid) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -1149,6 +1163,10 @@ fn refusal_lines(peer: std::net::SocketAddr, ctx: &str, req: &[u8], found: bool)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn each_handler_refusal_logs_the_request_header() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     type Case = (Option<&'static str>, fn(u32) -> Vec<u8>, &'static str);
     let cases: [Case; 11] = [
         (
@@ -1263,6 +1281,10 @@ async fn each_handler_refusal_logs_the_request_header() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_short_put_payload_is_dropped_without_a_log_header() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     type Case = (&'static str, fn(u32) -> Vec<u8>);
     let cases: [Case; 4] = [
         ("WF", |sid| {
@@ -1330,6 +1352,11 @@ async fn a_put_callback_past_the_wait_is_logged_and_answered_putcbinprog() {
         "record(seq,\"SQ\"){ field(DLY0,\"65\") field(DO0,\"1\") field(LNK0,\"SQOUT PP\") }
 record(ao,\"SQOUT\"){}
 ";
+
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let port = serve_db(CaServer::builder(), SQ_DB).await;
     let (first, elapsed, lines, peer, sid) = blocking(move || {
         let mut c = Client::connect(port, 13);

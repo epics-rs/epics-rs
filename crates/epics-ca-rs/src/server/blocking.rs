@@ -2146,6 +2146,10 @@ mod tests {
     fn every_refusal_produces_exactly_one_console_record() {
         const REFUSALS: usize = 7;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let elsewhere = Arc::new(AtomicUsize::new(0));
         let recorder = RefusalRecorder {
             events: elsewhere.clone(),

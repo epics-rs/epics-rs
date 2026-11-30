@@ -38,6 +38,7 @@ fn quiet_console() -> &'static PathBuf {
 /// What `send` provokes: the errlog lines naming `peer`, and every console
 /// line written meanwhile, which `eltc 0` leaves empty.
 fn lines_for(peer: SocketAddr, send: impl FnOnce()) -> (Vec<String>, Vec<String>) {
+    own_process::assert_alone("an errlog capture");
     let console = quiet_console();
     let capture = log::ErrlogCapture::start();
     let before = std::fs::metadata(console).expect("the console").len() as usize;

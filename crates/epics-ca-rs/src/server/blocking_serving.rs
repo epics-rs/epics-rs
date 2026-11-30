@@ -371,6 +371,10 @@ pub(super) mod tests {
         use super::*;
         use epics_base_rs::runtime::log::ErrlogCapture;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let mut errlog = ErrlogCapture::start();
         let mut seen = || -> Vec<String> {
             errlog

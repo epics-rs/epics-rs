@@ -81,6 +81,7 @@ fn replies_until(sock: &UdpSocket, cid: u32) -> Vec<u32> {
 
 /// Every errlog line `f` produces, in order.
 fn errlog_lines(f: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     f();
     errlog.finish()
@@ -254,6 +255,10 @@ fn with_blocking_responder<T>(f: impl FnOnce(SocketAddr) -> T) -> T {
 #[test]
 #[serial]
 fn the_blocking_responder_reports_a_partial_datagram() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (peer, lines, cids) = with_blocking_responder(|udp| exchange(udp, partial_datagrams()));
     assert_eq!(lines, softioc_partial_lines(peer));
     assert!(cids.contains(&7), "the SEARCH before the tail: {cids:x?}");
@@ -263,6 +268,10 @@ fn the_blocking_responder_reports_a_partial_datagram() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_reports_a_partial_datagram() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (peer, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, partial_datagrams()))
@@ -278,6 +287,10 @@ async fn the_async_responder_reports_a_partial_datagram() {
 #[test]
 #[serial]
 fn the_blocking_responder_drops_a_datagram_led_by_no_version() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (_, lines, cids) = with_blocking_responder(|udp| exchange(udp, versionless_datagrams()));
     assert_eq!(lines, Vec::<String>::new());
     assert_eq!(cids, [0x100, 0x101, 0x102]);
@@ -287,6 +300,10 @@ fn the_blocking_responder_drops_a_datagram_led_by_no_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_drops_a_datagram_led_by_no_version() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (_, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, versionless_datagrams()))
@@ -299,6 +316,10 @@ async fn the_async_responder_drops_a_datagram_led_by_no_version() {
 #[test]
 #[serial]
 fn the_blocking_responder_reads_the_minor_from_the_annex() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let (_, lines, cids) = with_blocking_responder(|udp| exchange(udp, extended_minor_datagrams()));
     assert_eq!(lines, Vec::<String>::new());
     assert_eq!(cids, EXTENDED_MINOR_CIDS);
@@ -308,6 +329,10 @@ fn the_blocking_responder_reads_the_minor_from_the_annex() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_async_responder_reads_the_minor_from_the_annex() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (_, lines, cids) =
         tokio::task::spawn_blocking(move || exchange(udp, extended_minor_datagrams()))
@@ -377,6 +402,10 @@ async fn async_responder() -> SocketAddr {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_drained_datagram_is_logged_under_its_own_source() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let udp = async_responder().await;
     let (peer, lines) = tokio::task::spawn_blocking(move || {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -570,6 +570,10 @@ fn a_dbr_enum_monitor_on_a_stringin_is_getfail_per_update() {
 /// the handshake, which is why N is 0.
 #[test]
 fn a_misaligned_frame_prints_log_header_before_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = seed_db(&[("RAW:MIS", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
@@ -611,6 +615,7 @@ fn a_misaligned_frame_prints_log_header_before_the_disconnect() {
 
 /// The `CAS: ` console lines naming `peer` that `send` provokes.
 fn cas_lines_for(peer: impl Fn() -> SocketAddr, send: impl FnOnce()) -> Vec<String> {
+    own_process::assert_alone("an errlog capture");
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     send();
     let lines = errlog.finish();
@@ -626,6 +631,10 @@ fn cas_lines_for(peer: impl Fn() -> SocketAddr, send: impl FnOnce()) -> Vec<Stri
 /// (camessage.c:2491-2508). Lines are softIoc 8f5015b66's for this frame.
 #[test]
 fn a_frame_before_version_prints_log_header_and_keeps_the_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:OLD", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = Circuit::new(std::net::TcpStream::connect(addr).expect("connect"));
@@ -660,6 +669,10 @@ fn a_frame_before_version_prints_log_header_and_keeps_the_circuit() {
 /// with `EPICS_CA_AUTO_ARRAY_BYTES=NO`, the mode in which C has a ceiling.
 #[test]
 fn a_body_past_the_ceiling_prints_log_header_and_keeps_the_circuit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:BIG", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = connect_and_handshake(addr);
@@ -700,6 +713,10 @@ fn a_body_past_the_ceiling_prints_log_header_and_keeps_the_circuit() {
 /// Lines are softIoc 8f5015b66's for this frame.
 #[test]
 fn a_bad_command_prints_log_header_before_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let db = seed_db(&[("RAW:BAD", EpicsValue::Double(0.0))]);
     let (server, addr, accept) = start_server(db);
     let mut c = connect_and_handshake(addr);
@@ -735,6 +752,10 @@ fn a_bad_command_prints_log_header_before_the_disconnect() {
 /// (camsgtask.c:151), as softIoc 8f5015b66 prints for this put.
 #[test]
 fn a_string_put_without_a_nul_forces_the_disconnect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = seed_db(&[("RAW:STR", EpicsValue::String("x".into()))]);
     let (server, addr, accept) = start_server(db.clone());

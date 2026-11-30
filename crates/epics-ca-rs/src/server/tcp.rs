@@ -15713,6 +15713,11 @@ mod destroyed_channel_teardown_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_plain_write_sends_its_status_text() {
         use epics_base_rs::server::pv::WriteForward;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let mut logged = || -> Vec<String> {
             errlog
@@ -17034,6 +17039,11 @@ mod destroyed_channel_teardown_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_request_on_a_retired_sid_gets_the_pcas_answer() {
         const FILE: &str = "../../../../src/pcas/generic/casStrmClient.cc";
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let db = Arc::new(PvDatabase::new());
         let peer: SocketAddr = "127.0.0.1:55306".parse().unwrap();
@@ -18274,6 +18284,10 @@ mod scalar_string_without_nul_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_40_byte_string_put_without_a_nul_drops_the_circuit() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         for (port, name, cmmd) in [
             (55370, "L41", CA_PROTO_WRITE_NOTIFY),
@@ -18379,6 +18393,10 @@ mod scalar_string_without_nul_tests {
     /// lines and then the disconnect. N=1 counts the VERSION read with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_receive_gate_teardown_prints_forcing_disconnect() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let db = Arc::new(PvDatabase::new());
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);

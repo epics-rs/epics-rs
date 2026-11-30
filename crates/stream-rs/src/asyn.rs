@@ -484,7 +484,7 @@ impl Inner {
         ));
         if !self.state.lock().connected {
             let status = port
-                .call(&RequestOp::Connect, self.user_on_port())
+                .call(&mut RequestOp::Connect, self.user_on_port())
                 .map(|_| ());
             self.report_asyn_status(&status, "connectToAsynPort");
             if status.is_err() {
@@ -549,7 +549,7 @@ impl Inner {
         ));
         let mut status = StreamIoStatus::StreamIoSuccess;
         if connected {
-            match port.call(&RequestOp::Disconnect, self.user_on_port()) {
+            match port.call(&mut RequestOp::Disconnect, self.user_on_port()) {
                 // C's message names connectRequest.
                 Err(e) => {
                     stream_error(&cmsg!(
@@ -673,7 +673,7 @@ impl Inner {
                 "AsynDriverInterface::writeHandler({}): flushing old input\n",
                 self.client_name
             ));
-            let _ = port.call(&RequestOp::Flush, self.user_timed(Duration::ZERO));
+            let _ = port.call(&mut RequestOp::Flush, self.user_timed(Duration::ZERO));
         }
 
         // has stream already added a terminator or should asyn do so?
@@ -686,18 +686,18 @@ impl Inner {
             // stream has already added eos, don't do it again in asyn. C keeps
             // no old terminator when getOutputEos fails; asyn-rs's cannot.
             old_eos = port
-                .call(&RequestOp::GetOutputEos, self.user_timed(write_timeout))
+                .call(&mut RequestOp::GetOutputEos, self.user_timed(write_timeout))
                 .ok()
                 .map(|r| r.data.unwrap_or_default());
             let _ = port.call(
-                &RequestOp::SetOutputEos { eos: Vec::new() },
+                &mut RequestOp::SetOutputEos { eos: Vec::new() },
                 self.user_timed(write_timeout),
             );
         }
         let mut write_try = 0;
         let (status, written, message) = loop {
             let (status, written, message) = match port.call(
-                &RequestOp::OctetWrite {
+                &mut RequestOp::OctetWrite {
                     data: output.clone(),
                 },
                 self.user_timed(write_timeout),
@@ -733,7 +733,7 @@ impl Inner {
         if let Some(eos) = old_eos {
             // restore asyn terminator
             let _ = port.call(
-                &RequestOp::SetOutputEos { eos },
+                &mut RequestOp::SetOutputEos { eos },
                 self.user_timed(write_timeout),
             );
         }
@@ -927,13 +927,13 @@ impl Inner {
         let mut oldeos = None;
         // streameos == None means: don't change eos
         if streameos.is_some()
-            && let Ok(old) = port.call(&RequestOp::GetInputEos, self.user_on_port())
+            && let Ok(old) = port.call(&mut RequestOp::GetInputEos, self.user_on_port())
         {
             let old = old.data.unwrap_or_default();
             // device (e.g. GPIB) might not accept full eos length
             while deveos != old.as_slice() {
                 match port.call(
-                    &RequestOp::SetInputEos {
+                    &mut RequestOp::SetInputEos {
                         eos: deveos.to_vec(),
                     },
                     self.user_on_port(),
@@ -1248,7 +1248,7 @@ impl Inner {
             && deveos != oldeos.as_slice()
         {
             let _ = port.call(
-                &RequestOp::SetInputEos {
+                &mut RequestOp::SetInputEos {
                     eos: oldeos.clone(),
                 },
                 self.user_on_port(),

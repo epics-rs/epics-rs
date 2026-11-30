@@ -454,7 +454,7 @@ impl SyncIOHandle {
     fn eos_call(
         &self,
         reason: usize,
-        op: RequestOp,
+        mut op: RequestOp,
         name: &'static str,
     ) -> AsynResult<RequestResult> {
         let handle = match &*self.link {
@@ -470,7 +470,7 @@ impl SyncIOHandle {
         let trace = handle.trace().clone();
         let port = handle.port_name().to_owned();
         handle.lock_port_blocking(user(), move |calls| {
-            let result = calls.call(&op, user())?;
+            let result = calls.call(&mut op, user())?;
             let eoslen = match &op {
                 RequestOp::SetInputEos { eos } | RequestOp::SetOutputEos { eos } => eos.len(),
                 RequestOp::WithDriverAfterQueue(_) => result.nbytes,

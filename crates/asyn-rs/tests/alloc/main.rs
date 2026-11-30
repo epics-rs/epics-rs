@@ -15,3 +15,5 @@ mod enum_notify_allocates_nothing;
 #[cfg(feature = "epics")]
 mod notify_allocates_nothing;
 mod port_thread_first_park_allocates_nothing;
+#[cfg(feature = "epics")]
+mod stringin_read_allocates_nothing_on_the_port;

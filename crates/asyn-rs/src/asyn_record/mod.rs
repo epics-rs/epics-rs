@@ -2011,8 +2011,8 @@ fn record_phase_result(
 fn run_io_phases(plan: &mut IoPlan, port: &mut dyn PortCalls) -> IoOutcome {
     let mut out = IoOutcome::entered(plan);
     for phase in io_phases(plan).iter() {
-        let op = io_phase_op(plan, phase);
-        let res = port.call(&op, io_phase_user(plan, phase));
+        let mut op = io_phase_op(plan, phase);
+        let res = port.call(&mut op, io_phase_user(plan, phase));
         return_phase_buffer(plan, op);
         record_phase_result(plan, &mut out, phase, res);
     }
@@ -2304,11 +2304,11 @@ impl SpecialRequest {
                         Readback::None,
                     );
                 }
-                let op = RequestOp::SetOption {
+                let mut op = RequestOp::SetOption {
                     key: self.key.to_string(),
                     value: self.value.clone(),
                 };
-                let report = match port.call(&op, user.user()) {
+                let report = match port.call(&mut op, user.user()) {
                     Ok(_) => None,
                     Err(e) => Some(SpecialReport::Errs(
                         e.status(),
@@ -2335,12 +2335,12 @@ impl SpecialRequest {
                     );
                 }
                 let eos = self.eos.clone();
-                let op = if output {
+                let mut op = if output {
                     RequestOp::SetOutputEos { eos }
                 } else {
                     RequestOp::SetInputEos { eos }
                 };
-                let report = match port.call(&op, user.user()) {
+                let report = match port.call(&mut op, user.user()) {
                     Ok(_) => None,
                     Err(e) => {
                         let which = if output { "output" } else { "input" };
@@ -2366,7 +2366,7 @@ impl SpecialRequest {
                 // `checkPortConnect` refuses it (asynManager.c:1538-1554).
                 let user = || AsynUser::new(0).with_addr(self.user.addr);
                 let connected = port
-                    .call(&RequestOp::GetConnected, user())
+                    .call(&mut RequestOp::GetConnected, user())
                     .map(|r| r.int_val.unwrap_or(0) != 0);
                 let op = match (want, connected) {
                     (true, Ok(false)) => Some(("connect", RequestOp::Connect)),
@@ -2383,7 +2383,7 @@ impl SpecialRequest {
                         );
                     }
                 };
-                let report = match op.map(|(what, op)| (what, port.call(&op, user()))) {
+                let report = match op.map(|(what, mut op)| (what, port.call(&mut op, user()))) {
                     Some((what, Err(e))) => Some(SpecialReport::Errs(
                         AsynStatus::Error,
                         Errs::format(format_args!(
@@ -2477,10 +2477,10 @@ enum Readback {
 fn read_options(port: &mut dyn PortCalls, user: &SpecialUser) -> HashMap<String, String> {
     let mut opts = HashMap::new();
     for key in OPTION_READBACK_KEYS {
-        let op = RequestOp::GetOption {
+        let mut op = RequestOp::GetOption {
             key: (*key).to_string(),
         };
-        match port.call(&op, user.user()) {
+        match port.call(&mut op, user.user()) {
             Ok(RequestResult {
                 option_value: Some(val),
                 ..
@@ -2501,7 +2501,7 @@ fn read_options(port: &mut dyn PortCalls, user: &SpecialUser) -> HashMap<String,
 /// with a non-empty EOS. The escaping is `epicsStrSnPrintEscaped` into an
 /// [`EOS_SIZE`]-byte buffer, the inverse of the put's `translate_escape`.
 fn read_eos(port: &mut dyn PortCalls, user: &SpecialUser) -> (String, String) {
-    let mut read = |op| match port.call(&op, user.user()) {
+    let mut read = |mut op| match port.call(&mut op, user.user()) {
         Ok(RequestResult {
             data: Some(bytes), ..
         }) if !bytes.is_empty() => crate::escape::escaped_from_raw(&bytes, EOS_SIZE),

@@ -655,7 +655,7 @@ fn run_claimed(
             time_stamp,
             gate: Some(gate),
         } => access.with(|actor| actor.post_section(addr, updates, time_stamp, gate))?,
-        op => dispatch(access, &mut user, &op),
+        mut op => dispatch(access, &mut user, &mut op),
     };
     drop(held);
     if callback {
@@ -669,7 +669,7 @@ fn run_claimed(
 fn dispatch(
     access: &mut Access<'_>,
     user: &mut AsynUser,
-    op: &RequestOp,
+    op: &mut RequestOp,
 ) -> AsynResult<RequestResult> {
     let token = user.block_token;
     match op {
@@ -3172,8 +3172,12 @@ impl PortActor {
     /// runs per lower-level read, on the raw driver chunk. That position is
     /// `DriverOctetLink::read`; firing it here instead handed
     /// interrupt users the post-EOS message and the EOS eomReason (R19-112).
-    fn octet_read(&mut self, user: &AsynUser, buf_size: usize) -> OctetRead {
-        let mut buf = vec![0u8; buf_size];
+    ///
+    /// It reads into `buf`, the buffer the caller's op lent, zeroed to
+    /// `buf_size` as C asynRecord memsets its own (asynRecord.c:1560).
+    fn octet_read(&mut self, user: &AsynUser, buf_size: usize, mut buf: Vec<u8>) -> OctetRead {
+        buf.clear();
+        buf.resize(buf_size, 0);
         let r = crate::port::octet_read_chain(&mut *self.driver, user, &mut buf);
         OctetRead::from_chain(buf, r)
     }
@@ -3190,7 +3194,11 @@ impl PortActor {
         crate::port::octet_flush_chain(&mut *self.driver, user)
     }
 
-    fn dispatch_io(&mut self, user: &mut AsynUser, op: &RequestOp) -> AsynResult<RequestResult> {
+    fn dispatch_io(
+        &mut self,
+        user: &mut AsynUser,
+        op: &mut RequestOp,
+    ) -> AsynResult<RequestResult> {
         // rs only: a C caller can hold an interface's methods only through
         // findInterface, so no C path reaches one the port lacks.
         if let Some(iface) = op.interface()
@@ -3224,8 +3232,8 @@ impl PortActor {
                 let n = self.octet_write(user, data)?;
                 Ok(RequestResult::write_n(n))
             }
-            RequestOp::OctetRead { buf_size, .. } => Ok(RequestResult::octet_read(
-                self.octet_read(user, *buf_size),
+            RequestOp::OctetRead { buf_size, entry } => Ok(RequestResult::octet_read(
+                self.octet_read(user, *buf_size, entry.take()),
                 0,
             )),
             RequestOp::OctetWriteBinary { data } => {
@@ -3255,7 +3263,7 @@ impl PortActor {
                 let n = res?;
                 Ok(RequestResult::write_n(n))
             }
-            RequestOp::OctetReadBinary { buf_size, .. } => {
+            RequestOp::OctetReadBinary { buf_size, entry } => {
                 // C parity: asynRecord binary input (asynRecord.c:1564-1577).
                 // Save the driver's input EOS, clear it for the read, and
                 // restore it on every exit path so a configured IEOS does not
@@ -3267,7 +3275,7 @@ impl PortActor {
                 if bracket {
                     self.set_input_eos(user, &[])?;
                 }
-                let read = self.octet_read(user, *buf_size);
+                let read = self.octet_read(user, *buf_size, entry.take());
                 if bracket {
                     let _ = self.set_input_eos(user, &saved);
                 }
@@ -3277,7 +3285,7 @@ impl PortActor {
                 data,
                 buf_size,
                 flush,
-                ..
+                entry,
             } => {
                 // Two C patterns share this op, distinguished by `flush`:
                 //   flush=true  — asynOctetSyncIO::writeRead (asynOctetSyncIO.c:250)
@@ -3307,7 +3315,7 @@ impl PortActor {
                 if !*flush && sent != data.len() {
                     return Ok(RequestResult::write_n(sent));
                 }
-                let read = self.octet_read(user, *buf_size);
+                let read = self.octet_read(user, *buf_size, entry.take());
                 Ok(RequestResult::octet_read(
                     read.in_octet_step(OctetStep::Read),
                     sent,
@@ -3855,7 +3863,7 @@ impl PortActor {
 struct ActorCalls<'b, 'a>(&'b mut Access<'a>, Option<u64>);
 
 impl PortCalls for ActorCalls<'_, '_> {
-    fn call(&mut self, op: &RequestOp, mut user: AsynUser) -> AsynResult<RequestResult> {
+    fn call(&mut self, op: &mut RequestOp, mut user: AsynUser) -> AsynResult<RequestResult> {
         user.block_token = self.1;
         self.0.with(|actor| actor.link_user(&mut user))?;
         dispatch(self.0, &mut user, op)
@@ -4390,7 +4398,7 @@ mod tests {
             .lock_port_blocking(AsynUser::default(), move |calls| {
                 // The link drops under the hold, arming the retry timer.
                 calls
-                    .call(&RequestOp::Disconnect, AsynUser::default())
+                    .call(&mut RequestOp::Disconnect, AsynUser::default())
                     .unwrap();
                 cell.queue(&AsynUser::new(0).queue_even_if_not_connected())
                     .unwrap();

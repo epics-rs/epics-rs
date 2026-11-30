@@ -2234,7 +2234,10 @@ impl PvaClient {
                 None => continue,
             };
             let armed = match warm.server.upgrade() {
-                Some(s) if s.is_alive() => warm.slot.arm().map(|rx| (s, rx)),
+                Some(s) if s.is_alive() => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    s.arm_ioid_reusable(warm.ioid, tx).map(|()| (s, rx))
+                }
                 _ => Err(PvaError::Disconnected),
             };
             let (server, rx) = match armed {
@@ -2278,12 +2281,12 @@ impl PvaClient {
         // back-to-back GETs in the same buffer are processed in
         // order; the server replies with N data frames that the
         // reader task routes to each ioid's Reusable slot.
-        // A failed send drops its warm GETs' reply senders, so Phase 3 sees
+        // A failed send closes its warm GETs' receivers, so Phase 3 sees
         // their circuit as gone.
         for (addr, batch) in batches {
             if batch.send().is_err() {
                 for &wi in by_server.get(&addr).into_iter().flatten() {
-                    warm_reqs[wi].warm.slot.disarm();
+                    warm_reqs[wi].rx.close();
                 }
             }
         }

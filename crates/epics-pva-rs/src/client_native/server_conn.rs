@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -120,8 +119,8 @@ pub(crate) enum IoidSlot {
     /// RPC): FIFO queue of oneshots, one per awaited reply.
     ///
     /// The registrant owns the entry's lifetime: `unregister_ioid` (the
-    /// op's `IoidGuard`) removes it, or the warm-GET path replaces it
-    /// with [`Self::Reusable`]. The reader only pops senders — it never
+    /// op's `IoidGuard`) removes it, or the warm-GET path turns it into
+    /// [`Self::Reusable`]. The reader only pops senders — it never
     /// removes a drained queue, because that removal races the op task's
     /// replacement (the reader's send is what wakes that task) and would
     /// delete the `Reusable` slot the next GET reply is routed to.
@@ -133,73 +132,11 @@ pub(crate) enum IoidSlot {
     /// `queueSize` with pvxs's tail squash
     /// ([`crate::client_native::monitor_queue`]).
     Monitor(crate::client_native::monitor_queue::MonitorSink),
-    /// Long-lived warm-GET op, armed through its [`WarmArm`] before each
-    /// GET exec. Lets the channel skip INIT for subsequent GETs against
-    /// the same (sid, ioid) — server keeps the introspection binding
-    /// alive because we never DESTROY the ioid.
-    Reusable(WarmRoute),
-}
-
-/// A warm GET's reply slot, shared by its route and its channel's cache.
-enum WarmSlot {
-    Idle,
-    Armed(oneshot::Sender<Reply>),
-    /// Written only by the route's drop.
-    Gone,
-}
-
-/// The route's hold on a warm GET's slot. Whatever removes the route
-/// drops it, which ends the GET waiting on the slot: pvxs re-queues a GET
-/// whose op went with its channel or circuit (`clientget.cpp:380-404`).
-pub(crate) struct WarmRoute(Arc<Mutex<WarmSlot>>);
-
-impl WarmRoute {
-    fn take(&self) -> Option<oneshot::Sender<Reply>> {
-        // Never `Gone` here: only this route's drop writes it.
-        match std::mem::replace(&mut *self.0.lock(), WarmSlot::Idle) {
-            WarmSlot::Armed(tx) => Some(tx),
-            _ => None,
-        }
-    }
-}
-
-impl Drop for WarmRoute {
-    fn drop(&mut self) {
-        *self.0.lock() = WarmSlot::Gone;
-    }
-}
-
-/// The channel's hold on a warm GET's slot, from
-/// [`ServerConn::register_ioid_reusable`].
-pub struct WarmArm(Arc<Mutex<WarmSlot>>);
-
-impl WarmArm {
-    /// The receiver of the next reply to this warm GET, or
-    /// [`PvaError::Disconnected`] once its route is gone. The receiver sees
-    /// the same when the route goes later.
-    pub fn arm(&self) -> PvaResult<oneshot::Receiver<Reply>> {
-        let mut slot = self.0.lock();
-        if matches!(*slot, WarmSlot::Gone) {
-            return Err(PvaError::Disconnected);
-        }
-        let (tx, rx) = oneshot::channel();
-        *slot = WarmSlot::Armed(tx);
-        Ok(rx)
-    }
-
-    /// Drop the armed sender: the GET waiting on it sees its circuit gone,
-    /// as when the route goes.
-    pub(crate) fn disarm(&self) {
-        let mut slot = self.0.lock();
-        if let WarmSlot::Armed(_) = *slot {
-            *slot = WarmSlot::Idle;
-        }
-    }
-}
-
-fn warm_slot() -> (WarmRoute, WarmArm) {
-    let slot = Arc::new(Mutex::new(WarmSlot::Idle));
-    (WarmRoute(slot.clone()), WarmArm(slot))
+    /// Long-lived warm-GET op: the sender of the GET in flight, armed by
+    /// [`ServerConn::arm_ioid_reusable`] before each send. Like every
+    /// slot, the entry is the sender's only owner, so whatever removes the
+    /// op's route (its channel's end, the circuit's end) wakes the waiter.
+    Reusable(Option<oneshot::Sender<Reply>>),
 }
 
 /// An op reply, routed behind the monitor frames its connection read
@@ -1455,19 +1392,32 @@ impl ServerConn {
         backlog
     }
 
-    /// Turn the op's [`Self::register_ioid_twoshot`] entry into a reusable
-    /// single-frame slot for warm-GET reuse; each warm GET arms the
-    /// returned [`WarmArm`]. The slot stays in `by_ioid` until the op ends
-    /// or the server's op goes with its channel or circuit. An op that is
-    /// already gone that way gets an arm that refuses every GET.
-    pub fn register_ioid_reusable(&self, ioid: u32) -> WarmArm {
-        let (route, arm) = warm_slot();
-        // In place only: inserting would bring back an op the reader has
-        // already removed, and `route`'s drop leaves `arm` gone instead.
-        if let dashmap::Entry::Occupied(mut entry) = self.by_ioid.entry(ioid) {
-            entry.insert(IoidSlot::Reusable(route));
+    /// Keep the GET op on `ioid` for warm GETs: its entry becomes a
+    /// [`IoidSlot::Reusable`]. `false` once its channel's or circuit's end
+    /// took the op, which this never re-registers.
+    pub(crate) fn make_ioid_reusable(&self, ioid: u32) -> bool {
+        // `entry`, not `get_mut`, as in `queue_ioid_reply`.
+        match self.by_ioid.entry(ioid) {
+            dashmap::Entry::Occupied(mut entry) => {
+                entry.insert(IoidSlot::Reusable(None));
+                true
+            }
+            dashmap::Entry::Vacant(_) => false,
         }
-        arm
+    }
+
+    /// Route the next reply on the warm GET op `ioid` to `tx`.
+    /// [`PvaError::Disconnected`] once its channel's or circuit's end took
+    /// the op: pvxs puts such an op back to pending (`GPROp::disconnected`,
+    /// `clientget.cpp:392-396`).
+    pub(crate) fn arm_ioid_reusable(&self, ioid: u32, tx: oneshot::Sender<Reply>) -> PvaResult<()> {
+        if let dashmap::Entry::Occupied(mut entry) = self.by_ioid.entry(ioid) {
+            if let IoidSlot::Reusable(slot) = entry.get_mut() {
+                *slot = Some(tx);
+                return Ok(());
+            }
+        }
+        Err(PvaError::Disconnected)
     }
 
     pub fn unregister_ioid(&self, ioid: u32) {
@@ -2083,11 +2033,11 @@ fn route_frame_checked(
                 IoidSlot::Monitor(sink) => {
                     sink.push(frame, fence.issue());
                 }
-                IoidSlot::Reusable(route) => {
+                IoidSlot::Reusable(slot) => {
                     // Take the current sender (if any) and fulfil it.
                     // The slot itself stays registered — next warm
                     // GET will refill it.
-                    if let Some(tx) = route.take() {
+                    if let Some(tx) = slot.take() {
                         let _ = tx.send(reply(frame));
                     }
                 }
@@ -2869,6 +2819,7 @@ pub(crate) mod tests {
     /// runs inside the sender's drop, so it sees the state at the wake.
     #[test]
     fn a_destroyed_sids_op_is_woken_after_its_channel_is_marked() {
+        use parking_lot::Mutex;
         use std::future::Future;
         use std::task::{Context, Poll, Wake, Waker};
         struct AtWake {
@@ -4523,8 +4474,8 @@ pub(crate) mod tests {
 
     /// The reader only pops a `TwoShot` sender; it must not remove the
     /// drained entry. The op task that registered it is woken by that very
-    /// send and immediately replaces the entry with a `Reusable` slot
-    /// (`register_ioid_reusable`), so a reader-side removal after the send
+    /// send and immediately turns the entry into a `Reusable` slot
+    /// (`make_ioid_reusable`), so a reader-side removal after the send
     /// races the replacement and deletes the slot the next warm-GET reply
     /// is routed to — the reply then drops silently and the GET times out.
     #[test]
@@ -4581,9 +4532,8 @@ pub(crate) mod tests {
         );
 
         // The op task's transition to the warm-GET slot, then one warm GET.
-        let (warm_route, warm_arm) = warm_slot();
-        let mut rx_warm = warm_arm.arm().expect("the route is live");
-        by_ioid.insert(ioid, IoidSlot::Reusable(warm_route));
+        let (tx_warm, mut rx_warm) = oneshot::channel::<Reply>();
+        by_ioid.insert(ioid, IoidSlot::Reusable(Some(tx_warm)));
         route(get_frame());
         assert!(
             rx_warm.try_recv().is_ok(),
@@ -4869,9 +4819,16 @@ pub(crate) mod tests {
         .await
         .expect("the client did not handle the DESTROY_CHANNEL");
 
-        let arm = conn.register_ioid_reusable(ioid);
         assert!(
-            matches!(arm.arm(), Err(PvaError::Disconnected)),
+            !conn.make_ioid_reusable(ioid),
+            "the warm path kept an op whose channel the server destroyed"
+        );
+        let (tx, _rx) = oneshot::channel();
+        assert!(
+            matches!(
+                conn.arm_ioid_reusable(ioid, tx),
+                Err(PvaError::Disconnected)
+            ),
             "a warm GET armed an op whose channel the server destroyed"
         );
         conn.cancel_op(ioid);

@@ -738,16 +738,14 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         intro: &Arc<FieldDesc>,
         result: &PvaResult<MarkedRead>,
     ) -> bool {
-        if !self.is_default() || result.is_err() {
+        if !self.is_default() || result.is_err() || !server.make_ioid_reusable(ioid) {
             return false;
         }
-        let slot = server.register_ioid_reusable(ioid);
         *channel.cached_get.lock() = Some(super::channel::CachedGet {
             server: Arc::downgrade(server),
             sid,
             ioid,
             intro: intro.clone(),
-            slot,
         });
         true
     }
@@ -783,7 +781,8 @@ async fn try_warm_get(
     warm: &super::channel::CachedGet,
     op_timeout: Duration,
 ) -> PvaResult<Option<OpDataResponse>> {
-    let rx = warm.slot.arm()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    server.arm_ioid_reusable(warm.ioid, tx)?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
     let frame = await_oneshot_frame(rx, op_timeout).await?;
     Ok(get_exec_reply(server, warm.sid, &frame, &warm.intro)?.ok())

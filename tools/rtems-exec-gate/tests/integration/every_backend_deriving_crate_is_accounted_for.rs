@@ -507,6 +507,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/b99_warm_get_after_destroy.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/create_channel_backpressure.rs",
     ),
     ("epics-pva-rs", "tests/integration/heartbeat_echo.rs"),

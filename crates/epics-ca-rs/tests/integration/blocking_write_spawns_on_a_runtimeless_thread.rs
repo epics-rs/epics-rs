@@ -303,10 +303,11 @@ fn ioid_of(frame: &[u8]) -> u32 {
 }
 
 /// Capture panic messages from the server's own threads so a dead dispatch
-/// thread names itself instead of showing up only as a silent socket.
-///
-/// Safe as a process-global: nextest runs one process per test.
+/// thread names itself instead of showing up only as a silent socket. Only in
+/// a process of its own: the hook is the process's, and hears every other
+/// test's panic too.
 fn capture_panics() -> Arc<std::sync::Mutex<Vec<String>>> {
+    own_process::assert_alone("a panic hook");
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = seen.clone();
     let previous = std::panic::take_hook();
@@ -326,6 +327,9 @@ fn capture_panics() -> Arc<std::sync::Mutex<Vec<String>>> {
 
 #[test]
 fn blocking_write_notify_to_a_reprocessing_record_answers_the_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let panics = capture_panics();
     let (db, processes) = seed_db();
     let (server, addr) = start_server(db);

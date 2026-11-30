@@ -19,7 +19,7 @@
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
-// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -175,6 +176,9 @@ pub struct ServerConn {
     server_identity: Option<crate::auth::X509Credentials>,
     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
     cancel: CancellationToken,
+    /// Held by the reader while it routes one read and by [`Self::close`]
+    /// while it cancels, so nothing is routed once `close` returns.
+    route_gate: Arc<Mutex<()>>,
     alive: Arc<AtomicBool>,
     last_rx_nanos: Arc<AtomicU64>,
     /// What `last_rx_nanos` and the heartbeat read time from.
@@ -794,8 +798,12 @@ impl ServerConn {
         let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
             Arc::new(DashMap::new());
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
+        let route_gate = Arc::new(Mutex::new(()));
 
-        // Writer task
+        // Writer task. Teardown (`cancel`) outranks queued frames and an
+        // unfinished write: pvxs frees the bufferevent, output buffer and all,
+        // and `BEV_OPT_CLOSE_ON_FREE` closes the socket (clientconn.cpp:64-65,
+        // 183-184). Ending here drops `writer_owned`, which shuts the socket.
         let cancel_writer = cancel.clone();
         let alive_writer = alive.clone();
         let bytes_tx_writer = bytes_tx.clone();
@@ -803,6 +811,7 @@ impl ServerConn {
             let mut batch = Vec::with_capacity(8192);
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel_writer.cancelled() => break,
                     msg = writer_rx.recv() => match msg {
                         Some(bytes) => {
@@ -816,7 +825,12 @@ impl ServerConn {
                             if !alive_writer.load(Ordering::SeqCst) {
                                 break;
                             }
-                            if writer_owned.write_all(&batch).await.is_err() {
+                            let written = tokio::select! {
+                                biased;
+                                _ = cancel_writer.cancelled() => break,
+                                res = writer_owned.write_all(&batch) => res,
+                            };
+                            if written.is_err() {
                                 break;
                             }
                             // count bytes written to the socket.
@@ -833,22 +847,27 @@ impl ServerConn {
         });
 
         // Reader task
-        let cancel_reader = cancel.clone();
-        let alive_reader = alive.clone();
+        let circuit = ReaderCircuit {
+            alive: alive.clone(),
+            cancel: cancel.clone(),
+            route_gate: route_gate.clone(),
+            by_ioid: by_ioid.clone(),
+            by_cid: by_cid.clone(),
+            by_sid_close: by_sid_close.clone(),
+            ioid_to_sid: ioid_to_sid.clone(),
+            ioid_to_cmd: ioid_to_cmd.clone(),
+            op_introspection: op_introspection.clone(),
+            chan_stats: chan_stats.clone(),
+        };
         let last_rx_reader = last_rx_nanos.clone();
         let reader_clock = liveness_clock.clone();
         let bytes_rx_reader = bytes_rx.clone();
-        let by_ioid_reader = by_ioid.clone();
-        let by_cid_reader = by_cid.clone();
-        let by_sid_close_reader = by_sid_close.clone();
-        let ioid_to_sid_reader = ioid_to_sid.clone();
-        let ioid_to_cmd_reader = ioid_to_cmd.clone();
-        let op_introspection_reader = op_introspection.clone();
-        let chan_stats_reader = chan_stats.clone();
         let writer_tx_reader = writer_tx.clone();
         let out_order_reader = out_order.clone();
         let (user_reader, host_reader) = (user.to_vec(), host.to_vec());
         reactor.spawn(async move {
+            // A body local, so the teardown runs wherever the body ends.
+            let circuit = circuit;
             let mut buf = rx_buf;
             let mut chunk = vec![0u8; 4096];
             // client-side segmented-message reassembly. Mirror
@@ -869,19 +888,28 @@ impl ServerConn {
             // decoded before the 0xFD define that fills its slot.
             let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
             loop {
+                // A teardown from another task outranks input already
+                // waiting: pvxs routes nothing once `cleanup` has run.
                 tokio::select! {
-                    _ = cancel_reader.cancelled() => break,
+                    biased;
+                    _ = circuit.cancel.cancelled() => break,
                     res = reader.read(&mut chunk) => match res {
                         Ok(0) => {
                             debug!("server closed");
                             break;
                         }
                         Ok(n) => {
+                            // pvxs runs `cleanup` and `bevRead` on one loop
+                            // thread: a read is routed before `close`
+                            // returns or not at all.
+                            let _routing = circuit.route_gate.lock();
+                            if circuit.cancel.is_cancelled() {
+                                break;
+                            }
                             if let Err(e) = crate::peer_buf::try_extend(
                                 &mut buf, &chunk[..n], "the connection receive buffer"
                             ) {
                                 warn!(error = %e, "PVA client reader: closing");
-                                cancel_reader.cancel();
                                 return;
                             }
                             last_rx_reader.store(reader_clock.now_nanos(), Ordering::SeqCst);
@@ -920,7 +948,6 @@ impl ServerConn {
                                                     cap,
                                                     "PVA inbound payload exceeds cap, closing"
                                                 );
-                                                cancel_reader.cancel();
                                                 return;
                                             }
                                         }
@@ -930,7 +957,6 @@ impl ServerConn {
                                             error = %e,
                                             "PVA client reader: malformed header from server, closing"
                                         );
-                                        cancel_reader.cancel();
                                         return;
                                     }
                                 }
@@ -957,7 +983,6 @@ impl ServerConn {
                                                 error = %e,
                                                 "PVA client reader: frame parse failed, closing"
                                             );
-                                            cancel_reader.cancel();
                                             return;
                                         }
                                     };
@@ -976,7 +1001,6 @@ impl ServerConn {
                                         Ok(None) => continue,
                                         Err(e) => {
                                             warn!(error = %e, "PVA client reader: closing");
-                                            cancel_reader.cancel();
                                             return;
                                         }
                                     };
@@ -988,7 +1012,7 @@ impl ServerConn {
                                 crate::client_native::decode::flatten_type_cache_markers(
                                     &mut dispatch_frame,
                                     &mut reader_type_cache,
-                                    &op_introspection_reader,
+                                    &circuit.op_introspection,
                                 );
                                 let validation = handle_validation_frame(
                                     &dispatch_frame,
@@ -1009,39 +1033,16 @@ impl ServerConn {
                                         continue;
                                     }
                                     Some(Err(_)) => {
-                                        cancel_reader.cancel();
                                         return;
                                     }
                                 }
-                                route_frame(dispatch_frame, target, &by_ioid_reader, &fence_reader, &by_cid_reader, &by_sid_close_reader, &ioid_to_sid_reader, &ioid_to_cmd_reader, &chan_stats_reader, &writer_tx_reader, &cancel_reader);
+                                route_frame(dispatch_frame, target, &circuit.by_ioid, &fence_reader, &circuit.by_cid, &circuit.by_sid_close, &circuit.ioid_to_sid, &circuit.ioid_to_cmd, &circuit.chan_stats, &writer_tx_reader, &circuit.cancel);
                             }
                         }
                         Err(_) => break,
                     }
                 }
             }
-            alive_reader.store(false, Ordering::SeqCst);
-            cancel_reader.cancel();
-            // Drain the router — drops all per-ioid senders so any
-            // outstanding `stream.recv().await` (e.g. monitor loops)
-            // wakes with `None` and can react to the disconnect.
-            // Also clear `by_sid_close` and `ioid_to_sid`: the conn
-            // is dying, so no further DESTROY_CHANNEL frames will
-            // fire those signals — leaving the entries pinned would
-            // be a small leak the next reconnect would have to
-            // recover via stale-sid detection in is_active().
-            by_ioid_reader.clear();
-            by_cid_reader.clear();
-            by_sid_close_reader.clear();
-            ioid_to_sid_reader.clear();
-            ioid_to_cmd_reader.clear();
-            // Drop every captured op introspection — the conn is dying and
-            // no further DATA frames will reference it. Keeps the reader the
-            // single owner of this map's lifecycle on teardown.
-            op_introspection_reader.clear();
-            // pvxs empties `chanBySID` with the connection; each channel
-            // keeps its own counters for the next circuit.
-            chan_stats_reader.clear();
         });
 
         // Heartbeat task
@@ -1111,6 +1112,7 @@ impl ServerConn {
             server_identity,
             writer_tx,
             cancel,
+            route_gate,
             alive,
             last_rx_nanos,
             liveness_clock,
@@ -1213,6 +1215,7 @@ impl ServerConn {
     }
 
     pub fn close(&self) {
+        let _routing = self.route_gate.lock();
         self.cancel.cancel();
         self.alive.store(false, Ordering::SeqCst);
     }
@@ -1800,6 +1803,43 @@ fn handle_control_frame(
     }
     // Other control messages (SetMarker, AckMarker, EchoResponse) update
     // last_rx implicitly; no further action.
+}
+
+/// The reader task's handles on its circuit's shared state. Dropping it is
+/// the circuit's teardown, so every way the reader ends — end of stream, a
+/// fault, a panic, the task dropped with its reactor — fails the ops in
+/// flight at once and ends the writer, unsent frames discarded and the socket
+/// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
+struct ReaderCircuit {
+    alive: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    route_gate: Arc<Mutex<()>>,
+    by_ioid: Arc<DashMap<u32, IoidSlot>>,
+    by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>>,
+    by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+    ioid_to_sid: Arc<IoidBindings>,
+    ioid_to_cmd: Arc<DashMap<u32, u8>>,
+    op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
+    chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+}
+
+impl Drop for ReaderCircuit {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.cancel.cancel();
+        // Dropping the per-ioid and per-cid senders wakes every waiter with
+        // a lost connection. No DESTROY_CHANNEL will follow on a dead
+        // circuit, so the sid signals and captured introspection go with it,
+        // and `chan_stats` empties as pvxs empties `chanBySID`; each channel
+        // keeps its own counters for the next circuit.
+        self.by_ioid.clear();
+        self.by_cid.clear();
+        self.by_sid_close.clear();
+        self.ioid_to_sid.clear();
+        self.ioid_to_cmd.clear();
+        self.op_introspection.clear();
+        self.chan_stats.clear();
+    }
 }
 
 /// A server frame pvxs would refuse to process: its handler hits
@@ -3574,6 +3614,145 @@ pub(crate) mod tests {
         .await
         .unwrap();
         (conn, server.await.unwrap())
+    }
+
+    /// A reader fault fails the ops in flight at once, as a server close does
+    /// (pvxs `Connection::cleanup`, clientconn.cpp:176-205), instead of
+    /// leaving them to their op timeout.
+    #[tokio::test]
+    async fn a_reader_fault_fails_the_ops_in_flight() {
+        use tokio::io::AsyncWriteExt;
+        for (what, fault) in [("server close", false), ("bad-magic header", true)] {
+            let (conn, mut sock) = validated_circuit().await;
+            let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+            if fault {
+                sock.write_all(&[0u8; 8]).await.unwrap();
+            } else {
+                drop(sock);
+            }
+            let r = tokio::time::timeout(Duration::from_secs(2), rx).await;
+            assert!(
+                matches!(r, Ok(Err(_))),
+                "after a {what} the GET in flight still waits (circuit cancelled: {})",
+                conn.cancel.is_cancelled()
+            );
+        }
+    }
+
+    /// A reader fault ends the writer too: the echo reply queued from the
+    /// same read never reaches the wire and the socket closes, as pvxs frees
+    /// the bufferevent with its output buffer (clientconn.cpp:183-184). The
+    /// writer used to race the teardown, and won about half the time.
+    #[tokio::test]
+    async fn a_reader_fault_discards_the_frames_queued_before_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut wrote = 0;
+        for _ in 0..20 {
+            let (_conn, mut sock) = validated_circuit().await;
+            let mut bytes = Vec::new();
+            PvaHeader::control(
+                true,
+                ByteOrder::Little,
+                ControlCommand::EchoRequest.code(),
+                0,
+            )
+            .write_into(&mut bytes);
+            bytes.extend_from_slice(&[0u8; 8]);
+            sock.write_all(&bytes).await.unwrap();
+            let mut written = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut written))
+                .await
+                .expect("a faulted circuit ends its stream");
+            if !written.is_empty() {
+                wrote += 1;
+            }
+        }
+        assert_eq!(
+            wrote, 0,
+            "{wrote}/20 faulted circuits wrote a frame after the fault"
+        );
+    }
+
+    /// `close` stops a reply the reader has already read off the socket but
+    /// not routed, as pvxs routes nothing once `cleanup` has run. The read
+    /// that takes the reply closes the circuit, so the reader holds the
+    /// reply across `close` on either backend.
+    #[tokio::test]
+    async fn a_closed_circuit_routes_no_reply_already_waiting() {
+        use std::pin::Pin;
+        use std::sync::{OnceLock, Weak};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+
+        struct CloseInRead {
+            inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            armed: Arc<AtomicBool>,
+            conn: Arc<OnceLock<Weak<ServerConn>>>,
+        }
+        impl AsyncRead for CloseInRead {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let filled = buf.filled().len();
+                let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+                if buf.filled().len() > filled && self.armed.swap(false, Ordering::SeqCst) {
+                    if let Some(conn) = self.conn.get().and_then(Weak::upgrade) {
+                        conn.close();
+                    }
+                }
+                res
+            }
+        }
+
+        let order = ByteOrder::Little;
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let mut hello = Vec::new();
+        PvaHeader::control(true, order, ControlCommand::SetByteOrder.code(), 0)
+            .write_into(&mut hello);
+        hello.extend_from_slice(&validation_request(&["anonymous"]));
+        hello.extend_from_slice(&validated(&[0xFF]));
+        server.write_all(&hello).await.unwrap();
+        let (rd, wr) = tokio::io::split(client);
+        let armed = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(OnceLock::new());
+        let rd = CloseInRead {
+            inner: rd,
+            armed: armed.clone(),
+            conn: slot.clone(),
+        };
+        let conn = ServerConn::run_handshake_and_spawn(
+            &crate::test_reactor(),
+            ROUTER_PEER,
+            Box::new(rd),
+            Box::new(wr),
+            None,
+            b"op",
+            b"box",
+            ConnConfig {
+                op_timeout: Duration::from_secs(5),
+                tcp_timeout: Duration::from_secs(30),
+                max_message_size: None,
+            },
+            LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
+        )
+        .await
+        .unwrap();
+        slot.set(Arc::downgrade(&conn)).unwrap();
+        let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+        let mut reply = Vec::new();
+        PvaHeader::application(true, order, Command::Get.code(), 5).write_into(&mut reply);
+        reply.put_u32(7, order);
+        reply.put_u8(0x08);
+        armed.store(true, Ordering::SeqCst);
+        server.write_all(&reply).await.unwrap();
+        // Ok(Err): the teardown dropped the waiter unrouted.
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Err(_)) => {}
+            Ok(Ok(_)) => panic!("a closed circuit routed a reply it read before close"),
+            Err(_) => panic!("the closed circuit kept the waiter"),
+        }
     }
 
     /// Regression: `tcp_timeout` passed to `ServerConn::connect` must

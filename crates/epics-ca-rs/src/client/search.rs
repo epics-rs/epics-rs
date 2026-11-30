@@ -1473,8 +1473,7 @@ async fn serve_nameserver_circuit(
                     Ok(n) => n,
                 },
             };
-            // Any byte proves the peer is alive, an ECHO reply included.
-            watchdog.data_arrived();
+            watchdog.message_arrived();
             accumulated.extend_from_slice(&buf[..n]);
             // Bytes owed to an already-refused oversize message are
             // consumed before framing resumes.
@@ -1506,6 +1505,7 @@ async fn serve_nameserver_circuit(
             // which drops the read_task and lets the reconnect path
             // rebuild.
             let mut bad_frame = None;
+            let mut reprobe = false;
             loop {
                 match super::transport::next_frame(&accumulated[consumed..]) {
                     super::transport::Frame::Incomplete => break,
@@ -1543,6 +1543,16 @@ async fn serve_nameserver_circuit(
                         if accumulated.len() - consumed < msg_size {
                             break;
                         }
+                        // As on the data circuit, only the ECHO reply (or a
+                        // pre-V4.3 server's READ_SYNC) answers the probe.
+                        if (hdr.cmmd == CA_PROTO_ECHO || hdr.cmmd == CA_PROTO_READ_SYNC)
+                            && matches!(
+                                watchdog.probe_answered(),
+                                super::transport::ProbeAnswer::Late
+                            )
+                        {
+                            reprobe = true;
+                        }
                         // `versionRespNotify` (`tcpiiu.cpp:2196-2199`): the
                         // replies before this VERSION go out under the old
                         // minor, so each batch carries one minor.
@@ -1563,6 +1573,9 @@ async fn serve_nameserver_circuit(
                 let frame_bytes = accumulated[..consumed].to_vec();
                 let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                 accumulated.drain(..consumed);
+            }
+            if reprobe && echo_tx.send(()).is_err() {
+                break;
             }
             if let Some(reason) = bad_frame {
                 tracing::warn!(
@@ -4066,6 +4079,113 @@ mod tests {
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
         stop.store(true, Ordering::SeqCst);
+        peer.join().expect("the mock name server panicked");
+        drop(outgoing_tx);
+    }
+
+    /// Only the ECHO reply answers a name server's probe, as on the data
+    /// circuit (C `cac.cpp:73-87`, `:841-847`). The peer answers every probe
+    /// for longer than the retire bound, then leaves one unanswered and sends
+    /// VERSION headers every 300 ms: the circuit is retired one echo window
+    /// after that probe, inside the retire bound.
+    #[epics_macros_rs::epics_test]
+    #[serial_test::serial]
+    async fn only_the_echo_reply_answers_a_name_servers_probe() {
+        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use std::io::{Read, Write};
+
+        shrink_circuit_timers(1);
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(1);
+        let reactor = Reactor::current().expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        let answer_until = start + bound + Duration::from_secs(2);
+        let circuit_reactor = reactor.clone();
+        let circuit = reactor.spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
+        });
+        let (unanswered_tx, unanswered_rx) = tokio::sync::oneshot::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+            let version = CaHeader::new(CA_PROTO_VERSION).to_bytes();
+            let mut buf = vec![0u8; 4096];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut unanswered_tx = Some(unanswered_tx);
+            let mut next_chatter = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return,
+                }
+                // The client sends only standard 16-byte headers.
+                while pending.len() >= 16 {
+                    let cmmd = u16::from_be_bytes([pending[0], pending[1]]);
+                    let len = 16 + usize::from(u16::from_be_bytes([pending[2], pending[3]]));
+                    if pending.len() < len {
+                        break;
+                    }
+                    pending.drain(..len);
+                    if cmmd != CA_PROTO_ECHO {
+                        continue;
+                    }
+                    if Instant::now() < answer_until {
+                        if stream.write_all(&echo).is_err() {
+                            return;
+                        }
+                    } else if let Some(tx) = unanswered_tx.take() {
+                        let now = Instant::now();
+                        let _ = tx.send(now);
+                        next_chatter = Some(now);
+                    }
+                }
+                if let Some(at) = next_chatter
+                    && Instant::now() >= at
+                {
+                    if stream.write_all(&version).is_err() {
+                        return;
+                    }
+                    next_chatter = Some(at + Duration::from_millis(300));
+                }
+            }
+        });
+
+        sleep_until(answer_until).await;
+        assert!(
+            !circuit.is_finished(),
+            "the circuit was retired while its name server answered every probe"
+        );
+        let unanswered_at = unanswered_rx
+            .await
+            .expect("the circuit probes after the answering phase");
+        let end = timeout_at(unanswered_at + bound + Duration::from_secs(1), circuit)
+            .await
+            .expect("a header other than the ECHO reply answered the probe")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
         peer.join().expect("the mock name server panicked");
         drop(outgoing_tx);
     }

@@ -52,6 +52,8 @@
 //!   23 copies of one rule cannot drift and none can lose its
 //!   `cargo::rerun-if-env-changed` line.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -476,6 +478,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
     ),
     ("epics-libcom-rs", "src/net/loopback_mcast.rs"),
+    (
+        "epics-libcom-rs",
+        "tests/integration/a_panic_tokio_catches_is_contained.rs",
+    ),
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",

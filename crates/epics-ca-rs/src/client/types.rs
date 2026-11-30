@@ -493,7 +493,9 @@ pub(crate) fn dispatch_exception(slot: &CaExceptionSlot, exc: CaException) {
         // dispatching task. We can't recover the handler's bug but
         // we can keep the rest of the client functional.
         Some(h) => {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&exc)));
+            let _ = epics_base_rs::runtime::background::facility::contain(
+                std::panic::AssertUnwindSafe(|| h(&exc)),
+            );
         }
         None => print_default_exception(&exc),
     }

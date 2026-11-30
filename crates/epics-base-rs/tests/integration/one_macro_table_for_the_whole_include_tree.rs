@@ -27,6 +27,7 @@
 //! it back.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
 
 use std::collections::HashMap;
 use std::path::Path;

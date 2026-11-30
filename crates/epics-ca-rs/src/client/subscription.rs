@@ -350,7 +350,9 @@ fn call(
     if gone.load(Ordering::Acquire) {
         return MonitorDeliveryOutcome::ConsumerGone;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(msg))) {
+    match epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(
+        || callback(msg),
+    )) {
         Ok(()) => MonitorDeliveryOutcome::Delivered,
         Err(_) => {
             gone.store(true, Ordering::Release);

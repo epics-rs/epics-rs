@@ -6,6 +6,8 @@
 //! reads that record from itself and waits for no lock set, as C's lock-free
 //! `dbGet` does.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

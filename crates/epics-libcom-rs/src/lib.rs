@@ -80,7 +80,11 @@
 
 #![cfg_attr(
     test,
-    allow(clippy::disallowed_macros, reason = "tests may keep eprintln!")
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "tests may keep eprintln! and catch_unwind"
+    )
 )]
 // The three `epics-base-rs` crate-level allows this code was written under and
 // still needs — `collapsible_if` and `manual_range_contains` in `runtime`,

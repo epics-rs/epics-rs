@@ -593,6 +593,10 @@ fn serving_thread(
         .stack_size(StackSizeClass::Medium.bytes())
         .spawn(move || {
             let _charge = charge;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the catch ends its thread: the hook announces a lost thread"
+            )]
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
                 .unwrap_or_else(|_| Err(PvaError::Protocol(format!("{name} panicked"))));
             drop(alive);

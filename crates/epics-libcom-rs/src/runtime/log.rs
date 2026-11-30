@@ -24,7 +24,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::runtime::background::facility::run_isolated;
+use crate::runtime::background::facility::{panic_is_contained, run_isolated};
 use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex};
 
 /// The one place errlog bytes become console bytes, and it adds nothing.
@@ -546,18 +546,29 @@ static PANIC_HOOK_INSTALLED: std::sync::atomic::AtomicBool =
 /// console. `std` says a thread panicked and where; it does not say whether the
 /// IOC is still serving.
 ///
-/// The two arms are genuinely different outcomes on the target. The RTEMS build
-/// defaults to `panic = "unwind"`, so:
+/// The three arms are genuinely different outcomes on the target. The RTEMS
+/// build defaults to `panic = "unwind"`, so:
 ///
+/// * inside a [`contain`](crate::runtime::background::facility::contain)
+///   boundary or a tokio task the unwind stops there, and the thread goes on
+///   without the work that panicked, which the boundary's own line names;
 /// * on the entry thread the unwind leaves `main`, and the image is finished;
 /// * on any other thread — a CA client thread, a PVA connection thread, the
 ///   status pusher — only that thread dies. The IOC keeps listening, keeps
 ///   answering searches, and quietly no longer does whatever that thread did.
 ///   That is the state this line exists to make visible, because it looks
 ///   exactly like a healthy IOC from outside.
-fn panic_announcement(thread: Option<&str>, location: &str, payload: &str) -> String {
+fn panic_announcement(
+    thread: Option<&str>,
+    contained: bool,
+    location: &str,
+    payload: &str,
+) -> String {
     let thread = thread.unwrap_or("<unnamed>");
-    let consequence = if thread == "main" {
+    let consequence = if contained {
+        "contained: the unwind stops at a boundary on that thread, which goes on \
+         without the work that panicked"
+    } else if thread == "main" {
         "the IOC's entry thread is unwinding: the image is going down, and every \
          connection it serves with it"
     } else {
@@ -568,13 +579,53 @@ fn panic_announcement(thread: Option<&str>, location: &str, payload: &str) -> St
 }
 
 /// The panic payload as text — the message a `panic!`/`assert!` carried.
-fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
-    if let Some(s) = info.payload().downcast_ref::<&str>() {
+fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
-    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+    } else if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else {
         "<non-string panic payload>".to_string()
+    }
+}
+
+/// Post the hook's line for a panic starting to unwind this thread from
+/// `location`, from this thread: it may be about to abort the process, and
+/// it may not wait for the worker.
+fn announce_panic(contained: bool, location: &str, payload: &(dyn std::any::Any + Send)) {
+    let thread = std::thread::current();
+    let sevr = if contained {
+        ErrlogSevEnum::Major
+    } else {
+        ErrlogSevEnum::Fatal
+    };
+    // Terminated by the caller, as every C errlog format string is: the
+    // console writer appends nothing (see [`write_console`]).
+    let line = format!(
+        "sevr={} {}\n",
+        sevr.as_str(),
+        panic_announcement(thread.name(), contained, location, &panic_payload(payload))
+    );
+    // On stderr when this thread holds an errlog lock, which the post would
+    // wait on.
+    if errlog_lock::held_here() {
+        write_console(&mut raw_stderr().lock(), format_args!("{line}"));
+    } else {
+        errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
+    }
+}
+
+/// The hook's line for a panic `resume_unwind` raises again at `location`,
+/// which runs no hook. Said only where [`install_panic_hook`] speaks for
+/// the panics that are raised.
+pub(crate) fn announce_resumed_panic(
+    contained: bool,
+    location: &std::panic::Location<'_>,
+    payload: &(dyn std::any::Any + Send),
+) {
+    if PANIC_HOOK_INSTALLED.load(Ordering::Acquire) {
+        let location = format!("{}:{}", location.file(), location.line());
+        announce_panic(contained, &location, payload);
     }
 }
 
@@ -591,12 +642,12 @@ fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// 1. **It says nothing about what still works.** A panic on a per-connection
 ///    thread kills that thread and leaves the IOC listening, answering searches
 ///    and serving every other client — indistinguishable from health, from
-///    outside, forever. The line this emits states which of the two outcomes
-///    this was.
+///    outside, forever. The line this emits states which outcome this was.
 /// 2. **It is not on the errlog.** Every other diagnostic an IOC produces goes
 ///    through `errlog`, and a panic is the most severe thing that can happen to
 ///    one. Routing it there puts it in the same stream, at
-///    [`ErrlogSevEnum::Fatal`], for whatever is reading that stream.
+///    [`ErrlogSevEnum::Fatal`] ([`ErrlogSevEnum::Major`] when contained), for
+///    whatever is reading that stream.
 ///
 /// # It replaces rather than chains
 ///
@@ -626,12 +677,12 @@ fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// Deliberately **not** routed through
 /// [`cant_proceed`](crate::runtime::cant_proceed::cant_proceed), and not a reader
 /// of `EPICS_ABORT_ON_ASSERT` either. The reason is structural rather than a
-/// preference: a panic hook runs **before** `catch_unwind` catches, so it cannot
-/// tell a panic that is about to be contained from one that will end the thread.
-/// Any exit taken here is therefore taken for both, and it would defeat every
-/// containment boundary in the port — `source::contain_callback_panic` among
-/// them, whose whole job is to keep a third-party `ChannelSource` from ending a
-/// connection.
+/// preference: a panic hook runs **before** `catch_unwind` catches, and learns
+/// that a catch is coming only from a boundary built on
+/// [`contain`](crate::runtime::background::facility::contain) or from tokio's
+/// task harness; a bare `catch_unwind` is invisible to it. An exit taken here would therefore be
+/// taken for contained panics too, and defeat the boundaries whose whole job is
+/// to keep a third-party callback from ending a connection.
 ///
 /// The knob's owner is `cant_proceed`, called at sites that have already decided
 /// they cannot continue. A panic is by construction not such a site: it is a
@@ -653,22 +704,7 @@ pub fn install_panic_hook() -> bool {
             Some(l) => format!("{}:{}", l.file(), l.line()),
             None => "an unknown location".to_string(),
         };
-        let thread = std::thread::current();
-        // Terminated by the caller, as every C errlog format string is: the
-        // console writer appends nothing (see [`write_console`]).
-        let line = format!(
-            "sevr={} {}\n",
-            ErrlogSevEnum::Fatal.as_str(),
-            panic_announcement(thread.name(), &location, &panic_payload(info))
-        );
-        // Written by the panicking thread itself: it may be about to abort
-        // the process, and it may not wait for the worker. On stderr when this
-        // thread holds an errlog lock, which the post would wait on.
-        if errlog_lock::held_here() {
-            write_console(&mut raw_stderr().lock(), format_args!("{line}"));
-        } else {
-            errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
-        }
+        announce_panic(panic_is_contained(), &location, info.payload());
     }));
     true
 }
@@ -2155,6 +2191,7 @@ mod tests {
     fn a_worker_panic_says_the_ioc_is_still_up_and_no_longer_whole() {
         let line = panic_announcement(
             Some("CAS-client-3"),
+            false,
             "blocking.rs:412",
             "index out of bounds",
         );
@@ -2177,7 +2214,12 @@ mod tests {
     /// image.
     #[test]
     fn an_entry_thread_panic_says_the_image_is_finished() {
-        let line = panic_announcement(Some("main"), "realtime-ca-ioc.rs:118", "iocInit failed");
+        let line = panic_announcement(
+            Some("main"),
+            false,
+            "realtime-ca-ioc.rs:118",
+            "iocInit failed",
+        );
         assert!(
             line.contains("going down"),
             "a panic out of the entry thread ends the image, and the console is \
@@ -2191,13 +2233,25 @@ mod tests {
     /// empty pair of backticks.
     #[test]
     fn an_unnamed_thread_is_still_named_something() {
-        let line = panic_announcement(None, "x.rs:1", "boom");
+        let line = panic_announcement(None, false, "x.rs:1", "boom");
         assert!(line.contains("<unnamed>"), "{line}");
         assert!(
             line.contains("keeps listening"),
             "an unnamed thread is not the entry thread — std names that one \
              `main` — so it takes the worker consequence: {line}"
         );
+    }
+
+    /// Boundary: the same panic inside a containment boundary. Its thread
+    /// goes on, on a worker and on `main` alike, so neither loss is claimed.
+    #[test]
+    fn a_contained_panic_claims_no_lost_thread() {
+        for thread in [Some("cbLow"), Some("main"), None] {
+            let line = panic_announcement(thread, true, "x.rs:1", "boom");
+            assert!(line.contains("contained"), "{line}");
+            assert!(!line.contains("thread is gone"), "{line}");
+            assert!(!line.contains("going down"), "{line}");
+        }
     }
 
     /// `install_panic_hook`'s two halves, restored together.

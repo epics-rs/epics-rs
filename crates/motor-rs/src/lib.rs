@@ -41,6 +41,10 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
+)]
 #![allow(
     clippy::collapsible_if,
     clippy::derivable_impls,

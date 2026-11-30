@@ -87,12 +87,12 @@
 //! and loops, with no exception machinery (C has none). A Rust callback *can*
 //! unwind, and an unwind out of the worker closure would tear down the band's
 //! worker thread — breaking that drain-loop invariant. So each poll is run
-//! under [`catch_unwind`]: a panicking task is reported as a panicked
+//! under [`contain`]: a panicking task is reported as a panicked
 //! [`JoinError`] and the worker keeps draining, preserving the C loop's
 //! "one callback never stops the worker" property.
 
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -100,6 +100,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use super::callback_executor::{Callback, CallbackHandle, CallbackPriority, Run, TaskEntry};
 use super::delayed_timer::TimerHandle;
+use super::facility::contain;
 use crate::runtime::offload::{OffloadJob, OffloadPool};
 
 /// Default band for a general spawned tail. C routes general deferred work
@@ -351,7 +352,7 @@ impl<T: Send + 'static> Task<T> {
         let waker = Waker::from(Arc::clone(&self));
         // callback.c:210-235 drain-loop invariant: a panicking future must not
         // tear down the band worker.
-        let polled = catch_unwind(AssertUnwindSafe(|| {
+        let polled = contain(AssertUnwindSafe(|| {
             let mut cx = Context::from_waker(&waker);
             fut.as_mut().poll(&mut cx)
         }));
@@ -713,7 +714,7 @@ where
             task_shared.finalize(Err(JoinError::cancelled()));
             return;
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| f(OnBand(std::marker::PhantomData))));
+        let outcome = contain(AssertUnwindSafe(|| f(OnBand(std::marker::PhantomData))));
         let result = match outcome {
             Ok(value) => Ok(value),
             Err(_panic) => Err(JoinError::panicked()),
@@ -750,7 +751,7 @@ where
         let result = if task_shared.control.abort.load(Ordering::Acquire) {
             Err(JoinError::cancelled())
         } else {
-            catch_unwind(AssertUnwindSafe(f)).map_err(|_panic| JoinError::panicked())
+            contain(AssertUnwindSafe(f)).map_err(|_panic| JoinError::panicked())
         };
         release();
         task_shared.finalize(result);

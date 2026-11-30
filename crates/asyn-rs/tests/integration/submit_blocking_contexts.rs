@@ -21,6 +21,8 @@
 //!     is busy with the very call that is asking, so this must return an
 //!     ERROR rather than deadlock (and rather than panic).
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — all 1 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p asyn-rs

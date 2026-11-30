@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use epics_base_rs::runtime::background::facility::{contain, contain_future};
 use epics_base_rs::runtime::task::Period;
 use epics_base_rs::types::RecordName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1698,9 +1699,7 @@ fn data_phase_owner_sid(
 /// wrapped — a panic in internal code (access gate, encode) still propagates so
 /// it surfaces as a bug rather than a silenced client error.
 async fn catch_handler_panic<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
-    use futures_util::future::FutureExt;
-    std::panic::AssertUnwindSafe(fut)
-        .catch_unwind()
+    contain_future(std::panic::AssertUnwindSafe(fut))
         .await
         .map_err(|_| "source handler panicked".to_string())
 }
@@ -3185,9 +3184,7 @@ fn monitor_subscriber(
             let finish = build_monitor_finish(ioid, order_now());
             fin.reply(&tx_clone, finish).await;
         };
-        use futures_util::future::FutureExt;
-        if std::panic::AssertUnwindSafe(body)
-            .catch_unwind()
+        if contain_future(std::panic::AssertUnwindSafe(body))
             .await
             .is_err()
         {
@@ -3945,7 +3942,7 @@ impl SrvTx {
 
 type HostedSubscriber = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// A hosted subscriber polled and dropped under `catch_unwind`: a panic in
+/// A hosted subscriber polled and dropped under `contain`: a panic in
 /// it, in what it drops as it ends, or in its drop when the writer exits,
 /// must end that subscriber alone, not unwind into the writer and every op
 /// on the connection.
@@ -3961,18 +3958,17 @@ impl std::future::Future for Contained {
         let Some(task) = self.0.as_mut() else {
             return std::task::Poll::Ready(());
         };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.as_mut().poll(cx)))
-            .unwrap_or_else(|_| {
-                error!("hosted subscriber panicked");
-                std::task::Poll::Ready(())
-            })
+        contain(std::panic::AssertUnwindSafe(|| task.as_mut().poll(cx))).unwrap_or_else(|_| {
+            error!("hosted subscriber panicked");
+            std::task::Poll::Ready(())
+        })
     }
 }
 
 impl Drop for Contained {
     fn drop(&mut self) {
         let task = self.0.take();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(task))).is_err() {
+        if contain(std::panic::AssertUnwindSafe(move || drop(task))).is_err() {
             error!("hosted subscriber panicked in its drop");
         }
     }

@@ -9,6 +9,14 @@ disallowed-macros = [
     { path = "std::eprint", reason = "use stderr_print!: one write per line" },
     { path = "std::eprintln", reason = "use stderr_println!: one write per line" },
 ]
+# A panic caught outside `facility::contain` (epics-libcom-rs
+# `runtime::background`) reaches the panic hook as one that ends its thread,
+# so the hook announces a lost thread for work that goes on. A catch that
+# does end its thread keeps `catch_unwind` under `#[expect]`. A panic raised
+# again with `resume_unwind` runs no hook, so it ends its thread unannounced.
 disallowed-methods = [
     { path = "std::io::stderr", reason = "use StagedStderr or stderr_println!: one write per line" },
+    { path = "std::panic::catch_unwind", reason = "use facility::contain: the panic hook reports what it catches as contained" },
+    { path = "futures_util::future::FutureExt::catch_unwind", reason = "use facility::contain_future: the panic hook reports what it catches as contained" },
+    { path = "std::panic::resume_unwind", reason = "use facility::resume: the panic hook never sees a resumed panic" },
 ]

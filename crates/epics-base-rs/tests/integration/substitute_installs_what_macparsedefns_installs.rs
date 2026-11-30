@@ -31,6 +31,7 @@
 //! land in the test harness's own output.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
 
 use std::path::Path;
 

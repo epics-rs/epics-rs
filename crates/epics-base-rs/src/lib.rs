@@ -66,7 +66,7 @@
     allow(
         clippy::disallowed_macros,
         clippy::disallowed_methods,
-        reason = "tests may keep eprintln! and stderr()"
+        reason = "tests may keep eprintln!, stderr() and catch_unwind"
     )
 )]
 #![allow(

@@ -180,9 +180,11 @@ impl<T> Disjoint<T> {
 #[cfg(feature = "parallel")]
 mod claim {
     use std::any::Any;
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use epics_base_rs::runtime::background::facility::{contain, resume};
 
     /// The indices one participant claims, until none are left.
     pub struct Claims<'a> {
@@ -238,7 +240,7 @@ mod claim {
             // SAFETY: admitted before `CLOSED`, so the caller waits for the
             // `fetch_sub` below before its body goes away.
             let body = unsafe { &*self.body };
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| body(self.claims()))) {
+            if let Err(payload) = contain(AssertUnwindSafe(|| body(self.claims()))) {
                 self.next.fetch_max(self.n, Ordering::Relaxed);
                 *self.panic.lock() = Some(payload);
             }
@@ -302,7 +304,7 @@ mod claim {
             body(job.claims());
         }
         if let Some(payload) = job.panic.lock().take() {
-            resume_unwind(payload);
+            resume(payload);
         }
     }
 }

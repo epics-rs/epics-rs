@@ -1,3 +1,7 @@
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
+)]
 #![allow(
     clippy::collapsible_if,
     clippy::map_entry,

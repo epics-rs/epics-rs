@@ -376,7 +376,7 @@ fn assert_request_order(loop_name: &str, addr: SocketAddr, db: &Arc<PvDatabase>)
         }
     }
     if let Some(panic) = failed.pop() {
-        std::panic::resume_unwind(panic);
+        epics_base_rs::runtime::background::facility::resume(panic);
     }
 }
 

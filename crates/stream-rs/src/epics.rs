@@ -62,7 +62,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{BusInterface, Expiry, OwnedReadInput, StreamIoStatus};
+use crate::bus::{Expiry, OwnedReadInput, Released, StreamIoStatus};
 use crate::core::{
     ABORTED, ACCEPT_INPUT, Dispatch, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
     StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
@@ -2016,13 +2016,12 @@ pub struct Stream {
     shared: Arc<Shared>,
 }
 
-/// One `streamInitRecord` at a time, keeping the bus its `attachBus` may
-/// replace until the pass ends, past its holds: the bus's drop waits for its
-/// running callback (cancelRequest, asynManager.c:1647-1655), which may be
-/// waiting for the record. C's streamReload holds no record lock
-/// (StreamEpics.cc:193) and deletes it inside attachBus.
+/// One `streamInitRecord` at a time, keeping the bus its `attachBus`
+/// replaces until the pass ends, past its holds: the bus's drops wait for
+/// its running callbacks (cancelRequest, asynManager.c:1647-1655), which may
+/// be waiting for the record or the core.
 struct InitPass<'a> {
-    _replaced: Option<Arc<BusInterface>>,
+    replaced: Released,
     _pass: parking_lot::MutexGuard<'a, ()>,
 }
 
@@ -2100,6 +2099,7 @@ impl Stream {
         &self,
         held: &HeldInstance<'_>,
         args: &StreamInitArgs,
+        replaced: &mut Released,
     ) -> Result<(Parsed<DbAddr>, bool), i64> {
         let name = self.name();
         {
@@ -2132,7 +2132,7 @@ impl Stream {
         *self.lock.lock().hooks.link.borrow_mut() = link.to_string();
         self.shared
             .slot
-            .lend(held, || self.init_protocol(link))
+            .lend(held, || self.init_protocol(link, replaced))
             .map_err(|status| self.init_done(status))
     }
 
@@ -2193,7 +2193,11 @@ impl Stream {
     /// lent: the core's protocol as the parse wrote it, whose
     /// `%(record.FIELD)` formats every entry puts to and processes holding
     /// this record, and whether it compiled.
-    fn init_protocol(&self, linkstring: &str) -> Result<(Parsed<DbAddr>, bool), i64> {
+    fn init_protocol(
+        &self,
+        linkstring: &str,
+        replaced: &mut Released,
+    ) -> Result<(Parsed<DbAddr>, bool), i64> {
         let name = self.name();
         debug!(format!(
             "Stream::initRecord {name}: parse link string \"{linkstring}\"\n"
@@ -2221,10 +2225,11 @@ impl Stream {
             "Stream::initRecord {name}: attachBus(\"{}\", {}, \"{}\")\n",
             link.busname, link.addr, link.busparam
         ));
-        if !self
-            .lock
-            .attach_bus(link.busname, link.addr as i32, link.busparam)
-        {
+        let (attached, released) =
+            self.lock
+                .attach_bus(link.busname, link.addr as i32, link.busparam);
+        replaced.keep(released);
+        if !attached {
             stream_error(&cmsg!(format!(
                 "{name}: Can't attach to bus {} {}\n",
                 link.busname, link.addr
@@ -2354,7 +2359,7 @@ impl Stream {
     fn init_pass(&self) -> InitPass<'_> {
         let pass = self.shared.init_pass.lock();
         InitPass {
-            _replaced: self.lock.lock().bus(),
+            replaced: Released::default(),
             _pass: pass,
         }
     }
@@ -2384,7 +2389,7 @@ impl Stream {
     fn reinit_record(&self, db: &AsyncDbHandle) -> Option<i64> {
         let name = self.name();
         let record_type = self.shared.record_type.get()?;
-        let _pass = self.init_pass();
+        let mut pass = self.init_pass();
         let status = db.with_init_hold(name, |hold| {
             let (args, staged) = hold.held(|held| {
                 let args = held.with(|record, common| {
@@ -2396,7 +2401,7 @@ impl Stream {
                     args
                 });
                 self.stop_running_protocol(held);
-                let staged = self.stage(held, &args);
+                let staged = self.stage(held, &args, &mut pass.replaced);
                 (args, staged)
             });
             // C races here: streamReload (StreamEpics.cc:193) runs init_record
@@ -2670,7 +2675,7 @@ impl DeviceSupport for StreamDevice {
                 self.record_type.clone(),
             )
         });
-        let _pass = stream.init_pass();
+        let mut pass = stream.init_pass();
         let record_type = &self.record_type;
         let (args, staged) = hold.held(|held| {
             let args = held.with(|record, common| {
@@ -2689,7 +2694,7 @@ impl DeviceSupport for StreamDevice {
             } else {
                 stream.stop_running_protocol(held);
             }
-            let staged = stream.stage(held, &args);
+            let staged = stream.stage(held, &args, &mut pass.replaced);
             (args, staged)
         });
         let status = staged.map_or_else(

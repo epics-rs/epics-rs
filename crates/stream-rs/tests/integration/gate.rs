@@ -90,7 +90,7 @@ fn through_the_gate(made: Made, restart: bool, entry: fn(&Core)) -> String {
             lock.dispatch(run, entry)
         }),
     );
-    assert!(core.attach_bus("P", 0, ""));
+    assert!(core.attach_bus("P", 0, "").0);
     assert!(common::parse(&core, "g.proto", b"p"));
     capture_stderr();
     match made {

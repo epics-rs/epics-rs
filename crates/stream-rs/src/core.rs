@@ -42,7 +42,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex, ReentrantMutex, ReentrantMutexGuard};
 
 use crate::buffer::StreamBuffer;
-use crate::bus::{self, BusInterface, ClientBus, ReadInput, StreamIoStatus};
+use crate::bus::{self, BusInterface, ClientBus, ReadInput, Released, StreamIoStatus};
 use crate::cmsg;
 use crate::converter::{self, ESC};
 use crate::cstr::{CPtr, c_isspace};
@@ -470,12 +470,14 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         self.core.lock()
     }
 
-    /// `attachBus(busname, addr, param)`
-    pub fn attach_bus(&self, busname: &str, addr: i32, param: &str) -> bool {
+    /// `attachBus(busname, addr, param)`: whether a bus is attached, and
+    /// the one it replaced, which the caller drops holding neither the
+    /// record nor the core.
+    pub fn attach_bus(&self, busname: &str, addr: i32, param: &str) -> (bool, Released) {
         let core = self.lock();
-        core.release_bus();
+        let released = core.release_bus();
         let Some(me) = self.me.upgrade() else {
-            return false;
+            return (false, released);
         };
         let client: Arc<dyn bus::Client> = me;
         let Some(bus) = bus::find(&client, busname, addr, param) else {
@@ -486,7 +488,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
                 core.name(),
                 b"'\n"
             ));
-            return false;
+            return (false, released);
         };
         let bus = Arc::new(bus);
         debug!(format!(
@@ -494,7 +496,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Arc::as_ptr(&bus)
         ));
         *core.businterface.borrow_mut() = Some(bus);
-        true
+        (true, released)
     }
 
     /// `startProtocol(startMode)`
@@ -791,15 +793,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.bus().bus_supports_event()
     }
 
-    /// `releaseBus`
-    pub fn release_bus(&self) {
-        if self.businterface.borrow().is_some() {
-            if self.has(BUS_OWNER) {
-                self.bus().bus_unlock();
-            }
-            let mut bus = self.businterface.borrow_mut().take();
-            bus.bus_release();
+    /// `releaseBus`: the bus, to drop once neither the record nor the core
+    /// is held.
+    pub fn release_bus(&self) -> Released {
+        if self.businterface.borrow().is_some() && self.has(BUS_OWNER) {
+            self.bus().bus_unlock();
         }
+        let mut bus = self.businterface.borrow_mut().take();
+        bus.bus_release()
     }
 
     // debug functions /////////////////////////////////////////////
@@ -3276,7 +3277,9 @@ impl<H: StreamCoreHooks> Drop for StreamCore<H> {
             self.name(),
             self as *const Self
         ));
-        self.release_bus();
+        // The last client reference: no callback of the bus is in the client
+        // on another thread.
+        drop(self.release_bus());
     }
 }
 

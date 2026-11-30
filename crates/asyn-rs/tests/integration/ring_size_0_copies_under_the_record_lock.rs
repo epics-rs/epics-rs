@@ -287,3 +287,44 @@ async fn an_aao_readback_is_in_val_before_its_pass() {
     block_until_posted(&mut posts);
     assert_eq!(val(&db), Some(EpicsValue::LongArray(vec![7, 8].into())));
 }
+
+/// A SCAN put away from I/O Intr leaves the scan list under the record's
+/// hold (`scanDelete`), while a callback's copy waits for that hold. C's
+/// `removeInterruptUser` waits for the callback there and deadlocks
+/// (asynManager.c:2616-2625); here the put returns and the copy runs after.
+#[epics_base_rs::epics_test]
+async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
+    let (db, handle) = ioc(
+        "rs0Leave",
+        ParamType::Octet,
+        r#"record(stringin, "RS0:REC") {
+            field(DTYP, "asynOctetRead") field(INP, "@asyn(PORT,0)P")
+            field(SCAN, "I/O Intr")
+            info(asyn:FIFO, "0")
+        }"#,
+    )
+    .await;
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let scan = EpicsValue::String("Passive".into());
+        let held = db.lock_for_put(REC, "SCAN", &scan);
+        let notifier = std::thread::spawn(move || {
+            fire(
+                &handle,
+                ParamValue::Octet(Arc::from(&b"X"[..])),
+                InterfaceType::Octet,
+            )
+        });
+        // Long enough for the copy to reach the hold; shorter only lets the
+        // test pass without one in progress.
+        std::thread::sleep(Duration::from_millis(300));
+        db.put_record_field_from_ca_already_locked(held, scan)
+            .expect("put accepted");
+        let _ = done.send("put returned");
+        notifier.join().unwrap();
+        let _ = done.send("notify returned");
+    });
+    for step in ["put returned", "notify returned"] {
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(step));
+    }
+}

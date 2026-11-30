@@ -25,7 +25,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 
 use crate::buffer::StreamBuffer;
-use crate::bus::{self, Client, ReadInput, StreamBusInterface, StreamIoStatus};
+use crate::bus::{self, Client, ReadInput, Released, StreamBusInterface, StreamIoStatus};
 use crate::error::stream_error;
 use crate::{cmsg, debug, debug2};
 
@@ -1724,8 +1724,10 @@ impl Drop for AsynDriverInterface {
     /// neither callback.
     fn drop(&mut self) {
         self.0.cancel_timer();
-        self.0.events.lock().take();
-        self.0.octet.lock().take();
+        // Dropped with neither lock held: each drop waits out a running callback.
+        let events = self.0.events.lock().take();
+        let octet = self.0.octet.lock().take();
+        drop((events, octet));
         if let Some(bound) = self.0.bound.get() {
             bound.cell.cancel();
         }
@@ -1737,13 +1739,23 @@ impl StreamBusInterface for AsynDriverInterface {
     /// its destructor up to cancelRequest (AsynDriverInterface.cc:285-305),
     /// and the exception callback C's disconnect refuses to drop
     /// (asynManager.c:1382-1385), so nothing of the port reaches a client
-    /// that keeps the interface until it has let its record go.
-    fn release(&self) {
+    /// that keeps the interface until it has let its record go. Each
+    /// callback ends here; the waits for those in progress go back to the
+    /// client, which holds the core and maybe the record they wait for.
+    fn release(&self) -> Released {
         // the client releases holding what it holds for `cancel_timer`
         self.0.timer.cancel();
-        self.0.events.lock().take();
-        self.0.octet.lock().take();
-        self.0.exception.lock().take();
+        let events = self.0.events.lock().take();
+        let octet = self.0.octet.lock().take();
+        let exception = self.0.exception.lock().take();
+        let mut released = Released::default();
+        for callback in [events, octet].into_iter().flatten() {
+            released.keep(callback.end());
+        }
+        if let Some(exception) = exception {
+            released.keep(exception.end());
+        }
+        released
     }
     fn lock_request(&self, lock_timeout_ms: u64) -> bool {
         self.0.lock_request(lock_timeout_ms)

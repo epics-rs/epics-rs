@@ -4415,7 +4415,7 @@ pub enum PutLeaf {
 
 /// Build a `(value, changed-bits)` delta from explicit dotted-path
 /// assignments against the prototype: build each assigned leaf and the
-/// structures above it, and mark exactly the assigned bits.
+/// structures above it, and mark the bit of each leaf written.
 /// Single owner of "assignments → wire delta", shared by the text
 /// multi-field PUT ([`op_put_fields`]), the typed multi-field PUT
 /// ([`op_put_fields_typed`]), and the deferred CLI token classifier
@@ -4428,8 +4428,8 @@ fn build_field_delta(
     assign_fields(intro, delta_root(intro), BitSet::new(), assignments)
 }
 
-/// Apply `assignments` onto `value`, adding each assigned leaf's bit to
-/// `changed`.
+/// Apply `assignments` onto `value`, adding to `changed` the bit of each
+/// leaf they write.
 fn assign_fields(
     intro: &FieldDesc,
     mut value: PvField,
@@ -4442,28 +4442,36 @@ fn assign_fields(
             || PvaError::InvalidValue(format!("field path '{path}' not present in introspection"));
         let bit = intro.bit_for_path(path).ok_or_else(missing)?;
         let desc = field_desc_at_path(intro, &parts).ok_or_else(missing)?;
-        let Some(pv) = leaf_into_field(desc, leaf)? else {
+        let Some(pv) = leaf_into_field(desc, leaf, bit, &mut changed)? else {
             continue;
         };
         assign_at_path(&mut value, intro, &parts, pv);
-        changed.set(bit);
     }
     Ok((value, changed))
 }
 
-/// What `leaf` assigns into a field of shape `desc`: pvxs `Value::copyIn`
-/// on the field a PUT addresses, which the put builder rethrows for a
-/// named field (`clientget.cpp:31-38`). A structure takes no scalar,
-/// array or text (`data.cpp:765`), so naming one is an error, never its
-/// defaults. Text parses as the CLI does; a typed leaf as
-/// [`typed_into_field`].
-fn leaf_into_field(desc: &FieldDesc, leaf: &PutLeaf) -> PvaResult<Option<PvField>> {
+/// What `leaf` assigns into a field of shape `desc` at `bit`, marking in
+/// `changed` each leaf it writes: pvxs `Value::copyIn` on the field a PUT
+/// addresses, which the put builder rethrows for a named field
+/// (`clientget.cpp:31-38`). A structure takes no scalar, array or text
+/// (`data.cpp:765`), so naming one is an error, never its defaults. Text
+/// parses as the CLI does; typed pvData as [`typed_into_field`].
+fn leaf_into_field(
+    desc: &FieldDesc,
+    leaf: &PutLeaf,
+    bit: usize,
+    changed: &mut BitSet,
+) -> PvaResult<Option<PvField>> {
     match leaf {
         PutLeaf::Str(_) if matches!(desc, FieldDesc::Structure { .. }) => Err(struct_refuses(
             &FieldDesc::Scalar(crate::pvdata::ScalarType::String),
         )),
-        PutLeaf::Str(text) => build_put_value(desc, text).map(Some),
-        PutLeaf::Typed(pv) => typed_into_field(desc, pv),
+        PutLeaf::Str(text) => {
+            let pv = build_put_value(desc, text)?;
+            changed.set(bit);
+            Ok(Some(pv))
+        }
+        PutLeaf::Typed(pv) => typed_into_field(desc, pv, bit, changed),
     }
 }
 
@@ -4471,34 +4479,45 @@ fn struct_refuses(source: &FieldDesc) -> PvaError {
     PvaError::InvalidValue(format!("Unable to assign struct with {source}"))
 }
 
-/// Typed structure `src` copied into a structure of `fields`, leaf by
-/// leaf: pvxs's struct-to-struct `copyIn` copies each marked source leaf
-/// into the target member of its name, so each goes through
-/// [`typed_into_field`], and throws `NoField` for one the target lacks
-/// (`data.cpp:746-756`). A structure it only marks (`:739-744`), and no
-/// typed structure is marked, so one holding no leaf may be absent or sit
-/// over a leaf.
+/// Typed structure `src` copied into a structure of `fields` at `bit`,
+/// leaf by leaf: pvxs's struct-to-struct `copyIn` copies each marked
+/// source leaf into the target member of its name, which marks it, so
+/// each goes through [`typed_into_field`] at its own bit, and throws
+/// `NoField` for one the target lacks (`data.cpp:746-756`). A structure
+/// it only marks, when the source's is marked (`:739-744`, `:759-760`),
+/// and no typed structure is, so none is marked and one holding no leaf
+/// may be absent or sit over a leaf.
 fn members_into(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
     src: &PvStructure,
+    bit: usize,
+    changed: &mut BitSet,
 ) -> PvaResult<PvStructure> {
     let absent = |name: &str| {
         PvaError::InvalidValue(format!("field '{name}' not present in target structure"))
     };
     let mut out = PvStructure::new(struct_id);
     for (name, member) in &src.fields {
-        let child = fields.iter().find(|(n, _)| n == name).map(|(_, d)| d);
+        let mut child_bit = bit + 1;
+        let child = fields.iter().find_map(|(n, d)| {
+            if n == name {
+                Some(d)
+            } else {
+                child_bit += d.total_bits();
+                None
+            }
+        });
         let value = match (child, member) {
             (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
-                PvField::Structure(members_into(struct_id, fields, s)?)
+                PvField::Structure(members_into(struct_id, fields, s, child_bit, changed)?)
             }
             (_, PvField::Structure(s)) => match first_leaf(s) {
                 Some(leaf) => return Err(absent(leaf)),
                 None => continue,
             },
             (None, _) => return Err(absent(name)),
-            (Some(child), _) => match typed_into_field(child, member)? {
+            (Some(child), _) => match typed_into_field(child, member, child_bit, changed)? {
                 Some(v) => v,
                 None => continue,
             },
@@ -4516,19 +4535,36 @@ fn first_leaf(s: &PvStructure) -> Option<&str> {
     })
 }
 
-/// What typed `pv` assigns into a field of shape `desc`. A structure goes
-/// member by member ([`members_into`]). A leaf follows `linkBuildPut`
-/// (`pvalink_channel.cpp:147-178`): an array field takes the array, a
-/// scalar field the first element converted (`data.cpp:535-593`), and
-/// `None` for an empty array, which pvxs skips.
-fn typed_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvField>> {
+/// What typed `pv` assigns into a field of shape `desc` at `bit`, marking
+/// in `changed` each leaf it writes: a structure leaf by leaf
+/// ([`members_into`]), a leaf as [`typed_leaf_into_field`] converts it.
+fn typed_into_field(
+    desc: &FieldDesc,
+    pv: &PvField,
+    bit: usize,
+    changed: &mut BitSet,
+) -> PvaResult<Option<PvField>> {
     match (desc, pv) {
         (FieldDesc::Structure { struct_id, fields }, PvField::Structure(src)) => {
-            return members_into(struct_id, fields, src).map(|s| Some(PvField::Structure(s)));
+            members_into(struct_id, fields, src, bit, changed).map(|s| Some(PvField::Structure(s)))
         }
-        (FieldDesc::Structure { .. }, _) => return Err(struct_refuses(&pv.descriptor())),
-        _ => {}
+        (FieldDesc::Structure { .. }, _) => Err(struct_refuses(&pv.descriptor())),
+        _ => {
+            let out = typed_leaf_into_field(desc, pv)?;
+            if out.is_some() {
+                changed.set(bit);
+            }
+            Ok(out)
+        }
     }
+}
+
+/// What typed leaf `pv` assigns into a field of shape `desc`, not a
+/// structure, as `linkBuildPut` does (`pvalink_channel.cpp:147-178`): an
+/// array field takes the array, a scalar field the first element
+/// converted (`data.cpp:535-593`), and `None` for an empty array, which
+/// pvxs skips.
+fn typed_leaf_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
         return Ok(Some(match (pv, desc) {
             (PvField::Scalar(sv), FieldDesc::ScalarArray(_)) => {
@@ -6509,19 +6545,35 @@ mod tests {
             assert_eq!(sent, wire(&full, intro, bits));
         }
 
-        /// The delta as pvxs `PRBase::Args::build` makes it
-        /// (clientget.cpp:26-43): each leaf written over the full default
-        /// tree, a structure member by member.
+        /// The delta as pvxs `PRBase::Args::build` makes it, each leaf
+        /// written over the full default tree (clientget.cpp:26-43); a
+        /// structure member by member and each member marked, as
+        /// `Value::assign` copies one (data.cpp:731-760), which PutBuilder
+        /// refuses (data.cpp:765).
         fn full_tree_delta(
             intro: &FieldDesc,
             assignments: &[(String, PutLeaf)],
         ) -> (PvField, BitSet) {
+            fn mark_leaves(intro: &FieldDesc, path: &str, pv: &PvField, bits: &mut BitSet) {
+                match pv {
+                    PvField::Structure(s) => {
+                        for (name, member) in &s.fields {
+                            let path = match path {
+                                "" => name.clone(),
+                                _ => format!("{path}.{name}"),
+                            };
+                            mark_leaves(intro, &path, member, bits);
+                        }
+                    }
+                    _ => bits.set(intro.bit_for_path(path).unwrap()),
+                }
+            }
             let mut value = default_value_for(intro);
             let mut bits = BitSet::new();
             for (path, leaf) in assignments {
                 let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
                 let desc = field_desc_at_path(intro, &parts).unwrap();
-                if let Some(pv) = leaf_into_field(desc, leaf).unwrap() {
+                if let Some(pv) = leaf_into_field(desc, leaf, 0, &mut BitSet::new()).unwrap() {
                     let mut slot = &mut value;
                     for part in &parts {
                         let PvField::Structure(s) = slot else {
@@ -6530,7 +6582,7 @@ mod tests {
                         slot = s.get_field_mut(part).unwrap();
                     }
                     overlay(slot, &pv);
-                    bits.set(intro.bit_for_path(path).unwrap());
+                    mark_leaves(intro, path, &pv, &mut bits);
                 }
             }
             (value, bits)
@@ -6846,6 +6898,59 @@ mod tests {
             let value = put(path, pv);
             assert_eq!(value_at_path(&value, &["bogus"]), None, "{path:?}");
             assert_eq!(value_at_path(&value, &["alarm", "extra"]), None, "{path:?}");
+        }
+    }
+
+    /// A typed structure marks each member it holds, at any depth, and
+    /// never itself: pvxs's struct-to-struct `copyIn` marks each source
+    /// member it copies, and the structure only when the source structure
+    /// is marked (data.cpp:738-760), which no typed structure is.
+    #[test]
+    fn a_typed_structure_marks_only_the_members_it_holds() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let int = |i| PvField::Scalar(ScalarValue::Int(i));
+        let structure = |id: &str, members: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            for (name, v) in members {
+                s.fields.push((name.into(), v));
+            }
+            PvField::Structure(s)
+        };
+        let cases = [
+            (
+                "alarm",
+                structure("alarm_t", vec![("status", int(3))]),
+                vec!["alarm.status"],
+            ),
+            (
+                "",
+                structure(
+                    "epics:nt/NTScalar:1.0",
+                    vec![
+                        ("value", PvField::Scalar(ScalarValue::Double(4.0))),
+                        ("alarm", structure("alarm_t", vec![("severity", int(1))])),
+                    ],
+                ),
+                vec!["value", "alarm.severity"],
+            ),
+            ("alarm", structure("alarm_t", vec![]), vec![]),
+            (
+                "",
+                structure(
+                    "epics:nt/NTScalar:1.0",
+                    vec![("value", structure("", vec![]))],
+                ),
+                vec![],
+            ),
+        ];
+        for (path, pv, marked) in cases {
+            let (_, bits) =
+                build_field_delta(&intro, &[(path.into(), PutLeaf::Typed(pv))]).unwrap();
+            let mut want = BitSet::new();
+            for m in marked {
+                want.set(intro.bit_for_path(m).unwrap());
+            }
+            assert_eq!(bits, want, "{path:?}");
         }
     }
 

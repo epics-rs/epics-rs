@@ -181,12 +181,21 @@ async fn every_dbcommon_nomod_field_is_refused_on_every_route() {
         ("TIME", EpicsValue::Double(3.0)),
     ];
 
+    use epics_base_rs::server::database::ProcessMode;
     for (field, value) in fields {
         for res in [
             db.put_record_field_from_ca_no_notify("AO2", field, value.clone())
                 .await,
             db.put_pv(&format!("AO2.{field}"), value.clone()).await,
             db.put_pv_and_post(&format!("AO2.{field}"), value.clone())
+                .await,
+            db.put_field_from_client("AO2", field, value.clone(), ProcessMode::Passive, false)
+                .await,
+            db.put_field_from_client("AO2", field, value.clone(), ProcessMode::Force, false)
+                .await,
+            db.put_field_from_client("AO2", field, value.clone(), ProcessMode::Inhibit, false)
+                .await,
+            db.put_field_from_client("AO2", field, value.clone(), ProcessMode::Passive, true)
                 .await,
         ] {
             // TIME is also DBF_NOACCESS, which `dbPut` refuses first.
@@ -197,11 +206,6 @@ async fn every_dbcommon_nomod_field_is_refused_on_every_route() {
             };
             assert!(refused, "{field}: C refuses on every route, got {res:?}");
         }
-        let res = db.check_external_put_preconditions("AO2", field).await;
-        assert!(
-            matches!(res, Err(CaError::ReadOnlyField(_))),
-            "{field}: doPreProcessing refuses with S_db_noMod, got {res:?}"
-        );
     }
 
     // Nothing landed: the alarm state a client tried to forge is still clean.

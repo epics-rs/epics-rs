@@ -593,12 +593,13 @@ impl BridgeChannel {
         // C `IOCSource::doPreProcessing` (iocsource.cpp:362-375), which
         // pvxs runs on every QSRV put in every process mode
         // (singlesource.cpp:356-359) BEFORE the write-ACF check: reject a
-        // put to a DISP-disabled record (except the DISP field) or a
-        // read-only field. The `Passive` route enforces this inside
-        // `put_record_field_from_ca`, but the `Force`/`Inhibit` routes go
-        // through `put_pv` (the internal `dbPut` analogue, which by design
-        // does not gate DISP), so the gate must run at this boundary for
-        // all three process modes. `put_status` owns the wire text.
+        // put to a DISP-disabled record (except the DISP field); a
+        // read-only field is refused later, by the put's `dbPut`. The
+        // `Passive` route enforces DISP inside `put_record_field_from_ca`,
+        // but the `Force`/`Inhibit` routes go through `put_pv` (the internal
+        // `dbPut` analogue, which by design does not gate DISP), so the gate
+        // must run at this boundary for all three process modes.
+        // `put_status` owns the wire text.
         super::put_status::check_preconditions(&self.db, &self.record_name, &self.field).await?;
 
         // One access evaluation yields both the allow/deny decision and
@@ -759,7 +760,7 @@ impl BridgeChannel {
             self.db
                 .put_field_from_client(&self.record_name, &field, value, opts.process, opts.block)
                 .await
-                .map_err(|e| BridgeError::PutRejected(e.to_string()))
+                .map_err(super::put_status::db_put_refused)
         })
         .await
     }
@@ -793,7 +794,7 @@ impl BridgeChannel {
                     .notify_unwritten_from_client(&self.record_name, &self.field)
                     .await
             };
-            done.map_err(|e| BridgeError::PutRejected(e.to_string()))
+            done.map_err(super::put_status::db_put_refused)
         })
         .await
     }
@@ -1268,12 +1269,12 @@ mod tests {
     /// A rejected single-record QSRV PUT must carry pvxs's bare contract
     /// text on the wire (the `BridgeError::PutRejected` message becomes the
     /// `Status.message` via `OpError::failed`). pvxs throws
-    /// `"Unable to put value: Field Disabled: S_db_putDisabled"` /
-    /// `"…: Modifications not allowed: S_db_noMod"` (iocsource.cpp:366-368)
-    /// and `"Put not permitted"` (iocsource.cpp:385) — no record name, no
-    /// user/host, no source citation. Boundary: SPC_ATTRIBUTE is tested
-    /// *before* `disp` in C, so a read-only field on a DISP=1 record reports
-    /// noMod.
+    /// `"Unable to put value: Field Disabled: S_db_putDisabled"`
+    /// (iocsource.cpp:366-368), `"Put not permitted"` (iocsource.cpp:385)
+    /// and `"Attempt to modify noMod field"` (`doDbPut`,
+    /// iocsource.cpp:455-467) — no record name, no user/host, no source
+    /// citation. Boundary: `doPreProcessing` tests only DISP, so a read-only
+    /// field on a DISP=1 record reports putDisabled.
     #[tokio::test]
     async fn put_rejection_messages_are_pvxs_contract_text() {
         use crate::qsrv::provider::{AccessContext, AccessControl};
@@ -1321,8 +1322,8 @@ mod tests {
             "Unable to put value: Field Disabled: S_db_putDisabled"
         );
 
-        // Read-only (SPC_NOMOD) field on the SAME DISP=1 record → noMod wins,
-        // because C tests `special == SPC_ATTRIBUTE` first.
+        // Read-only (SPC_NOMOD) field on the SAME DISP=1 record → DISP wins,
+        // because only `dbPut` refuses the read-only field.
         let ro = BridgeChannel::new(db.clone(), b"PS:ai.AFVL").await.unwrap();
         let err = ro
             .put(&put)
@@ -1330,8 +1331,18 @@ mod tests {
             .expect_err("a read-only field must reject the put");
         assert_eq!(
             super::super::put_status::wire_message(&err),
-            "Unable to put value: Modifications not allowed: S_db_noMod",
-            "SPC_ATTRIBUTE is tested before disp (iocsource.cpp:365-369)"
+            "Unable to put value: Field Disabled: S_db_putDisabled"
+        );
+
+        // DISP=0: `doDbPut` throws `errSymLookup(S_db_noMod)`.
+        db.get_record("PS:ai").unwrap().write().common.disp = 0;
+        let err = ro
+            .put(&put)
+            .await
+            .expect_err("a read-only field must reject the put");
+        assert_eq!(
+            super::super::put_status::wire_message(&err),
+            "Attempt to modify noMod field"
         );
     }
 

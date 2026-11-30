@@ -35,7 +35,7 @@ pub enum ProcessMode {
 /// `caput REC.PROC 1` on a `DISP=1` record is refused, not force-processed.
 ///
 /// A `dbPutField` entry crosses it through [`PvDatabase::check_put_field_entry`],
-/// which refuses a record attribute first; only the QSRV precondition check
+/// which refuses a record attribute first; the external client put
 /// ([`PvDatabase::check_external_put_preconditions`]) asks it alone. Internal
 /// puts (`put_pv`, link and processing writes — the `dbPut` analogue)
 /// deliberately do not cross it.
@@ -73,7 +73,7 @@ impl PvDatabase {
 }
 
 /// C's `dbPut` no-modify gate — the put-side consumer of the SPC_NOMOD
-/// declaration.
+/// declaration, and the refusal that also SPEAKS.
 ///
 /// Two C rejections, both inside `dbPut` and therefore BELOW every put entry
 /// point (`dbPutField` for CA/`dbpf`, `dbPutLink` for a record's OUT link,
@@ -108,30 +108,6 @@ impl PvDatabase {
 /// [`RecordInstance::put_acks`](crate::server::record::RecordInstance::put_acks). The wire route for that is
 /// [`PvDatabase::put_alarm_ack_from_ca`].
 ///
-/// `field` must already be upper-cased.
-fn check_no_mod(instance: &crate::server::record::RecordInstance, field: &str) -> CaResult<()> {
-    if instance.is_no_mod(field) {
-        return Err(CaError::ReadOnlyField(field.to_string()));
-    }
-    Ok(())
-}
-
-/// The declared-field store of a body that can write a link's text: a
-/// slotted link takes the parse its caller made before the hold.
-fn put_declared(
-    instance: &mut RecordInstance,
-    field: &str,
-    value: EpicsValue,
-    link: &mut Option<PreparedLink>,
-) -> CaResult<()> {
-    match link.take() {
-        Some(link) => instance.put_link_field(link, value),
-        None => instance.put_declared_field(field, value),
-    }
-}
-
-/// [`check_no_mod`] as `dbPut` runs it — the refusal that also SPEAKS.
-///
 /// C's SPC_NOMOD arm is not a bare `return`: it reports before it returns.
 ///
 /// ```c
@@ -151,12 +127,12 @@ fn put_declared(
 /// announced only here. A port that returns the status and says nothing loses
 /// the whole report, because `dbpf` itself prints no diagnostic of its own.
 ///
-/// INVARIANT: every `dbPut`-layer SPC_NOMOD refusal MUST report this line
-/// (into the put's [`PutTail`], printed once the gate drops), and no other
-/// layer may. The gate above stays silent so
-/// [`PvDatabase::check_external_put_preconditions`] — pvxs `doPreProcessing`,
-/// which refuses ABOVE `dbPut` and never reaches `dbPutSpecial` — cannot emit
-/// a line C does not write, nor double it on the routes that go on to put.
+/// INVARIANT: every SPC_NOMOD refusal is this `dbPut`-layer one and MUST
+/// report this line (into the put's [`PutTail`], printed once the gate drops).
+/// No layer above refuses SPC_NOMOD: pvxs `doPreProcessing`
+/// ([`PvDatabase::check_external_put_preconditions`]) tests only DISP, so an
+/// external client put is refused here, after the server's access check, and
+/// a client put that writes nothing is not refused at all.
 fn check_no_mod_in_db_put(
     instance: &crate::server::record::RecordInstance,
     field: &str,
@@ -167,6 +143,20 @@ fn check_no_mod_in_db_put(
         return Err(refuse_no_mod(field, tail));
     }
     Ok(())
+}
+
+/// The declared-field store of a body that can write a link's text: a
+/// slotted link takes the parse its caller made before the hold.
+fn put_declared(
+    instance: &mut RecordInstance,
+    field: &str,
+    value: EpicsValue,
+    link: &mut Option<PreparedLink>,
+) -> CaResult<()> {
+    match link.take() {
+        Some(link) => instance.put_link_field(link, value),
+        None => instance.put_declared_field(field, value),
+    }
 }
 
 /// The refusal half of [`check_no_mod_in_db_put`], out of line for
@@ -302,7 +292,7 @@ fn refuse_link_field(
 /// from one owner and a link field the generator adds is covered the day it is
 /// declared rather than the day someone remembers it.
 ///
-/// Runs ABOVE [`check_no_mod`], because C's link route leaves `dbPutField`
+/// Runs ABOVE [`check_no_mod_in_db_put`], because C's link route leaves `dbPutField`
 /// before `dbPut` is called at all (`dbAccess.c:1259` vs `:1262`) and the
 /// `SPC_NOMOD` refusal a link field can still take arrives later, from
 /// `dbPutSpecial(paddr, 0)` at `dbAccess.c:1174`. `aSub.SUBL` is the one field
@@ -3025,20 +3015,20 @@ impl PvDatabase {
         }
     }
 
-    /// C `IOCSource::doPreProcessing` gate (pvxs `iocsource.cpp:363-375`).
+    /// C `IOCSource::doPreProcessing` gate (pvxs `ioc/iocsource.cpp:363-372`
+    /// at 0156cf0).
     ///
-    /// Reject an *external* put (a PVA/CA client put routed through QSRV)
-    /// that C refuses before any write: a put to a `DISP=1` record's
-    /// non-DISP field (`S_db_putDisabled`) or to a read-only / `SPC_NOMOD`
-    /// field (`S_db_noMod`). No value is written — this is a precondition
-    /// check only. It mirrors the two gates inside
-    /// [`Self::put_record_field_from_ca`] (the Passive route) so the QSRV
-    /// `Force`/`Inhibit` routes — which go through [`Self::put_pv`] — enforce
-    /// the same preconditions. `put_pv` itself is the internal `dbPut`
-    /// analogue and deliberately does not gate DISP (internal
+    /// Reject an *external* put (a PVA client put routed through QSRV or the
+    /// PVA source) to a `DISP=1` record's non-DISP field
+    /// (`S_db_putDisabled`), the one thing pvxs refuses before any write. No
+    /// value is written — this is a precondition check only. The
+    /// `Force`/`Inhibit` routes go through [`Self::put_pv`], the internal
+    /// `dbPut` analogue, which deliberately does not gate DISP (internal
     /// link/processing puts must bypass it), so the gate lives at the
     /// external put boundary, exactly as C places `doPreProcessing` in the
-    /// source layer rather than in `dbPut`.
+    /// source layer rather than in `dbPut`. A `SPC_NOMOD` field is not
+    /// refused here: the put's own `dbPut` refuses it, as `dbChannelPut`
+    /// does for pvxs.
     pub async fn check_external_put_preconditions(
         &self,
         record_name: impl AsRef<[u8]>,
@@ -3055,17 +3045,9 @@ impl PvDatabase {
             return Ok(());
         };
         let (field_upper, _) = rec.put_name(field);
-        let instance = rec.read();
-        // Read-only / SPC_NOMOD field, through the one gate owner
-        // ([`check_no_mod`]). C tests SPC_ATTRIBUTE *before* `disp`
-        // (iocsource.cpp:365-369), so a read-only field on a DISP=1 record
-        // reports S_db_noMod, not S_db_putDisabled; the two errors carry
-        // different wire text.
-        check_no_mod(&instance, &field_upper)?;
         // DISP=1 blocks a put to any field except DISP itself — the shared
         // gate owner, identical to the one the CA route crosses.
-        check_put_disabled(&instance, &field_upper)?;
-        Ok(())
+        check_put_disabled(&rec.read(), &field_upper)
     }
 
     /// pvxs `IOCSource::doPostProcessing`'s record-side terms
@@ -3935,16 +3917,17 @@ impl PvDatabase {
     /// fields outright, so the Passive route is the only one that can
     /// carry it.
     ///
-    /// `doPreProcessing`'s two gates (`SPC_ATTRIBUTE` → `S_db_noMod`,
-    /// `DISP` → `S_db_putDisabled`) run here for every mode. The Passive
-    /// route re-checks them inside `put_record_field_from_ca`, but the
-    /// Force / Inhibit routes go through `put_pv` — the internal `dbPut`
-    /// analogue, which by design does not gate `DISP` — so the gate has
-    /// to be at this boundary for the invariant to hold by construction.
-    /// A caller that needs the rejection to precede its own ACF check
-    /// (pvxs runs `doPreProcessing` before `doFieldPreProcessing`) still
-    /// calls [`Self::check_external_put_preconditions`] itself; the check
-    /// is idempotent.
+    /// `doPreProcessing`'s one gate (`DISP` → `S_db_putDisabled`) runs here
+    /// for every mode. The Passive route re-checks it inside
+    /// `put_record_field_from_ca`, but the Force / Inhibit routes go through
+    /// `put_pv` — the internal `dbPut` analogue, which by design does not
+    /// gate `DISP` — so the gate has to be at this boundary for the
+    /// invariant to hold by construction. A `SPC_NOMOD` field is refused by
+    /// every route's `dbPut`, which reports it once. A caller that needs the
+    /// DISP rejection to precede its own ACF check (pvxs runs
+    /// `doPreProcessing` before `doFieldPreProcessing`) still calls
+    /// [`Self::check_external_put_preconditions`] itself; the check is
+    /// idempotent.
     pub async fn put_field_from_client(
         &self,
         record_name: impl AsRef<[u8]>,

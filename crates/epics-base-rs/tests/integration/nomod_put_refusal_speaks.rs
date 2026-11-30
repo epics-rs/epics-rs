@@ -107,24 +107,70 @@ async fn a_refused_internal_put_speaks_from_the_same_gate() {
     );
 }
 
-/// The boundary the gate must NOT cross: pvxs `doPreProcessing`
-/// (`iocsource.cpp:363-375`) refuses ABOVE `dbPut`, so the QSRV precondition
-/// check reports the same status with no console line — otherwise a QSRV put
-/// would print C's `dbPut` line twice, once before `dbPut` and once inside it.
+/// An external client put (QSRV, the PVA source) is refused inside `dbPut`
+/// too, after the server's access check, so it speaks once in every mode: pvxs
+/// `doPreProcessing` tests only DISP (`ioc/iocsource.cpp:363-372` at 0156cf0)
+/// and the refusal comes from `dbChannelPut` (`:455-459`).
 #[epics_macros_rs::epics_test]
-async fn the_pre_put_precondition_check_stays_silent() {
+async fn a_refused_client_put_speaks_once_in_every_mode() {
+    use epics_base_rs::server::database::ProcessMode;
+    let mut sink = listen();
+    let db = build().await;
+    for (process, block) in [
+        (ProcessMode::Passive, false),
+        (ProcessMode::Force, false),
+        (ProcessMode::Inhibit, false),
+        (ProcessMode::Passive, true),
+    ] {
+        forget(&mut sink);
+        let err = db
+            .put_field_from_client(
+                "T:SUB",
+                "INAM",
+                EpicsValue::String("zzz".into()),
+                process,
+                block,
+            )
+            .await
+            .expect_err("INAM is special(SPC_NOMOD)");
+        assert!(
+            matches!(err, epics_base_rs::error::CaError::ReadOnlyField(ref f) if f == "INAM"),
+            "{process:?} block={block}: expected S_db_noMod, got {err:?}"
+        );
+        assert_eq!(
+            heard(&mut sink),
+            "recGblDbaddrError: dbPut Attempt to modify noMod field PV: T:SUB.INAM\n",
+            "{process:?} block={block}"
+        );
+    }
+    assert_eq!(
+        db.get_pv("T:SUB.INAM").unwrap(),
+        EpicsValue::String("initSub".into())
+    );
+}
+
+/// A client put that writes nothing never reaches `dbPut`, so a NOMOD field
+/// does not refuse it: a blocking put of an unmarked value is pvxs's
+/// `processRequest` and a null array returns before `dbChannelPut`
+/// (`ioc/iocsource.cpp:542-543` at 0156cf0). `T:SEL`, not `T:SUB`: a `sub`
+/// with no SNAM stays PACT (subRecord.c `init_record`), so a wait never settles.
+#[epics_macros_rs::epics_test]
+async fn a_client_put_that_writes_nothing_passes_a_nomod_field() {
+    use epics_base_rs::server::database::ProcessMode;
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
 
-    db.check_external_put_preconditions("T:SUB", "INAM")
+    db.check_external_put_preconditions("T:SEL", "VAL")
         .await
-        .expect_err("the precondition check still refuses");
-    assert_eq!(
-        heard(&mut sink),
-        "",
-        "doPreProcessing writes no errlog line"
-    );
+        .unwrap();
+    db.notify_unwritten_from_client("T:SEL", "VAL")
+        .await
+        .unwrap();
+    db.process_field_from_client("T:SEL", "VAL", ProcessMode::Inhibit)
+        .await
+        .unwrap();
+    assert_eq!(heard(&mut sink), "");
 }
 
 /// An accepted put says nothing — the line belongs to the refusal, not to the

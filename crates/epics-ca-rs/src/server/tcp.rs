@@ -19129,6 +19129,78 @@ mod access_change_tests {
         task.await;
     }
 
+    /// A put to a record's `special(SPC_NOMOD)` field under a read-write ACF
+    /// never reaches `dbPut`: `rsrvCheckPut` refuses it first
+    /// (`camessage.c:772-781`, `:1696-1699`), so both opcodes answer
+    /// ECA_NOWTACCESS rather than `dbPut`'s `S_db_noMod` folded to ECA_PUTFAIL.
+    // RTEMS-EXEC-MODEL-ALLOW(1): runs and passes under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn a_nomod_field_put_is_refused_by_the_access_gate() {
+        use crate::protocol::{CA_PROTO_ACCESS_RIGHTS, CA_PROTO_WRITE_NOTIFY};
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+        db.add_record("NM:ai", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let before = db.get_pv("NM:ai.AFVL").unwrap();
+
+        let name = pad_string("NM:ai.AFVL");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 0x5678;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        dispatch(&mut state, &db, &outbox, create, &name).await;
+        let out = frames(&mut drain);
+        let cmmd = |f: &[u8]| u16::from_be_bytes([f[0], f[1]]);
+        let rights = out.iter().find(|f| cmmd(f) == CA_PROTO_ACCESS_RIGHTS);
+        assert_eq!(rights.map(|f| word(f, 12)), Some(1), "read, no write");
+        let sid = word(
+            out.iter()
+                .find(|f| cmmd(f) == CA_PROTO_CREATE_CHAN)
+                .expect("channel created"),
+            12,
+        );
+
+        let put = |cmmd: u16, ioid: u32| {
+            let mut put = CaHeader::new(cmmd);
+            put.data_type = DBR_DOUBLE;
+            put.count = 1;
+            put.cid = sid;
+            put.available = ioid;
+            put.postsize = 8;
+            put
+        };
+        dispatch(
+            &mut state,
+            &db,
+            &outbox,
+            put(CA_PROTO_WRITE, 1),
+            &2.0f64.to_be_bytes(),
+        )
+        .await;
+        dispatch(
+            &mut state,
+            &db,
+            &outbox,
+            put(CA_PROTO_WRITE_NOTIFY, 7),
+            &2.0f64.to_be_bytes(),
+        )
+        .await;
+        let out = frames(&mut drain);
+        assert_eq!(
+            out.iter()
+                .map(|f| (cmmd(f), word(f, 8), word(f, 12)))
+                .collect::<Vec<_>>(),
+            [
+                (CA_PROTO_ERROR, 0x5678, ECA_NOWTACCESS),
+                (CA_PROTO_WRITE_NOTIFY, ECA_NOWTACCESS, 7),
+            ]
+        );
+        assert_eq!(db.get_pv("NM:ai.AFVL").unwrap(), before);
+    }
+
     /// Every frame read until `done` holds, as (command, cid word).
     #[cfg(tokio_backend)]
     async fn read_until(

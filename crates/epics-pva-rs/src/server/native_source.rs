@@ -1524,10 +1524,10 @@ impl ChannelSource for PvDatabaseSource {
     /// audited — a mailbox `SharedPV` has no `dbChannel` and no ASG, and
     /// pvxs opens no `SecurityLogger` for one either.
     ///
-    /// The two `doPreProcessing` gates above the logger — `SPC_ATTRIBUTE`
-    /// (`S_db_noMod`) and `DISP` (`S_db_putDisabled`) — are already owned
-    /// by `put_record_field_from_ca_no_notify`'s body (`epics-base-rs`
-    /// `field_io.rs`, `check_no_mod` / `check_put_disabled`), so they hold
+    /// `doPreProcessing`'s one gate above the logger, `DISP`
+    /// (`S_db_putDisabled`), is owned by `put_field_from_client`
+    /// (`epics-base-rs` `field_io.rs`, `check_put_disabled`), and a
+    /// `SPC_NOMOD` field is refused inside the put's `dbPut`, so both hold
     /// for this path without being restated.
     fn put_value_checked(
         &self,
@@ -2395,7 +2395,7 @@ async fn put_record(
     put: RecordPut,
     opts: &PutOptions,
 ) -> Result<(), OpError> {
-    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.to_string());
+    let failed = |e: epics_base_rs::error::CaError| OpError::failed(e.db_put_message());
     let current = || {
         let value = rec.read().client_field_value(&cn.field);
         value.unwrap_or(EpicsValue::Long(0))
@@ -2463,7 +2463,7 @@ async fn put_record_field(
     };
     db.put_field_from_client(&cn.record, &field, epics, opts.process, opts.block)
         .await
-        .map_err(|e| OpError::failed(e.to_string()))
+        .map_err(|e| OpError::failed(e.db_put_message()))
 }
 
 /// Read the PUT INIT pvRequest's `record._options.process` / `.block`.
@@ -5405,6 +5405,39 @@ ASG(DEFAULT) {
             EpicsValue::Double(3.0),
             "processing must evaluate CALC=\"A\" into VAL"
         );
+    }
+
+    /// A put to a no-modify field is refused by its `dbPut`, and the client
+    /// reads what pvxs's `doDbPut` throws: `errSymLookup(S_db_noMod)`
+    /// (`iocsource.cpp:455-467`), not this port's error text.
+    #[epics_macros_rs::epics_test]
+    async fn a_nomod_put_answers_the_db_put_status_text() {
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NM:ai", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let source = PvDatabaseSource::new(db.clone());
+        let ctx = make_ctx("localhost", "op", "ca");
+        let checked = source
+            .access()
+            .check(
+                "NM:ai.AFVL",
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await;
+        let mut put = PvStructure::new("epics:nt/NTScalar:1.0");
+        put.fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(2.0))));
+        let err = source
+            .put_value_checked(checked, PvField::Structure(put), ctx)
+            .await
+            .expect_err("a no-modify field must refuse the put");
+        assert_eq!(err.message, "Attempt to modify noMod field");
     }
 
     /// A record-process monitor update marks value/alarm/timeStamp and NOT

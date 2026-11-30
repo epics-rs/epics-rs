@@ -1341,7 +1341,7 @@ impl BridgeProvider {
         self.db
             .put_pv(&channel, value)
             .await
-            .map_err(|e| crate::error::BridgeError::PutRejected(e.to_string()))
+            .map_err(super::put_status::db_put_refused)
     }
 
     /// Clear the record metadata cache.

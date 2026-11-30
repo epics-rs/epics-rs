@@ -11,7 +11,7 @@
 //! OUT link are all refused by the same test. (Autosave's boot restore is a
 //! static `dbPutString`, which never sees `special`.)
 //!
-//! The port's gate is `field_io::check_no_mod`, and its `dbPutField`-analogue
+//! The port's gate is `field_io::check_no_mod_in_db_put`, and its `dbPutField`-analogue
 //! (`put_pv_no_process`) was not calling it: the `dbPut` bodies refused these
 //! twelve and `put_pv_no_process` wrote them. The
 //! record's own `put_field` is deliberately NOT the gate — `dbLoadRecords`
@@ -102,8 +102,8 @@ record(asyn, "NOMOD:ASYN") {
     }
 }
 
-/// The CA wire route (`dbPutField` → `dbPut`) and the QSRV/PVA precondition
-/// gate, for the same set.
+/// The CA wire route (`dbPutField` → `dbPut`) and the declaration the CA
+/// access rights read, for the same set.
 ///
 /// `dbChannelSpecial(chan) == SPC_NOMOD` has TWO consumers in C, and the
 /// second is `rsrvCheckPut` (camessage.c:2540-2551), which feeds the CA
@@ -123,12 +123,9 @@ record(asyn, "DECL:ASYN") {
     .await;
 
     for field in NO_MOD {
-        let gate = db
-            .check_external_put_preconditions("DECL:ASYN", field)
-            .await;
         assert!(
-            matches!(gate, Err(epics_base_rs::error::CaError::ReadOnlyField(_))),
-            "{field}: the access-rights gate must answer read-only, got {gate:?}"
+            db.get_record("DECL:ASYN").unwrap().read().is_no_mod(field),
+            "{field}: the access rights must answer read-only"
         );
 
         // The CA wire put itself — `dbPutField` → `dbPut` → `dbPutSpecial`.

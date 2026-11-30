@@ -8586,7 +8586,7 @@ impl RecordInstance {
     /// C declares it once, in the `.dbd`, and reads it in two unrelated places:
     ///
     /// * `dbPut` (`dbAccess.c:123-126`, via `dbPutSpecial(paddr, 0)`) refuses
-    ///   the write — the port's `check_no_mod` gate;
+    ///   the write — the port's `check_no_mod_in_db_put` gate;
     /// * `rsrvCheckPut` (`rsrv/camessage.c:2540-2551`) — `if
     ///   (dbChannelSpecial(pciu->dbch) == SPC_NOMOD) return 0;` — which feeds
     ///   the CA `ACCESS_RIGHTS` write bit (`camessage.c:1154-1156`) as well as

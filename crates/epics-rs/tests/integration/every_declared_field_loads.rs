@@ -265,7 +265,10 @@ async fn every_nomod_field_is_refused_by_the_gate() {
                 .unwrap();
             for field in nomod {
                 cases += 1;
-                match db.check_external_put_preconditions("nomod", field).await {
+                match db
+                    .put_record_field_from_ca("nomod", field, EpicsValue::Long(7))
+                    .await
+                {
                     Err(CaError::ReadOnlyField(_)) => {}
                     other => failures.push(format!("{record_type}.{field}: {other:?}")),
                 }

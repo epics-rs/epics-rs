@@ -36,6 +36,7 @@ mod pva_server_builder_resolves_a_pva_link;
 mod pvget_many_send_requeues;
 mod pvxs_registrar_binds_before_the_script;
 mod qsrv2_decision;
+mod reply_fault_requeues_the_op;
 mod report_info;
 mod rpc_empty_reply;
 mod rpc_pvrequest;

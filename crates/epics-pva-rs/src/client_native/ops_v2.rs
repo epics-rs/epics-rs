@@ -73,7 +73,18 @@ fn decode_op_or_reset(
     frame: &Frame,
     introspection: Option<&FieldDesc>,
 ) -> PvaResult<OpResponse> {
-    decode_op_response(frame, introspection).inspect_err(|_| server.close())
+    decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
+}
+
+/// The one way a GET/PUT/RPC reply faults its circuit: pvxs `M.fault()` and
+/// `bev.reset()` (`clientget.cpp:487-503`), whose `Connection::cleanup`
+/// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
+/// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
+/// re-runs it as `GPROp::disconnected` re-queues it (`:380-404`).
+fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> PvaError {
+    tracing::warn!(addr = %server.addr, "{why}; resetting the circuit");
+    server.close();
+    PvaError::Disconnected
 }
 
 /// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD descriptor
@@ -542,8 +553,9 @@ pub(crate) async fn ensure_active_with_op_timeout(
 /// `attempt` is re-run from the top, including its
 /// [`ensure_active_with_op_timeout`] — that is what re-searches, since
 /// `Channel::ensure_active` forces a fresh search once the server has
-/// destroyed the SID. Only [`PvaError::Disconnected`] re-queues: a remote
-/// `Status`, a decode fault, or an expired deadline is the op's answer.
+/// destroyed the SID. Only [`PvaError::Disconnected`] re-queues, a reply
+/// that faulted the circuit ([`fault_circuit`]) among them: a remote
+/// `Status` or an expired deadline is the op's answer.
 /// `op_timeout` is the whole operation's budget, not one attempt's, so a
 /// server that keeps dropping the channel still ends at the caller's
 /// deadline rather than looping forever.
@@ -716,12 +728,10 @@ impl<'a> OneShotOp for OneShotGet<'a> {
             // instead of mislabelling it "expected GET data, got Status".
             OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
             other => {
-                // Wrong response kind for the GET data step == impossible op
-                // state → connection-fatal (pvxs clientget.cpp:456-493).
-                server.close();
-                Err(PvaError::Protocol(format!(
-                    "expected GET data, got {other:?}"
-                )))
+                return Err(fault_circuit(
+                    server,
+                    format_args!("expected GET data, got {other:?}"),
+                ));
             }
         })
     }
@@ -1095,9 +1105,8 @@ trait OneShotOp: Copy {
 
     fn intro(desc: FieldDesc) -> Self::Intro;
 
-    /// The exec reply. The outer error is a reply that did not decode,
-    /// which has already reset the circuit; the inner result is the op's
-    /// own outcome.
+    /// The exec reply. The outer error is a reply that faulted the circuit
+    /// ([`fault_circuit`]); the inner result is the op's own outcome.
     fn exec_reply(
         server: &ServerConn,
         frame: &Frame,
@@ -1197,19 +1206,17 @@ async fn one_shot_attempt<O: OneShotOp>(
     result
 }
 
-/// An op's INIT reply. The outer error is a reply that did not decode,
-/// which has already reset the circuit; the inner result is the prototype
-/// or the server's refusal.
+/// An op's INIT reply. The outer error is a reply that faulted the circuit
+/// ([`fault_circuit`]); the inner result is the prototype or the server's
+/// refusal.
 fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaResult<FieldDesc>> {
     let init = match decode_op_or_reset(server, frame, None)? {
         OpResponse::Init(i) => i,
         other => {
-            // Wrong response kind for this op step == impossible op state.
-            // pvxs `M.fault()`s and `bev.reset()`s (clientget.cpp:456-493).
-            server.close();
-            return Err(PvaError::Protocol(format!(
-                "expected {op} INIT, got {other:?}"
-            )));
+            return Err(fault_circuit(
+                server,
+                format_args!("expected {op} INIT, got {other:?}"),
+            ));
         }
     };
     if !init.status.is_success() {
@@ -1222,9 +1229,9 @@ fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaR
 /// CMD_PUT data-phase frame (`subcmd=0x40`, no value body) on the put's own
 /// `ioid`, so the server returns it through the put's own pvRequest mask
 /// before the exec (clientget.cpp:258,299-300,536). The outer error is a
-/// reply that did not decode or answers no readback, which has reset the
-/// circuit (pvxs `M.fault()`, `:487-503`); the inner result is the present
-/// value or the server's refusal, which ends the op (`:520-529`).
+/// reply that faulted the circuit ([`fault_circuit`]); the inner result is
+/// the present value or the server's refusal, which ends the op
+/// (`:520-529`).
 fn put_readback_reply(
     server: &ServerConn,
     frame: &Frame,
@@ -1233,12 +1240,10 @@ fn put_readback_reply(
     match decode_op_or_reset(server, frame, Some(intro))? {
         OpResponse::Data(d) => Ok(Ok(d)),
         OpResponse::Status(s) if s.subcmd & 0x40 != 0 => Ok(Err(PvaError::RemoteError(s.status))),
-        other => {
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT readback, got {other:?}"
-            )))
-        }
+        other => Err(fault_circuit(
+            server,
+            format_args!("expected PUT readback, got {other:?}"),
+        )),
     }
 }
 
@@ -1267,9 +1272,9 @@ fn put_data_frame(
     frame
 }
 
-/// A PUT's completion reply. The outer error is a reply that did not
-/// decode, which has already reset the circuit; the inner result is the
-/// put's own outcome, after which the op is destroyed.
+/// A PUT's completion reply. The outer error is a reply that faulted the
+/// circuit ([`fault_circuit`]); the inner result is the put's own outcome,
+/// after which the op is destroyed.
 fn put_done_reply(
     server: &ServerConn,
     frame: &Frame,
@@ -1284,12 +1289,10 @@ fn put_done_reply(
             }
         }
         other => {
-            // Wrong response kind for the PUT completion step == impossible
-            // op state → connection-fatal (pvxs clientget.cpp:456-493).
-            server.close();
-            Err(PvaError::Protocol(format!(
-                "expected PUT done, got {other:?}"
-            )))
+            return Err(fault_circuit(
+                server,
+                format_args!("expected PUT done, got {other:?}"),
+            ));
         }
     })
 }
@@ -4059,12 +4062,10 @@ impl OneShotOp for OneShotRpc<'_> {
             }
             OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
             other => {
-                // Wrong response kind for the RPC data step == impossible op
-                // state → connection-fatal (pvxs clientget.cpp:456-493).
-                server.close();
-                Err(PvaError::Protocol(format!(
-                    "expected RPC data, got {other:?}"
-                )))
+                return Err(fault_circuit(
+                    server,
+                    format_args!("expected RPC data, got {other:?}"),
+                ));
             }
         })
     }

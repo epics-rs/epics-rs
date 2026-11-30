@@ -135,7 +135,7 @@ pub struct Channel {
     /// Pulsed alongside `server_destroyed` to wake `wait_until_inactive`
     /// even when no other state transition has occurred.
     server_destroyed_notify: Arc<Notify>,
-    /// `(sid, server)` we last registered with `ServerConn::register_sid_close`,
+    /// `(sid, server)` we last registered with `ServerConn::register_channel`,
     /// released (`ServerConn::release_channel`) on the way out of Active.
     last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
     /// Latched on the first successful Active transition. Distinguishes
@@ -1145,15 +1145,12 @@ impl Channel {
         {
             self.server_destroyed
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            server.register_sid_close(
+            server.register_channel(
                 sid,
+                &self.stats,
                 Arc::clone(&self.server_destroyed),
                 Arc::clone(&self.server_destroyed_notify),
             );
-            // Put the channel's counters under this SID so the connection
-            // attributes its op traffic and `PvaClient::report` lists it
-            // (pvxs `conn->chanBySID`, src/client.cpp:495).
-            server.register_channel(sid, &self.stats);
             *self.last_close_registration.lock() = Some((sid, server.clone()));
             self.has_been_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);

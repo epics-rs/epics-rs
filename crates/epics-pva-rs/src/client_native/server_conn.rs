@@ -1137,12 +1137,21 @@ impl ServerConn {
         }
     }
 
-    /// Put a channel's counters under its server-assigned SID so this
+    /// Register the channel on its server-assigned SID: its counters, so this
     /// connection attributes the channel's op traffic to it and
     /// `PvaClient::report` lists it (pvxs `conn->chanBySID[sid]`,
-    /// clientconn.cpp:392).
-    pub(crate) fn register_channel(&self, sid: u32, stats: &Arc<ChanStat>) {
+    /// clientconn.cpp:392), and its close registration `(destroyed,
+    /// notify)`, which whoever ends the SID takes. The counters go in first,
+    /// so the end that takes the registration also removes them.
+    pub(crate) fn register_channel(
+        &self,
+        sid: u32,
+        stats: &Arc<ChanStat>,
+        destroyed: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    ) {
         self.chan_stats.insert(sid, Arc::clone(stats));
+        self.by_sid_close.insert(sid, (destroyed, notify));
     }
 
     /// Per-channel `(name, sid, bytes_rx, bytes_tx)` snapshot for
@@ -1449,15 +1458,6 @@ impl ServerConn {
             big_endian: matches!(self.byte_order(), ByteOrder::Big),
         }
         .build_destroy_request(sid, ioid)
-    }
-
-    pub fn register_sid_close(
-        &self,
-        sid: u32,
-        flag: Arc<AtomicBool>,
-        notify: Arc<tokio::sync::Notify>,
-    ) {
-        self.by_sid_close.insert(sid, (flag, notify));
     }
 
     /// End the channel `(sid, cid)` holds on this circuit: unbind its ops and
@@ -3503,6 +3503,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Registers a channel on `sid` as `Channel::transition` does, returning
+    /// its destroyed flag.
+    fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<AtomicBool> {
+        let destroyed = Arc::new(AtomicBool::new(false));
+        conn.register_channel(
+            sid,
+            stats,
+            destroyed.clone(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        destroyed
+    }
+
     /// A circuit whose handshake completed with `anonymous`, plus the mock
     /// server's socket.
     async fn validated_circuit() -> (Arc<ServerConn>, tokio::net::TcpStream) {
@@ -4786,7 +4799,7 @@ pub(crate) mod tests {
         conn.close();
         // The reader empties the SID map as it exits; register after that
         // so the map still holds the channel when the sends are refused.
-        conn.register_channel(1, &ChanStat::new("PROBE"));
+        register(&conn, 1, &ChanStat::new("PROBE"));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !conn.channel_reports(false).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4795,7 +4808,7 @@ pub(crate) mod tests {
         .await
         .expect("the reader did not exit after close");
         let stats = ChanStat::new("DEAD:PV");
-        conn.register_channel(7, &stats);
+        register(&conn, 7, &stats);
 
         assert!(matches!(
             conn.send_for_channel_sync(7, vec![0; 16]),
@@ -4812,9 +4825,7 @@ pub(crate) mod tests {
     async fn release_channel_counts_its_destroy_channel() {
         let (conn, _sock) = validated_circuit().await;
         let stats = ChanStat::new("X:PV");
-        let flag = Arc::new(AtomicBool::new(false));
-        conn.register_sid_close(7, flag.clone(), Arc::new(tokio::sync::Notify::new()));
-        conn.register_channel(7, &stats);
+        let flag = register(&conn, 7, &stats);
         conn.release_channel(7, 3, &flag);
         assert_eq!(
             stats.tx.load(Ordering::Relaxed),
@@ -4831,9 +4842,7 @@ pub(crate) mod tests {
     async fn a_released_sid_refuses_frames() {
         let (conn, _sock) = validated_circuit().await;
         let (sid, cid) = (12u32, 3u32);
-        let destroyed = Arc::new(AtomicBool::new(false));
-        conn.register_sid_close(sid, destroyed.clone(), Arc::new(tokio::sync::Notify::new()));
-        conn.register_channel(sid, &ChanStat::new("B78:PV"));
+        let destroyed = register(&conn, sid, &ChanStat::new("B78:PV"));
         let get = |ioid| crate::codec::PvaCodec { big_endian: false }.build_get(sid, ioid);
         conn.send_for_channel_sync(sid, get(1))
             .expect("a live SID takes frames");
@@ -4922,8 +4931,7 @@ pub(crate) mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (conn, mut sock) = validated_circuit().await;
         let (sid, ioid) = (42u32, 9u32);
-        let destroyed = Arc::new(AtomicBool::new(false));
-        conn.register_sid_close(sid, destroyed.clone(), Arc::new(tokio::sync::Notify::new()));
+        let destroyed = register(&conn, sid, &ChanStat::new("GONE:PV"));
         let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
 
         let mut payload = Vec::new();
@@ -4946,6 +4954,13 @@ pub(crate) mod tests {
         })
         .await
         .expect("the client did not handle the DESTROY_CHANNEL");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !conn.channel_reports(false).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server's destroy left the channel's counters on its SID");
 
         assert!(
             !conn.make_ioid_reusable(ioid),
@@ -5006,7 +5021,7 @@ pub(crate) mod tests {
         use tokio::io::AsyncReadExt;
         let (conn, mut sock) = validated_circuit().await;
         let (sid, ioid) = (42u32, 9u32);
-        conn.register_channel(sid, &ChanStat::new("GATE:PV"));
+        register(&conn, sid, &ChanStat::new("GATE:PV"));
         let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
         conn.chan_stats.remove(&sid);
         conn.cancel_op(ioid);

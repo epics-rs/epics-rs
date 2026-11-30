@@ -127,6 +127,8 @@ pub fn repeater_port() -> u16 {
 pub const CA_MAJOR_VERSION: u16 = 4;
 /// C `CA_MINOR_PROTOCOL_REVISION` (`caProto.h:31`).
 pub const CA_MINOR_VERSION: u16 = 13;
+/// C `CA_UKN_MINOR_VERSION` (`caProto.h:33`).
+pub const CA_UKN_MINOR_VERSION: u16 = 0;
 
 /// C `ca_version()` (`access.cpp`, declared `cadef.h`) — the wire protocol
 /// revision this library speaks, `"<major>.<minor>"`, and nothing else. It is a

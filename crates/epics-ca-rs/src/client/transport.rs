@@ -1634,7 +1634,7 @@ pub(crate) async fn run_transport_manager(
                 // present or silently no-op via send_frame, which
                 // matches pre-refactor behaviour for the rare
                 // case where a command races a circuit teardown.
-                if matches!(&cmd, TransportCommand::CreateChannel { .. }) {
+                if let TransportCommand::CreateChannel { minor, .. } = &cmd {
                     let alive = connections
                         .get(&circuit)
                         .map(|c| !c._read_task.is_finished() && !c._write_task.is_finished())
@@ -1656,7 +1656,7 @@ pub(crate) async fn run_transport_manager(
                         let in_flight_clone = in_flight.clone();
                         // Made before the dial so a dial that fails still
                         // reports the circuit it was for.
-                        let io = CircuitIo::new();
+                        let io = CircuitIo::with_minor(*minor);
                         note_create_queued(&event_tx, &cmd, &io);
                         let queued_io = io.clone();
                         let exception_slot_clone = exception_slot.clone();
@@ -1847,6 +1847,7 @@ fn process_command(cmd: TransportCommand, connections: &mut HashMap<CircuitKey, 
             pv_name,
             server_addr,
             priority,
+            ..
         } => {
             let pv_payload = pad_bytes(pv_name.as_bytes());
             let mut create_hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
@@ -3932,12 +3933,13 @@ mod read_loop_tests {
     }
 
     /// libca `versionRespNotify` keeps `msg.m_count` (`tcpiiu.cpp:2196-2198`),
-    /// which an extended header carries in its annex.
+    /// which an extended header carries in its annex, over the search reply's
+    /// minor the circuit started with.
     #[tokio::test]
     async fn an_extended_version_s_minor_is_its_annex_count() {
-        let io = crate::client::types::CircuitIo::new();
+        let io = crate::client::types::CircuitIo::with_minor(4);
         let (mut server_end, mut events, _writes, _beacon_tx, task) = spawn_read_loop(io.clone());
-        assert_eq!(io.declared_minor(), None, "no VERSION read yet");
+        assert_eq!(io.server_minor(), 4, "no VERSION read yet");
         for (annex, minor) in [(13, 13), (0x1_0003, u16::MAX)] {
             let mut version = CaHeader::new(CA_PROTO_VERSION).to_bytes().to_vec();
             version[2..4].copy_from_slice(&0xFFFFu16.to_be_bytes());
@@ -3956,7 +3958,6 @@ mod read_loop_tests {
                 read_barrier::is_answer(&event),
                 "expected the barrier's event"
             );
-            assert_eq!(io.declared_minor(), Some(minor), "annex count {annex:#x}");
             assert_eq!(io.server_minor(), minor, "annex count {annex:#x}");
         }
         task.abort();
@@ -7070,6 +7071,7 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         cmd_tx
@@ -7078,6 +7080,7 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 7,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
 
@@ -7128,6 +7131,7 @@ mod priority_circuit_tests {
                 pv_name: "X".into(),
                 server_addr: addr,
                 priority: 0,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         cmd_tx
@@ -7136,6 +7140,7 @@ mod priority_circuit_tests {
                 pv_name: "Y".into(),
                 server_addr: addr,
                 priority: 5,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
 
@@ -7412,6 +7417,7 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
 
@@ -7457,6 +7463,7 @@ mod circuit_retirement_tests {
                 pv_name: "WEDGE:PV".into(),
                 server_addr: addr,
                 priority: 0,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
 

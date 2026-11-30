@@ -48,9 +48,10 @@ use epics_libcom_rs::cfmt::CFloat;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Snippet of a UDP/TCP search-response datagram, plus the address it
-/// arrived from. Used to feed nameserver TCP responses through the same
+/// arrived from and the minor its name-service circuit's server declared
+/// before it. Used to feed nameserver TCP responses through the same
 /// `handle_udp_response` parser as plain UDP search replies.
-type ParsedDatagram = (Vec<u8>, SocketAddr);
+type ParsedDatagram = (Vec<u8>, SocketAddr, u16);
 
 /// Send `buf` toward `addr`, expanding to a per-interface fanout when the
 /// destination is the limited broadcast `255.255.255.255` or an IPv4
@@ -1010,7 +1011,7 @@ pub(crate) async fn run_search_engine(
 /// crate calls it outside the gate tests. It was the sole engine on
 /// `exec_backend` while `SearchTransport` had no UDP variant there.
 #[cfg_attr(
-    any(not(test), exec_backend),
+    not(test),
     expect(
         dead_code,
         reason = "\
@@ -1151,7 +1152,7 @@ async fn run_engine(
             }
 
             tcp_dgram = tcp_response_rx.recv() => {
-                let Some((bytes, src)) = tcp_dgram else { continue };
+                let Some((bytes, src, minor)) = tcp_dgram else { continue };
                 // same ordering guarantee as the UDP arm — drain
                 // queued `SearchRequest`s (notably `Schedule{Reconnect}`)
                 // so a stale `resolved` entry cannot survive into the
@@ -1163,7 +1164,7 @@ async fn run_engine(
                 }
                 // TCP nameserver path uses the libca-equivalent
                 // SEARCH-reply contract (no per-reply VERSION header).
-                handle_tcp_response(&mut state, &bytes, src, &response_tx);
+                handle_tcp_response(&mut state, &bytes, src, minor, &response_tx);
             }
 
             _ = tick.tick() => {
@@ -1395,6 +1396,10 @@ async fn serve_nameserver_circuit(
         // toward the announced 4 GiB while the data circuit refused
         // the same frame.
         let mut body_policy = super::transport::RecvBodyPolicy::new();
+        // libca `tcpiiu::minorProtocolVersion` of a name-service circuit,
+        // which `SearchDestTCP::searchRequest` creates with
+        // `CA_UKN_MINOR_VERSION` (`tcpiiu.cpp:2170-2172`).
+        let mut circuit_minor = CA_UKN_MINOR_VERSION;
         loop {
             watchdog.note_iteration();
             let n = tokio::select! {
@@ -1501,7 +1506,9 @@ async fn serve_nameserver_circuit(
                         break;
                     }
                     super::transport::Frame::Header {
-                        hdr_size, body_len, ..
+                        hdr,
+                        hdr_size,
+                        body_len,
                     } => {
                         let msg_size = hdr_size + body_len;
                         // Over-limit message: ignored, never fatal —
@@ -1513,7 +1520,7 @@ async fn serve_nameserver_circuit(
                         if body_policy.refuses(addr, body_len) {
                             if consumed > 0 {
                                 let frame_bytes = accumulated[..consumed].to_vec();
-                                let _ = resp_tx.send((frame_bytes, addr));
+                                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                                 accumulated.drain(..consumed);
                                 consumed = 0;
                             }
@@ -1528,13 +1535,25 @@ async fn serve_nameserver_circuit(
                         if accumulated.len() - consumed < msg_size {
                             break;
                         }
+                        // `versionRespNotify` (`tcpiiu.cpp:2196-2199`): the
+                        // replies before this VERSION go out under the old
+                        // minor, so each batch carries one minor.
+                        if hdr.cmmd == CA_PROTO_VERSION {
+                            if consumed > 0 {
+                                let frame_bytes = accumulated[..consumed].to_vec();
+                                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
+                                accumulated.drain(..consumed);
+                                consumed = 0;
+                            }
+                            circuit_minor = declared_minor(&hdr);
+                        }
                         consumed += msg_size;
                     }
                 }
             }
             if consumed > 0 {
                 let frame_bytes = accumulated[..consumed].to_vec();
-                let _ = resp_tx.send((frame_bytes, addr));
+                let _ = resp_tx.send((frame_bytes, addr, circuit_minor));
                 accumulated.drain(..consumed);
             }
             if let Some(reason) = bad_frame {
@@ -1854,7 +1873,7 @@ fn handle_udp_response(
     src: SocketAddr,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
-    handle_search_response(state, data, src, response_tx);
+    handle_search_response(state, data, src, ReplyMinor::Payload, response_tx);
 }
 
 /// C `libca/tcpiiu.cpp::searchRespNotify` accepts TCP search replies
@@ -1868,15 +1887,36 @@ fn handle_tcp_response(
     state: &mut SearchEngineState,
     data: &[u8],
     src: SocketAddr,
+    circuit_minor: u16,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
-    handle_search_response(state, data, src, response_tx);
+    handle_search_response(
+        state,
+        data,
+        src,
+        ReplyMinor::Circuit(circuit_minor),
+        response_tx,
+    );
+}
+
+/// Where a SEARCH reply's server minor, which seeds the circuit the reply
+/// finds (`tcpiiu.cpp:697`), comes from.
+#[derive(Clone, Copy)]
+enum ReplyMinor {
+    /// The reply's first two payload bytes, `CA_UKN_MINOR_VERSION` for a
+    /// payload shorter than 4 bytes: `udpiiu::searchRespAction`
+    /// (`udpiiu.cpp:691-705`).
+    Payload,
+    /// The name-service circuit's own minor: `tcpiiu::searchRespNotify`
+    /// (`tcpiiu.cpp:2203-2220`).
+    Circuit(u16),
 }
 
 fn handle_search_response(
     state: &mut SearchEngineState,
     data: &[u8],
     src: SocketAddr,
+    reply_minor: ReplyMinor,
     response_tx: &mpsc::UnboundedSender<SearchResponse>,
 ) {
     if data.len() < CaHeader::SIZE {
@@ -2073,7 +2113,20 @@ fn handle_search_response(
                         }
                     }
                     state.resolved.insert(cid, (pv_name, server_addr));
-                    let _ = response_tx.send(SearchResponse::Found { cid, server_addr });
+                    let minor = match reply_minor {
+                        ReplyMinor::Payload if hdr.postsize >= 4 => {
+                            let body = &data[offset + CaHeader::SIZE..];
+                            body.get(..2)
+                                .map_or(CA_UKN_MINOR_VERSION, |b| u16::from_be_bytes([b[0], b[1]]))
+                        }
+                        ReplyMinor::Payload => CA_UKN_MINOR_VERSION,
+                        ReplyMinor::Circuit(minor) => minor,
+                    };
+                    let _ = response_tx.send(SearchResponse::Found {
+                        cid,
+                        server_addr,
+                        minor,
+                    });
                 }
                 // Duplicate-detect was here; moved above the
                 // penalty / breaker gates.
@@ -3506,6 +3559,7 @@ mod tests {
             Some(SearchResponse::Found {
                 cid: found_cid,
                 server_addr: found_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid, "the reply must resolve the scheduled cid");
                 assert_eq!(
@@ -3945,7 +3999,9 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(20), async {
             while found.len() < 2 {
                 match resp_rx.recv().await {
-                    Some(SearchResponse::Found { cid, server_addr }) => {
+                    Some(SearchResponse::Found {
+                        cid, server_addr, ..
+                    }) => {
                         if !found.iter().any(|(c, _)| *c == cid) {
                             found.push((cid, server_addr));
                         }
@@ -3973,6 +4029,120 @@ mod tests {
             found,
             vec![first, second],
             "each cid must resolve to the server its own message named"
+        );
+    }
+
+    /// A name-service reply seeds its find with the name-service circuit's
+    /// own minor (`tcpiiu::searchRespNotify`, `tcpiiu.cpp:2203-2220`), not the
+    /// reply's payload: `CA_UKN_MINOR_VERSION` before the name server's
+    /// VERSION, its declared minor after (`:2196-2199`). The two replies and
+    /// the VERSION between them arrive in one read.
+    #[epics_macros_rs::epics_test]
+    async fn a_name_server_reply_carries_its_circuit_s_minor() {
+        use std::io::{Read, Write};
+
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let before: (u32, SocketAddr) = (7101, "10.0.0.21:5064".parse().unwrap());
+        let after: (u32, SocketAddr) = (7102, "10.0.0.22:5064".parse().unwrap());
+        let pvs = ["TEST:CA:NSMINOR:BEFORE", "TEST:CA:NSMINOR:AFTER"];
+        const NS_MINOR: u16 = 11;
+
+        // A `std` peer, so the test runs on both backends. It holds the
+        // circuit open after answering, until the client closes it.
+        let _ns = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("mock NS: accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("read timeout");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            let mut buf = vec![0u8; 8192];
+            let mut seen: Vec<u8> = Vec::new();
+            let mut answered = false;
+            while Instant::now() < give_up {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                if answered {
+                    continue;
+                }
+                seen.extend_from_slice(&buf[..n]);
+                if !pvs
+                    .iter()
+                    .all(|pv| seen.windows(pv.len()).any(|w| w == pv.as_bytes()))
+                {
+                    continue;
+                }
+                let mut version = CaHeader::new(CA_PROTO_VERSION);
+                version.count = NS_MINOR;
+                let mut wire = search_reply(before.0, before.1);
+                wire.extend_from_slice(&version.to_bytes());
+                wire.extend_from_slice(&search_reply(after.0, after.1));
+                if stream.write_all(&wire).is_err() {
+                    return;
+                }
+                answered = true;
+            }
+        });
+
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+        let engine = name_servers_only_search_engine(
+            reactor.clone(),
+            vec![ns_entry(ns_addr)],
+            req_rx,
+            resp_tx,
+            std::sync::Arc::new(dashmap::DashMap::new()),
+        )
+        .expect("name-servers-only engine must build with a non-empty NS list");
+        let engine_handle = reactor.spawn(engine);
+        for ((cid, _), pv) in [before, after].iter().zip(pvs) {
+            req_tx
+                .send(SearchRequest::Schedule {
+                    cid: *cid,
+                    pv_name: pv.into(),
+                    reason: SearchReason::Initial,
+                })
+                .expect("schedule send");
+        }
+
+        let mut found: Vec<(u32, u16)> = Vec::new();
+        let outcome = epics_base_rs::runtime::task::timeout(Duration::from_secs(20), async {
+            while found.len() < 2 {
+                match resp_rx.recv().await {
+                    Some(SearchResponse::Found { cid, minor, .. }) => {
+                        if !found.iter().any(|(c, _)| *c == cid) {
+                            found.push((cid, minor));
+                        }
+                    }
+                    Some(SearchResponse::MultiplyDefined { pv_name, .. }) => {
+                        panic!("{pv_name} resolved as MultiplyDefined; one reply each was sent")
+                    }
+                    None => panic!("search-response channel closed before both replies arrived"),
+                }
+            }
+        })
+        .await;
+        engine_handle.abort();
+        outcome.unwrap_or_else(|_| panic!("both cids must resolve; resolved {found:?}"));
+        found.sort_by_key(|(cid, _)| *cid);
+        assert_eq!(
+            found,
+            vec![(before.0, CA_UKN_MINOR_VERSION), (after.0, NS_MINOR)],
+            "each find carries the minor its circuit held when the reply came"
         );
     }
 
@@ -4038,7 +4208,13 @@ mod tests {
 
         // 1. Channel finds server A and connects.
         schedule_initial(&mut state, cid, pv);
-        handle_tcp_response(&mut state, &search_reply(cid, server_a), server_a, &resp_tx);
+        handle_tcp_response(
+            &mut state,
+            &search_reply(cid, server_a),
+            server_a,
+            CA_MINOR_VERSION,
+            &resp_tx,
+        );
         match resp_rx.try_recv() {
             Ok(SearchResponse::Found { server_addr, .. }) => {
                 assert_eq!(server_addr, server_a);
@@ -4080,7 +4256,13 @@ mod tests {
             "Schedule{{Reconnect}} must invalidate the stale resolved \
              entry before the server-B reply is parsed"
         );
-        handle_tcp_response(&mut state, &search_reply(cid, server_b), src_b, &resp_tx);
+        handle_tcp_response(
+            &mut state,
+            &search_reply(cid, server_b),
+            src_b,
+            CA_MINOR_VERSION,
+            &resp_tx,
+        );
 
         // 4. The server-B reply must resolve as Found, never as a
         //    false MultiplyDefined.
@@ -4135,6 +4317,7 @@ mod tests {
             Ok(SearchResponse::Found {
                 cid: found_cid,
                 server_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid);
                 assert_eq!(server_addr, server);
@@ -4186,6 +4369,7 @@ mod tests {
             Ok(SearchResponse::Found {
                 cid: found_cid,
                 server_addr,
+                ..
             }) => {
                 assert_eq!(found_cid, cid);
                 assert_eq!(server_addr, server);

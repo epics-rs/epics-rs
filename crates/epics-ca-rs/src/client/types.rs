@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use epics_base_rs::error::{CaError, CaResult};
@@ -112,14 +112,12 @@ pub(crate) struct ChannelSnapshotPublic {
     /// sees this connection's sid.
     pub writer: DirectServerWriter,
     /// Minor protocol version of the server owning this channel's
-    /// circuit, as announced by its `CA_PROTO_VERSION` frame. Every
+    /// circuit, [`CircuitIo::server_minor`]. Every
     /// request framed for this channel needs it: libca's
     /// `comQueSend::insertRequestHeader` takes `bool v49Ok` from
     /// `CA_V49 ( minorProtocolVersion )` and only emits the extended
     /// (24-byte) header when the peer speaks V49 — otherwise it throws
     /// `cacChannel::outOfBounds` (`comQueSend.cpp:285-363`).
-    /// 0 until the circuit's VERSION frame is seen, i.e. pre-V49 —
-    /// the same conservative starting point as C's `tcpiiu`.
     pub server_minor: u16,
 }
 
@@ -903,10 +901,10 @@ pub(crate) struct CircuitIo {
     /// `ca_receive_watchdog_delay`. Only the read loop that runs the
     /// watchdog writes it.
     watchdog_expiry: parking_lot::Mutex<Option<epics_base_rs::runtime::task::Instant>>,
-    /// The minor version the server's `CA_PROTO_VERSION` declared (libca's
-    /// `tcpiiu::minorProtocolVersion`), [`Self::UNDECLARED`] until that frame
-    /// arrives.
-    server_minor: AtomicU32,
+    /// libca's `tcpiiu::minorProtocolVersion`: the minor of the search reply
+    /// that found the server (`tcpiiu.cpp:697`) until the server's
+    /// `CA_PROTO_VERSION` declares its own (`:2196-2199`).
+    server_minor: AtomicU16,
 }
 
 enum IoTable {
@@ -1003,30 +1001,29 @@ impl OpenIo {
 }
 
 impl CircuitIo {
-    pub(crate) fn new() -> Arc<Self> {
+    /// A circuit to the server a search reply carrying `minor` found.
+    pub(crate) fn with_minor(minor: u16) -> Arc<Self> {
         Arc::new(Self {
             table: parking_lot::Mutex::new(IoTable::Open(OpenIo::default())),
             watchdog_expiry: parking_lot::Mutex::new(None),
-            server_minor: AtomicU32::new(Self::UNDECLARED),
+            server_minor: AtomicU16::new(minor),
         })
     }
 
-    const UNDECLARED: u32 = u32::MAX;
+    /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
+    #[cfg(test)]
+    pub(crate) fn new() -> Arc<Self> {
+        Self::with_minor(crate::protocol::CA_UKN_MINOR_VERSION)
+    }
 
     /// libca `versionRespNotify` (`tcpiiu.cpp:2196-2199`).
     pub(crate) fn set_server_minor(&self, minor: u16) {
-        self.server_minor.store(u32::from(minor), Ordering::Relaxed);
+        self.server_minor.store(minor, Ordering::Relaxed);
     }
 
-    /// The minor the server declared, `None` before its VERSION frame.
-    pub(crate) fn declared_minor(&self) -> Option<u16> {
-        u16::try_from(self.server_minor.load(Ordering::Relaxed)).ok()
-    }
-
-    /// The minor requests are framed for: 0, `CA_UKN_MINOR_VERSION`, until
-    /// the server declares one.
+    /// The minor requests are framed for.
     pub(crate) fn server_minor(&self) -> u16 {
-        self.declared_minor().unwrap_or(0)
+        self.server_minor.load(Ordering::Relaxed)
     }
 
     /// Show the deadline the read loop's watchdog is waiting on.
@@ -1741,6 +1738,9 @@ pub(crate) enum SearchResponse {
     Found {
         cid: u32,
         server_addr: SocketAddr,
+        /// The server minor the reply carried, which seeds a circuit the
+        /// find creates.
+        minor: u16,
     },
     /// dispatched when a second SEARCH reply for the same cid
     /// names a different server (the libca
@@ -1763,6 +1763,9 @@ pub(crate) enum TransportCommand {
         pv_name: PvString,
         server_addr: SocketAddr,
         priority: u8,
+        /// [`SearchResponse::Found`]'s `minor`: C `cac::findOrCreateVirtCircuit`
+        /// seeds only a circuit it creates (`cac.cpp:542-559`).
+        minor: u16,
     },
     /// The READ_NOTIFY a subscription re-issues under its own id when its
     /// circuit recovers. C `tcpiiu::subscriptionUpdateRequest`

@@ -3192,10 +3192,11 @@ impl CaChannel {
         Ok(types::peer_resolved_name(addr).await)
     }
 
-    /// Server's CA minor protocol version, parsed from the `CA_PROTO_VERSION`
-    /// reply on the TCP virtual circuit. Returns `None` when the channel isn't
-    /// operational or no VERSION reply has been processed yet. Mirrors libca
-    /// `ca_host_minor_protocol(chid)` (oldChannelNotify.cpp, d763541).
+    /// Server's CA minor protocol version: its `CA_PROTO_VERSION` reply on the
+    /// channel's circuit, or before that reply the minor of the search reply
+    /// that found the server. Returns `None` when the channel isn't
+    /// operational. Mirrors libca `ca_host_minor_protocol(chid)`
+    /// (oldChannelNotify.cpp, d763541).
     pub async fn host_minor_protocol(&self) -> Option<u16> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.coord_tx.send(CoordRequest::GetHostMinorProtocol {
@@ -3445,7 +3446,7 @@ async fn run_coordinator(
 ) {
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
     let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
-    let mut pending_found: HashMap<u32, SocketAddr> = HashMap::new();
+    let mut pending_found: HashMap<u32, (SocketAddr, u16)> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
     // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
     // CA message, so the outstanding-event count and the on/off gate
@@ -3477,7 +3478,7 @@ async fn run_coordinator(
                             last_connected_at: None,
                         });
                         // Process any Found response that arrived before registration.
-                        if let Some(server_addr) = pending_found.remove(&cid) {
+                        if let Some((server_addr, minor)) = pending_found.remove(&cid) {
                             let ch = channels.get_mut(&cid).unwrap();
                             ch.link = Link::Creating;
                             ch.server_addr = Some(server_addr);
@@ -3486,6 +3487,7 @@ async fn run_coordinator(
                                 pv_name,
                                 server_addr,
                                 priority,
+                                minor,
                             });
                         }
                     }
@@ -3670,7 +3672,7 @@ async fn run_coordinator(
                         let v = channels
                             .get(&cid)
                             .and_then(|ch| ch.link.circuit())
-                            .and_then(|circuit| circuit.declared_minor());
+                            .map(|circuit| circuit.server_minor());
                         let _ = reply.send(v);
                     }
                     CoordRequest::GetIocConnectionCount { reply } => {
@@ -3800,7 +3802,7 @@ async fn run_coordinator(
             resp = search_rx.recv() => {
                 let Some(resp) = resp else { return };
                 match resp {
-                    SearchResponse::Found { cid, server_addr } => {
+                    SearchResponse::Found { cid, server_addr, minor } => {
                         if let Some(ch) = channels.get_mut(&cid) {
                             if ch.state() == ChannelState::Searching || ch.state() == ChannelState::Disconnected {
                                 let priority = ch.priority;
@@ -3811,12 +3813,13 @@ async fn run_coordinator(
                                     pv_name: ch.pv_name.clone(),
                                     server_addr,
                                     priority,
+                                    minor,
                                 });
                             }
                         } else {
                             // Channel not registered yet — stash the Found
                             // response so RegisterChannel can process it.
-                            pending_found.insert(cid, server_addr);
+                            pending_found.insert(cid, (server_addr, minor));
                         }
                     }
                     // deliver ECA_DBLCHNL via the registered
@@ -6346,6 +6349,7 @@ mod receive_watchdog_delay_tests {
             .send(SearchResponse::Found {
                 cid: ch.cid,
                 server_addr: addr,
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(
@@ -6665,6 +6669,7 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(
@@ -6717,6 +6722,7 @@ mod disconnect_transition_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(
@@ -7768,6 +7774,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(
@@ -7820,6 +7827,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         settle().await;
@@ -7855,6 +7863,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(
@@ -7910,6 +7919,7 @@ mod review_race_tests {
             .send(SearchResponse::Found {
                 cid: 1,
                 server_addr: addr(),
+                minor: crate::protocol::CA_MINOR_VERSION,
             })
             .unwrap();
         assert!(matches!(

@@ -3488,7 +3488,7 @@ where
     server
         .send_for_channel(sid, start)
         .await
-        .map_err(|_| MonitorEnd::ConnectionLost)?;
+        .map_err(|_| td.lost())?;
     if let Some(s) = &state {
         *s.active.lock() = Some((server.clone(), sid, ioid));
     }

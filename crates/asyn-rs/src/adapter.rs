@@ -3959,10 +3959,19 @@ impl AsynDeviceSupport {
         // by "this path is octet-only": for asynOctet it returns VAL unchanged
         // (the `_` arm), but a future scalar write_only DTYP would then anchor on
         // RVAL/OVAL automatically instead of silently bypassing it.
-        if self.write_only {
-            // A blocking port ran the write queued by `read_begin`; any other
-            // port writes now.
-            let ran = match self.take_ran() {
+        //
+        // A blocking port ran the read or write queued by `read_begin`, or the
+        // queue refused it there.
+        let ran = self.take_ran();
+        // An array's callback value replaces the write (devAsynXXXArray.cpp:288-298),
+        // unless this pass found none and its queued write was refused.
+        if self.write_only
+            && !(self.dset == Dset::Array
+                && !matches!(&ran, Some(Err(e)) if e.is_queue_refused())
+                && self.callback_value_waiting())
+        {
+            // Any port that did not queue the write writes now.
+            let ran = match ran {
                 Some(ran) => {
                     self.report_queued(ran.as_ref().err());
                     Some(ran)
@@ -3992,9 +4001,6 @@ impl AsynDeviceSupport {
         if self.average.is_some() && self.is_io_intr_scan() {
             self.refresh_average_decimation_threshold(record);
         }
-        // A blocking port ran the read queued by `read_begin`, or the queue
-        // refused it there.
-        let ran = self.take_ran();
         // Pop the oldest entry from the ring buffer in any SCAN. C parity:
         // `devAsynInt32.c::getCallbackValue` — returns the next FIFO entry,
         // logs+resets the overflow counter on consume; `processAi` (:836) and
@@ -5101,13 +5107,11 @@ impl DeviceSupport for AsynDeviceSupport {
     }
 
     fn output_callback_readback(&self) -> bool {
-        // The C `newOutputCallbackValue` contract applies exactly where
-        // `arm_readback_callback` arms: asyn:READBACK outputs (PRs #60/#208),
-        // whose callback cycle reads the driver value back and must not
-        // re-write the setpoint. Records without the readback subscription
-        // keep the full output stage on callback cycles, like any C
-        // `dbProcess`.
-        self.asyn_readback
+        // asyn:READBACK outputs (PRs #60/#208) read the driver value back on
+        // a callback cycle and must not re-write the setpoint. An array
+        // output does so with or without READBACK: its process takes a
+        // callback value in place of the write (devAsynXXXArray.cpp:288-298).
+        self.asyn_readback || self.dset == Dset::Array
     }
 }
 

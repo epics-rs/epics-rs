@@ -126,6 +126,7 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
     let deadline = deadline_from_now(total_timeout);
     let mut sequence = 0u32;
     let mut attempt: u32 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
 
     loop {
         if Instant::now() >= deadline {
@@ -172,7 +173,6 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
         let next_send = deadline_after(now, backoff);
         let wait = std::cmp::min(next_send, deadline).saturating_duration_since(now);
 
-        let mut buf = vec![0u8; 1500];
         match timeout(wait, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, peer))) => {
                 // UDP SearchResponse/Beacon are server-originated — enforce

@@ -623,28 +623,17 @@ async fn op_get_default_attempt(
             big_endian: matches!(server.byte_order(), ByteOrder::Big),
         };
         // Arm the route with a fresh oneshot, send GET, await
-        // single response. If anything goes wrong we fall through
-        // to the cold path which re-establishes the cache.
-        match try_warm_get(&server, &codec, &warm, op_timeout).await {
-            Ok(Some((intro, value, changed))) => {
-                // Re-cache so the next call also takes the fast path.
-                *channel.cached_get.lock() = Some(warm);
-                let marked = reply_marks(&intro, &changed);
-                return Ok(MarkedRead {
-                    desc: (*intro).clone(),
-                    value,
-                    marked,
-                });
-            }
-            Ok(None) | Err(_) => {
-                // Cache stale (server forgot ioid, channel reset, etc.).
-                // Fall through to cold path; do NOT restore the cache
-                // — the next cold success will refill it. Dropping
-                // `warm` below abandons the op before the cold INIT
-                // allocates a new one, as pvxs `_cancel` drops an op a
-                // refused re-exec left `Idle` (`clientget.cpp:524`).
-            }
+        // single response.
+        if let Some(d) = try_warm_get(&server, &codec, &warm, op_timeout).await? {
+            let read = marked_read(&warm.intro, d);
+            // Re-cache so the next call also takes the fast path.
+            *channel.cached_get.lock() = Some(warm);
+            return Ok(read);
         }
+        // Refused (the server forgot the ioid): run cold; the next cold
+        // success refills the cache. Dropping `warm` here abandons the op
+        // before the cold INIT allocates a new one, as pvxs `_cancel` drops
+        // an op a refused re-exec left `Idle` (`clientget.cpp:524`).
     }
     one_shot_attempt(channel, op_timeout, get).await
 }
@@ -709,31 +698,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         frame: &Frame,
         intro: &Arc<FieldDesc>,
     ) -> PvaResult<PvaResult<MarkedRead>> {
-        Ok(match decode_op_or_reset(server, frame, Some(intro))? {
-            OpResponse::Data(d) => {
-                if d.status.is_success() {
-                    let marked = reply_marks(intro, &d.changed);
-                    Ok(MarkedRead {
-                        desc: (**intro).clone(),
-                        value: d.value,
-                        marked,
-                    })
-                } else {
-                    Err(PvaError::RemoteError(d.status))
-                }
-            }
-            // a data-phase failure now arrives as a status-only
-            // reply (server echoes the request data subcmd, no bitset/value),
-            // so it decodes to OpResponse::Status. Surface the server status
-            // instead of mislabelling it "expected GET data, got Status".
-            OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-            other => {
-                return Err(fault_circuit(
-                    server,
-                    format_args!("expected GET data, got {other:?}"),
-                ));
-            }
-        })
+        Ok(get_exec_reply(server, frame, intro)?.map(|d| marked_read(intro, d)))
     }
 
     /// Cache (sid, ioid, intro) so the next default GET on this channel can
@@ -783,30 +748,50 @@ fn take_warm_get(
     }
 }
 
-/// Warm-GET fast path: send GET only (no INIT), await single response,
-/// decode using cached intro. Returns Ok(None) if the server forgot
-/// the ioid (replied with an error status), Ok(Some) on success, Err
-/// on transport / timeout failures.
+/// Warm-GET fast path: send GET only (no INIT) and await its reply, which
+/// takes the cold GET's own check ([`get_exec_reply`]). `Ok(None)` is a
+/// refusal, after which the GET runs cold; a reply of another kind faults
+/// the circuit and the GET re-queues.
 async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
     warm: &super::channel::CachedGet,
     op_timeout: Duration,
-) -> PvaResult<Option<(Arc<FieldDesc>, PvField, BitSet)>> {
+) -> PvaResult<Option<OpDataResponse>> {
     let rx = warm.slot.arm()?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
-    let data_frame = await_oneshot_frame(rx, op_timeout).await?;
-    match decode_op_or_reset(server, &data_frame, Some(&warm.intro))? {
-        OpResponse::Data(d) => {
-            if d.status.is_success() {
-                Ok(Some((warm.intro.clone(), d.value, d.changed)))
-            } else {
-                // Server rejected — likely lost the binding (channel
-                // close / GC). Caller should retry cold.
-                Ok(None)
-            }
+    let frame = await_oneshot_frame(rx, op_timeout).await?;
+    Ok(get_exec_reply(server, &frame, &warm.intro)?.ok())
+}
+
+/// The one check of a GET exec reply, cold or warm: pvxs takes only a data
+/// reply for an op in `Exec` and faults the circuit on any other kind
+/// (`clientget.cpp:487-503`). The inner error is the server's refusal: a
+/// data-phase failure arrives as a status-only reply (the request subcmd
+/// echoed, no bitset or value), which decodes to `OpResponse::Status`.
+pub(super) fn get_exec_reply(
+    server: &ServerConn,
+    frame: &Frame,
+    intro: &FieldDesc,
+) -> PvaResult<PvaResult<OpDataResponse>> {
+    Ok(match decode_op_or_reset(server, frame, Some(intro))? {
+        OpResponse::Data(d) if d.status.is_success() => Ok(d),
+        OpResponse::Data(d) => Err(PvaError::RemoteError(d.status)),
+        OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
+        other => {
+            return Err(fault_circuit(
+                server,
+                format_args!("expected GET data, got {other:?}"),
+            ));
         }
-        _ => Ok(None),
+    })
+}
+
+fn marked_read(intro: &FieldDesc, d: OpDataResponse) -> MarkedRead {
+    MarkedRead {
+        marked: reply_marks(intro, &d.changed),
+        desc: intro.clone(),
+        value: d.value,
     }
 }
 

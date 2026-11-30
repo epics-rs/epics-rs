@@ -186,6 +186,15 @@ impl WarmArm {
         *slot = WarmSlot::Armed(tx);
         Ok(rx)
     }
+
+    /// Drop the armed sender: the GET waiting on it sees its circuit gone,
+    /// as when the route goes.
+    pub(crate) fn disarm(&self) {
+        let mut slot = self.0.lock();
+        if let WarmSlot::Armed(_) = *slot {
+            *slot = WarmSlot::Idle;
+        }
+    }
 }
 
 fn warm_slot() -> (WarmRoute, WarmArm) {

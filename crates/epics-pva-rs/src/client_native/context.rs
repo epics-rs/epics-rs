@@ -33,9 +33,9 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
 use super::channel::{Channel, ConnectionPool};
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle, op_get,
-    op_monitor, op_monitor_events, op_monitor_handle, op_monitor_raw_frames_handle,
-    op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, RpcArg, SubscriptionHandle,
+    get_exec_reply, op_get, op_monitor, op_monitor_events, op_monitor_handle,
+    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
 };
 use super::search_engine::{ClientSearchConfig, SearchEngine};
 
@@ -2198,8 +2198,7 @@ impl PvaClient {
             warm: super::channel::CachedGet,
             // oneshot the writer-task signal will fulfil
             rx: tokio::sync::oneshot::Receiver<super::server_conn::Reply>,
-            // for decode: cached intro
-            intro: Arc<FieldDesc>,
+            server: Arc<super::server_conn::ServerConn>,
         }
         let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
         let mut by_server: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
@@ -2271,13 +2270,12 @@ impl PvaClient {
             server_handles
                 .entry(server.addr)
                 .or_insert_with(|| server.clone());
-            let intro = warm.intro.clone();
             warm_reqs.push(WarmReq {
                 idx,
                 channel,
                 warm,
                 rx,
-                intro,
+                server,
             });
         }
 
@@ -2286,25 +2284,14 @@ impl PvaClient {
         // back-to-back GETs in the same buffer are processed in
         // order; the server replies with N data frames that the
         // reader task routes to each ioid's Reusable slot.
-        let mut failed_servers: Vec<SocketAddr> = Vec::new();
+        // A failed send drops its warm GETs' reply senders, so Phase 3 sees
+        // their circuit as gone.
         for (addr, frame) in combined_frames {
             if let Some(server) = server_handles.get(&addr) {
                 if server.send_sync(frame).is_err() {
-                    failed_servers.push(addr);
-                }
-            }
-        }
-        // Phase-2 send failures must be tracked in their own set,
-        // keyed by `warm_reqs` index. The result vector is initialized to
-        // `Err(PvaError::Timeout)` for every slot, so using
-        // `results[idx].is_err()` as the Phase-3 skip predicate skipped
-        // EVERY warm request, not just the failed sends. A successfully
-        // sent warm request would never have its response awaited.
-        let mut failed_warm: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for addr in &failed_servers {
-            if let Some(indices) = by_server.get(addr) {
-                for &wi in indices {
-                    failed_warm.insert(wi);
+                    for &wi in by_server.get(&addr).into_iter().flatten() {
+                        warm_reqs[wi].warm.slot.disarm();
+                    }
                 }
             }
         }
@@ -2315,72 +2302,42 @@ impl PvaClient {
         // already ready by the time we reach them — sequential is
         // effectively as fast as join_all here without pulling in
         // futures-util as a dep.
-        use super::decode::OpResponse;
         let op_timeout = self.inner.timeout;
-        for (wi, req) in warm_reqs.into_iter().enumerate() {
+        for req in warm_reqs {
             let WarmReq {
                 idx,
                 channel,
                 warm,
                 rx,
-                intro,
+                server,
             } = req;
-            // The circuit died after Phase 1 took this warm GET: drop it,
-            // which ends its op, and run the GET again as a fresh one that
-            // re-queues, as pvxs puts a GET back on its channel when the
-            // circuit drops (clientget.cpp:392-396).
-            if failed_warm.contains(&wi) {
-                drop(warm);
-                results[idx] = op_get(&channel, &[], op_timeout).await.map(|(_, v)| v);
-                continue;
-            }
-            let frame_res = epics_base_rs::runtime::task::timeout(op_timeout, async {
+            let frame = epics_base_rs::runtime::task::timeout(op_timeout, async {
                 match rx.await {
                     Ok(reply) => Ok(reply.settle().await),
                     Err(closed) => Err(closed),
                 }
             })
             .await;
-            let value = match frame_res {
-                // Decode with no shared cache. The reader side
-                // (`flatten_type_cache_markers`) has already flattened every
-                // `0xFD`/`0xFE` type-cache marker — including any
-                // `any`/`variant` `0xFE <slot>` back-reference inside the GET
-                // DATA value — into a self-contained frame in wire order, so
-                // this frame embeds its own inline types.
-                // If the circuit is already gone the warm op cannot complete.
-                Ok(Ok(frame)) => match warm.server.upgrade() {
-                    Some(_) => match super::decode::decode_op_response(&frame, Some(&intro)) {
-                        Ok(OpResponse::Data(d)) if d.status.is_success() => Ok(d.value),
-                        Ok(OpResponse::Data(d)) => Err(PvaError::RemoteError(d.status)),
-                        Ok(other) => Err(PvaError::Protocol(format!(
-                            "expected GET data, got {other:?}"
-                        ))),
-                        Err(e) => Err(e),
-                    },
-                    None => Err(PvaError::Protocol("warm GET server gone".into())),
-                },
-                // The op went with its channel or circuit, whose route took
-                // the reply's sender: run the GET again the same way
-                // (clientget.cpp:380-404).
-                Ok(Err(_)) => {
-                    drop(warm);
-                    results[idx] = op_get(&channel, &[], op_timeout).await.map(|(_, v)| v);
-                    continue;
-                }
+            let reply = match frame {
+                Ok(Ok(frame)) => get_exec_reply(&server, &frame, &warm.intro),
+                Ok(Err(_)) => Err(PvaError::Disconnected),
                 Err(_) => Err(PvaError::Timeout),
             };
-            // only restore cache on a successful DATA
-            // response. Pre-fix Rust restored after timeout, decode
-            // error, wrong response kind, channel-closed one-shot,
-            // and non-success GET status — leaking dead (sid, ioid)
-            // reuses. Matches pvxs `clientget.cpp:188-200` which
-            // sends DestroyRequest + erases IOID maps on cancel /
-            // implicit abandon.
-            if value.is_ok() {
-                *channel.cached_get.lock() = Some(warm);
-            }
-            results[idx] = value;
+            results[idx] = match reply {
+                Ok(Ok(d)) => {
+                    *channel.cached_get.lock() = Some(warm);
+                    Ok(d.value)
+                }
+                // Refused, or its op went with its channel or circuit (a
+                // fault included): drop the warm GET, which ends its op, and
+                // run the GET again as a fresh one, which re-queues as pvxs
+                // puts a GET back on its channel (clientget.cpp:380-404).
+                Ok(Err(_)) | Err(PvaError::Disconnected) => {
+                    drop(warm);
+                    op_get(&channel, &[], op_timeout).await.map(|(_, v)| v)
+                }
+                Err(e) => Err(e),
+            };
         }
 
         results

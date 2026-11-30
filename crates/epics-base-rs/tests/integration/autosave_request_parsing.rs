@@ -37,7 +37,7 @@ fn test_macros_in_pv() {
     let ctx = MacroContext::from_map([("P".into(), "IOC:".into())].into());
     let entries = request::parse_request_string(content, &ctx, "test.req").unwrap();
     assert_eq!(pv_names(&entries), vec!["IOC:temp.VAL", "IOC:press.VAL"]);
-    assert_eq!(entries[0].expanded_from.as_deref(), Some("$(P)temp.VAL"));
+    assert_eq!(entries[0].expanded_from, Some("$(P)temp.VAL".into()));
 }
 
 #[epics_macros_rs::epics_test]

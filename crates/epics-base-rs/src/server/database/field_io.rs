@@ -5040,16 +5040,23 @@ impl PvDatabase {
     /// `text` converted as a `.db` field value is, with no `special()`, no
     /// processing and no post. A VAL put also clears UDF, as there. A
     /// refusal is `InvalidValue` of the status's `errSymLookup` text alone.
-    pub async fn put_pv_static(&self, name: impl AsRef<[u8]>, text: &str) -> CaResult<()> {
-        let name = name.as_ref();
+    pub async fn put_pv_static(
+        &self,
+        name: impl AsRef<[u8]>,
+        text: impl AsRef<[u8]>,
+    ) -> CaResult<()> {
+        let (name, text) = (name.as_ref(), text.as_ref());
         let (base, field) = super::parse_pv_name(name);
         let rec = self
             .get_record(base)
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
         let (field, _) = rec.put_name(field);
         let record_name = String::from_utf8_lossy(base).into_owned();
-        let _gate = self.acquire_put_gate(base, &field, Some(&EpicsValue::String(text.into())));
-        let _relink = self.link_field_write(base, &field);
+        // What C's `pstring` holds: the text up to its first NUL.
+        let field = [crate::server::db_loader::DbFieldDef::new(&*field, text)];
+        let [crate::server::db_loader::DbFieldDef { name, value, .. }] = &field;
+        let _gate = self.acquire_put_gate(base, name, Some(&EpicsValue::String(value.clone())));
+        let _relink = self.link_field_write(base, name);
         let mut common = Vec::new();
         {
             let mut inst = rec.write();
@@ -5057,10 +5064,9 @@ impl PvDatabase {
             let refusal = crate::server::db_loader::menu_value_refusal(
                 &record_type,
                 &record_name,
-                &field,
-                text,
+                name,
+                value.as_bytes(),
             );
-            let field = [crate::server::db_loader::DbFieldDef::new(&*field, text)];
             match refusal {
                 None => crate::server::db_loader::apply_fields(&mut *inst, &field, &mut common)?,
                 Some(refusal) => {

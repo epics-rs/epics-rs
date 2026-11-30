@@ -3415,7 +3415,7 @@ impl PvDatabase {
                     instance.record.record_type(),
                     &name.to_str_lossy(),
                     &field,
-                    &text.as_str_lossy(),
+                    text.as_bytes(),
                 ) {
                     let stored = refusal.stored;
                     refused(

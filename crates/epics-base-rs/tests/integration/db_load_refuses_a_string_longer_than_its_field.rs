@@ -94,6 +94,22 @@ async fn a_desc_past_40_characters_is_refused_and_the_field_kept() {
     assert_eq!(field(&db, "A3", "DESC"), "keep");
 }
 
+/// The limit counts the bytes C copies: `\xb0` is one byte, though its
+/// lossy decode is three.
+#[epics_macros_rs::epics_test]
+#[serial_test::serial(db_load_stderr)]
+async fn a_desc_of_39_bytes_fits_whatever_they_decode_to() {
+    let e38 = "E".repeat(38);
+    let body = format!("record(ai, \"A1\") {{ field(DESC, \"{e38}\\xb0\") }}\n");
+    let (db, err) = load("bytes.db", &body);
+    assert!(!err.contains("A1.DESC"), "{err}");
+    let stored = match db.get_pv("A1.DESC").unwrap() {
+        epics_base_rs::types::EpicsValue::String(s) => s.as_bytes().to_vec(),
+        other => panic!("expected String, got {other:?}"),
+    };
+    assert_eq!(stored, [e38.as_bytes(), b"\xb0"].concat());
+}
+
 #[epics_macros_rs::epics_test]
 #[serial_test::serial(db_load_stderr)]
 async fn a_transform_clca_past_119_characters_is_refused() {

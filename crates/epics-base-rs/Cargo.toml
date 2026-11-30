@@ -38,6 +38,9 @@ epics-libcom-rs = { workspace = true }
 # which is how two copies of a naming rule come to disagree.
 epics-rtems-boot = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Already built here for `serde_json`. The .sav readers find each line's end
+# with it, as `str::lines` did; a per-byte search slows the whole read.
+memchr = "2"
 
 # Host-only dependencies — gated out for the embedded target (RTEMS's
 # armv7-rtems-eabihf).

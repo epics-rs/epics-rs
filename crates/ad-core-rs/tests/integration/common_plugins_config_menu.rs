@@ -86,10 +86,11 @@ async fn ad_autosave_menu_saves_records_common_plugins_loads() {
     );
     assert!(!list.entries.is_empty());
     for e in &list.entries {
-        let record = e.pv_name.split('.').next().unwrap();
+        let record = e.pv_name.as_bytes().split(|&b| b == b'.').next().unwrap();
         assert!(
             db.get_record(record).is_some(),
-            "ADAutoSaveMenu.req saves {record}, which commonPlugins.cmd does not load"
+            "ADAutoSaveMenu.req saves {}, which commonPlugins.cmd does not load",
+            String::from_utf8_lossy(record)
         );
     }
 }

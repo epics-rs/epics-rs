@@ -582,7 +582,7 @@ impl AutosaveManager {
             ];
             if names
                 .iter()
-                .any(|n| ca_get(db, &format!("{prefix}{n}")).is_err())
+                .any(|n| ca_get(db, format!("{prefix}{n}").as_bytes()).is_err())
             {
                 crate::epics_println!("save_restore: Can't connect to all status PV(s)");
             }
@@ -782,7 +782,7 @@ impl AutosaveManager {
                     let names = ["Status", "Name", "State", "StatusStr", "Time"];
                     if names
                         .iter()
-                        .any(|n| ca_get(db, &format!("{pv}{n}")).is_err())
+                        .any(|n| ca_get(db, format!("{pv}{n}").as_bytes()).is_err())
                     {
                         crate::epics_println!(
                             "save_restore: Can't connect to status PV(s) for list '{}'",
@@ -1166,7 +1166,7 @@ impl AutosaveManager {
             ));
             if verbose != 0 && !*self.shutdown.borrow() {
                 for (name, ch) in set.pv_names().iter().zip(set.channels().iter()) {
-                    show_member(db, out, name, ch);
+                    show_member(db, out, name.as_bytes(), ch);
                 }
             }
         }
@@ -1177,26 +1177,21 @@ impl AutosaveManager {
 /// `ca_connection_callback` makes of the channel `connect_list` made, once
 /// the server has answered (save_restore.c:731-745). A channel the server
 /// found but refused raises the disconnect that clears the chid.
-pub(super) fn channel_state(db: &PvDatabase, name: &str, ch: &Channel) -> Option<bool> {
+pub(super) fn channel_state(db: &PvDatabase, name: &[u8], ch: &Channel) -> Option<bool> {
     ch.chid.as_ref()?;
     let refused = ca_connects(db)
         && db
-            .get_pv(
-                crate::server::database::filters::parse_channel_name(name.as_bytes()).record_path,
-            )
+            .get_pv(crate::server::database::filters::parse_channel_name(name).record_path)
             .is_ok()
-        && crate::server::database::filters::channel::db_channel_create_unreported(
-            db,
-            name.as_bytes(),
-        )
-        .is_err();
+        && crate::server::database::filters::channel::db_channel_create_unreported(db, name)
+            .is_err();
     (!refused).then(|| ca_get(db, name).is_ok())
 }
 
 /// A list member's `save_restoreShow` line (save_restore.c:2564-2570):
 /// its channel as `connect_list` and `get_channel_values` left it, and the
 /// channel's state now.
-fn show_member(db: &PvDatabase, out: &dyn Fn(std::fmt::Arguments<'_>), name: &str, ch: &Channel) {
+fn show_member(db: &PvDatabase, out: &dyn Fn(std::fmt::Arguments<'_>), name: &[u8], ch: &Channel) {
     let (chid, state, connected) = match (&ch.chid, channel_state(db, name, ch)) {
         (Some(chid), Some(true)) => (format!("{:p}", &**chid), "Conn", 1),
         (Some(chid), Some(false)) => (format!("{:p}", &**chid), "Never", 0),
@@ -1204,8 +1199,11 @@ fn show_member(db: &PvDatabase, out: &dyn Fn(std::fmt::Arguments<'_>), name: &st
     };
     let enum_val = ch.enum_val.map(|i| format!("\t{i}")).unwrap_or_default();
     out(format_args!(
-        "\t{name} chid:{chid} state:{state} (max:{} curr:{} elements)\t{}   channel_connected = {connected}{enum_val}",
-        ch.max, ch.curr, ch.value
+        "\t{} chid:{chid} state:{state} (max:{} curr:{} elements)\t{}   channel_connected = {connected}{enum_val}",
+        String::from_utf8_lossy(name),
+        ch.max,
+        ch.curr,
+        ch.value
     ));
 }
 
@@ -1214,7 +1212,7 @@ fn show_member(db: &PvDatabase, out: &dyn Fn(std::fmt::Arguments<'_>), name: &st
 /// (save_restore.c:1562-1576, :1611-1621).
 pub(super) fn channel_value(
     db: &PvDatabase,
-    name: &str,
+    name: &[u8],
     live: Option<&EpicsValue>,
 ) -> (String, Option<i16>) {
     let Some(live) = live else {
@@ -1242,7 +1240,7 @@ pub(super) fn channel_value(
             _ => String::new(),
         }
     } else {
-        db.pv_dbr_string(name, live)
+        db.pv_dbr_string(&String::from_utf8_lossy(name), live)
     };
     let enum_val = match live {
         EpicsValue::Enum(i) => Some(*i as i16),
@@ -1319,12 +1317,13 @@ pub(super) fn ca_connects(db: &PvDatabase) -> bool {
 }
 
 /// `ca_get` of a channel the task searched for.
-pub(super) fn ca_get(db: &PvDatabase, name: &str) -> crate::error::CaResult<EpicsValue> {
+pub(super) fn ca_get(db: &PvDatabase, name: &[u8]) -> crate::error::CaResult<EpicsValue> {
     if !ca_connects(db) {
         return Err(crate::error::CaError::Timeout);
     }
-    super::save_set::read_member(db, name)
-        .ok_or_else(|| crate::error::CaError::ChannelNotFound(name.to_string()))
+    super::save_set::read_member(db, name).ok_or_else(|| {
+        crate::error::CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned())
+    })
 }
 
 /// C `lockList`'s trace (save_restore.c:514-522) for a walk of the lists,
@@ -1349,11 +1348,8 @@ impl Drop for ListLock<'_> {
 
 /// C `ca_element_count`, 0 for a channel that did not connect, one
 /// `dbChannelCreate` refused included.
-pub(super) fn ca_element_count(db: &PvDatabase, name: &str) -> u32 {
-    let channel = crate::server::database::filters::channel::db_channel_create_unreported(
-        db,
-        name.as_bytes(),
-    );
+pub(super) fn ca_element_count(db: &PvDatabase, name: &[u8]) -> u32 {
+    let channel = crate::server::database::filters::channel::db_channel_create_unreported(db, name);
     match ca_connects(db) && channel.is_ok() {
         true => db.restore_target(name).map_or(0, |t| t.elements),
         false => 0,
@@ -1363,10 +1359,10 @@ pub(super) fn ca_element_count(db: &PvDatabase, name: &str) -> u32 {
 /// C `connect_list`'s `max_elements` (save_restore.c:1320-1360): the
 /// channel's count, then for an array `SR_get_array_info`'s count of the
 /// name without its `$`, -1 where `dbNameToAddr` fails. C keeps the second.
-pub(super) fn max_elements(db: &PvDatabase, name: &str) -> (u32, Option<i64>) {
+pub(super) fn max_elements(db: &PvDatabase, name: &[u8]) -> (u32, Option<i64>) {
     let count = ca_element_count(db, name);
     let info = (count > 1).then(|| {
-        db.restore_target(name.strip_suffix('$').unwrap_or(name))
+        db.restore_target(name.strip_suffix(b"$").unwrap_or(name))
             .map_or(-1, |t| i64::from(t.elements))
     });
     (count, info)
@@ -1383,7 +1379,7 @@ async fn ca_put(
     name: &str,
     value: EpicsValue,
 ) -> crate::error::CaResult<()> {
-    ca_get(db, name)?;
+    ca_get(db, name.as_bytes())?;
     let (record, field) = crate::server::database::parse_pv_name(name);
     let dbr = value.dbr_type();
     let count = value.count();
@@ -1391,7 +1387,7 @@ async fn ca_put(
         .await
         .inspect_err(|_| {
             if ca.refused_put().is_none() {
-                write_exception(db, name, dbr, count);
+                write_exception(db, name.as_bytes(), dbr, count);
             }
         })
 }
@@ -1401,11 +1397,13 @@ async fn ca_put(
 /// goes through errlog, as its `printFormated` does. `ctx` is rsrv's
 /// `RECORD_NAME(dbch)` (camessage.c:56): the record the channel resolved
 /// to, so `AL.DESC` on an alias of `A` names `A`.
-pub(super) fn write_exception(db: &PvDatabase, name: &str, dbr: DbFieldType, count: u32) {
+pub(super) fn write_exception(db: &PvDatabase, name: &[u8], dbr: DbFieldType, count: u32) {
     let (record, _) = crate::server::database::parse_pv_name(name);
-    let ctx = db
-        .get_record(record)
-        .map_or_else(|| name.into(), |rec| rec.name().to_str_lossy().into_owned());
+    let name = String::from_utf8_lossy(name);
+    let ctx = db.get_record(record).map_or_else(
+        || name.to_string(),
+        |rec| rec.name().to_str_lossy().into_owned(),
+    );
     let now = chrono::Local::now();
     let lines = [
         "CA.Client.Exception...............................................".to_string(),
@@ -1508,7 +1506,7 @@ impl Disable {
     /// the pass runs.
     async fn holds(&mut self, ca: CaContext, db: &PvDatabase, prefix: &str, now: Instant) -> bool {
         let read = |name: &str| {
-            ca_get(db, &format!("{prefix}{name}"))
+            ca_get(db, format!("{prefix}{name}").as_bytes())
                 .ok()
                 .and_then(|v| v.to_f64())
                 .map(|v| v as i32)
@@ -1618,7 +1616,7 @@ impl ListState {
             let unresolved = [SAVEPATHPV, SAVENAMEPV]
                 .iter()
                 .filter_map(|key| self.set.file_pv(key))
-                .any(|pv| ca_get(db, pv).is_err());
+                .any(|pv| ca_get(db, pv.as_bytes()).is_err());
             if unresolved {
                 crate::epics_println!(
                     "save_restore: Can't connect to list-specific path/name PV(s)"
@@ -1743,7 +1741,7 @@ impl ListState {
         let searched: Vec<usize> = {
             let channels = self.set.channels();
             (0..names.len())
-                .filter(|&i| channel_state(db, &names[i], &channels[i]) != Some(true))
+                .filter(|&i| channel_state(db, names[i].as_bytes(), &channels[i]) != Some(true))
                 .collect()
         };
         // `ca_create_channel` makes the server's `dbChannelCreate`, which
@@ -1777,7 +1775,7 @@ impl ListState {
             let name = &names[i];
             // C `ca_element_count`, 0 for a channel that did not connect.
             let (count, info) = match ok {
-                true => max_elements(db, name),
+                true => max_elements(db, name.as_bytes()),
                 false => (0, None),
             };
             created.push((i, ok, info.unwrap_or(i64::from(count))));
@@ -1870,7 +1868,7 @@ impl ListState {
                 names
                     .iter()
                     .zip(channels.iter())
-                    .map(|(name, ch)| channel_state(db, name, ch) == Some(true))
+                    .map(|(name, ch)| channel_state(db, name.as_bytes(), ch) == Some(true))
                     .collect()
             };
             for (name, connected) in names.into_iter().zip(connected) {

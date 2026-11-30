@@ -950,13 +950,8 @@ record(ai, "A:ONE") {
             "SELM is the record-own menu field this screen exists for"
         );
         def.fields.retain(|f| {
-            db_loader::menu_value_refusal(
-                "sel",
-                "S1",
-                &f.name.to_uppercase(),
-                &f.value.as_str_lossy(),
-            )
-            .is_none()
+            db_loader::menu_value_refusal("sel", "S1", &f.name.to_uppercase(), f.value.as_bytes())
+                .is_none()
         });
         assert!(
             def.fields

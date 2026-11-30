@@ -62,6 +62,7 @@ async fn put(db: &PvDatabase, v: f64) {
 async fn value(path: &Path) -> f64 {
     read_save_file(path).await.unwrap().unwrap().entries[0]
         .value
+        .as_str_lossy()
         .parse()
         .unwrap()
 }

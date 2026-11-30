@@ -43,7 +43,7 @@ async fn nd_stats_settings_saves_reset_sseqs() {
         let n = list
             .entries
             .iter()
-            .filter(|e| e.pv_name.starts_with(&prefix))
+            .filter(|e| e.pv_name.as_bytes().starts_with(prefix.as_bytes()))
             .count();
         assert_eq!(n, 67, "{prefix}: sseq_settings.req saves 67 fields");
     }

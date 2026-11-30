@@ -42,10 +42,13 @@ pub fn triggered_method(trigger_pv: String) -> SaveStrategy {
 
 /// C's `isValid1stPVChar` (`save_restore.c:495-499`), which is what
 /// `create_triggered_set` tests its trigger-channel argument with.
-pub(super) fn is_valid_first_pv_char(name: &str) -> bool {
-    name.chars().next().is_some_and(|c| {
+pub(super) fn is_valid_first_pv_char(name: impl AsRef<[u8]>) -> bool {
+    name.as_ref().first().is_some_and(|&c| {
         c.is_ascii_alphanumeric()
-            || matches!(c, '_' | '-' | '+' | ':' | '[' | ']' | '<' | '>' | ';')
+            || matches!(
+                c,
+                b'_' | b'-' | b'+' | b':' | b'[' | b']' | b'<' | b'>' | b';'
+            )
     })
 }
 

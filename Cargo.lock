@@ -1051,6 +1051,7 @@ dependencies = [
  "fact-budget",
  "hostname",
  "libc",
+ "memchr",
  "parking_lot",
  "record-seam-gate",
  "rtems-exec-gate",

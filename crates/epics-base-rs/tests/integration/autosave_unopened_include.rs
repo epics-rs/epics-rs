@@ -78,7 +78,7 @@ async fn an_unopened_include_two_levels_down_keeps_both_outer_files() {
     .await
     .unwrap()
     .entries;
-    let names: Vec<_> = entries.iter().map(|e| e.pv_name.as_str()).collect();
+    let names: Vec<_> = entries.iter().map(|e| &e.pv_name).collect();
     assert_eq!(names, ["TOP", "MID", "MID2", "TOP2"]);
 }
 

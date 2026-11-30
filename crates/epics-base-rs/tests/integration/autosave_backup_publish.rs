@@ -42,7 +42,7 @@ async fn first_value(path: &std::path::Path) -> String {
         .expect("has <END>")
         .entries[0]
         .value
-        .clone()
+        .to_string()
 }
 
 /// The publish replaces the destination by rename, so a destination the

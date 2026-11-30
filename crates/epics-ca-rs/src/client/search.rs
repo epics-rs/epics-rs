@@ -240,15 +240,8 @@ fn search_timer_count(period_secs: f64) -> u32 {
 /// - env set to anything else — not a number, `nan`, `inf`, zero or
 ///   negative → the 300 s default, said out loud.
 ///
-/// Resolved once per process (C `udpiiu`'s constructor calls `getMaxPeriod`
-/// once and keeps the result): a second read could pick up a mutated
-/// environment and would repeat the diagnostics below.
-fn max_search_period_secs() -> f64 {
-    static RESOLVED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(resolve_max_search_period_secs)
-}
-
-/// The uncached resolution behind [`max_search_period_secs`].
+/// Called once per search engine, by its entry point: C `udpiiu`'s
+/// constructor calls `getMaxPeriod` once per context and keeps the result.
 fn resolve_max_search_period_secs() -> f64 {
     let param = epics_base_rs::runtime::env_table::EPICS_CA_MAX_SEARCH_PERIOD;
     let name = param.name();
@@ -303,7 +296,7 @@ fn resolve_max_search_period_secs() -> f64 {
 /// `tick = period / N_SEARCH_BUCKETS`.
 ///
 /// With the C-faithful period (default 300 s, lower-limited at
-/// 60 s — see [`max_search_period_secs`]) the tick is always
+/// 60 s — see [`resolve_max_search_period_secs`]) the tick is always
 /// `>= 60/30 = 2 s`; the default 300 s yields a 10 s tick.
 ///
 /// DESIGN NOTE — intentional cadence deviation from libca. Upstream CA
@@ -324,12 +317,6 @@ fn resolve_max_search_period_secs() -> f64 {
 /// beacon-poke `FAST_TICK` path. If libca-style short-wait discovery
 /// becomes a goal, the fix is an RTT-derived early-retry path for
 /// `Initial` searches, not a change to this normal-cadence tick.
-fn normal_tick() -> Period {
-    normal_tick_for(max_search_period_secs())
-}
-
-/// `tick = period / N_SEARCH_BUCKETS`, split out so the env-boundary tests
-/// can drive it from an uncached period.
 fn normal_tick_for(period_secs: f64) -> Period {
     Period::at_least(
         crate::estdlib::duration_from_secs(period_secs / N_SEARCH_BUCKETS as f64),
@@ -972,6 +959,7 @@ pub(crate) async fn run_search_engine(
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
 ) {
+    let normal_tick = normal_tick_for(resolve_max_search_period_secs());
     let Some(transport) = SearchTransport::bind_udp(addr_list) else {
         return;
     };
@@ -982,6 +970,7 @@ pub(crate) async fn run_search_engine(
         request_rx,
         response_tx,
         attempts,
+        normal_tick,
     )
     .await;
 }
@@ -1031,6 +1020,7 @@ pub(crate) fn name_servers_only_search_engine(
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
 ) -> epics_base_rs::error::CaResult<impl std::future::Future<Output = ()> + Send + 'static> {
+    let normal_tick = normal_tick_for(resolve_max_search_period_secs());
     let transport = SearchTransport::name_servers_only(&nameserver_entries)?;
     Ok(run_engine(
         reactor,
@@ -1039,6 +1029,7 @@ pub(crate) fn name_servers_only_search_engine(
         request_rx,
         response_tx,
         attempts,
+        normal_tick,
     ))
 }
 
@@ -1049,6 +1040,7 @@ async fn run_engine(
     mut request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
+    normal_tick: Period,
 ) {
     // Spawn a connection task per EPICS_CA_NAME_SERVERS entry.
     // Each task auto-reconnects on C's EPICS_CA_CONN_TMO cadence and
@@ -1085,8 +1077,8 @@ async fn run_engine(
 
     // pvxs `client.cpp::tickSearch`: a single steady tick advances the
     // bucket cursor. fast_tick is engaged after a beacon poke for one
-    // full revolution, then we revert to the `normal_tick()` cadence.
-    let mut tick = interval(normal_tick());
+    // full revolution, then we revert to the `normal_tick` cadence.
+    let mut tick = interval(normal_tick);
     tick.tick().await; // skip immediate fire
     let mut tick_is_fast = false;
 
@@ -1199,7 +1191,7 @@ async fn run_engine(
             tick.tick().await; // skip immediate fire
             tick_is_fast = true;
         } else if state.fast_ticks_remaining == 0 && tick_is_fast {
-            tick = interval(normal_tick());
+            tick = interval(normal_tick);
             tick.tick().await; // skip immediate fire
             tick_is_fast = false;
         }
@@ -3250,23 +3242,15 @@ mod tests {
     /// cid-hashed bucket a full ring away and never fired within a
     /// reasonable window.
     ///
-    /// the production tick cadence is now `normal_tick()` =
+    /// the production tick cadence is
     /// `EPICS_CA_MAX_SEARCH_PERIOD / N_SEARCH_BUCKETS`. The test
-    /// pins the env var to C's 60 s lower limit so the tick is the
+    /// runs the engine at C's 60 s lower limit, so the tick is the
     /// fastest the C-faithful clamp allows — 2 s — and asserts
     /// against that, not the earlier 1 s tick.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
     async fn reconnect_search_broadcasts_within_one_tick() {
         use std::net::Ipv4Addr;
-
-        // pin the search period to C's 60 s lower bound so
-        // the tick is the minimum the clamp allows (60/30 = 2 s).
-        // SAFETY: serial_test::serial guarantees no concurrent env
-        // access; the var is restored before the test returns.
-        let restore = std::env::var("EPICS_CA_MAX_SEARCH_PERIOD").ok();
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "60") };
 
         // Sniffer on loopback ephemeral. Used as the engine's
         // ONLY addr_list destination.
@@ -3290,18 +3274,21 @@ mod tests {
 
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let engine_handle = tokio::spawn(run_search_engine(
+        let transport = SearchTransport::bind_udp(vec![crate::client::AddrEntry::new(
+            sniffer_addr,
+            None,
+            sniffer_addr.port(),
+        )])
+        .expect("bind the engine's UDP socket");
+        let engine_handle = tokio::spawn(run_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![crate::client::AddrEntry::new(
-                sniffer_addr,
-                None,
-                sniffer_addr.port(),
-            )],
+            transport,
             Vec::new(),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            MIN_NORMAL_TICK,
         ));
 
         // Schedule a Reconnect for cid=42. Engine places it in
@@ -3331,12 +3318,6 @@ mod tests {
         let elapsed = started.elapsed();
         engine_handle.abort();
 
-        // Restore the environment for any later serial test.
-        match restore {
-            Some(v) => unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", v) },
-            None => unsafe { std::env::remove_var("EPICS_CA_MAX_SEARCH_PERIOD") },
-        }
-
         let n = recv_result
             .expect("Reconnect SEARCH must arrive within 5 s")
             .expect("recv_from must not error");
@@ -3364,8 +3345,8 @@ mod tests {
     /// only this test catches an accumulator drift between the
     /// pure fn and the live `current_bucket`-advancing tick loop.
     ///
-    /// with `EPICS_CA_MAX_SEARCH_PERIOD` pinned to C's 60 s
-    /// lower bound the tick is 60/30 = 2 s. Expected SEARCH arrival
+    /// with the engine at C's 60 s lower bound for
+    /// `EPICS_CA_MAX_SEARCH_PERIOD` the tick is 60/30 = 2 s. Expected SEARCH arrival
     /// times (relative to Schedule submission):
     ///   #1 at ~2 s   (first tick after Schedule lands)
     ///   #2 at ~4 s   (idx+1, +1 cycle = 2 s)
@@ -3375,15 +3356,8 @@ mod tests {
     /// loaded CI. Total runtime ~8 s.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial]
     async fn retry_escalation_pvxs_pattern() {
         use std::net::Ipv4Addr;
-
-        // pin the search period to C's 60 s lower bound →
-        // 2 s tick. SAFETY: serial_test::serial guarantees no
-        // concurrent env access; restored before return.
-        let restore = std::env::var("EPICS_CA_MAX_SEARCH_PERIOD").ok();
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "60") };
 
         // The sniffer stands in for a CA server, so it reads the datagrams the
         // engine sent rather than going through the engine's own transport:
@@ -3405,18 +3379,21 @@ mod tests {
 
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let engine_handle = tokio::spawn(run_search_engine(
+        let transport = SearchTransport::bind_udp(vec![crate::client::AddrEntry::new(
+            sniffer_addr,
+            None,
+            sniffer_addr.port(),
+        )])
+        .expect("bind the engine's UDP socket");
+        let engine_handle = tokio::spawn(run_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![crate::client::AddrEntry::new(
-                sniffer_addr,
-                None,
-                sniffer_addr.port(),
-            )],
+            transport,
             Vec::new(),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
+            MIN_NORMAL_TICK,
         ));
 
         let cid = 77u32;
@@ -3447,12 +3424,6 @@ mod tests {
         }
 
         engine_handle.abort();
-
-        // Restore the environment for any later serial test.
-        match restore {
-            Some(v) => unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", v) },
-            None => unsafe { std::env::remove_var("EPICS_CA_MAX_SEARCH_PERIOD") },
-        }
 
         assert!(
             packet_times[0] < Duration::from_millis(3000),

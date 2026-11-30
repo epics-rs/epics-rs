@@ -64,6 +64,8 @@ fn nd_buffer_to_le_bytes(buf: &NDDataBuffer) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub struct XmlElement {
     pub name: String,
+    /// The written attributes, then the DTD defaults: the first named `k`
+    /// is what `xmlGetProp(k)` returns.
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XmlElement>,
     /// Concatenated direct text content (trimmed).
@@ -101,7 +103,7 @@ pub fn parse_nexus_template(xml: impl AsRef<[u8]>) -> Result<XmlElement, NexusTe
                 let el = XmlElement {
                     name: e.name().to_string(),
                     attrs: e
-                        .attrs()
+                        .attrs_and_defaults()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect(),
                     children: Vec::new(),
@@ -1266,6 +1268,17 @@ mod tests {
         assert_eq!(entry.children[1].text, "My Experiment");
         let data = &entry.children[0].children[0];
         assert_eq!(data.attr("type"), Some("pArray"));
+    }
+
+    #[test]
+    fn a_template_attr_falls_back_to_the_dtd_default_as_xmlgetprop() {
+        // libxml2 2.9.4 xmlGetProp returns the default as declared, its
+        // references unexpanded.
+        let xml = r#"<!DOCTYPE NXroot [<!ATTLIST data type CDATA "CONST" source CDATA "&amp;s">]><NXroot><NXentry name="entry"><data/></NXentry></NXroot>"#;
+        let root = parse_nexus_template(xml).unwrap();
+        let data = &root.children[0].children[0];
+        assert_eq!(data.attr("type"), Some("CONST"));
+        assert_eq!(data.attr("source"), Some("&#38;s"));
     }
 
     #[test]

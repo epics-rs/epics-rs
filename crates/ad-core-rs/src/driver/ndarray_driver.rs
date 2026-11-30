@@ -114,11 +114,12 @@ fn parse_attributes_xml(
             continue;
         }
 
-        // One pass over the props, keeping the first of each name as
-        // `xmlGetProp` does: `name` and `a:name` with `a` bound both are.
+        // One pass over the props, then the DTD defaults, keeping the first
+        // of each name as `xmlGetProp` does: `name` and `a:name` with `a`
+        // bound both are.
         let [mut name, mut description, mut source, mut kind] = [None; 4];
         let [mut dbrtype, mut addr, mut datatype, mut param] = [None; 4];
-        for (key, value) in tag.attrs() {
+        for (key, value) in tag.attrs_and_defaults() {
             let slot = match key {
                 "name" => &mut name,
                 "description" => &mut description,
@@ -4354,5 +4355,16 @@ mod review_c3 {
 <Attributes><Attribute p:name="A" type="CONST" source="1"/></Attributes>"#;
         let attrs = parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new()).unwrap();
         assert_eq!(attrs[0].name, "A");
+    }
+
+    // xmlGetProp falls back to the DTD default (xmlHasProp ->
+    // xmlGetDtdAttrDesc), so C reads source="1" from the ATTLIST.
+    #[test]
+    fn review_r2_parse_attributes_xml_reads_a_dtd_default_value_as_xmlgetprop() {
+        let xml = r#"<!DOCTYPE Attributes [<!ATTLIST Attribute source CDATA "1">]>
+<Attributes><Attribute name="A" type="CONST"/></Attributes>"#;
+        let attrs = parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new()).unwrap();
+        assert_eq!(attrs[0].name, "A");
+        assert_eq!(attrs[0].source.source_string(), "1");
     }
 }

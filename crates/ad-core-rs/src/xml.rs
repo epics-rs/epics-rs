@@ -19,7 +19,12 @@ pub struct Document {
     text: String,
     tokens: Vec<Tok>,
     attrs: Vec<(Span, Span)>,
+    defaults: Defaults,
 }
+
+/// Element QName as declared -> the (attribute, default value) pairs, in
+/// `text`, of its ATTLISTs that the front's lookup reaches.
+type Defaults = HashMap<String, Vec<(Span, Span)>>;
 
 /// An element boundary of the outer document.
 #[derive(Debug, Clone, Copy)]
@@ -52,7 +57,7 @@ pub enum Content<'a> {
 /// document's [`Front`] names them.
 #[derive(Clone, Copy)]
 pub struct Element<'a> {
-    text: &'a str,
+    doc: &'a Document,
     name: Span,
     attrs: &'a [(Span, Span)],
     self_closing: bool,
@@ -66,7 +71,7 @@ impl Document {
                 attrs: (first, end),
                 self_closing,
             } => Token::Open(Element {
-                text: &self.text,
+                doc: self,
                 name,
                 attrs: &self.attrs[first as usize..end as usize],
                 self_closing,
@@ -91,28 +96,64 @@ impl TextDocument {
 impl<'a> Element<'a> {
     #[inline]
     pub fn name(&self) -> &'a str {
-        self.name.of(self.text)
+        self.name.of(&self.doc.text)
     }
 
     pub fn self_closing(&self) -> bool {
         self.self_closing
     }
 
-    /// The value of the first attribute named `key`: `xmlGetProp` for a
+    /// The value of the first attribute named `key`, else the default the
+    /// DTD declares for it on this element: `xmlGetProp` for a
     /// [`Front::Tree`] document, `xmlTextReaderGetAttribute` with an
     /// unprefixed key for a [`Front::Reader`] one.
     #[inline]
     pub fn attr(&self, key: &str) -> Option<&'a str> {
-        self.attrs().find(|&(k, _)| k == key).map(|(_, v)| v)
+        match self.attrs().find(|&(k, _)| k == key) {
+            Some((_, v)) => Some(v),
+            None if self.doc.defaults.is_empty() => None,
+            None => self.default(key),
+        }
     }
 
+    #[inline(never)]
+    fn default(&self, key: &str) -> Option<&'a str> {
+        pairs(&self.doc.text, self.defaults())
+            .find(|&(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    /// The attributes written on the tag, which with parser options 0 is
+    /// all libxml lists: a DTD default is never one.
     #[inline]
     pub fn attrs(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
-        let text = self.text;
-        self.attrs
-            .iter()
-            .map(move |&(k, v)| (k.of(text), v.of(text)))
+        pairs(&self.doc.text, self.attrs)
     }
+
+    /// [`Element::attrs`], then the DTD defaults [`Element::attr`] falls
+    /// back to, the default value as the DTD gave it, entity references
+    /// unexpanded.
+    #[inline]
+    pub fn attrs_and_defaults(&self) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+        self.attrs().chain(pairs(&self.doc.text, self.defaults()))
+    }
+
+    /// The defaults the DTD declares for this element, looked up by its
+    /// node name: the local part on the tree when its prefix is bound
+    /// (`xmlHasProp`), the QName on the reader (`xmlGetPropNodeInternal`).
+    #[inline]
+    fn defaults(&self) -> &'a [(Span, Span)] {
+        let defaults = &self.doc.defaults;
+        defaults.get(self.name()).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[inline]
+fn pairs<'a>(
+    text: &'a str,
+    attrs: &'a [(Span, Span)],
+) -> impl Iterator<Item = (&'a str, &'a str)> + use<'a> {
+    attrs.iter().map(move |&(k, v)| (k.of(text), v.of(text)))
 }
 
 impl std::fmt::Debug for Element<'_> {
@@ -370,6 +411,7 @@ struct Parser<const TEXT: bool> {
     params: HashMap<String, usize>,
     /// attsSpecial: (element, attribute) QNames -> declared CDATA.
     special: HashMap<(String, String), bool>,
+    defaults: Defaults,
     front: Front,
     open: Vec<OpenTag>,
     /// The prefixes bound where the parser is, each in `text`.
@@ -425,6 +467,9 @@ fn document<const TEXT: bool>(p: &mut Parser<TEXT>, bytes: &[u8]) -> Result<Docu
         text: std::mem::take(&mut p.text),
         tokens: std::mem::take(&mut p.tokens),
         attrs: std::mem::take(&mut p.attrs),
+        // A DTD default keeps its references (`xmlGetPropNodeValueInternal`
+        // copies `defaultValue`), so these do not expand.
+        defaults: std::mem::take(&mut p.defaults),
     };
     for k in 0..doc.attrs.len() {
         let v = doc.attrs[k].1.of(&doc.text);
@@ -468,6 +513,7 @@ impl<const TEXT: bool> Parser<TEXT> {
             general: HashMap::new(),
             params: HashMap::new(),
             special: HashMap::new(),
+            defaults: HashMap::new(),
             open: Vec::new(),
             scope: Vec::new(),
             ns_defaults: HashMap::new(),
@@ -1533,6 +1579,51 @@ fn name_char(c: char) -> bool {
         || matches!(c, '0'..='9' | '-' | '.' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
 }
 
+/// An attribute type, by what `xmlValidateAttributeValueInternal` checks
+/// a default of it against: ID, IDREF, ENTITY and NOTATION take a Name,
+/// IDREFS and ENTITIES Names, an enumeration NMTOKENS' Nmtokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttType {
+    Cdata,
+    Name,
+    Names,
+    Nmtoken,
+    Nmtokens,
+}
+
+/// `xmlValidateAttributeValueInternal` on a default `default_decl` has
+/// space-normalized, as it has every one not CDATA: no 0x20 leads, trails
+/// or follows another, so the 0x20 runs C steps over are single spaces.
+fn valid_default(ty: AttType, v: &str) -> bool {
+    let name = |s: &str| {
+        let mut c = s.chars();
+        c.next().is_some_and(name_start) && c.all(name_char)
+    };
+    let nmtoken = |s: &str| !s.is_empty() && s.chars().all(name_char);
+    match ty {
+        AttType::Cdata => true,
+        AttType::Name => name(v),
+        AttType::Names => v.split(' ').all(name),
+        AttType::Nmtoken => nmtoken(v),
+        // Nmtokens alone skips leading IS_BLANK, which a character
+        // reference can leave.
+        AttType::Nmtokens => v.trim_start_matches(blank).split(' ').all(nmtoken),
+    }
+}
+
+/// Whether the front's lookup reaches a default declared for `attr`.
+/// `xmlGetProp` splits its key with `xmlSplitQName2`, which cuts `p:` that
+/// the declaration's `xmlSplitQName` kept whole, so that one is lost.
+/// `xmlTextReaderGetAttribute` asks the DTD for an unprefixed key other
+/// than `xmlns`; a prefixed one it resolves through the namespace, which
+/// the reader front does not model.
+fn reachable_default(front: Front, attr: &str) -> bool {
+    match front {
+        Front::Tree => attr.len() == 1 || attr.find(':') != Some(attr.len() - 1),
+        Front::Reader => attr != "xmlns" && attr.find(':').is_none_or(|i| i == 0),
+    }
+}
+
 fn too_long(s: &str) -> R {
     if s.len() > MAX_NAME {
         return fail("name too long");
@@ -2298,13 +2389,13 @@ impl<const TEXT: bool> Parser<TEXT> {
                 return fail("Space required after the attribute name");
             }
             self.skip_blanks()?;
-            let cdata = self.attribute_type()?;
+            let ty = self.attribute_type()?;
             self.grow();
             if !blank(self.raw()) {
                 return fail("Space required after the attribute type");
             }
             self.skip_blanks()?;
-            let defaulted = self.default_decl()?;
+            let default = self.default_decl(ty != AttType::Cdata)?;
             self.grow();
             if self.raw() != '>' {
                 if !blank(self.raw()) {
@@ -2315,11 +2406,12 @@ impl<const TEXT: bool> Parser<TEXT> {
             if self.here() == check {
                 return fail("in xmlParseAttributeListDecl");
             }
-            // xmlAddDefAttrs and xmlAddSpecialAttr: the first declaration
-            // wins, defaulted or not.
+            // xmlAddDefAttrs, xmlAddSpecialAttr and xmlAddAttributeDecl:
+            // the first declaration wins, defaulted or not.
             if let Entry::Vacant(v) = self.special.entry((elem.clone(), attr)) {
-                if let (true, Front::Tree, Some(p)) =
-                    (defaulted, self.front, v.key().1.strip_prefix("xmlns:"))
+                let attr = v.key().1.as_str();
+                if let (Some(_), Front::Tree, Some(p)) =
+                    (default, self.front, attr.strip_prefix("xmlns:"))
                 {
                     let start = self.text.len();
                     self.text.push_str(p);
@@ -2333,22 +2425,43 @@ impl<const TEXT: bool> Parser<TEXT> {
                         .or_insert((prefix, Vec::new()));
                     d.1.push(span);
                 }
-                v.insert(cdata);
+                // An invalid default is dropped, its declaration kept
+                // (xmlAddAttributeDecl).
+                if let Some(value) = default
+                    && valid_default(ty, value.of(&self.text))
+                    && reachable_default(self.front, attr)
+                {
+                    let start = self.text.len();
+                    self.text.push_str(attr);
+                    let name = Span::tail(start, &self.text)?;
+                    self.defaults
+                        .entry(elem.clone())
+                        .or_default()
+                        .push((name, value));
+                }
+                v.insert(ty == AttType::Cdata);
             }
             self.grow();
         }
         self.next()
     }
 
-    /// `xmlParseAttributeType`: whether the type is CDATA.
-    fn attribute_type(&mut self) -> R<bool> {
+    /// `xmlParseAttributeType`.
+    fn attribute_type(&mut self) -> R<AttType> {
         self.shrink();
-        for kw in [
-            "CDATA", "IDREFS", "IDREF", "ID", "ENTITY", "ENTITIES", "NMTOKENS", "NMTOKEN",
+        for (kw, ty) in [
+            ("CDATA", AttType::Cdata),
+            ("IDREFS", AttType::Names),
+            ("IDREF", AttType::Name),
+            ("ID", AttType::Name),
+            ("ENTITY", AttType::Name),
+            ("ENTITIES", AttType::Names),
+            ("NMTOKENS", AttType::Nmtokens),
+            ("NMTOKEN", AttType::Nmtoken),
         ] {
             if self.looking_at(kw) {
                 self.skip(kw.len())?;
-                return Ok(kw == "CDATA");
+                return Ok(ty);
             }
         }
         let notation = self.looking_at("NOTATION");
@@ -2383,16 +2496,21 @@ impl<const TEXT: bool> Parser<TEXT> {
             return fail("')' required to finish an enumerated type");
         }
         self.next()?;
-        Ok(false)
+        Ok(if notation {
+            AttType::Name
+        } else {
+            AttType::Nmtokens
+        })
     }
 
-    /// `xmlParseDefaultDecl`: whether it gives a default value.
-    fn default_decl(&mut self) -> R<bool> {
+    /// `xmlParseDefaultDecl`: the default value in `text`, if it gives one,
+    /// with `xmlAttrNormalizeSpace` applied when `normalize`.
+    fn default_decl(&mut self, normalize: bool) -> R<Option<Span>> {
         if self.looking_at("#REQUIRED") {
-            return self.skip(9).map(|()| false);
+            return self.skip(9).map(|()| None);
         }
         if self.looking_at("#IMPLIED") {
-            return self.skip(8).map(|()| false);
+            return self.skip(8).map(|()| None);
         }
         if self.looking_at("#FIXED") {
             self.skip(6)?;
@@ -2401,9 +2519,9 @@ impl<const TEXT: bool> Parser<TEXT> {
             }
             self.skip_blanks()?;
         }
-        self.att_value(false)?;
+        let value = self.att_value(normalize)?;
         self.state = State::Dtd;
-        Ok(true)
+        Ok(Some(value))
     }
 
     /// `xmlParseNotationDecl`, with SAX2's refusal of a notation that has

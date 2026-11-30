@@ -317,7 +317,9 @@ fn parse_positions_xml(xml: &[u8]) -> Result<Vec<HashMap<String, f64>>, String> 
     for token in doc.tokens() {
         let Token::Open(e) = token else { continue };
         match e.name() {
-            "dimension" => dimensions.extend(e.attr("name")),
+            // addDimension and addPosition both stop at
+            // `!xmlTextReaderHasAttributes`, which a DTD default is not.
+            "dimension" if e.attrs().next().is_some() => dimensions.extend(e.attr("name")),
             "position" if e.attrs().next().is_some() => positions.extend(
                 dimensions
                     .iter()
@@ -1239,6 +1241,15 @@ mod tests {
         // no dimension yet, addPosition pushes an empty map.
         let xml = r#"<pos_layout><positions><position x="1"/></positions><dimensions><dimension name="x"/></dimensions><positions><position x="2"/></positions></pos_layout>"#;
         assert_eq!(loaded_xml(xml), Ok(vec![HashMap::new(), x(2.0)]));
+    }
+
+    #[test]
+    fn a_dtd_default_fills_a_position_but_never_makes_an_element_count() {
+        // xmlTextReaderGetAttribute falls back to the DTD default;
+        // xmlTextReaderHasAttributes does not count one, so the bare
+        // <dimension/> and <position/> are skipped (libxml2 2.9.4).
+        let xml = r#"<!DOCTYPE pos_layout [<!ATTLIST position x CDATA "5"><!ATTLIST dimension name CDATA "y">]><pos_layout><dimensions><dimension name="x"/><dimension/></dimensions><positions><position x="1"/><position y="2"/><position/></positions></pos_layout>"#;
+        assert_eq!(loaded_xml(xml), Ok(vec![x(1.0), x(5.0)]));
     }
 
     #[test]

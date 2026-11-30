@@ -24,5 +24,6 @@ mod reference_nd_array_base_template;
 mod review_c3;
 mod review_c3_r2;
 mod xml_attr_value_runs;
+mod xml_dtd_defaults;
 mod xml_front;
 mod xml_text;

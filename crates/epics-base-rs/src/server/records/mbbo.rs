@@ -728,13 +728,13 @@ impl Record for MbboRecord {
         self.lalm = self.val;
     }
 
-    /// C `mbboRecord.c::process` (line 217) calls `convert(prec)`
-    /// UNCONDITIONALLY on every non-pact process — the VAL→RVAL output
-    /// translation. It is never gated on whether VAL was just written
-    /// (CA put, DOL fetch, or device support). A CA put to `mbbo.VAL`
-    /// must therefore recompute `RVAL`. `mbbo` is an
-    /// output record, so it does NOT override `set_device_did_compute`
-    /// or `soft_channel_skips_convert` — the soft-channel convert-skip
+    /// C `mbboRecord.c::process` (line 217) calls `convert(prec)`, the
+    /// VAL→RVAL output translation, on every non-pact process that reaches
+    /// it, whatever wrote VAL, so a CA put to `mbbo.VAL` must recompute
+    /// `RVAL`. `set_device_did_compute` skips it after a device read VAL
+    /// ahead of process() on a driver callback, and while VAL is undefined
+    /// (mbboRecord.c:210-213). `mbbo` is an output record, so it does not
+    /// override `soft_channel_skips_convert` — the soft-channel convert-skip
     /// applies only to INPUT records (ai/bi/mbbi), where VAL is the
     /// engineering value.
     fn process(&mut self) -> CaResult<ProcessOutcome> {

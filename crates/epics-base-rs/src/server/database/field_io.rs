@@ -4959,10 +4959,11 @@ impl PvDatabase {
         // VAL from RVAL as C does. Output
         // records (mbbo/mbbo_direct/bo/ao) implement
         // `set_device_did_compute` as "skip the VAL → RVAL output
-        // convert" — the OPPOSITE direction. C `mbboRecord.c::process`
-        // (line 217), `mbboDirectRecord.c::process` (line 198) and
-        // `boRecord.c::process` (line 207) call `convert()`
-        // unconditionally on every non-pact process; a CA VAL-put on an
+        // convert" — the OPPOSITE direction. C `boRecord.c::process`
+        // (line 207) converts on every non-pact process;
+        // `mbboRecord.c::process` (line 217) and `mbboDirectRecord.c::process`
+        // (line 198) do unless a closed-loop DOL read fails or VAL is
+        // undefined, which a VAL put has just cleared. A CA VAL-put on an
         // output record MUST recompute RVAL/ORAW. Suppressing it there
         // left RVAL/ORAW/ORBV stale. Output records return the default
         // `false` from `soft_channel_skips_convert()`.

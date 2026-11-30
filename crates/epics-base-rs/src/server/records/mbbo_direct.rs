@@ -724,13 +724,13 @@ impl Record for MbboDirectRecord {
         self.mlst = self.val;
     }
 
-    /// C `mbboDirectRecord.c::process` (line 198) calls `convert(prec)`
-    /// UNCONDITIONALLY on every non-pact process — the VAL→RVAL output
-    /// translation. A CA put to `mbboDirect.VAL` must therefore
-    /// recompute `RVAL`. `mbboDirect` is an output record, so it
-    /// does NOT override `set_device_did_compute` or
-    /// `soft_channel_skips_convert` — the soft-channel convert-skip
-    /// applies only to INPUT records.
+    /// C `mbboDirectRecord.c::process` (line 198) calls `convert(prec)`, the
+    /// VAL→RVAL output translation, on every non-pact process that reaches
+    /// it, so a CA put to `mbboDirect.VAL` must recompute `RVAL`.
+    /// `set_device_did_compute` skips it only for a device that read VAL
+    /// ahead of process() on a driver callback. `mbboDirect` is an output
+    /// record, so it does not override `soft_channel_skips_convert` — the
+    /// soft-channel convert-skip applies only to INPUT records.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // [`Self::convert`] is C's `convert(prec)`. Skipped when a device read
         // VAL ahead of process(), and when a failed closed-loop DOL read took

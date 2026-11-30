@@ -293,6 +293,14 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
     }
 }
 
+/// Whether the calling thread is one no executor runs on: neither a runtime's
+/// nor a background facility's. Only such a thread waits on async work
+/// without holding up a task that work may need.
+pub fn on_plain_thread() -> bool {
+    !crate::runtime::background::facility::on_facility_thread()
+        && RuntimeHandle::try_current().is_err()
+}
+
 /// Drive a dedicated thread's loop on the current-thread runtime the thread
 /// owns: a port actor's, a driver's or a plugin's, each looping on its queue
 /// for life as C's thread does.

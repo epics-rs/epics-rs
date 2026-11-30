@@ -109,12 +109,7 @@ async fn a_served_name_is_an_in_process_channel() {
                 "the first event is the value"
             );
 
-            assert!(
-                ao.put(EpicsValue::Double(4.0), false)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(ao.put(EpicsValue::Double(4.0), false).unwrap().is_none());
             let next = within("the put was not seen", monitor.recv())
                 .await
                 .unwrap();
@@ -124,7 +119,6 @@ async fn a_served_name_is_an_in_process_channel() {
             let started = Instant::now();
             let done = co
                 .put(EpicsValue::Double(1.0), true)
-                .await
                 .expect("put callback issued")
                 .expect("a put callback has a completion");
             within("the put callback never completed", done)
@@ -193,7 +187,6 @@ async fn an_unserved_name_goes_to_the_network_context() {
 
             let done = ai
                 .put(EpicsValue::Double(6.0), true)
-                .await
                 .expect("issued")
                 .expect("a completion");
             within("never completed", done).await.expect("completed");

@@ -133,9 +133,7 @@ fn a_network_monitor_callback_may_wait_for_room() {
 
     // Nothing drains the consumer while the puts go out.
     for k in 1..=PUTS {
-        block_on_sync(ch.put(EpicsValue::Double(k as f64), false))
-            .expect("a plain test thread may block")
-            .expect("put");
+        ch.put(EpicsValue::Double(k as f64), false).expect("put");
         seen(k as f64);
     }
 

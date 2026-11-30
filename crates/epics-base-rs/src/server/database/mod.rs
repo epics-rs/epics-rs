@@ -1,6 +1,7 @@
 pub(crate) mod breakpoint;
 mod ca_client;
 mod ca_link;
+mod ca_link_core;
 pub mod channel_io;
 pub mod char_view;
 #[cfg(test)]
@@ -27,10 +28,12 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription, Connection,
-    EvDisallow, InProcessChannel, InProcessEvents, InProcessSubscription, PutCompletion,
+    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientGet,
+    ClientSubscription, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
+    InProcessSubscription, IssuedGet, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
+pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
 pub use field_io::{
     HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget, UnheldLinkPut,
 };
@@ -2374,13 +2377,16 @@ impl PvDatabase {
     /// no build has initialised calls it itself, as a C test calls
     /// `testIocInitOk`; until then its external opens and puts wait queued.
     ///
-    /// Returns false, having started nothing, when this database captured no
-    /// reactor: the owner's network work has nowhere to run, which is the same
-    /// condition an external link open already refuses on.
+    /// Returns false, having started and installed nothing, when this
+    /// database captured no reactor: the owner's network work has nowhere to
+    /// run, which is the same condition an external link open already
+    /// refuses on.
     pub fn ca_link_init(&self) -> bool {
         if self.inner.link_puts.network().is_none() {
             return false;
         }
+        // `dbServiceIOInit` (`dbCa.c:331`), before the worker starts.
+        self.install_default_ca_service();
         if let Some(started) = self
             .inner
             .link_puts

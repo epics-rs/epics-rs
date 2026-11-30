@@ -2,8 +2,8 @@
 //! links through a live [`crate::client::CaClient`].
 //!
 //! Each record link gets its own [`CaLink`], as each C `caLink` has its own
-//! channel: a CA channel, a subscription, and a monitor task that keeps an
-//! [`arc_swap::ArcSwap`] snapshot current. The [`LinkSet`] read methods serve from that
+//! channel: a CA channel, a subscription, and a monitor task that keeps a
+//! [`LinkEventStore`] current. The [`LinkSet`] read methods serve from that
 //! cache — never a synchronous per-read network fetch. This is the
 //! C `dbCa.c` model: `dbCaGetLink` (`dbCa.c:419`) reads the value
 //! cached by the monitor `eventCallback` (`dbCa.c:891`).
@@ -18,50 +18,16 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use epics_base_rs::error::CaOp;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
-    CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics, LinkHolder, LinkMetadata,
-    LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, PvDatabase,
-    link_put_convert, report_put_not_issued,
+    CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
+    LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet,
+    LinkShape, LinkStamp, PutAdmission, PvDatabase, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
-use epics_base_rs::types::{EpicsValue, PvString, RecordName, WallTime};
+use epics_base_rs::types::{EpicsValue, PvString, RecordName};
 use parking_lot::RwLock;
 
 use epics_base_rs::server::database::CA_LINK_EVENT_MASK as CALINK_EVENT_MASK;
-
-/// A cached monitor snapshot plus the channel native element count it was
-/// produced under.
-///
-/// The native DBR *type* is intrinsic to `snapshot.value` (recomputed at
-/// read time via [`EpicsValue::dbr_type`]), but the native element *count*
-/// is not recoverable from a possibly-partial waveform payload, so it is
-/// captured here at store time. [`CaLink`]'s read accessors serve this only
-/// while both still match the channel's current native description — see
-/// [`CaLink::with_servable`] / C `dbCa.c:835-859`.
-struct CachedSnapshot {
-    snapshot: Snapshot,
-    native_count: u32,
-}
-
-/// C `pca->stat`, `sevr` and `timeStamp`: every event of either monitor
-/// overwrites them (`dbCa.c:1001-1003`), and `getAlarm` / `getTimeStamp`
-/// serve the last (`dbCa.c:672-693`).
-#[derive(Clone, Copy)]
-struct LinkStamp {
-    status: u16,
-    severity: u16,
-    time: WallTime,
-}
-
-impl LinkStamp {
-    fn of(snapshot: &Snapshot) -> Self {
-        Self {
-            status: snapshot.alarm.status,
-            severity: snapshot.alarm.severity,
-            time: snapshot.timestamp,
-        }
-    }
-}
 
 /// C `evidString` with its `pgetString`: the `DBR_STRING` monitor of an
 /// ENUM channel, valid only for the native description it was opened
@@ -76,18 +42,16 @@ struct StringMonitor {
 /// What dbCa's two monitors write: `pgetNative`, the string monitor, and
 /// the stamp both overwrite.
 struct LinkEvents {
-    native: ArcSwap<Option<CachedSnapshot>>,
+    store: LinkEventStore,
     /// `Some` is C `pvlOptInpString`.
     string: parking_lot::Mutex<Option<Arc<StringMonitor>>>,
-    stamp: ArcSwapOption<LinkStamp>,
 }
 
 impl LinkEvents {
     fn new() -> Self {
         Self {
-            native: ArcSwap::from_pointee(None),
+            store: LinkEventStore::default(),
             string: parking_lot::Mutex::new(None),
-            stamp: ArcSwapOption::empty(),
         }
     }
 
@@ -150,13 +114,9 @@ impl LinkEvents {
         {
             return;
         }
-        let stamp = LinkStamp::of(&snapshot);
-        let EpicsValue::String(s) = snapshot.value else {
-            return;
-        };
-        self.stamp.store(Some(Arc::new(stamp)));
-        monitor.value.store(Some(Arc::new(s)));
-        connected.request_process();
+        if self.store.note_string(&monitor.value, snapshot) {
+            connected.request_process();
+        }
     }
 }
 
@@ -197,7 +157,7 @@ pub struct CaLink {
     /// under. `None` until the first event arrives (channel not yet
     /// connected / no value cached) — the C `dbCaGetLink` "not connected"
     /// case. Served only while the cached description still matches the
-    /// channel's current native description (see [`Self::with_servable`]).
+    /// channel's current native description (see [`CaLinkGet::cached`]).
     events: Arc<LinkEvents>,
     /// Live-connection flag, mirroring `pvalink`'s
     /// `PvaLink::monitor_connected`. The connection-event watcher task
@@ -560,50 +520,6 @@ impl Drop for AbortOnDrop {
 }
 
 impl CaLink {
-    /// Run `f` over the currently-servable cached snapshot, or return
-    /// `None`. The single gate every value-derived accessor shares — the C
-    /// `dbCaGetLink` readable-cache check (`dbCa.c:419`, `:455-463`):
-    ///
-    /// 1. the circuit is up (`connected`, driven by
-    ///    `CaChannel::connection_events()`);
-    /// 2. a monitor snapshot is cached (the C `pca->pgetNative` populated
-    ///    case); AND
-    /// 3. that snapshot's native description (DBR type + element count)
-    ///    still matches the channel's CURRENT native description.
-    ///
-    /// (3) is the BRIDGE-106 fix: after an upstream reconnect changes the
-    /// type or element count (C `dbCa.c:835-859`), the snapshot cached
-    /// under the old description stops being servable until a new monitor
-    /// event repopulates a matching cache. The check is read-side and
-    /// value-intrinsic, so it has no dependence on the ordering between the
-    /// connection-event watcher and the monitor task.
-    fn with_servable<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
-        if !self.connected.is_set() {
-            return None;
-        }
-        let guard = self.events.native.load();
-        let cached = guard.as_ref().as_ref()?;
-        if !self.cache_matches_channel(cached) {
-            return None;
-        }
-        Some(f(&cached.snapshot))
-    }
-
-    /// Whether `cached`'s native description still matches the channel's
-    /// current one. A disconnected channel (no current description) is not
-    /// servable. Thin wrapper over the pure [`cache_native_matches`].
-    fn cache_matches_channel(&self, cached: &CachedSnapshot) -> bool {
-        match channel_native(&self.channel) {
-            Some((cur_type, cur_count)) => cache_native_matches(
-                cached.snapshot.value.dbr_type(),
-                cached.native_count,
-                cur_type,
-                cur_count,
-            ),
-            None => false,
-        }
-    }
-
     /// C `isConnected` (`dbCa.c:604-612`): `pca->isConnected`, which
     /// `connectionCallback` sets and clears. Whether a value is cached is
     /// [`Self::value`]'s question; an OUT link never caches one.
@@ -633,7 +549,7 @@ impl CaLink {
     /// bit is clear when the link connects.
     pub fn init_ready(&self) -> bool {
         self.is_connected()
-            && (self.monitor.get().is_none() || self.with_servable(|_| ()).is_some())
+            && (self.monitor.get().is_none() || self.cached(|_| ()).is_some())
             && self.attributes.live(self.channel.conn_fold()).is_some()
     }
 
@@ -643,11 +559,14 @@ impl CaLink {
     /// upstream type/count change (C `dbCaGetLink` "not connected" /
     /// invalid-cache paths). A non-servable link serves no value, so a
     /// downstream IOC outage or type change does not leak a stale/
-    /// mis-shaped value into the owning record.
+    /// mis-shaped value into the owning record. Unlike
+    /// [`CaLinkGet::read`] it does not mark the link a native input:
+    /// `wait_for_link_connected` and other helpers poll it, and C marks
+    /// only on a link read.
     pub fn value(&self) -> Option<EpicsValue> {
         // C `dbCaGetLink`'s full gate is `!pca->isConnected ||
         // !pca->hasReadAccess` (`dbCa.c:430-435`). The read-access half
-        // lives HERE and not in `with_servable`, because C consults
+        // lives in `readable` and not in `cached`, because C consults
         // `hasReadAccess` only for the value read — `pcaGetCheck`
         // (severity/timestamp/DBF getters, `dbCa.c:621-631`) and the lset
         // `isConnected` (`dbCa.c:604-612`) check `isConnected` alone. A
@@ -655,78 +574,10 @@ impl CaLink {
         // is up; writes may proceed) but serves no value, so a dispatched
         // CP holder's link read fails and commits LINK/INVALID exactly as
         // on the disconnect edge.
-        if !self.connected.has_read_access() {
+        if !self.readable() {
             return None;
         }
-        self.with_servable(|s| s.value.clone())
-    }
-
-    /// Mark that the LINK SET was asked for this link's value — C setting
-    /// `pvlOptInpNative` and adding `CA_MONITOR_NATIVE` inside `dbCaGetLink`
-    /// (`dbCa.c:455-457`), after the `!isConnected || !hasReadAccess` bail
-    /// and ahead of the `!pca->gotInNative` one, so a read of a connected
-    /// but still-empty link already monitors it.
-    ///
-    /// Deliberately NOT inside [`Self::value`]: that is the shared cache
-    /// accessor, which `wait_for_link_connected` and other in-crate helpers
-    /// also poll. Hooking it there would make the flag mean "somebody looked
-    /// at the cache" rather than C's "a link read happened", and every
-    /// diagnostic that polls a link would set it.
-    fn note_read(&self) {
-        if self.connected.is_set() && self.connected.has_read_access() {
-            self.monitor_native();
-        }
-    }
-
-    /// `dbCaGetLink`: the cache as it was, then the mark. C queues
-    /// `CA_MONITOR_NATIVE` only after the read's unlock, so the read that
-    /// asks for the monitor never sees its first event.
-    fn read(&self) -> Option<EpicsValue> {
-        let value = self.value();
-        self.note_read();
-        value
-    }
-
-    /// C `pvlOptInpNative` with its `CA_MONITOR_NATIVE` (`dbCa.c:1218-1235`):
-    /// subscribe once.
-    fn monitor_native(&self) {
-        self.connected.note_input_native();
-        self.monitor.get_or_init(|| {
-            AbortOnDrop(self.reactor.spawn(run_monitor(
-                self.channel.clone(),
-                self.events.clone(),
-                self.connected.clone(),
-                self.pv_name.clone(),
-            )))
-        });
-    }
-
-    /// `dbCaGetLink`'s `DBR_ENUM` → `DBR_STRING` branch (`dbCa.c:436-454`),
-    /// behind its `!isConnected || !hasReadAccess` bail (`:430-435`): the
-    /// `DBR_STRING` monitor's last value, the monitor added by the first
-    /// read that asks.
-    fn enum_string(&self) -> EnumString {
-        let native = match channel_native(&self.channel) {
-            Some(native @ (DbFieldType::Enum, _)) => native,
-            Some(_) => return EnumString::NotServed,
-            None => return EnumString::Pending,
-        };
-        if !self.connected.is_set() || !self.connected.has_read_access() {
-            return EnumString::Pending;
-        }
-        // C `pvlOptInpString` with its `CA_MONITOR_STRING`
-        // (`dbCa.c:1236-1248`).
-        self.events
-            .read_string(native, |monitor| {
-                AbortOnDrop(self.reactor.spawn(run_string_monitor(
-                    self.channel.clone(),
-                    self.events.clone(),
-                    monitor,
-                    self.connected.clone(),
-                    self.pv_name.clone(),
-                )))
-            })
-            .map_or(EnumString::Pending, |s| EnumString::Got((*s).clone()))
+        self.cached_value()
     }
 
     /// This link's `dbcar` report state — C reading the `caLink` fields
@@ -764,7 +615,7 @@ impl CaLink {
     /// is not connected. Mirrors C `dbCaGetAlarmLimits` reading the
     /// cached `pca->sevr` — gated on `pca->connected`.
     pub fn alarm_severity(&self) -> Option<i32> {
-        self.stamp().map(|s| s.severity as i32)
+        self.stamp().map(LinkStamp::severity)
     }
 
     /// Cached alarm *status* code (the EPICS `alarm_status` enum), or
@@ -773,7 +624,7 @@ impl CaLink {
     /// record instead of the generic `LINK_ALARM`. Gated on `connected`
     /// exactly like [`Self::alarm_severity`].
     pub fn alarm_status(&self) -> Option<i32> {
-        self.stamp().map(|s| s.status as i32)
+        self.stamp().map(LinkStamp::status)
     }
 
     /// Cached timestamp as `(seconds_past_epoch, nanoseconds, userTag)`,
@@ -781,10 +632,7 @@ impl CaLink {
     /// protocol's `DBR_TIME_*` payload carries no user tag, so the tag is
     /// always `0` — only PVA links can adopt a remote `timeStamp.userTag`.
     pub fn time_stamp(&self) -> Option<(i64, i32, u64)> {
-        self.stamp().map(|s| {
-            let dur = s.time.since_unix_epoch();
-            (dur.as_secs() as i64, dur.subsec_nanos() as i32, 0)
-        })
+        self.stamp().map(LinkStamp::time_stamp)
     }
 
     /// The last event's stamp, behind `pcaGetCheck`'s `isConnected` alone
@@ -793,7 +641,7 @@ impl CaLink {
         if !self.connected.is_set() {
             return None;
         }
-        self.events.stamp.load().as_deref().copied()
+        self.events.store.stamp()
     }
 
     /// Cached remote metadata (display/control/alarm limits, precision,
@@ -822,6 +670,55 @@ impl CaLink {
         Some(LinkShape {
             dbf_type: Some(native.into()),
             element_count: Some(i64::from(count)),
+        })
+    }
+}
+
+impl CaLinkGet for CaLink {
+    fn native(&self) -> Option<(DbFieldType, u32)> {
+        channel_native(&self.channel)
+    }
+
+    fn readable(&self) -> bool {
+        self.connected.is_set() && self.connected.has_read_access()
+    }
+
+    /// Read-side and decided from the value, so it does not depend on the
+    /// connection watcher running before the new description's first event.
+    fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        let (cur_type, cur_count) = channel_native(&self.channel)?;
+        self.events
+            .store
+            .with_native(|snapshot, native_count| {
+                cache_native_matches(snapshot.value.dbr_type(), native_count, cur_type, cur_count)
+                    .then(|| f(snapshot))
+            })
+            .flatten()
+    }
+
+    /// `dbCa.c:1218-1235`: subscribe once.
+    fn monitor_native(&self) {
+        self.connected.note_input_native();
+        self.monitor.get_or_init(|| {
+            AbortOnDrop(self.reactor.spawn(run_monitor(
+                self.channel.clone(),
+                self.events.clone(),
+                self.connected.clone(),
+                self.pv_name.clone(),
+            )))
+        });
+    }
+
+    /// `dbCa.c:1236-1248`.
+    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+        self.events.read_string(native, |monitor| {
+            AbortOnDrop(self.reactor.spawn(run_string_monitor(
+                self.channel.clone(),
+                self.events.clone(),
+                monitor,
+                self.connected.clone(),
+                self.pv_name.clone(),
+            )))
         })
     }
 }
@@ -1102,16 +999,10 @@ fn note_monitor_value(
     // connected even if the `Connected` lifecycle event has not been observed
     // yet (race-free, mirrors `pvalink`'s callback).
     connected.mark_connected();
-    // A native ENUM event scans only while no string monitor exists
-    // (`dbCa.c:932-933`).
-    let scan = !(matches!(snapshot.value, EpicsValue::Enum(_)) && events.string_wanted());
-    // The stamp first, so a read that sees this value sees its stamp.
-    events.stamp.store(Some(Arc::new(LinkStamp::of(&snapshot))));
-    events.native.store(Arc::new(Some(CachedSnapshot {
-        snapshot,
-        native_count,
-    })));
-    if scan {
+    if events
+        .store
+        .note_native(snapshot, native_count, events.string_wanted())
+    {
         connected.request_process();
     }
 }
@@ -2255,7 +2146,7 @@ mod tests {
     /// until a new monitor event repopulates a matching cache). Mirrors C
     /// `dbCa.c:835-859` / the `dbCaGetLink` invalid-cache path
     /// (`dbCa.c:455-464`). Tests the type/count gate directly — the
-    /// live-channel `cache_matches_channel` is a thin wrapper. By invariant
+    /// live-channel `CaLink::cached` is a thin wrapper. By invariant
     /// boundary: unchanged, DBR-type-changed, element-count-changed.
     #[test]
     fn calink_cache_invalidated_on_native_type_or_count_change() {

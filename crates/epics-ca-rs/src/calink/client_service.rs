@@ -9,7 +9,8 @@ use futures_util::StreamExt;
 
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
-    CaClientService, ClientChannel, ClientSubscription, Connection, InProcessEvents, PutCompletion,
+    CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
+    IssuedGet, PutCompletion,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -95,16 +96,18 @@ impl ClientChannel for NetChannel {
         }
     }
 
-    async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {
-        let got = self
-            .channel
-            .get_callback(dbr_type, count)
-            .map_err(|e| e.to_string())?;
-        let mut snapshot = got.await.map_err(|e| e.to_string())?;
-        if let Some(base) = dbr_base(dbr_type) {
-            snapshot.value = snapshot.value.convert_to(base);
-        }
-        Ok(snapshot)
+    fn issue_get<'s>(&self, dbr_type: u16, count: u32, slot: &'s mut GetSlot) -> IssuedGet<'s> {
+        let reply = match self.channel.get_callback(dbr_type, count) {
+            Ok(reply) => reply,
+            Err(e) => return slot.ready(Err(e.to_string())),
+        };
+        IssuedGet::Pending(Box::pin(async move {
+            let mut snapshot = reply.await.map_err(|e| e.to_string())?;
+            if let Some(base) = dbr_base(dbr_type) {
+                snapshot.value = snapshot.value.convert_to(base);
+            }
+            Ok(snapshot)
+        }))
     }
 
     async fn subscribe(
@@ -125,16 +128,11 @@ impl ClientChannel for NetChannel {
             .subscribe_network(Box::new(move |cx| values.poll_next_unpin(cx)), callback)
     }
 
-    async fn put(
-        &self,
-        value: EpicsValue,
-        callback: bool,
-    ) -> Result<Option<PutCompletion>, String> {
+    fn put(&self, value: EpicsValue, callback: bool) -> Result<Option<PutCompletion>, String> {
         if !callback {
             return self
                 .channel
-                .put_nowait(&value)
-                .await
+                .put_no_callback(&value)
                 .map(|()| None)
                 .map_err(|e| e.to_string());
         }

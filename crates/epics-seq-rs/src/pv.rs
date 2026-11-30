@@ -35,8 +35,6 @@
 //! disconnects first, ahead of the connection handler's `false`.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll, Waker};
@@ -47,8 +45,8 @@ use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, InProcessChannel,
-    InProcessEvents, InProcessSubscription, PutCompletion, PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessChannel,
+    InProcessEvents, InProcessSubscription, IssuedGet, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -981,18 +979,6 @@ fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
     value.into_type(dbr.wire_carrier())
 }
 
-/// Poll `fut` once: its output if it finished, else `None` with the
-/// request it makes on its first poll already sent.
-async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Option<F::Output> {
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *fut).poll(cx) {
-            Poll::Ready(out) => Some(out),
-            Poll::Pending => None,
-        })
-    })
-    .await
-}
-
 /// A system's network channels and their requests, issued one at a time in
 /// the order they were made, whatever the channel, as libca queues each on
 /// its circuit when it is called: a get made after a put to the same
@@ -1068,15 +1054,13 @@ impl Served {
                 if !shared.is_pending(id) {
                     return;
                 }
-                // Sent on the first poll; the answer is awaited off the
-                // dispatcher, so it holds up nothing.
-                let chan = chan.clone();
-                let mut got = Box::pin(async move { chan.get(dbr, count).await });
-                match poll_once(&mut got).await {
-                    Some(result) => shared.complete(id, result.map(Some)),
-                    None => {
+                // Sent here; the answer is awaited off the dispatcher, so
+                // it holds up nothing.
+                match chan.issue_get(dbr, count, &mut GetSlot::default()) {
+                    IssuedGet::Ready(got) => shared.complete(id, got.take().map(Some)),
+                    IssuedGet::Pending(reply) => {
                         let shared = shared.clone();
-                        drop(ctx.spawn(async move { shared.complete(id, got.await.map(Some)) }));
+                        drop(ctx.spawn(async move { shared.complete(id, reply.await.map(Some)) }));
                     }
                 }
             }
@@ -1084,7 +1068,11 @@ impl Served {
                 if id.is_some_and(|id| !shared.is_pending(id)) {
                     return;
                 }
-                match (chan.put(value, id.is_some()).await, id) {
+                let put = match (chan.put(value, id.is_some()), id) {
+                    (Ok(Some(queued)), None) => queued.await.map(|()| None),
+                    (put, _) => put,
+                };
+                match (put, id) {
                     (Ok(Some(done)), Some(id)) => {
                         let shared = shared.clone();
                         drop(
@@ -1686,7 +1674,7 @@ mod tests {
             None
         }
 
-        async fn get(&self, _: u16, _: u32) -> Result<Snapshot, String> {
+        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             unreachable!()
         }
 
@@ -1700,7 +1688,7 @@ mod tests {
             Err("refused".into())
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
@@ -1778,8 +1766,7 @@ mod tests {
         );
     }
 
-    /// A channel that logs each get and put as it sends it, a put on its
-    /// second poll.
+    /// A channel that logs each get and put as it sends it.
     struct Recording {
         name: &'static str,
         log: Log,
@@ -1803,9 +1790,9 @@ mod tests {
             None
         }
 
-        async fn get(&self, _: u16, _: u32) -> Result<Snapshot, String> {
+        fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
             self.log.lock().push(format!("get {}", self.name));
-            std::future::pending().await
+            IssuedGet::Pending(Box::pin(std::future::pending()))
         }
 
         async fn subscribe(
@@ -1818,20 +1805,11 @@ mod tests {
             unreachable!()
         }
 
-        async fn put(
+        fn put(
             &self,
             _: EpicsValue,
             _: bool,
         ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            let mut polled = false;
-            std::future::poll_fn(|cx| {
-                if std::mem::replace(&mut polled, true) {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })
-            .await;
             self.log.lock().push(format!("put {}", self.name));
             Ok(None)
         }

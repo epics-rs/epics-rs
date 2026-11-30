@@ -26,14 +26,18 @@ use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
     LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission,
 };
-use super::{CaLinkInit, ExternalCpProcess, LinkHolder, PvDatabase, PvDatabaseInner};
+use super::{
+    CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkStamp, PvDatabase,
+    PvDatabaseInner,
+};
 use crate::runtime::sync::oneshot;
+use crate::runtime::task::{CallbackPriority, spawn_background};
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::{MonitorEvent, PutStarted, SubscribeRefused, WriteContext, WriteEnd};
 use crate::server::record::{ProcessCompletion, RecordCell};
-use crate::server::snapshot::{AlarmInfo, Snapshot};
+use crate::server::snapshot::Snapshot;
 use crate::types::{
-    DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName, WallTime,
+    DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName,
     dbr_buffer_size, decode_dbr, encode_dbr_into, native_type_for_dbr,
 };
 
@@ -559,7 +563,7 @@ impl LinkSet for CaLinks {
     fn alarm_severity(&self, link: LinkRef<'_>) -> Option<i32> {
         self.answer(
             link,
-            |local| local.stamp().map(|s| s.severity as i32).filter(|&s| s > 0),
+            |local| local.stamp().map(LinkStamp::severity).filter(|&s| s > 0),
             |n| Some(n.alarm_severity(link)),
         )
         .flatten()
@@ -568,7 +572,7 @@ impl LinkSet for CaLinks {
     fn alarm_status(&self, link: LinkRef<'_>) -> Option<i32> {
         self.answer(
             link,
-            |local| local.stamp().map(|s| s.status as i32),
+            |local| local.stamp().map(LinkStamp::status),
             |n| Some(n.alarm_status(link)),
         )
         .flatten()
@@ -579,16 +583,10 @@ impl LinkSet for CaLinks {
             .flatten()
     }
 
-    /// CA's `DBR_TIME` carries no user tag.
     fn time_stamp(&self, link: LinkRef<'_>) -> Option<(i64, i32, u64)> {
         self.answer(
             link,
-            |local| {
-                local.stamp().map(|s| {
-                    let t = s.time.since_unix_epoch();
-                    (t.as_secs() as i64, t.subsec_nanos() as i32, 0)
-                })
-            },
+            |local| local.stamp().map(LinkStamp::time_stamp),
             |n| Some(n.time_stamp(link)),
         )
         .flatten()
@@ -641,32 +639,10 @@ impl LinkSet for CaLinks {
     }
 }
 
-/// The alarm and time of one event.
-#[derive(Clone, Copy)]
-struct LinkStamp {
-    status: u16,
-    severity: u16,
-    time: WallTime,
-}
-
-impl LinkStamp {
-    fn of(alarm: &AlarmInfo, time: WallTime) -> Self {
-        Self {
-            status: alarm.status,
-            severity: alarm.severity,
-            time,
-        }
-    }
-}
-
 /// What a local link's monitors share with the link: C `caLink`'s
 /// cached value and its `CA_DBPROCESS` request.
 struct LocalState {
-    cache: ArcSwapOption<Snapshot>,
-    /// C `pca->stat`, `sevr` and `timeStamp`: every event of either monitor
-    /// overwrites them (`dbCa.c:1001-1003`), and `getAlarm` /
-    /// `getTimeStamp` serve the last (`dbCa.c:672-693`).
-    stamp: ArcSwapOption<LinkStamp>,
+    store: LinkEventStore,
     process: ExternalCpProcess,
     /// Events delivered, counted under [`LocalEvents::delivery`].
     taken: AtomicU64,
@@ -762,8 +738,7 @@ impl LocalLink {
     ) -> Option<Arc<Self>> {
         db.inner.link_puts.network()?;
         let state = Arc::new(LocalState {
-            cache: ArcSwapOption::empty(),
-            stamp: ArcSwapOption::empty(),
+            store: LinkEventStore::default(),
             process: ExternalCpProcess::awaiting_first_event(link),
             taken: AtomicU64::new(0),
             string: ArcSwapOption::empty(),
@@ -945,6 +920,7 @@ impl LocalLink {
             state: self.state.clone(),
             notify,
             feed,
+            native_count: self.channel.element_count(),
         });
         (monitor, pre_chain, slot)
     }
@@ -976,53 +952,11 @@ impl LocalLink {
 
     /// `testInitReady`: connected, and a `DBF_INLINK` has its first event.
     fn init_ready(&self) -> bool {
-        self.is_connected() && (!self.state.inlink || self.state.cache.load().is_some())
-    }
-
-    fn with_value<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
-        self.state.cache.load().as_deref().map(f)
+        self.is_connected() && (!self.state.inlink || self.cached(|_| ()).is_some())
     }
 
     fn stamp(&self) -> Option<LinkStamp> {
-        self.state.stamp.load().as_deref().copied()
-    }
-
-    /// `dbCaGetLink` (`dbCa.c:419-506`), which marks a connected link a
-    /// native input before the empty-cache bail. The cache is read first:
-    /// C queues `CA_MONITOR_NATIVE` only after this read's unlock, so the
-    /// read that asks for the monitor never sees its first event.
-    fn read(&self) -> Option<EpicsValue> {
-        if !self.is_connected() {
-            return None;
-        }
-        let value = self.with_value(|s| s.value.clone());
-        if !self.state.input_native.swap(true, Ordering::Relaxed) {
-            self.actions.add(Action::MonitorNative, self.me.clone());
-        }
-        value
-    }
-
-    /// `dbCaGetLink`'s `DBR_ENUM` → `DBR_STRING` branch (`dbCa.c:436-454`):
-    /// the `DBR_STRING` monitor's last value, the monitor added by the first
-    /// read that asks.
-    fn enum_string(&self) -> EnumString {
-        if self.channel.native_type() != DbFieldType::Enum {
-            return EnumString::NotServed;
-        }
-        if !self.is_connected() {
-            return EnumString::Pending;
-        }
-        let got = self.state.string.load_full();
-        self.monitor_string();
-        got.map_or(EnumString::Pending, |s| EnumString::Got((*s).clone()))
-    }
-
-    /// C `pvlOptInpString` with its `CA_MONITOR_STRING`
-    /// (`dbCa.c:1301-1313`), added once.
-    fn monitor_string(&self) {
-        if !self.state.input_string.swap(true, Ordering::Relaxed) {
-            self.actions.add(Action::MonitorString, self.me.clone());
-        }
+        self.state.store.stamp()
     }
 
     /// `dbCaPutLinkCallback` converts to the channel's native type and
@@ -1066,6 +1000,42 @@ impl LocalLink {
             output_native: false,
             output_string: false,
         }
+    }
+}
+
+impl CaLinkGet for LocalLink {
+    /// `dbChannelIO::nativeType` and `nativeElementCount`, fixed at the
+    /// connect.
+    fn native(&self) -> Option<(DbFieldType, u32)> {
+        Some((self.channel.native_type(), self.channel.element_count()))
+    }
+
+    /// `dbChannelIO` keeps `cacChannel::accessRights`, read and write
+    /// (`cacChannel.cpp:57-62`).
+    fn readable(&self) -> bool {
+        self.is_connected()
+    }
+
+    /// Ungated: a local channel connects once, so every event is taken
+    /// under its type and count.
+    fn cached<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+        self.state.store.with_native(|s, _| f(s))
+    }
+
+    fn monitor_native(&self) {
+        if !self.state.input_native.swap(true, Ordering::Relaxed) {
+            self.actions.add(Action::MonitorNative, self.me.clone());
+        }
+    }
+
+    /// The string is loaded before the mark, so the read that adds the
+    /// monitor never sees its first event.
+    fn string(&self, _: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+        let got = self.state.string.load_full();
+        if !self.state.input_string.swap(true, Ordering::Relaxed) {
+            self.actions.add(Action::MonitorString, self.me.clone());
+        }
+        got
     }
 }
 
@@ -1262,6 +1232,8 @@ struct LinkMonitor {
     state: Arc<LocalState>,
     notify: StateNotify,
     feed: Feed,
+    /// `dbChannelElements`, fixed: a local channel connects once.
+    native_count: u32,
 }
 
 impl LinkMonitor {
@@ -1275,18 +1247,11 @@ impl LinkMonitor {
                 // dbCa's native monitor is of count 0 (`dbCa.c:1290-1293`).
                 match self.notify.state_notify(event, 0) {
                     Some(snapshot) => {
-                        // A native ENUM event scans only while no string
-                        // monitor exists (`dbCa.c:932-933`).
-                        let scan = !(matches!(snapshot.value, EpicsValue::Enum(_))
-                            && state.input_string.load(Ordering::Relaxed));
-                        // The stamp first, so a read that sees this value
-                        // sees its stamp.
-                        state.stamp.store(Some(Arc::new(LinkStamp::of(
-                            &snapshot.alarm,
-                            snapshot.timestamp,
-                        ))));
-                        state.cache.store(Some(Arc::new(snapshot)));
-                        if scan {
+                        let string_wanted = state.input_string.load(Ordering::Relaxed);
+                        if state
+                            .store
+                            .note_native(snapshot, self.native_count, string_wanted)
+                        {
                             #[cfg(test)]
                             tests::run_hook(&tests::BEFORE_REQUEST, state);
                             state.process.request();
@@ -1304,21 +1269,17 @@ impl LinkMonitor {
                 }
             }
             // `CA_MONITOR_STRING` asks for one element (`dbCa.c:1239`).
-            Feed::String => match self.notify.state_notify(event, 1) {
-                Some(Snapshot {
-                    value: EpicsValue::String(s),
-                    alarm,
-                    timestamp,
-                    ..
-                }) => {
-                    state
-                        .stamp
-                        .store(Some(Arc::new(LinkStamp::of(&alarm, timestamp))));
-                    state.string.store(Some(Arc::new(s)));
+            Feed::String => {
+                if self
+                    .notify
+                    .state_notify(event, 1)
+                    .is_some_and(|s| state.store.note_string(&state.string, s))
+                {
                     state.process.request();
+                } else {
+                    tracing::debug!("local CA link string event not deliverable, keeping last");
                 }
-                _ => tracing::debug!("local CA link string event not deliverable, keeping last"),
-            },
+            }
         }
         state.taken.fetch_add(1, Ordering::SeqCst);
         state.process.notify_settled();
@@ -1355,8 +1316,9 @@ pub(super) struct LocalChannel {
     db: Weak<PvDatabaseInner>,
     chan: DbAccessChannel,
     /// C `dbPutNotifyBlocker`: one put callback at a time per channel,
-    /// held until the put completes. Taken only by a channel a record opens
-    /// itself ([`Self::issue_put`]); see [`Self::write`] for links.
+    /// held until the put's processing ends. Taken only by a channel a
+    /// record opens itself ([`Self::issue_put`]); see [`Self::write`] for
+    /// links.
     blocker: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1481,9 +1443,8 @@ impl LocalChannel {
     }
 
     /// `dbChannelIO::write` issued: a plain put is done when this returns
-    /// (`None`); a put callback returns its completion, which holds the
-    /// channel's `dbPutNotifyBlocker` until the record's processing is
-    /// done.
+    /// (`None`); a put callback returns its completion
+    /// ([`Self::put_callback`]).
     pub(super) async fn issue_put(
         &self,
         value: EpicsValue,
@@ -1502,24 +1463,36 @@ impl LocalChannel {
             .map_err(|_| "put callback request timed out".to_string())
     }
 
-    /// `dbChannelIO::write` with a notify: the completion, which holds the
-    /// channel's `dbPutNotifyBlocker` until the record's processing is done.
-    /// `Err` is the blocker's wait for the put in flight running out
-    /// (`requestTimedOut`).
+    /// `dbChannelIO::write` with a notify: its completion. `Err` is the
+    /// blocker's wait for the put in flight running out (`requestTimedOut`).
     pub(super) async fn put_callback(
         &self,
         value: EpicsValue,
     ) -> Result<super::ca_client::PutCompletion, crate::error::CaError> {
-        let (completion, status, blocker) = self.put_notify(value).await?;
+        let (mut issued, status, blocker) = self.put_notify(value).await?;
+        if let Some(settled) = issued.try_settle() {
+            drop(blocker);
+            return Ok(Box::pin(std::future::ready(status.and(settled))));
+        }
+        // C `putNotifyCompletion` on the notify's priorityLow callback
+        // (`dbPutNotifyBlocker.cpp:105-133`, `dbNotify.c:129-131`): the
+        // processing's end frees the blocker, whether or not the caller
+        // ever awaits the completion.
+        let done = spawn_background(CallbackPriority::Low, async move {
+            let settled = issued.settle().await;
+            drop(blocker);
+            settled
+        });
         Ok(Box::pin(async move {
-            let _blocker = blocker;
-            let settled = completion.settle().await;
+            let settled = done
+                .await
+                .unwrap_or_else(|e| Err(format!("put notify unsuccessful: {e}")));
             status.and(settled)
         }))
     }
 
-    /// A put callback issued under the channel's `dbPutNotifyBlocker`, which
-    /// the caller holds until the completion settles: the completion and the
+    /// A put callback issued under the channel's `dbPutNotifyBlocker`, to
+    /// be freed when the put's processing ends: the completion and the
     /// status it reports, a refusal's included (`putNotifyCompletion` reads
     /// `notifyError` once the process ends). `Err` is a put never issued.
     async fn put_notify(
@@ -1589,6 +1562,22 @@ impl Issued {
         match put {
             Ok(issued) => (issued, Ok(())),
             Err(refused) => (Self::Record(refused.completion), Err(refused.error)),
+        }
+    }
+
+    /// A put callback's completion if the put already ended.
+    fn try_settle(&mut self) -> Option<Result<(), String>> {
+        use crate::runtime::sync::oneshot::error::TryRecvError;
+        match self {
+            Self::Record(ProcessCompletion::Sync | ProcessCompletion::Unprocessed) => Some(Ok(())),
+            Self::Record(ProcessCompletion::Async(done)) => match done.try_recv() {
+                Ok(()) => Some(Ok(())),
+                Err(TryRecvError::Closed) => Some(Err("put notify unsuccessful: canceled".into())),
+                Err(TryRecvError::Empty) => None,
+            },
+            Self::Pv(end) => end.try_end().map(|status| {
+                status.map_err(|status| format!("put notify unsuccessful: {status}"))
+            }),
         }
     }
 

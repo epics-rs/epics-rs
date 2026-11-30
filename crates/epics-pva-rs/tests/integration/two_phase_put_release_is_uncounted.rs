@@ -229,7 +229,7 @@ fn assert_counted(site: &str, counted: u64, frames: &[Seen], destroy_counted: bo
     assert_eq!(
         counted,
         want as u64,
-        "{site}: pvxs counts the DESTROY of an op ended in Done (clientget.cpp:339) \
+        "{site}: pvxs counts the DESTROY of an op ended in Done (clientget.cpp:321) \
          and leaves out the one its caller's release sends (_cancel, :201-203); \
          this one should be {}. Frames: {frames:?}",
         if destroy_counted {

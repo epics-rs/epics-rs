@@ -8539,7 +8539,7 @@ mod tests {
     }
 
     /// A GET that ends in a DESTROY counts the DESTROY in its channel's
-    /// transmit bytes, as pvxs's `GPROp` does (clientget.cpp:339); a default
+    /// transmit bytes, as pvxs's `GPROp` does (clientget.cpp:321); a default
     /// GET keeps its op for the warm GET and sends none.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

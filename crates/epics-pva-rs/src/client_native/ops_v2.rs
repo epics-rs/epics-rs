@@ -2235,24 +2235,22 @@ impl SubscriptionState {
     /// Single teardown owner for an active subscription. Mirrors pvxs
     /// `SubscriptionImpl::_cancel` (clientmon.cpp:295-317): it sets the
     /// terminal stop flag, atomically takes the live `(server, sid,
-    /// ioid)` triple, sends a best-effort `DESTROY_REQUEST` so the
-    /// server releases the IOID rather than waiting for the TCP circuit
-    /// to die, unregisters the IOID, and finally wakes the monitor loop.
+    /// ioid)` triple, ends the op through [`ServerConn::cancel_op`], and
+    /// finally wakes the monitor loop. `cancel_op` sends the
+    /// `DESTROY_REQUEST` only while the IOID is still bound: pvxs sends it
+    /// only from Idle or Running (clientmon.cpp:317-318), and a server's
+    /// DESTROY_CHANNEL has already unbound it.
     ///
-    /// `try_send` (not an awaiting send) is used so this is callable from
-    /// both `Drop` (no async context) and the async cancel paths through
-    /// the same owner. The destroy frame is enqueued to the writer task
-    /// before any caller blocks on the loop — pvxs likewise performs the
-    /// cancel operation before `syncCancel(true)` waits.
+    /// `cancel_op` does not await, so this is callable from both `Drop`
+    /// (no async context) and the async cancel paths through the same
+    /// owner. The destroy frame is enqueued to the writer task before any
+    /// caller blocks on the loop — pvxs likewise performs the cancel
+    /// operation before `syncCancel(true)` waits.
     fn teardown(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let snapshot = self.active.lock().take();
-        if let Some((server, sid, ioid)) = snapshot {
-            let codec = PvaCodec {
-                big_endian: matches!(server.byte_order(), ByteOrder::Big),
-            };
-            let _ = server.try_send(codec.build_destroy_request(sid, ioid));
-            server.unregister_ioid(ioid);
+        if let Some((server, _, ioid)) = snapshot {
+            server.cancel_op(ioid);
         }
         // Wake any loop parked in `stream.recv().await`. Even if the loop
         // has not reached its `select!` yet, `Notify` holds the permit so

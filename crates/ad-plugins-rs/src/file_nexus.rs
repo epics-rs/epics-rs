@@ -967,10 +967,11 @@ impl NDPluginProcess for NexusFileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        raw: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let value = String::from_utf8_lossy(raw);
         use ad_core_rs::plugin::runtime::WriteVerdict;
         let verdict = match verdict {
             WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
@@ -984,7 +985,7 @@ impl NDPluginProcess for NexusFileProcessor {
         let out = ad_core_rs::plugin::runtime::WriteOutcome::from(verdict);
         let stored = |idx: Option<usize>| {
             if Some(reason) == idx {
-                return out.verdict.kept();
+                return String::from_utf8_lossy(&out.verdict.kept()).into_owned();
             }
             idx.and_then(|i| params.get_string_param(i, 0).ok())
                 .map(|b| String::from_utf8_lossy(b).into_owned())
@@ -1670,8 +1671,8 @@ mod tests {
             out = Some(proc.validate_octet(
                 file_idx,
                 0,
-                &path,
-                ad_core_rs::plugin::runtime::WriteVerdict::Accept(path.clone()),
+                path.as_bytes(),
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(path.clone().into_bytes()),
                 &base,
             ));
         }));
@@ -1693,8 +1694,8 @@ mod tests {
             proc.validate_octet(
                 file_idx,
                 0,
-                v,
-                ad_core_rs::plugin::runtime::WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                ad_core_rs::plugin::runtime::WriteVerdict::Accept(v.into()),
                 &base,
             )
         };

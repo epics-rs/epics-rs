@@ -1,6 +1,5 @@
 use std::borrow::Borrow;
 use std::marker::PhantomData;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard};
@@ -221,15 +220,11 @@ impl<W: NDFileWriter> FilePluginController<W> {
             .get("FilePluginFileName")
             .and_then(|attr| attr.value.as_string_typed())
         {
-            if !name.is_empty() && name != self.file_base.file_name {
-                self.file_base.file_name = name.to_string();
+            if !name.is_empty() && name.as_bytes() != self.file_base.file_name {
+                self.file_base.file_name = name.as_bytes().to_vec();
                 reopen = true;
                 if let Some(idx) = self.params.file_name {
-                    updates.push(ParamUpdate::Octet {
-                        reason: idx,
-                        addr: 0,
-                        value: name.to_string(),
-                    });
+                    updates.push(ParamUpdate::octet(idx, name));
                 }
             }
         }
@@ -264,14 +259,14 @@ impl<W: NDFileWriter> FilePluginController<W> {
     pub fn write_octet(
         &mut self,
         reason: usize,
-        verdict: WriteVerdict<String>,
-    ) -> WriteOutcome<String> {
+        verdict: WriteVerdict<Vec<u8>>,
+    ) -> WriteOutcome<Vec<u8>> {
         self.store_octet(reason, &verdict.kept());
         verdict.into()
     }
 
     /// [`FileControl::store_int32`] for the octet settings.
-    pub fn store_octet(&mut self, reason: usize, value: &str) {
+    pub fn store_octet(&mut self, reason: usize, value: &[u8]) {
         let p = self.params;
         if Some(reason) == p.file_path {
             self.file_base.set_file_path(value);
@@ -286,7 +281,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
         } else {
             return;
         };
-        *field = value.to_owned();
+        *field = value.to_vec();
     }
 
     /// `doCapture`'s checks and the readbacks C sets before it
@@ -598,11 +593,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
             });
         }
         if let Some(idx) = self.params.write_message {
-            updates.push(ParamUpdate::Octet {
-                reason: idx,
-                addr: 0,
-                value: err.to_string(),
-            });
+            updates.push(ParamUpdate::octet(idx, err.to_string()));
         }
         // The capture state belongs on the error surface in its own right: a
         // `stop_capture` that failed must not report the error with
@@ -1174,7 +1165,8 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             c.push_error_updates(&mut updates, &mut out.trace, true, false, &err);
             return out.set_updates(updates);
         }
-        let path = PathBuf::from(c.file_base.open_file_name());
+        let path =
+            crate::driver::ndarray_driver::os_path(&c.file_base.open_file_name()).into_owned();
         let layout = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
         let pool = c.pool.current();
         let result =
@@ -2013,7 +2005,7 @@ mod tests {
     #[test]
     fn a_capture_flush_posts_the_path_check_of_each_open() {
         let mut c = capture_controller(false);
-        c.file_base.file_path = std::env::temp_dir().display().to_string();
+        c.file_base.file_path = std::env::temp_dir().display().to_string().into();
         c.file_base.set_num_capture(4);
         c.writer.lock().fail_write_after = Some(2);
 
@@ -2039,7 +2031,7 @@ mod tests {
     fn an_empty_file_path_does_not_define_file_path_exists() {
         let mut c = capture_controller(false);
         c.params.file_path = Some(66);
-        c.store_octet(66, "");
+        c.store_octet(66, b"");
         let r = c.process_array(&Arc::new(array(1)), &mut ());
         assert_eq!(int_update(&r.param_updates, PATH_EXISTS), None);
     }
@@ -2056,12 +2048,12 @@ mod tests {
         c.file_base.set_mode(NDFileMode::Stream);
         c.file_base.set_num_capture(0);
         c.capture_active = true;
-        c.store_octet(66, &std::env::temp_dir().display().to_string());
+        c.store_octet(66, std::env::temp_dir().display().to_string().as_bytes());
         let r = c.process_array(&Arc::new(array(1)), &mut ());
         assert_eq!(int_update(&r.param_updates, PATH_EXISTS), Some(1));
 
         // The port's FilePath write has set FilePathExists 0 (base_octet).
-        c.store_octet(66, "/adcore-no-such-dir-for-path-exists/");
+        c.store_octet(66, b"/adcore-no-such-dir-for-path-exists/");
         let r = c.process_array(&Arc::new(array(2)), &mut ());
         assert_eq!(c.writer.lock().opens, 1, "the second frame opens nothing");
         assert_ne!(int_update(&r.param_updates, PATH_EXISTS), Some(1));
@@ -2407,7 +2399,7 @@ mod tests {
                     reason: WRITE_MESSAGE,
                     value,
                     ..
-                } => Some(value.clone()),
+                } => Some(String::from_utf8(value.clone()).unwrap()),
                 _ => None,
             })
         };
@@ -2476,7 +2468,7 @@ mod tests {
                     reason: FULL_FILE_NAME,
                     value,
                     ..
-                } => Some(value.clone()),
+                } => Some(String::from_utf8(value.clone()).unwrap()),
                 _ => None,
             })
         };
@@ -2560,7 +2552,7 @@ mod tests {
                         reason: FULL_FILE_NAME,
                         value,
                         ..
-                    } => Some(value),
+                    } => Some(String::from_utf8(value).unwrap()),
                     _ => None,
                 })
                 .collect();
@@ -2783,7 +2775,7 @@ mod tests {
                 reason: WRITE_MESSAGE,
                 value,
                 ..
-            } => Some(value.as_str()),
+            } => Some(std::str::from_utf8(value).unwrap()),
             _ => None,
         });
         assert_eq!(message, Some("ERROR, no capture buffer present"));
@@ -2840,7 +2832,7 @@ mod tests {
         let mut c = capture_controller(true);
         c.params.capture = Some(CAPTURE);
         c.file_base.set_mode(NDFileMode::Stream);
-        c.file_base.file_path = format!("{}/", dir.display());
+        c.file_base.file_path = format!("{}/", dir.display()).into();
         c.file_base.temp_suffix = ".tmp".into();
         c.file_base.set_num_capture(10);
         c.capture_active = false;
@@ -2942,7 +2934,7 @@ mod tests {
             super::super::runtime::SideParam::Octet { reason, value, .. }
                 if Some(*reason) == c.params.write_message =>
             {
-                Some(value.clone())
+                Some(String::from_utf8(value.clone()).unwrap())
             }
             _ => None,
         })
@@ -2981,7 +2973,7 @@ mod tests {
         let result = c.process_array(&Arc::new(array(2)), &mut ());
         let saved = result.param_updates.iter().rev().find_map(|u| match u {
             ParamUpdate::Octet { reason, value, .. } if Some(*reason) == p.write_message => {
-                Some(value.clone())
+                Some(String::from_utf8(value.clone()).unwrap())
             }
             _ => None,
         });
@@ -3056,7 +3048,7 @@ mod tests {
         assert_eq!(int_update(&r.param_updates, status), Some(1));
         let posted = r.param_updates.iter().rev().find_map(|u| match u {
             ParamUpdate::Octet { reason, value, .. } if Some(*reason) == msg => {
-                Some(value.as_str())
+                Some(std::str::from_utf8(value).unwrap())
             }
             _ => None,
         });
@@ -3267,8 +3259,8 @@ mod tests {
 
         let p = c.params;
         let dir = std::env::temp_dir().to_string_lossy().into_owned() + "/";
-        c.store_octet(p.file_path.unwrap(), &dir);
-        c.store_octet(p.file_template.unwrap(), "%s%s_%d.x");
+        c.store_octet(p.file_path.unwrap(), dir.as_bytes());
+        c.store_octet(p.file_template.unwrap(), b"%s%s_%d.x");
         c.latest_array = Some(Arc::new(array(1)));
         c.writer.lock().fail_open = true;
         let write_file = p.write_file.unwrap();
@@ -3381,8 +3373,8 @@ mod tests {
         let mut c = write_port(0, 0);
         let p = c.params;
         let dir = std::env::temp_dir().to_string_lossy().into_owned() + "/";
-        c.store_octet(p.file_path.unwrap(), &dir);
-        c.store_octet(p.file_template.unwrap(), "%s%s_%3.3d.x");
+        c.store_octet(p.file_path.unwrap(), dir.as_bytes());
+        c.store_octet(p.file_template.unwrap(), b"%s%s_%3.3d.x");
         c.store_int32(p.auto_increment.unwrap(), WriteVerdict::Accept(1).into());
         c.store_int32(p.file_number.unwrap(), WriteVerdict::Accept(7).into());
         c.latest_array = Some(Arc::new(array(1)));
@@ -3432,9 +3424,9 @@ mod tests {
         let p = c.params;
         c.store_octet(
             p.file_path.unwrap(),
-            &(std::env::temp_dir().to_string_lossy() + "/"),
+            (std::env::temp_dir().to_string_lossy() + "/").as_bytes(),
         );
-        c.store_octet(p.file_template.unwrap(), "%s%s_%d.x");
+        c.store_octet(p.file_template.unwrap(), b"%s%s_%d.x");
         c.latest_array = Some(Arc::new(array(1)));
         let ctrl = Arc::new(Mutex::new(c));
 
@@ -3488,7 +3480,7 @@ mod tests {
             let mut c = write_port(0, 0);
             let p = c.params;
             c.writer.lock().readable = readable;
-            c.store_octet(p.file_template.unwrap(), "%s%s_%d.x");
+            c.store_octet(p.file_template.unwrap(), b"%s%s_%d.x");
             c.store_int32(p.auto_increment.unwrap(), WriteVerdict::Accept(1).into());
             c.store_int32(p.file_number.unwrap(), WriteVerdict::Accept(5).into());
             let out = c.write_int32(p.read_file.unwrap(), 1, WriteVerdict::Accept(1), &mut ());
@@ -3497,7 +3489,7 @@ mod tests {
                 Some(6),
                 "{readable}"
             );
-            assert_eq!(c.file_base.full_file_name(), "_5.x");
+            assert_eq!(c.file_base.full_file_name(), b"_5.x");
         }
     }
 
@@ -3596,7 +3588,7 @@ mod tests {
         );
         let message = result.param_updates.iter().rev().find_map(|u| match u {
             ParamUpdate::Octet { reason, value, .. } if Some(*reason) == c.params.write_message => {
-                Some(value.clone())
+                Some(String::from_utf8(value.clone()).unwrap())
             }
             _ => None,
         });
@@ -3645,7 +3637,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for op in ["WriteFile", "ReadFile"] {
             let mut c = base_port();
-            c.file_base.file_path = dir.display().to_string();
+            c.file_base.file_path = dir.display().to_string().into();
             let reason = match op {
                 "WriteFile" => c.params.write_file,
                 _ => c.params.read_file,
@@ -3653,7 +3645,7 @@ mod tests {
             let out = c.write_int32(reason.unwrap(), 1, WriteVerdict::Accept(1), &mut ());
             assert_eq!(
                 c.file_base.full_file_name(),
-                format!("{}{}f_0", dir.display(), std::path::MAIN_SEPARATOR),
+                format!("{}{}f_0", dir.display(), std::path::MAIN_SEPARATOR).as_bytes(),
                 "{op}"
             );
             assert_eq!(

@@ -433,10 +433,12 @@ impl NDPluginProcess for PosPluginProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        raw: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let text = String::from_utf8_lossy(raw);
+        let value: &str = &text;
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
         let refused =
             || format!("NDPosPlugin:writeOctet: status=3, function={reason}, value={value}");
@@ -451,7 +453,7 @@ impl NDPluginProcess for PosPluginProcessor {
             }
             .into();
         }
-        let set = |out: WriteOutcome<String>, i: Option<usize>, v: i32| match i {
+        let set = |out: WriteOutcome<Vec<u8>>, i: Option<usize>, v: i32| match i {
             Some(i) => out.set_int32(i, 0, v),
             None => out,
         };
@@ -460,14 +462,14 @@ impl NDPluginProcess for PosPluginProcessor {
             Ok(_) => {
                 let n = state.remaining_positions() as i32;
                 set(
-                    set(WriteVerdict::Accept(value.to_string()).into(), valid, 1),
+                    set(WriteVerdict::Accept(raw.to_vec()).into(), valid, 1),
                     qty,
                     n,
                 )
             }
             Err(_) => set(
                 WriteVerdict::Refuse {
-                    keep: value.to_string(),
+                    keep: raw.to_vec(),
                     message: refused(),
                 }
                 .into(),
@@ -1137,8 +1139,9 @@ mod tests {
                 p.current_qty.unwrap(),
             )
         };
-        let write =
-            |v: &str| proc.validate_octet(file, 0, v, WriteVerdict::Accept(v.to_string()), &base);
+        let write = |v: &str| {
+            proc.validate_octet(file, 0, v.as_bytes(), WriteVerdict::Accept(v.into()), &base)
+        };
         let side = |i: usize, v: i32| SideParam::Int32 {
             reason: i,
             addr: 0,
@@ -1147,7 +1150,7 @@ mod tests {
 
         let xml = r#"<pos_layout><dimensions><dimension name="x"/></dimensions><positions><position x="1"/><position x="2"/></positions></pos_layout>"#;
         let out = write(xml);
-        assert_eq!(out.verdict, WriteVerdict::Accept(xml.to_string()));
+        assert_eq!(out.verdict, WriteVerdict::Accept(xml.into()));
         assert_eq!(out.side, vec![side(valid, 1), side(qty, 2)]);
         assert!(out.settled);
         assert_eq!(proc.remaining_positions(), 2);
@@ -1157,7 +1160,7 @@ mod tests {
         assert_eq!(
             out.verdict,
             WriteVerdict::Refuse {
-                keep: bad.to_string(),
+                keep: bad.into(),
                 message: format!("NDPosPlugin:writeOctet: status=3, function={file}, value={bad}"),
             }
         );
@@ -1354,7 +1357,7 @@ mod tests {
         let pos = SideParam::Octet {
             reason: id("NDPos_CurrentPos"),
             addr: 0,
-            value: String::new(),
+            value: Vec::new(),
         };
         assert!(pos_write(&proc, &mut base, "NDPos_IDStart", 7).is_empty());
         assert_eq!(
@@ -1415,7 +1418,7 @@ mod tests {
             } => Some(value.clone()),
             _ => None,
         });
-        assert_eq!(s.as_deref(), Some("[x=1.5,y=2,z=-nan]"));
+        assert_eq!(s.as_deref(), Some(&b"[x=1.5,y=2,z=-nan]"[..]));
     }
 
     #[test]

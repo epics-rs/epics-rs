@@ -228,10 +228,10 @@ impl NDPluginProcess for FilePlugin {
         &self,
         reason: usize,
         _addr: i32,
-        _value: &str,
-        verdict: WriteVerdict<String>,
+        _value: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         _params: &PortDriverBase,
-    ) -> WriteOutcome<String> {
+    ) -> WriteOutcome<Vec<u8>> {
         self.ctrl.lock().write_octet(reason, verdict)
     }
 

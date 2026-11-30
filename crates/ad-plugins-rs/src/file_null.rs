@@ -96,10 +96,10 @@ impl NDPluginProcess for NullFileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        _value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        _value: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
         self.ctrl.lock().write_octet(reason, verdict)
     }
 

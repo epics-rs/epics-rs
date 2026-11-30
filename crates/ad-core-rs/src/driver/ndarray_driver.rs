@@ -24,13 +24,31 @@ use crate::params::ndarray_driver::NDArrayDriverParams;
 use crate::plugin::channel::{NDArrayOutput, NDArraySender, QueuedArrayCounter};
 use crate::xml::{Front, Token};
 
-/// An octet parameter read back as text.
-///
-/// `getStringParam` hands out the bytes the driver stored, which is what C's
-/// `char *` is; the file-name and attribute paths below are text, so they
-/// decode here rather than making the parameter store guess.
+/// An octet parameter read back as the `String` a `PARAM` string attribute
+/// holds. Paths and the attributes file stay bytes, as C's `char *` does.
 fn octet_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// C's `delim` (asynNDArrayDriver.cpp:36-46), which `checkPath` appends and
+/// `createFilePath` joins with.
+const DELIM: u8 = std::path::MAIN_SEPARATOR as u8;
+
+/// The OS path for a C path string. POSIX paths are bytes; elsewhere std has
+/// no byte path, so only the OS sees a lossy name.
+pub(crate) fn os_path(bytes: &[u8]) -> std::borrow::Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        match String::from_utf8_lossy(bytes) {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(Path::new(s)),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(std::path::PathBuf::from(s)),
+        }
+    }
 }
 
 /// `ND_ATTRIBUTES_STATUS` code: attributes loaded successfully
@@ -55,15 +73,23 @@ pub const ATTR_STATUS_MACRO_ERROR: i32 = 3;
 /// has one), test the directory, then append the separator back **even if the
 /// caller never had one**. An empty path is left untouched and reports `false`.
 pub fn check_path_str(file_path: &mut String) -> bool {
+    let mut bytes = std::mem::take(file_path).into_bytes();
+    let exists = check_path_bytes(&mut bytes);
+    *file_path = String::from_utf8(bytes).expect("only an ASCII separator is removed or added");
+    exists
+}
+
+/// [`check_path_str`] on the bytes C's `std::string` holds.
+pub(crate) fn check_path_bytes(file_path: &mut Vec<u8>) -> bool {
     if file_path.is_empty() {
         return false;
     }
     // C tests '/' on POSIX, and '/' or '\\' on Windows.
-    if file_path.ends_with('/') || file_path.ends_with(std::path::MAIN_SEPARATOR) {
+    if file_path.last().is_some_and(|&b| b == b'/' || b == DELIM) {
         file_path.pop();
     }
-    let exists = Path::new(file_path.as_str()).is_dir();
-    file_path.push(std::path::MAIN_SEPARATOR);
+    let exists = os_path(file_path).is_dir();
+    file_path.push(DELIM);
     exists
 }
 
@@ -216,48 +242,46 @@ fn parse_attributes_xml(
 ///
 /// Handles format specifiers like `%s`, `%d`, `%3.3d`, `%04d`, `%06d`, etc.
 /// The C++ original does: `epicsSnprintf(buf, max, template, path, name, number)`.
-fn sprintf_template(template: &str, path: &str, name: &str, number: i32) -> String {
-    let mut result = String::with_capacity(template.len() + path.len() + name.len() + 16);
-    let mut chars = template.chars().peekable();
+fn sprintf_template(template: &[u8], path: &[u8], name: &[u8], number: i32) -> Vec<u8> {
+    let mut result = Vec::with_capacity(template.len() + path.len() + name.len() + 16);
+    let mut bytes = template.iter().copied().peekable();
     let mut string_arg_idx = 0; // 0 = path, 1 = name
 
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
+    while let Some(ch) = bytes.next() {
+        if ch == b'%' {
             // Collect the format specifier
-            let mut spec = String::new();
+            let mut spec = Vec::new();
             // Collect flags, width, precision
-            while let Some(&c) = chars.peek() {
-                if c == 's' || c == 'd' || c == 'i' || c == 'o' || c == 'x' || c == 'X' {
-                    break;
-                }
-                if c == '%' {
+            while let Some(&c) = bytes.peek() {
+                if matches!(c, b's' | b'd' | b'i' | b'o' | b'x' | b'X' | b'%') {
                     break;
                 }
                 spec.push(c);
-                chars.next();
+                bytes.next();
             }
-            match chars.next() {
-                Some('s') => {
+            match bytes.next() {
+                Some(b's') => {
                     let s = if string_arg_idx == 0 { path } else { name };
                     string_arg_idx += 1;
-                    result.push_str(s);
+                    result.extend_from_slice(s);
                 }
-                Some('d') | Some('i') => {
-                    // Parse width and precision from spec like "3.3", "04", "06"
-                    let formatted = format_int_spec(&spec, number);
-                    result.push_str(&formatted);
+                Some(b'd' | b'i') => {
+                    // Parse width and precision from spec like "3.3", "04", "06";
+                    // only its digits are read.
+                    let formatted = format_int_spec(&String::from_utf8_lossy(&spec), number);
+                    result.extend_from_slice(formatted.as_bytes());
                 }
-                Some('%') => {
-                    result.push('%');
+                Some(b'%') => {
+                    result.push(b'%');
                 }
                 Some(c) => {
-                    result.push('%');
-                    result.push_str(&spec);
+                    result.push(b'%');
+                    result.extend_from_slice(&spec);
                     result.push(c);
                 }
                 None => {
-                    result.push('%');
-                    result.push_str(&spec);
+                    result.push(b'%');
+                    result.extend_from_slice(&spec);
                 }
             }
         } else {
@@ -903,8 +927,8 @@ impl DriverAttributes {
         params: &NDArrayDriverParams,
     ) -> AsynResult<()> {
         let file_param = port_base
-            .get_string_param(params.attributes_file, 0)
-            .map(octet_text)?;
+            .get_string_param(params.attributes_file, 0)?
+            .to_vec();
 
         // Clear any existing attributes (C++ clears unconditionally first).
         self.clear();
@@ -917,11 +941,14 @@ impl DriverAttributes {
             return Ok(());
         }
 
-        // The parameter is inline XML if it contains the root element.
-        let xml = if file_param.contains("<Attributes>") {
-            file_param.into_bytes()
+        // The parameter is inline XML if it contains the root element. A file
+        // name has no '<', which one memchr pass (`contains(&u8)`) rules out.
+        const ROOT: &[u8] = b"<Attributes>";
+        let xml = if file_param.contains(&b'<') && file_param.windows(ROOT.len()).any(|w| w == ROOT)
+        {
+            file_param
         } else {
-            match std::fs::read(&file_param) {
+            match std::fs::read(os_path(&file_param)) {
                 Ok(s) => s,
                 Err(_) => {
                     port_base.set_int32_param(
@@ -931,7 +958,10 @@ impl DriverAttributes {
                     )?;
                     return Err(asyn_rs::error::AsynError::Status {
                         status: asyn_rs::error::AsynStatus::Error,
-                        message: format!("readNDAttributesFile: cannot open {file_param}"),
+                        message: format!(
+                            "readNDAttributesFile: cannot open {}",
+                            String::from_utf8_lossy(&file_param)
+                        ),
                     });
                 }
             }
@@ -939,9 +969,8 @@ impl DriverAttributes {
 
         let macros = port_base
             .get_string_param(params.attributes_macros, 0)
-            .map(octet_text)
             .unwrap_or_default();
-        let xml = expand_attribute_macros(port_base, xml, &macros);
+        let xml = expand_attribute_macros(port_base, xml, macros);
 
         match parse_attributes_xml(&xml, &self.functions) {
             Ok(attrs) => {
@@ -1212,19 +1241,23 @@ fn read_as(
 /// undefined macro C instead fails the load with NDAttributesMacroError
 /// (:382-384). `macExpandString` reads `buffer.c_str()`, so only the bytes
 /// before the first NUL are expanded and passed on.
-fn expand_attribute_macros(port_base: &PortDriverBase, xml: Vec<u8>, macros: &str) -> Vec<u8> {
+fn expand_attribute_macros(port_base: &PortDriverBase, xml: Vec<u8>, macros: &[u8]) -> Vec<u8> {
     use epics_libcom_rs::runtime::log::errlog_printf;
-    use epics_libcom_rs::runtime::mac_lib::{MacroExpandOptions, MacroTable, macro_defn_pairs};
+    use epics_libcom_rs::runtime::mac_lib::{
+        MacroDefs, MacroExpandOptions, MacroTable, macro_defn_pairs_bytes,
+    };
 
     if macros.is_empty() {
         return xml;
     }
     // A name with no `=` is a deletion, which has nothing to delete in a
     // handle created for this one call.
-    let defs: Vec<(String, String)> = macro_defn_pairs(macros)
-        .into_iter()
-        .filter_map(|(name, value)| value.map(|v| (name, v)))
-        .collect();
+    let mut defs = MacroDefs::new();
+    for (name, value) in macro_defn_pairs_bytes(macros) {
+        if let Some(value) = value {
+            defs.put(name, value);
+        }
+    }
     let c_str = &xml[..xml.iter().position(|&b| b == 0).unwrap_or(xml.len())];
     let (expansion, notices) =
         MacroTable::new(defs, MacroExpandOptions::default()).expand_bytes_deferred(c_str);
@@ -1247,14 +1280,12 @@ pub(crate) fn check_path(
     port_base: &mut PortDriverBase,
     params: &NDArrayDriverParams,
 ) -> AsynResult<bool> {
-    let mut path = port_base
-        .get_string_param(params.file_path, 0)
-        .map(octet_text)?;
+    let mut path = port_base.get_string_param(params.file_path, 0)?.to_vec();
     if path.is_empty() {
         return Ok(true);
     }
 
-    let exists = check_path_str(&mut path);
+    let exists = check_path_bytes(&mut path);
     port_base.set_string_param(params.file_path, 0, path)?;
     port_base.set_int32_param(params.file_path_exists, 0, exists as i32)?;
     Ok(exists)
@@ -1296,11 +1327,14 @@ pub(crate) fn write_octet_rules(
             let missing = |base: &mut PortDriverBase| matches!(check_path(base, &p), Ok(false));
             if missing(base) {
                 let depth = base.get_int32_param(p.create_dir, 0).unwrap_or(0);
-                let _ = NDArrayDriverBase::create_file_path(&octet_text(text), depth);
+                let _ = NDArrayDriverBase::create_file_path(text, depth);
                 if missing(base) {
                     return Err(asyn_rs::error::AsynError::Status {
                         status: asyn_rs::error::AsynStatus::Error,
-                        message: format!("checkPath: {} does not exist", octet_text(text)),
+                        message: format!(
+                            "checkPath: {} does not exist",
+                            String::from_utf8_lossy(text)
+                        ),
                     });
                 }
             }
@@ -1876,7 +1910,8 @@ impl NDArrayDriverBase {
     /// Matches C++ `asynNDArrayDriver::createFileName` which uses
     /// `epicsSnprintf(fullFileName, maxChars, fileTemplate, filePath, fileName, fileNumber)`.
     /// The template is a C printf format string, e.g., `"%s%s_%3.3d.dat"`.
-    pub fn create_file_name(&mut self) -> AsynResult<String> {
+    /// The name is bytes, as C's `char *fullFileName` is.
+    pub fn create_file_name(&mut self) -> AsynResult<Vec<u8>> {
         // asynNDArrayDriver.cpp:203 — createFileName calls checkPath() before
         // reading any parameter, so FilePath is normalized (trailing separator
         // written back to the parameter) and FilePathExists refreshed on every
@@ -1885,15 +1920,7 @@ impl NDArrayDriverBase {
         // status here, so a missing directory does not abort the name.
         self.check_path()?;
 
-        // An octet parameter is bytes; a file name is text. Decode here, at
-        // the one place these three become a path.
-        let path = octet_text(self.port_base.get_string_param(self.params.file_path, 0)?);
-        let name = octet_text(self.port_base.get_string_param(self.params.file_name, 0)?);
         let number = self.port_base.get_int32_param(self.params.file_number, 0)?;
-        let template = octet_text(
-            self.port_base
-                .get_string_param(self.params.file_template, 0)?,
-        );
         let auto_increment = self
             .port_base
             .get_int32_param(self.params.auto_increment, 0)
@@ -1902,7 +1929,13 @@ impl NDArrayDriverBase {
         // C parity: an empty FILE_TEMPLATE is passed straight to epicsSnprintf,
         // which yields an empty string. Do NOT fabricate a default template.
         // sprintf_template handles the empty case correctly (no specifiers).
-        let full = sprintf_template(&template, &path, &name, number);
+        let full = sprintf_template(
+            self.port_base
+                .get_string_param(self.params.file_template, 0)?,
+            self.port_base.get_string_param(self.params.file_path, 0)?,
+            self.port_base.get_string_param(self.params.file_name, 0)?,
+            number,
+        );
 
         self.port_base
             .set_string_param(self.params.full_file_name, 0, &full)?;
@@ -1947,28 +1980,21 @@ impl NDArrayDriverBase {
     /// to already exist). A `path_depth` of 0 is a no-op; a negative
     /// `path_depth` counts from the end (`num_parts + path_depth`, clamped to a
     /// minimum of 1). `EEXIST` is not an error.
-    pub fn create_file_path(path: &str, path_depth: i32) -> AsynResult<()> {
+    pub fn create_file_path(path: impl AsRef<[u8]>, path_depth: i32) -> AsynResult<()> {
         if path_depth == 0 {
             return Ok(());
         }
 
         // Leading prefix to preserve verbatim: an optional Windows drive
         // designator ("C:") plus any leading path separators.
-        let bytes: Vec<char> = path.chars().collect();
-        let mut i = 0usize;
-        let mut prefix = String::new();
-        if bytes.len() >= 2 && bytes[1] == ':' {
-            prefix.push(bytes[0]);
-            prefix.push(':');
-            i = 2;
-        }
-        while i < bytes.len() && (bytes[i] == '/' || bytes[i] == '\\') {
-            prefix.push(bytes[i]);
+        let bytes = path.as_ref();
+        let is_sep = |b: &u8| matches!(b, b'/' | b'\\');
+        let mut i = if bytes.get(1) == Some(&b':') { 2 } else { 0 };
+        while bytes.get(i).is_some_and(is_sep) {
             i += 1;
         }
-
-        let rest: String = bytes[i..].iter().collect();
-        let parts: Vec<&str> = rest.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        let (prefix, rest) = bytes.split_at(i);
+        let parts: Vec<&[u8]> = rest.split(is_sep).filter(|p| !p.is_empty()).collect();
         let num_parts = parts.len() as i32;
 
         let mut depth = path_depth;
@@ -1979,17 +2005,17 @@ impl NDArrayDriverBase {
             }
         }
 
-        let mut next_dir = prefix;
+        let mut next_dir = prefix.to_vec();
         for (idx, part) in parts.iter().enumerate() {
-            next_dir.push_str(part);
+            next_dir.extend_from_slice(part);
             if idx as i32 >= depth {
-                match std::fs::create_dir(&next_dir) {
+                match std::fs::create_dir(os_path(&next_dir)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e.into()),
                 }
             }
-            next_dir.push('/');
+            next_dir.push(DELIM);
         }
         Ok(())
     }
@@ -2890,7 +2916,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let name = drv.create_file_name().unwrap();
-        assert_eq!(name, "");
+        assert_eq!(name, b"");
     }
 
     #[test]
@@ -2923,7 +2949,7 @@ pub(crate) mod tests {
         // Windows), so the joined name carries `\` there — build the expected
         // with MAIN_SEPARATOR like the sibling checkPath tests.
         let sep = std::path::MAIN_SEPARATOR;
-        assert_eq!(name, format!("/tmp{sep}test_042.dat"));
+        assert_eq!(name, format!("/tmp{sep}test_042.dat").as_bytes());
     }
 
     #[test]
@@ -2962,7 +2988,11 @@ pub(crate) mod tests {
 
         let name = drv.create_file_name().unwrap();
         let expected = format!("{}{}img_042.dat", no_sep, std::path::MAIN_SEPARATOR);
-        assert_eq!(name, expected, "createFileName must run checkPath first");
+        assert_eq!(
+            name,
+            expected.as_bytes(),
+            "createFileName must run checkPath first"
+        );
 
         // checkPath also writes the normalized path back to the parameter and
         // refreshes FilePathExists (asynNDArrayDriver.cpp:107-108).
@@ -4337,6 +4367,118 @@ pub(crate) mod tests {
                 .get_int32_param(drv.params.file_path_exists, 0)
                 .unwrap(),
             0
+        );
+    }
+
+    #[cfg(unix)]
+    fn raw_temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ad_core_rs_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_path_and_file_name_keep_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let base = raw_temp_dir("raw_path");
+        let mut path = base.as_os_str().as_bytes().to_vec();
+        path.extend_from_slice(b"/d\xe9/");
+        drv.port_base
+            .set_int32_param(drv.params.create_dir, 0, 1)
+            .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.file_name, 0, b"f\xe9")
+            .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.file_template, 0, "%s%s")
+            .unwrap();
+        drv.write_octet(&AsynUser::new(drv.params.file_path), &path)
+            .unwrap();
+        assert!(base.join(std::ffi::OsStr::from_bytes(b"d\xe9")).is_dir());
+        assert_eq!(
+            drv.port_base
+                .get_string_param(drv.params.file_path, 0)
+                .unwrap(),
+            path.as_slice()
+        );
+        drv.create_file_name().unwrap();
+        assert_eq!(
+            drv.port_base
+                .get_string_param(drv.params.full_file_name, 0)
+                .unwrap(),
+            [path.as_slice(), b"f\xe9"].concat().as_slice()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_nd_attributes_file_opens_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let base = raw_temp_dir("raw_attrs");
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join(std::ffi::OsStr::from_bytes(b"a\xe9.xml"));
+        std::fs::write(
+            &file,
+            r#"<Attributes><Attribute name="A" type="CONST" source="x"/></Attributes>"#,
+        )
+        .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.attributes_file, 0, file.as_os_str().as_bytes())
+            .unwrap();
+        drv.read_nd_attributes_file().unwrap();
+        assert!(drv.attributes().get("A").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_read_nd_attributes_file_expands_non_utf8_macro_bytes() {
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        drv.port_base
+            .set_string_param(drv.params.attributes_macros, 0, b"V=\xe9")
+            .unwrap();
+        drv.port_base
+            .set_string_param(
+                drv.params.attributes_file,
+                0,
+                r#"<?xml version="1.0" encoding="ISO-8859-1"?><Attributes><Attribute name="A" type="CONST" source="$(V)"/></Attributes>"#,
+            )
+            .unwrap();
+        drv.read_nd_attributes_file().unwrap();
+        assert_eq!(
+            drv.attributes().get("A").unwrap().value,
+            NDAttrValue::String("\u{e9}".into())
         );
     }
 }

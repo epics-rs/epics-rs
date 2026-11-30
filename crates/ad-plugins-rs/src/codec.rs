@@ -1995,7 +1995,7 @@ impl NDPluginProcess for CodecProcessor {
             updates.push(ParamUpdate::Octet {
                 reason: idx,
                 addr: 0,
-                value: error,
+                value: error.into(),
             });
         }
 
@@ -3157,7 +3157,7 @@ mod tests {
             .find_map(|u| match u {
                 ParamUpdate::Octet {
                     reason: 13, value, ..
-                } => Some(value.clone()),
+                } => String::from_utf8(value.clone()).ok(),
                 _ => None,
             })
             .expect("CodecError posted");
@@ -3505,7 +3505,7 @@ mod tests {
             .find_map(|u| match u {
                 ParamUpdate::Octet {
                     reason: 13, value, ..
-                } => Some(value.clone()),
+                } => String::from_utf8(value.clone()).ok(),
                 _ => None,
             })
             .expect("CodecError posted");
@@ -4122,7 +4122,7 @@ mod tests {
         updates.iter().find_map(|u| match u {
             ParamUpdate::Octet {
                 reason: r, value, ..
-            } if *r == reason => Some(value.clone()),
+            } if *r == reason => String::from_utf8(value.clone()).ok(),
             _ => None,
         })
     }

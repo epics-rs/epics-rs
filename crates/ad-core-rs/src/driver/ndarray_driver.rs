@@ -99,6 +99,9 @@ pub(crate) fn check_path_bytes(file_path: &mut Vec<u8>) -> bool {
 /// document with libxml, requires the root element `<Attributes>`, and takes
 /// each of its element children, whatever their name, as one
 /// `<Attribute name="..." source="..." type="..." description="..." .../>`.
+/// Each attribute is pushed onto `out` as it is read: C adds each to its
+/// list before reading the next and returns at the first bad one
+/// (:401-473), so those before it stay loaded.
 /// The `type` attribute selects the [`NDAttrSource`]; C++
 /// `NDAttribute::attrSourceString` defines the canonical uppercase names
 /// `PARAM`, `EPICS_PV`, `FUNCTION`, `CONST` — the match is case-insensitive so
@@ -117,9 +120,9 @@ pub(crate) fn check_path_bytes(file_path: &mut Vec<u8>) -> bool {
 fn parse_attributes_xml(
     xml: impl AsRef<[u8]>,
     registry: &std::sync::Arc<NDAttributeFunctionRegistry>,
-) -> Result<Vec<NDAttribute>, String> {
+    out: &mut Vec<NDAttribute>,
+) -> Result<(), String> {
     let doc = crate::xml::parse(xml.as_ref(), Front::Tree).map_err(|e| e.0)?;
-    let mut out = Vec::new();
     let mut depth = 0usize;
     for token in doc.tokens() {
         let tag = match token {
@@ -235,7 +238,7 @@ fn parse_attributes_xml(
 
         out.push(attr);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Parse a C printf-style template with two `%s` and one `%d`-like specifier.
@@ -972,22 +975,26 @@ impl DriverAttributes {
             .unwrap_or_default();
         let xml = expand_attribute_macros(port_base, xml, macros);
 
-        match parse_attributes_xml(&xml, &self.functions) {
-            Ok(attrs) => {
-                let sources = Arc::make_mut(&mut self.param_sources);
-                for attr in attrs {
-                    if attr.param_source().is_some()
-                        && let Some(src) = &attr.source_impl
-                    {
-                        sources.push(Arc::clone(src));
-                    }
-                    self.list.add(attr);
-                }
-                let unfed = self.feed_epics_pv_attributes();
-                if unfed.is_empty() {
-                    port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
-                    return Ok(());
-                }
+        let mut read = Vec::new();
+        let parsed = parse_attributes_xml(&xml, &self.functions, &mut read);
+        let sources = Arc::make_mut(&mut self.param_sources);
+        for attr in read {
+            if attr.param_source().is_some()
+                && let Some(src) = &attr.source_impl
+            {
+                sources.push(Arc::clone(src));
+            }
+            self.list.add(attr);
+        }
+        // The EPICS_PV attributes kept before a bad one are live in C too: the
+        // PVAttribute constructor connects its channel.
+        let unfed = self.feed_epics_pv_attributes();
+        match parsed {
+            Ok(()) if unfed.is_empty() => {
+                port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
+                Ok(())
+            }
+            Ok(()) => {
                 port_base.set_int32_param(
                     params.attributes_status,
                     0,
@@ -3376,20 +3383,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// C adds each attribute to pAttributeList as it reads it and returns
+    /// asynError at the first bad one (asynNDArrayDriver.cpp:401-406), so the
+    /// attributes before it stay loaded and are attached to every frame.
+    #[test]
+    fn test_read_nd_attributes_file_keeps_the_attributes_before_a_bad_one() {
+        let mut drv = NDArrayDriverBase::new(
+            "RVPART",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let xml = r#"<Attributes>
+            <Attribute name="A" type="CONST" source="x"/>
+            <Attribute type="CONST" source="y"/>
+            <Attribute name="C" type="CONST" source="z"/>
+        </Attributes>"#;
+        let file = drv.params.attributes_file;
+        drv.port_base.set_string_param(file, 0, xml).unwrap();
+        assert!(drv.read_nd_attributes_file().is_err());
+        let names: Vec<String> = drv.attributes().iter().map(|a| a.name.clone()).collect();
+        assert_eq!(names, ["A"]);
+        assert_eq!(
+            drv.port_base
+                .get_int32_param(drv.params.attributes_status, 0)
+                .unwrap(),
+            ATTR_STATUS_XML_SYNTAX_ERROR
+        );
+    }
+
+    /// Every attribute of a file that loads whole; the error of one that
+    /// does not.
+    pub(super) fn parse_all(xml: impl AsRef<[u8]>) -> Result<Vec<NDAttribute>, String> {
+        let mut attrs = Vec::new();
+        parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new(), &mut attrs).map(|()| attrs)
+    }
+
     fn attribute_names(xml: &str) -> Result<Vec<String>, String> {
-        parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new())
-            .map(|attrs| attrs.into_iter().map(|a| a.name).collect())
+        parse_all(xml).map(|attrs| attrs.into_iter().map(|a| a.name).collect())
     }
 
     /// ADCore's own example file, whose root `<Attributes` carries namespace
     /// attributes.
     #[test]
     fn test_parse_attributes_xml_reads_the_adcore_example() {
-        let attrs = parse_attributes_xml(
-            include_str!("testdata/example_attributes.xml"),
-            &NDAttributeFunctionRegistry::new(),
-        )
-        .unwrap();
+        let attrs = parse_all(include_str!("testdata/example_attributes.xml")).unwrap();
         let names: Vec<&str> = attrs.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3426,12 +3467,11 @@ pub(crate) mod tests {
     /// `type` is its own attribute, not the tail of `dbrtype` or `datatype`.
     #[test]
     fn test_parse_attributes_xml_reads_attributes_in_any_order() {
-        let attrs = parse_attributes_xml(
+        let attrs = parse_all(
             r#"<Attributes>
                 <Attribute name="T" dbrtype="DBR_DOUBLE" type="EPICS_PV" source="pv"/>
                 <Attribute name="G" datatype="INT" type="PARAM" source="GAIN"/>
             </Attributes>"#,
-            &NDAttributeFunctionRegistry::new(),
         )
         .unwrap();
         assert!(matches!(attrs[0].source, NDAttrSource::EpicsPV(_)));
@@ -3442,12 +3482,11 @@ pub(crate) mod tests {
     /// `>` inside a value, a line break before the first attribute.
     #[test]
     fn test_parse_attributes_xml_reads_values_as_libxml_does() {
-        let attrs = parse_attributes_xml(
+        let attrs = parse_all(
             "<Attributes>\
                 <Attribute\n name='A' type='CONST' source='a&amp;b' description='x &lt; y'/>\
                 <Attribute name=\"B\" type=\"CONST\" source=\"a>b\"/>\
             </Attributes>",
-            &NDAttributeFunctionRegistry::new(),
         )
         .unwrap();
         assert_eq!(attrs[0].source.source_string(), "a&b");
@@ -3484,11 +3523,7 @@ pub(crate) mod tests {
                 format!(r#"<Attribute name="A{i}" type="PARAM" source="GAIN" addr="{a}"/>"#)
             })
             .collect();
-        let attrs = parse_attributes_xml(
-            format!("<Attributes>{xml}</Attributes>"),
-            &NDAttributeFunctionRegistry::new(),
-        )
-        .unwrap();
+        let attrs = parse_all(format!("<Attributes>{xml}</Attributes>")).unwrap();
         let addrs: Vec<i32> = attrs
             .iter()
             .map(|a| a.param_source().unwrap().addr)
@@ -4485,8 +4520,6 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod review_c3 {
-    use super::*;
-
     // C: the defaulted xmlns:p binds p on each <Attribute>, so xmlGetProp
     // (asynNDArrayDriver.cpp:402) reads p:name as name. Base's xml_attr read
     // it too.
@@ -4494,7 +4527,7 @@ mod review_c3 {
     fn review_parse_attributes_xml_reads_a_dtd_bound_prefix_as_xmlgetprop() {
         let xml = r#"<!DOCTYPE Attributes [<!ATTLIST Attribute xmlns:p CDATA "u">]>
 <Attributes><Attribute p:name="A" type="CONST" source="1"/></Attributes>"#;
-        let attrs = parse_attributes_xml(xml, &NDAttributeFunctionRegistry::new()).unwrap();
+        let attrs = super::tests::parse_all(xml).unwrap();
         assert_eq!(attrs[0].name, "A");
     }
 }

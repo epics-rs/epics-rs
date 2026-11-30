@@ -19594,8 +19594,19 @@ mod bind_tcp_set_tests {
         let (listeners, bound) = bind_tcp_set(vec![LO, LO2], port).await.expect("bind");
         assert_ne!(bound, port);
         assert_eq!(ports(&listeners), [(LO, bound), (LO2, bound)]);
-        // The first interface's socket on the old number was released.
-        std::net::TcpListener::bind((LO, port)).expect("old number free on LO");
+        // The first interface's socket on the old number was closed. Not a
+        // rebind: a child another test spawns holds a copy of the socket until
+        // its exec, and only the last copy's close resets a queued dial.
+        match std::net::TcpStream::connect((LO, port)) {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
+            Ok(mut c) => {
+                c.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
+                crate::server::blocking_serving::tests::assert_listener_closed(
+                    &mut c,
+                    "the old number on LO",
+                );
+            }
+        }
     }
 
     /// Skipping an address that is no interface restarts the set on an

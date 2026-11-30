@@ -694,19 +694,43 @@ struct DetectorDataset {
     extent: Vec<usize>,
 }
 
-/// Frames not yet written to one dataset, as the little-endian words the
-/// dataset stores, back to back in one buffer that `clear` keeps, so a
-/// steady stream writes them without a buffer per frame.
-#[derive(Default)]
+/// Frames not yet written to one dataset, each the open-time frame as the
+/// little-endian words the dataset stores, back to back in one buffer that
+/// `clear` keeps, so a steady stream writes them without a buffer per frame.
 struct FrameBand {
     bytes: Vec<u8>,
     frames: usize,
+    /// Elements of the open-time frame, and bytes of each on disk.
+    elements: usize,
+    stored: usize,
 }
 
 impl FrameBand {
-    fn push(&mut self, data: &NDDataBuffer, stored: usize) {
-        extend_le(data, stored, &mut self.bytes);
+    fn new(shape: &OpenShape) -> Self {
+        Self {
+            bytes: Vec::new(),
+            frames: 0,
+            elements: shape.frame_dims.iter().product(),
+            stored: shape.elem_size,
+        }
+    }
+
+    /// Stage the open-time frame from the front of `data`, as C's `H5Dwrite`
+    /// of the open-time memspace reads it: isFrameValid checks only element
+    /// width and X/Y size (NDPluginFile.cpp:665-703), so a frame larger in
+    /// another dimension gets here. A shorter one, which `H5Dwrite` would
+    /// read past, is refused.
+    fn push(&mut self, data: &NDDataBuffer) -> ADResult<()> {
+        if data.len() < self.elements {
+            return Err(ADError::UnsupportedConversion(format!(
+                "HDF5 frame of {} elements is shorter than the open-time frame of {}",
+                data.len(),
+                self.elements
+            )));
+        }
+        extend_le(data, self.elements, self.stored, &mut self.bytes);
         self.frames += 1;
+        Ok(())
     }
 
     fn clear(&mut self) {
@@ -726,9 +750,9 @@ impl FrameBand {
         &self.bytes
     }
 
-    /// The bytes of frame `f`; every frame of a band has the same size.
+    /// The bytes of frame `f`.
     fn frame(&self, f: usize) -> &[u8] {
-        let size = self.bytes.len() / self.frames;
+        let size = self.elements * self.stored;
         &self.bytes[f * size..(f + 1) * size]
     }
 }
@@ -1989,12 +2013,9 @@ impl Hdf5Writer {
     /// frame when there is no leading axis). The frame is split into tiles of
     /// the frame chunk, `ceil(dim/chunk)` along each frame axis; edge tiles and
     /// a partial final band (fewer than `fc` frames) are zero-padded. Coords
-    /// are in chunk units, row-major: `leading_coords ++ tile_coords`. Each
-    /// frame is read as the open-time frame `frame_dims`, the leading bytes of
-    /// a larger one, as C's `H5Dwrite` of the open-time memspace reads it; no
-    /// frame is shorter. When the tile is the whole frame, a full band of
-    /// open-time frames already is the chunk and is written from its own
-    /// buffer.
+    /// are in chunk units, row-major: `leading_coords ++ tile_coords`. When the
+    /// tile is the whole frame, a full band already is the chunk and is
+    /// written from its own buffer.
     fn band_chunk_writes<'a>(
         leading_coords: &[usize],
         frames: &'a FrameBand,
@@ -2005,8 +2026,7 @@ impl Hdf5Writer {
         let lead = leading_coords.len();
         let fc = Self::frames_per_chunk(chunk, lead);
         let tile = &chunk[lead..];
-        let frame_len = frame_dims.iter().product::<usize>() * elem_size;
-        if tile == frame_dims && frames.len() == fc && frames.bytes().len() == fc * frame_len {
+        if tile == frame_dims && frames.len() == fc {
             let mut coords = leading_coords.to_vec();
             coords.resize(chunk.len(), 0);
             return vec![(coords, std::borrow::Cow::Borrowed(frames.bytes()))];
@@ -2280,7 +2300,7 @@ impl Hdf5Writer {
             compression_dropped,
             grid,
             perf,
-            frame: FrameBand::default(),
+            frame: FrameBand::new(&shape),
             shape,
         });
         Ok(())
@@ -2764,7 +2784,7 @@ impl Hdf5Writer {
                 DetectorDataset {
                     ds,
                     frame_count: 0,
-                    frame_band: FrameBand::default(),
+                    frame_band: FrameBand::new(shape),
                     extent: vec![1; leading.as_ref().map_or(1, Vec::len)],
                 },
             );
@@ -2825,16 +2845,6 @@ impl Hdf5Writer {
         let Some(Hdf5Handle::Standard { shape, .. }) = &self.handle else {
             return Err(ADError::UnsupportedConversion("dataset not initialised".into()).into());
         };
-        let frame_dims = &shape.frame_dims;
-        let cur_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
-        if cur_dims != *frame_dims {
-            return Err(ADError::UnsupportedConversion(format!(
-                "HDF5 frame shape changed mid-stream: {:?} != {:?}",
-                cur_dims, frame_dims
-            ))
-            .into());
-        }
-
         // C resolves the destination first; its error returns without the
         // abort (NDFileHDF5.cpp:1467-1473).
         let dest_key = self.resolve_destination_key(array)?;
@@ -2852,7 +2862,7 @@ impl Hdf5Writer {
                 .check_positions(offsets, leaf)
                 .map_err(FrameError::Dataset)?;
         }
-        let chunk_bytes = self.direct_chunk(shape, array, frame_dims)?;
+        let chunk_bytes = self.direct_chunk(shape, array)?;
 
         let elem_size = shape.elem_size;
 
@@ -2932,7 +2942,9 @@ impl Hdf5Writer {
                         e
                     )))
                 })?;
-                det.frame_band.push(array.data(), elem_size);
+                det.frame_band
+                    .push(array.data())
+                    .map_err(FrameError::Dataset)?;
                 let written = Self::write_frame_slice(
                     &det.ds,
                     &coords,
@@ -2950,7 +2962,9 @@ impl Hdf5Writer {
                 // tiles; close_file flushes the partial final band. Unbanded,
                 // every leading chunk is 1, so `fc == 1` and each frame is
                 // placed at its coordinates.
-                det.frame_band.push(array.data(), elem_size);
+                det.frame_band
+                    .push(array.data())
+                    .map_err(FrameError::Dataset)?;
                 if det.frame_band.len() >= fc {
                     let leading_coords = if banded { vec![frame_idx / fc] } else { coords };
                     Self::flush_band(
@@ -3571,26 +3585,36 @@ impl Hdf5Writer {
     /// C `verifyChunking` (NDFileHDF5Dataset.cpp:191-230) and the chunk C's
     /// `H5Dwrite_chunk` stores (:291-329): a compressed frame is
     /// direct-chunk-written only when its codec equals the dataset's, one
-    /// chunk is exactly one frame and no extraDimChunk param is over 1, even
+    /// chunk is exactly one open-time frame, the frame has the open-time dims
+    /// on its own axes (:211-216) and no extraDimChunk param is over 1, even
     /// one its axis clamps to 1 (:224-229); any other compressed frame is
-    /// refused (:343-348). `None` for an uncompressed frame, which goes through the
-    /// dataset's filter as C's H5Dwrite does.
+    /// refused (:343-348). `None` for an uncompressed frame, which goes
+    /// through the dataset's filter as C's H5Dwrite does.
+    ///
+    /// C wants only the chunk after the frame's last axis to be 1 (:204-209),
+    /// so it also takes a frame that drops trailing open-time axes; each one
+    /// dropped here must be 1, or the frame is not the whole chunk.
     fn direct_chunk(
         &self,
         shape: &OpenShape,
         array: &NDArray,
-        frame_dims: &[usize],
     ) -> Result<Option<Vec<u8>>, FrameError> {
         let Some(codec) = array.codec.as_ref() else {
             return Ok(None);
         };
-        let chunk = &shape.chunk;
+        let (chunk, frame_dims) = (&shape.chunk, &shape.frame_dims);
         let lead_n = chunk.len() - frame_dims.len();
         let one_frame = chunk[..lead_n].iter().all(|&c| c == 1)
             && chunk[lead_n..]
                 .iter()
                 .zip(frame_dims)
                 .all(|(&c, &d)| c == d.max(1))
+            && array.dims.len() <= frame_dims.len()
+            && frame_dims
+                .iter()
+                .rev()
+                .enumerate()
+                .all(|(i, &d)| array.dims.get(i).map_or(d == 1, |a| a.size == d))
             && !(self.multi_frame && shape.extra_dims.chunks.iter().any(|&c| c > 1));
         if !(one_frame && codecs_match(shape.codec.as_ref(), Some(codec))) {
             return Err(FrameError::Dataset(ADError::Reported {
@@ -3619,7 +3643,6 @@ impl Hdf5Writer {
                 "no SWMR writer open".into(),
             )));
         };
-        let frame_dims: Vec<usize> = array.dims.iter().rev().map(|d| d.size).collect();
         let offsets = self
             .frame_positions(&shape.extra_dims, array)
             .map_err(FrameError::Dataset)?;
@@ -3631,12 +3654,11 @@ impl Hdf5Writer {
                 .check_positions(offsets, leaf.unwrap_or_default())
                 .map_err(FrameError::Dataset)?;
         }
-        let chunk_bytes = self.direct_chunk(shape, array, &frame_dims)?;
+        let chunk_bytes = self.direct_chunk(shape, array)?;
 
         // This frame's 0-based odometer index (`frame_count` increments only
         // after `write_swmr` returns); read before the mutable handle borrow.
         let frame_idx = self.frame_count;
-        let stored_elem_size = shape.elem_size;
 
         let (writer, ds_index, grid, frame) = match self.handle {
             Some(Hdf5Handle::Swmr {
@@ -3700,7 +3722,7 @@ impl Hdf5Writer {
             // verbatim; serialize to LE explicitly (see `extend_le`) so the file
             // is portable.
             frame.clear();
-            frame.push(array.data(), stored_elem_size);
+            frame.push(array.data()).map_err(FrameError::Dataset)?;
             match (grid, leading_coords) {
                 // A chunk shared with other frames is patched, as on the
                 // standard path.
@@ -3729,19 +3751,6 @@ impl Hdf5Writer {
                 // Otherwise each frame is its own chunk(s), placed via
                 // `write_chunk_at` as the standard path's `flush_band` does.
                 (Some(g), Some(leading_coords)) => {
-                    // A frame that passes C's X/Y check (NDPluginFile.cpp:665-703)
-                    // may hold fewer elements than the open-time frame, which
-                    // C's `H5Dwrite` would read past.
-                    let frame_len = g.frame_dims.iter().product::<usize>() * g.elem_size;
-                    if frame.bytes().len() < frame_len {
-                        return Err(FrameError::Dataset(ADError::UnsupportedConversion(
-                            format!(
-                                "SWMR frame of {} bytes is shorter than the open-time frame of {} bytes",
-                                frame.bytes().len(),
-                                frame_len
-                            ),
-                        )));
-                    }
                     for (coords, tile) in Self::band_chunk_writes(
                         &leading_coords,
                         frame,
@@ -3957,28 +3966,29 @@ fn codec_chunk_bytes(codec: &Codec, uncompressed_total_bytes: usize, payload: &[
     }
 }
 
-/// Append `buf`'s elements to `out` as the little-endian words of `stored`
-/// bytes the dataset holds, each widened as [`widen_le`] widens.
+/// Append `buf`'s first `elements` elements to `out` as the little-endian
+/// words of `stored` bytes the dataset holds, each widened as [`widen_le`]
+/// widens.
 ///
 /// `rust-hdf5` records every numeric datatype as little-endian and copies the
 /// `&[u8]` it is given verbatim (`write_chunk_at`, SWMR `append_frame`), while
 /// `NDDataBuffer::as_u8_slice` is in host order, so on a big-endian host each
 /// element is swapped here.
-fn extend_le(buf: &NDDataBuffer, stored: usize, out: &mut Vec<u8>) {
+fn extend_le(buf: &NDDataBuffer, elements: usize, stored: usize, out: &mut Vec<u8>) {
     let data_type = buf.data_type();
     let native = data_type.element_size();
     if stored == native && cfg!(target_endian = "little") {
-        out.extend_from_slice(buf.as_u8_slice());
+        out.extend_from_slice(&buf.as_u8_slice()[..elements * native]);
         return;
     }
     let signed = matches!(
         data_type,
         NDDataType::Int8 | NDDataType::Int16 | NDDataType::Int32 | NDDataType::Int64
     );
-    out.reserve(buf.len() * stored);
+    out.reserve(elements * stored);
     macro_rules! put {
         ($v:expr) => {
-            for &x in $v {
+            for &x in &$v[..elements] {
                 let le = x.to_le_bytes();
                 out.extend_from_slice(&le);
                 let pad = if signed && le[native - 1] & 0x80 != 0 {
@@ -6067,7 +6077,7 @@ mod tests {
             let data_type = buf.data_type();
             for stored in data_type.element_size()..=8 {
                 let mut out = vec![0xAA];
-                extend_le(buf, stored, &mut out);
+                extend_le(buf, buf.len(), stored, &mut out);
                 let mut want = vec![0xAA];
                 want.extend(widen_le(nd_buffer_to_le_bytes(buf), data_type, stored));
                 assert_eq!(out, want, "{data_type:?} stored in {stored}");
@@ -12065,6 +12075,114 @@ mod tests {
     }
 
     #[test]
+    fn test_swmr_append_stores_the_open_time_prefix_of_a_larger_frame() {
+        let path = temp_path("hdf5_swmr_append_larger");
+        let mut writer = Hdf5Writer::new();
+        writer.set_swmr_mode(true);
+        writer.set_num_capture(2);
+        let first = seeded_u16(&[8, 6], 1);
+        let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        writer.open_file(&path, mode, &first).unwrap();
+        writer.write_file(&first).unwrap();
+        writer.write_file(&seeded_u16(&[8, 6, 3], 2)).unwrap();
+        writer.close_file().unwrap();
+
+        let mut reader = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+        let ds = "entry/instrument/detector/data";
+        assert_eq!(reader.dataset_shape(ds).unwrap(), vec![2, 6, 8]);
+        let data: Vec<u16> = reader.read_dataset(ds).unwrap();
+        let want: Vec<u16> = (0..48)
+            .map(|i| 1000 + i)
+            .chain((0..48).map(|i| 2000 + i))
+            .collect();
+        assert_eq!(data, want);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_swmr_append_refuses_a_smaller_frame() {
+        let path = temp_path("hdf5_swmr_append_smaller");
+        let mut writer = Hdf5Writer::new();
+        writer.set_swmr_mode(true);
+        writer.set_num_capture(2);
+        let first = seeded_u16(&[8, 6, 3], 1);
+        let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        writer.open_file(&path, mode, &first).unwrap();
+        writer.write_file(&first).unwrap();
+        let err = writer.write_file(&seeded_u16(&[8, 6], 2)).unwrap_err();
+        assert!(
+            err.to_string().contains("shorter than the open-time frame"),
+            "{err}"
+        );
+        writer.close_file().ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A standard writer whose frames go out one per chunk, two deep in a
+    /// band, or patched into a chunk the extra-dim grid shares.
+    fn standard_writer(case: &str) -> Hdf5Writer {
+        let mut writer = Hdf5Writer::new();
+        writer.set_num_capture(4);
+        match case {
+            "band" => writer.set_n_frames_chunks(2),
+            "shared" => {
+                writer.set_pos_running(false);
+                writer.set_n_extra_dims(1);
+                writer.set_extra_dim_size(0, 2);
+                writer.set_extra_dim_size(1, 2);
+                writer.set_extra_dim_chunk(1, 2);
+            }
+            _ => {}
+        }
+        writer
+    }
+
+    #[test]
+    fn test_standard_stores_the_open_time_prefix_of_a_larger_frame() {
+        for case in ["frame", "band", "shared"] {
+            let path = temp_path(&format!("hdf5_std_larger_{case}"));
+            let mut writer = standard_writer(case);
+            let first = seeded_u16(&[8, 6], 1);
+            let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            writer.open_file(&path, mode, &first).unwrap();
+            writer.write_file(&first).unwrap();
+            writer.write_file(&seeded_u16(&[8, 6, 3], 2)).unwrap();
+            writer.close_file().unwrap();
+
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+            assert!(ds.shape().ends_with(&[2, 6, 8]), "{case}: {:?}", ds.shape());
+            let data = ds.read_raw::<u16>().unwrap();
+            let want: Vec<u16> = (0..48)
+                .map(|i| 1000 + i)
+                .chain((0..48).map(|i| 2000 + i))
+                .collect();
+            assert_eq!(data[..96], want[..], "{case}");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn test_standard_refuses_a_smaller_frame() {
+        for case in ["frame", "band", "shared"] {
+            let path = temp_path(&format!("hdf5_std_smaller_{case}"));
+            let mut writer = standard_writer(case);
+            let first = seeded_u16(&[8, 6, 3], 1);
+            let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            writer.open_file(&path, mode, &first).unwrap();
+            writer.write_file(&first).unwrap();
+            let err = writer.write_file(&seeded_u16(&[8, 6], 2)).unwrap_err();
+            assert!(err.is_aborted(), "{case}: {err}");
+            assert!(
+                err.to_string().contains("shorter than the open-time frame"),
+                "{case}: {err}"
+            );
+            writer.close_file().ok();
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
     fn test_swmr_streaming() {
         let path = temp_path("hdf5_swmr");
         let mut writer = Hdf5Writer::new();
@@ -14201,6 +14319,79 @@ mod tests {
             Ok(())
         );
         assert_eq!(write(NDFileMode::Stream, &|_| {}), Ok(()));
+    }
+
+    /// `verifyChunking` compares the frame's dims with the chunk's and wants
+    /// the frame-axis chunk after them to be 1 (NDFileHDF5Dataset.cpp:204-216),
+    /// so a compressed frame that gains an axis is refused, even one whose
+    /// dims are a whole multi-frame chunk, or with more axes than the chunk.
+    #[test]
+    fn a_compressed_frame_that_gains_an_axis_is_refused() {
+        let lz4 =
+            |dims: &[usize]| Arc::new(crate::codec::compress_lz4(&seeded_u16(dims, 1)).unwrap());
+        for swmr in [false, true] {
+            for (frames_chunk, dims) in [(1, &[8, 6, 1][..]), (1, &[8, 6, 3, 2]), (3, &[8, 6, 3])] {
+                let path = temp_path(&format!("hdf5_comp_axis_{swmr}_{}", dims.len()));
+                let mut writer = Hdf5Writer::new();
+                writer.set_swmr_mode(swmr);
+                writer.set_num_capture(4);
+                writer.set_n_frames_chunks(frames_chunk);
+                let first = lz4(&[8, 6]);
+                let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                writer.open_file(&path, mode, &first).unwrap();
+                let err = writer.write_file(&lz4(dims)).unwrap_err();
+                assert_eq!(
+                    err.lines(),
+                    [MISMATCHED, ABORTING],
+                    "swmr={swmr} dims={dims:?}"
+                );
+                writer.close_file().ok();
+                std::fs::remove_file(&path).ok();
+            }
+        }
+    }
+
+    /// `verifyChunking` takes a frame that drops the open-time axes after
+    /// its own (NDFileHDF5Dataset.cpp:204-216); one whose dropped axes are 1
+    /// is the whole chunk and is stored, any other is refused.
+    #[test]
+    fn a_compressed_frame_that_drops_a_unit_axis_is_stored() {
+        let lz4 = |dims: &[usize], seed| {
+            Arc::new(crate::codec::compress_lz4(&seeded_u16(dims, seed)).unwrap())
+        };
+        let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        for swmr in [false, true] {
+            let path = temp_path(&format!("hdf5_comp_drop_{swmr}"));
+            let mut writer = Hdf5Writer::new();
+            writer.set_swmr_mode(swmr);
+            writer.set_num_capture(4);
+            let first = lz4(&[8, 6, 1], 1);
+            writer.open_file(&path, mode, &first).unwrap();
+            writer.write_file(&first).unwrap();
+            writer.write_file(&lz4(&[8, 6], 2)).unwrap();
+            writer.close_file().unwrap();
+            let h5 = H5File::open(&path).unwrap();
+            let ds = h5.dataset("entry/instrument/detector/data").unwrap();
+            assert_eq!(ds.shape(), [2, 1, 6, 8], "swmr={swmr}");
+            let want: Vec<u16> = (0..48).map(|i| 1000 + i).chain(2000..2048).collect();
+            assert_eq!(ds.read_raw::<u16>().unwrap(), want, "swmr={swmr}");
+            std::fs::remove_file(&path).ok();
+
+            for open in [&[8, 6, 3][..], &[8, 6, 1, 2]] {
+                let mut writer = Hdf5Writer::new();
+                writer.set_swmr_mode(swmr);
+                writer.set_num_capture(4);
+                writer.open_file(&path, mode, &lz4(open, 1)).unwrap();
+                let err = writer.write_file(&lz4(&[8, 6], 2)).unwrap_err();
+                assert_eq!(
+                    err.lines(),
+                    [MISMATCHED, ABORTING],
+                    "swmr={swmr} open={open:?}"
+                );
+                writer.close_file().ok();
+                std::fs::remove_file(&path).ok();
+            }
+        }
     }
 
     fn renamed(mut a: NDArray, name: &str) -> NDArray {

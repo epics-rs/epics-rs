@@ -487,6 +487,14 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_text_put_into_a_structured_value_is_refused.rs",
+    ),
+    (
+        "epics-pva-rs",
+        "tests/integration/a_typed_value_put_leaves_absent_members_alone.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/create_channel_backpressure.rs",
     ),
     ("epics-pva-rs", "tests/integration/heartbeat_echo.rs"),

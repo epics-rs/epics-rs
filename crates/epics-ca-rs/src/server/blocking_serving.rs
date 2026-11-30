@@ -375,7 +375,7 @@ fn serving_thread<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use source_guard::{Comments, production};
 
     /// An ephemeral request is answered with the ports it got, as the async
@@ -470,6 +470,22 @@ mod tests {
             .expect("every serving thread ends on shutdown");
     }
 
+    /// `c`, a client waiting in a listener's backlog, finds that listener
+    /// closed: closing it resets the clients it holds, where accepting and
+    /// closing one ends its stream, and a read that times out found it still
+    /// open. `c` must have sent nothing, as a close with bytes unread resets
+    /// too.
+    pub(crate) fn assert_listener_closed(c: &mut std::net::TcpStream, what: &str) {
+        use std::io::Read;
+        let read = c.read(&mut [0u8; 1]);
+        assert!(
+            matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+                // Not measured on Windows, so an end of stream still counts there.
+                || (cfg!(windows) && matches!(&read, Ok(0))),
+            "{what}: no reset from a closed listener: {read:?}"
+        );
+    }
+
     /// A serving thread the target will not create, at each place one can be
     /// refused — a later interface's included — fails the start with nothing
     /// left serving: C's `epicsThreadMustCreate` never leaves part of the set
@@ -477,7 +493,9 @@ mod tests {
     #[test]
     fn a_refused_serving_thread_leaves_no_socket_open() {
         use super::*;
+        use fact_budget::FACT_BUDGET;
         use std::net::{TcpStream, UdpSocket};
+        use std::sync::Weak;
 
         if own_process::rerun_with_env(&[
             ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2"),
@@ -501,19 +519,25 @@ mod tests {
         let (serving, threads) = loop {
             let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind both interfaces");
             assert_eq!(sockets.listeners.len(), 2, "two interfaces");
-            let tcp: Vec<SocketAddr> = sockets
+            // Proofs that hold for these sockets alone: a port number probed
+            // after they close may already be another process's.
+            let mut parked: Vec<TcpStream> = sockets
                 .listeners
                 .iter()
-                .map(|l| l.local_addr().unwrap())
+                .map(|l| {
+                    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                    c.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+                    c
+                })
                 .collect();
-            let udp: Vec<SocketAddr> = sockets
+            let udp: Vec<Weak<UdpSocket>> = sockets
                 .responders
                 .iter()
                 .flat_map(|r| std::iter::once(&r.socket).chain(&r.bcast))
-                .map(|s| s.local_addr().unwrap())
+                .map(Arc::downgrade)
                 .collect();
             // TCP and UDP per interface, UDP2 per broadcast socket, beacon.
-            let threads = tcp.len() + udp.len() + 1;
+            let threads = parked.len() + udp.len() + 1;
 
             let refuse_at = refused.len();
             let mut created = 0;
@@ -535,18 +559,15 @@ mod tests {
                 Err(ServeError::Thread(name, _)) => name,
                 Err(e) => panic!("not a thread refusal: {e}"),
             };
-            for addr in &tcp {
-                assert_eq!(
-                    TcpStream::connect(addr).map_err(|e| e.kind()).err(),
-                    Some(io::ErrorKind::ConnectionRefused),
-                    "{name} #{refuse_at} refused: {addr} still accepts"
-                );
+            for c in &mut parked {
+                assert_listener_closed(c, &format!("{name} #{refuse_at} refused"));
             }
-            for addr in &udp {
-                if let Err(e) = UdpSocket::bind(addr) {
-                    panic!("{name} #{refuse_at} refused: {addr} still held: {e}");
-                }
-            }
+            // No serving path duplicates a responder's descriptor, so its
+            // last reference gone is the socket closed.
+            assert!(
+                udp.iter().all(|s| s.upgrade().is_none()),
+                "{name} #{refuse_at} refused: a responder socket is still open"
+            );
             refused.push(name);
         };
         assert_eq!(
@@ -644,7 +665,8 @@ mod tests {
         for refuse in [true, false] {
             let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
             let tcp = sockets.listeners[0].local_addr().unwrap();
-            let udp = sockets.responders[0].socket.local_addr().unwrap();
+            let responder = &sockets.responders[0].socket;
+            let (udp, udp_socket) = (responder.local_addr().unwrap(), Arc::downgrade(responder));
             let mut client = None;
             let started = BlockingCaServing::serve_with(
                 sockets,
@@ -670,7 +692,10 @@ mod tests {
                         "searched while {at} was not yet started"
                     );
                     c.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-                    client = Some(c);
+                    // Sends nothing, so only the listener's close resets it.
+                    let quiet = TcpStream::connect(tcp).unwrap();
+                    quiet.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+                    client = Some((c, quiet));
                     if refuse {
                         Err(io::ErrorKind::OutOfMemory.into())
                     } else {
@@ -678,21 +703,20 @@ mod tests {
                     }
                 },
             );
-            let mut c = client.expect("the client connected");
+            let (mut c, mut quiet) = client.expect("the client connected");
             match started {
                 Err(ServeError::Thread(name, _)) if refuse => {
                     assert_eq!(name, at);
-                    // Closing the listener resets the client still waiting
-                    // in it; a read that times out found it held open.
-                    let read = c.read(&mut [0u8; 1]);
-                    assert!(
-                        matches!(&read, Ok(0))
-                            || matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
-                        "not closed after the start failed at {at}: {read:?}"
+                    assert_listener_closed(
+                        &mut quiet,
+                        &format!("{tcp} after the start failed at {at}"),
                     );
-                    if let Err(e) = UdpSocket::bind(udp) {
-                        panic!("{udp} still held after the start failed at {at}: {e}");
-                    }
+                    // A rebind of the number could lose it to another
+                    // process; no serving path duplicates the descriptor.
+                    assert!(
+                        udp_socket.upgrade().is_none(),
+                        "{udp} still open after the start failed at {at}"
+                    );
                 }
                 Ok(serving) if !refuse => {
                     assert!(echoes(&mut c), "not served once every thread runs");

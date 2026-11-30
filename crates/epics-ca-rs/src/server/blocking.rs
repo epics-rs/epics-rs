@@ -2977,8 +2977,8 @@ mod tests {
     }
 
     /// A stop in a process out of descriptors still wakes the parked accept,
-    /// and the port is free to bind again once the server goes. The limit is
-    /// lowered in a child process, so no other test runs under it.
+    /// and the listener closes once the server goes. The limit is lowered in
+    /// a child process, so no other test runs under it.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_with_no_descriptor_left_frees_the_port() {
@@ -3024,8 +3024,15 @@ mod tests {
                     ended.recv_timeout(FACT_BUDGET).is_ok(),
                     "the accept loop stayed parked after the stop"
                 );
+                // Waits in the backlog, which closing the listener resets: a
+                // rebind of the number could lose it to another process.
+                let mut parked = TcpStream::connect(addr).unwrap();
+                parked.set_read_timeout(Some(FACT_BUDGET)).unwrap();
                 drop(server);
-                TcpListener::bind(addr).expect("the stopped server's port is free to bind");
+                crate::server::blocking_serving::tests::assert_listener_closed(
+                    &mut parked,
+                    "the stopped server",
+                );
             },
         );
     }

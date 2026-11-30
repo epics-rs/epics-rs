@@ -557,6 +557,7 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         .build_axis();
     register_axis(axis).unwrap();
     tokio::spawn(poll_loop.start());
+    crate::common::startup_pass_ended().await;
     let (name, factory) = motor_rs::motor_record_factory();
     let ioc = IocBuilder::new()
         .register_record_type(name, factory)
@@ -573,27 +574,28 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         .unwrap();
     let db = Arc::clone(ioc.database());
     assert!(ioc.run().await);
-    // The boot's line, then 200 ms for any after it.
-    for _ in 0..1000 {
-        if std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("needUpdate=1")
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("needUpdate=1")
+        })
+        .await,
+        "the boot printed no update_values"
+    );
+    // absence-window: 20 idle poll periods of 10 ms, any of which would
+    // print a line after the boot's.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let booted = std::fs::read_to_string(&path).unwrap().len();
     db.put_record_field_from_ca("TL:m", "VAL", EpicsValue::Double(0.1))
         .await
         .unwrap();
-    for _ in 0..300 {
-        if db.get_pv("TL:m.DMOV").unwrap() == EpicsValue::Short(1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| db.get_pv("TL:m.DMOV").unwrap() == EpicsValue::Short(1)).await,
+        "the move never completed"
+    );
+    // absence-window: 10 idle poll periods of 10 ms, any of which would
+    // print a line after the done pass's.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);

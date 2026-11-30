@@ -113,13 +113,9 @@ mod tokio_is_not_the_executor {
 
     #[test]
     fn library_tasks_go_through_the_runtime_task_seam() {
-        let files: [(&str, &str); 5] = [
+        let files: [(&str, &str); 4] = [
             ("adapter.rs", include_str!("../adapter.rs")),
             ("asyn_record/mod.rs", include_str!("../asyn_record/mod.rs")),
-            (
-                "transport/in_process.rs",
-                include_str!("../transport/in_process.rs"),
-            ),
             ("runtime/supervisor.rs", include_str!("supervisor.rs")),
             ("runtime/mod.rs", include_str!("mod.rs")),
         ];
@@ -128,7 +124,6 @@ mod tokio_is_not_the_executor {
         let anchors = [
             ("adapter.rs", "fn subscribe_enum("),
             ("asyn_record/mod.rs", "fn register_exception_callback"),
-            ("transport/in_process.rs", "fn subscribe("),
             ("runtime/supervisor.rs", "pub async fn supervise<"),
             ("runtime/mod.rs", "pub fn spawn<F>("),
         ];

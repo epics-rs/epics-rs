@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
@@ -1375,59 +1375,239 @@ impl Blocks {
     }
 }
 
-/// Whether a caller's section holds its callbacks: the actor stored the sets
-/// of a section still open ([`crate::request::SectionCallbacks::owe`]).
-enum SectionHold {
-    /// None does; the empty buffer the next hold keeps its requests in.
-    Free(Vec<ActorMessage>),
-    /// `holds` sections of `scope` hold theirs, each until its
-    /// [`crate::request::SectionCallbacks::Held`] end. Only `scope`'s
-    /// requests run meanwhile, so a further hold is `scope`'s too; the rest
-    /// ([`PortActor::runs_while_a_section_holds`]) wait in `back`, in the
-    /// heap again at the last end.
-    Held {
-        scope: SectionScope,
-        holds: u32,
-        back: Vec<ActorMessage>,
-    },
-}
+/// Where a request the actor holds sits until it runs. Its fields are
+/// private to this module, so a request moves only through [`Queue`]'s
+/// methods and every one that walks them sees all its places.
+mod queue {
+    use std::collections::BinaryHeap;
 
-impl SectionHold {
-    fn hold(&mut self, scope: SectionScope) {
-        match self {
-            Self::Free(spare) => {
-                let back = std::mem::take(spare);
-                *self = Self::Held {
-                    scope,
-                    holds: 1,
-                    back,
-                };
+    use super::ActorMessage;
+    use crate::request::SectionScope;
+
+    /// C's port queue (asynManager.c:1615), split by why a queued request is
+    /// not taken yet, plus the one a release already took.
+    #[derive(Default)]
+    pub(super) struct Queue {
+        /// Eligible, in the order the port thread takes them.
+        heap: BinaryHeap<ActorMessage>,
+        /// The requests a block holder ([`super::BlockBook`], in the cell
+        /// queue) holds back. devGpib takes the device form of a block for an
+        /// SRQ transaction (devSupportGpib.c:1216), so a port-wide-only model
+        /// stalls every other GPIB address on the port for the duration.
+        blocked: Vec<ActorMessage>,
+        /// Requests whose port or *device* is disabled or down. C's
+        /// `portThread` leaves them in the queue and skips them on every pass
+        /// (`if(!pdpCommon->enabled) continue;`, asynManager.c:877) — they are
+        /// still queued, so they still run when the device is re-enabled, and
+        /// still time out on their own queue timer (R15-47).
+        parked: Vec<ActorMessage>,
+        /// Whether a caller's section holds its callbacks, and what it keeps
+        /// out.
+        hold: SectionHold,
+        /// The request taken off the queue at a lend's give back, claimed and
+        /// run next ([`super::PortActor::dequeue_at_release`]). C's port
+        /// thread holds it at `synchronousLock`, no longer queued.
+        claimed: Option<ActorMessage>,
+    }
+
+    /// Whether a caller's section holds its callbacks: the actor stored the
+    /// sets of a section still open
+    /// ([`crate::request::SectionCallbacks::owe`]).
+    enum SectionHold {
+        /// None does; the empty buffer the next hold keeps its requests in.
+        Free(Vec<ActorMessage>),
+        /// `holds` sections of `scope` hold theirs, each until its
+        /// [`crate::request::SectionCallbacks::Held`] end. Only `scope`'s
+        /// requests run meanwhile, so a further hold is `scope`'s too; the
+        /// rest ([`super::PortActor::runs_while_a_section_holds`]) wait in
+        /// `back`, in the heap again at the last end.
+        Held {
+            scope: SectionScope,
+            holds: u32,
+            back: Vec<ActorMessage>,
+        },
+    }
+
+    impl Default for SectionHold {
+        fn default() -> Self {
+            Self::Free(Vec::new())
+        }
+    }
+
+    impl Queue {
+        /// Queue an eligible request.
+        #[inline]
+        pub(super) fn push(&mut self, msg: ActorMessage) {
+            self.heap.push(msg);
+        }
+
+        /// Queue a request a block holder keeps out.
+        pub(super) fn divert(&mut self, msg: ActorMessage) {
+            self.blocked.push(msg);
+        }
+
+        /// Leave a request the port thread passed over queued.
+        pub(super) fn park(&mut self, msg: ActorMessage) {
+            self.parked.push(msg);
+        }
+
+        /// Leave a request a section keeps out queued until the section ends.
+        pub(super) fn keep_back(&mut self, msg: ActorMessage) {
+            let SectionHold::Held { back, .. } = &mut self.hold else {
+                unreachable!("a free section admits every request");
+            };
+            back.push(msg);
+        }
+
+        /// The next eligible request.
+        #[inline]
+        pub(super) fn pop(&mut self) -> Option<ActorMessage> {
+            self.heap.pop()
+        }
+
+        /// Make every parked request eligible again.
+        pub(super) fn unpark(&mut self) {
+            for msg in self.parked.drain(..) {
+                self.heap.push(msg);
             }
-            Self::Held { holds, .. } => *holds += 1,
         }
-    }
 
-    fn end(&mut self, heap: &mut BinaryHeap<ActorMessage>) {
-        let Self::Held { holds, back, .. } = self else {
-            return;
-        };
-        *holds -= 1;
-        if *holds == 0 {
-            if !back.is_empty() {
-                heap.extend(back.drain(..));
+        /// A holder settled: what `admitted` refuses leaves the eligible
+        /// requests for the blocked ones.
+        pub(super) fn block(&mut self, admitted: impl Fn(&ActorMessage) -> bool) {
+            for msg in std::mem::take(&mut self.heap).into_vec() {
+                if admitted(&msg) {
+                    self.heap.push(msg);
+                } else {
+                    self.blocked.push(msg);
+                }
             }
-            *self = Self::Free(std::mem::take(back));
         }
-    }
 
-    /// The requests a hold keeps out.
-    fn back(&self) -> &[ActorMessage] {
-        match self {
-            Self::Free(_) => &[],
-            Self::Held { back, .. } => back,
+        /// A holder was released: what `admitted` lets through is eligible
+        /// again.
+        pub(super) fn readmit(&mut self, admitted: impl Fn(&ActorMessage) -> bool) {
+            for msg in std::mem::take(&mut self.blocked) {
+                if admitted(&msg) {
+                    self.heap.push(msg);
+                } else {
+                    self.blocked.push(msg);
+                }
+            }
+        }
+
+        /// Drop every queued entry of a request that already left the queue.
+        pub(super) fn drop_gone(&mut self) {
+            self.parked.retain(|msg| !msg.is_gone());
+            if let SectionHold::Held { back, .. } = &mut self.hold {
+                back.retain(|msg| !msg.is_gone());
+            }
+            self.blocked.retain(|msg| !msg.is_gone());
+            self.heap.retain(|msg| !msg.is_gone());
+        }
+
+        /// How many requests are queued, eligible or not: in C they are all
+        /// one `queueList`.
+        pub(super) fn len(&self) -> usize {
+            self.heap.len() + self.blocked.len() + self.parked.len() + self.back().len()
+        }
+
+        /// Whether any queued request satisfies `f`.
+        pub(super) fn any(&self, f: impl Fn(&ActorMessage) -> bool) -> bool {
+            self.heap
+                .iter()
+                .chain(&self.blocked)
+                .chain(&self.parked)
+                .chain(self.back())
+                .any(f)
+        }
+
+        /// A section of `scope` holds its callbacks.
+        pub(super) fn hold(&mut self, scope: SectionScope) {
+            match &mut self.hold {
+                SectionHold::Free(spare) => {
+                    let back = std::mem::take(spare);
+                    self.hold = SectionHold::Held {
+                        scope,
+                        holds: 1,
+                        back,
+                    };
+                }
+                SectionHold::Held { holds, .. } => *holds += 1,
+            }
+        }
+
+        /// One hold ended; at the last, what it kept back is eligible again.
+        pub(super) fn end_hold(&mut self) {
+            let SectionHold::Held { holds, back, .. } = &mut self.hold else {
+                return;
+            };
+            *holds -= 1;
+            if *holds == 0 {
+                if !back.is_empty() {
+                    self.heap.extend(back.drain(..));
+                }
+                self.hold = SectionHold::Free(std::mem::take(back));
+            }
+        }
+
+        /// The scope whose section holds the callbacks, if one does.
+        #[inline]
+        pub(super) fn holder(&self) -> Option<SectionScope> {
+            match &self.hold {
+                SectionHold::Held { scope, .. } => Some(*scope),
+                SectionHold::Free(_) => None,
+            }
+        }
+
+        /// The requests a hold keeps out.
+        fn back(&self) -> &[ActorMessage] {
+            match &self.hold {
+                SectionHold::Free(_) => &[],
+                SectionHold::Held { back, .. } => back,
+            }
+        }
+
+        /// Hold the request a release took, to run next.
+        pub(super) fn hold_claimed(&mut self, msg: ActorMessage) {
+            debug_assert!(self.claimed.is_none());
+            self.claimed = Some(msg);
+        }
+
+        #[inline]
+        pub(super) fn take_claimed(&mut self) -> Option<ActorMessage> {
+            self.claimed.take()
+        }
+
+        #[inline]
+        pub(super) fn has_claimed(&self) -> bool {
+            self.claimed.is_some()
+        }
+
+        /// Nothing to take: no claimed request and none eligible.
+        #[inline]
+        pub(super) fn idle(&self) -> bool {
+            self.claimed.is_none() && self.heap.is_empty()
+        }
+
+        /// Empty the queue: the claimed request, then every queued one.
+        pub(super) fn close(
+            &mut self,
+        ) -> (Option<ActorMessage>, impl Iterator<Item = ActorMessage>) {
+            let back = match &mut self.hold {
+                SectionHold::Free(_) => Vec::new(),
+                SectionHold::Held { back, .. } => std::mem::take(back),
+            };
+            let queued = std::mem::take(&mut self.heap)
+                .into_iter()
+                .chain(std::mem::take(&mut self.parked))
+                .chain(back)
+                .chain(std::mem::take(&mut self.blocked));
+            (self.claimed.take(), queued)
         }
     }
 }
+use queue::Queue;
 
 /// The actor that exclusively owns a port driver instance.
 pub(crate) struct PortActor {
@@ -1439,24 +1619,8 @@ pub(crate) struct PortActor {
     /// The other way a request reaches this actor: a [`RequestCell`] queued
     /// with no message, so queueing one allocates nothing.
     cells: Arc<CellQueue>,
-    heap: BinaryHeap<ActorMessage>,
-    /// The request taken off the queue at a lend's give back, claimed and run
-    /// next ([`Self::dequeue_at_release`]).
-    dequeued: Option<ActorMessage>,
-    /// The requests a block holder ([`BlockBook`], in the cell queue) holds
-    /// back. devGpib takes the device form of a block for an SRQ transaction
-    /// (devSupportGpib.c:1216), so a port-wide-only model stalls every other
-    /// GPIB address on the port for the duration.
-    pending_while_blocked: Vec<ActorMessage>,
-    /// Requests whose *device* is disabled. C's `portThread` leaves them in the
-    /// queue and skips them on every pass (`if(!pdpCommon->enabled) continue;`,
-    /// asynManager.c:877) — they are still queued, so they still run when the
-    /// device is re-enabled, and still time out on their own queue timer. This
-    /// is that "still queued, not yet eligible" half of C's queue list; the heap
-    /// is the eligible half (R15-47).
-    parked: Vec<ActorMessage>,
-    /// Whether a caller's section holds its callbacks, and what it keeps out.
-    hold: SectionHold,
+    /// Every request the actor holds that has not run.
+    queue: Queue,
     /// C `pport->queueStateChange` (asynManager.c:870, 1617): something happened
     /// that could make a parked request eligible, so the queue must be rescanned.
     /// Set by an arriving request and by a request that ran (either can enable a
@@ -1511,22 +1675,14 @@ pub(crate) struct PortActor {
 impl Drop for PortActor {
     fn drop(&mut self) {
         self.cells.close();
-        let held_back = match &mut self.hold {
-            SectionHold::Free(_) => Vec::new(),
-            SectionHold::Held { back, .. } => std::mem::take(back),
-        };
         let refused = || AsynError::QueueRefused {
             status: AsynStatus::Error,
             message: "port shut down before the request ran".into(),
         };
-        if let Some(taken) = self.dequeued.take() {
+        let (claimed, queued) = self.queue.close();
+        if let Some(taken) = claimed {
             taken.abandon(refused());
         }
-        let queued = std::mem::take(&mut self.heap)
-            .into_iter()
-            .chain(std::mem::take(&mut self.parked))
-            .chain(held_back)
-            .chain(std::mem::take(&mut self.pending_while_blocked));
         for msg in queued {
             if let RequestOp::Cell(_) = msg.op {
                 msg.refuse(refused());
@@ -1558,11 +1714,7 @@ impl PortActor {
             driver,
             rx,
             cells,
-            heap: BinaryHeap::new(),
-            dequeued: None,
-            pending_while_blocked: Vec::new(),
-            parked: Vec::new(),
-            hold: SectionHold::Free(Vec::new()),
+            queue: Queue::default(),
             rescan_parked: false,
             connect_failure_reported: false,
             woken: false,
@@ -1921,7 +2073,7 @@ impl PortActor {
     /// thread, holding it at `synchronousLock`, runs it the moment the holder
     /// lets go (asynManager.c:904-917), and its cancel waits on it meanwhile.
     fn holds_a_taken_request(&self) -> bool {
-        self.dequeued.is_some()
+        self.queue.has_claimed()
     }
 
     /// C `epicsEventMustWait(pport->notifyPortThread)` (asynManager.c:806) —
@@ -1973,9 +2125,7 @@ impl PortActor {
             return;
         }
         self.rescan_parked = false;
-        for msg in self.parked.drain(..) {
-            self.heap.push(msg);
-        }
+        self.queue.unpark();
     }
 
     /// Drop the entries of requests that left the queue on another clock — the
@@ -1987,12 +2137,7 @@ impl PortActor {
         if !self.cells.take_left() {
             return;
         }
-        self.parked.retain(|msg| !msg.is_gone());
-        if let SectionHold::Held { back, .. } = &mut self.hold {
-            back.retain(|msg| !msg.is_gone());
-        }
-        self.pending_while_blocked.retain(|msg| !msg.is_gone());
-        self.heap.retain(|msg| !msg.is_gone());
+        self.queue.drop_gone();
         self.woken = true;
     }
 
@@ -2083,10 +2228,7 @@ impl PortActor {
                 out,
                 "    nDevices {} nQueued {} blocked:{}",
                 base.devices().len(),
-                self.heap.len()
-                    + self.pending_while_blocked.len()
-                    + self.parked.len()
-                    + self.hold.back().len(),
+                self.queue.len(),
                 yn(self.cells.blocks().lock().any_held())
             );
             // C try-locks the two port mutexes from a *separate* report thread
@@ -2418,13 +2560,25 @@ impl PortActor {
         !self.cells.blocks().held() || self.admits_held(msg)
     }
 
+    /// [`Self::admitted_held`] out of line and through `self`, which keeps the
+    /// held check from adding instructions to the can_block request paths.
     #[cold]
     #[inline(never)]
     fn admits_held(&self, msg: &ActorMessage) -> bool {
-        self.cells
-            .blocks()
-            .lock()
-            .admits(msg.user.block_token, self.dp_key(msg.user.addr))
+        Self::admitted_held(self.cells.blocks(), &*self.driver, msg)
+    }
+
+    /// [`Self::admits`] on borrowed parts, for a pass that moves the queue.
+    #[inline]
+    fn admitted(blocks: &Blocks, driver: &dyn PortDriver, msg: &ActorMessage) -> bool {
+        !blocks.held() || Self::admitted_held(blocks, driver, msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn admitted_held(blocks: &Blocks, driver: &dyn PortDriver, msg: &ActorMessage) -> bool {
+        let dp = DpKey::of(driver.base().flags.multi_device, msg.user.addr);
+        blocks.lock().admits(msg.user.block_token, dp)
     }
 
     /// A [`RequestOp::CallParamCallbacks`] of a caller's section, as
@@ -2446,13 +2600,13 @@ impl PortActor {
         let holds = gate.owe(addr, &updates);
         gate.give_back(updates);
         match holds {
-            Some(scope) => self.hold.hold(scope),
+            Some(scope) => self.queue.hold(scope),
             None => {
                 if let Some(e) = gate.fire(base) {
                     failed.get_or_insert(e);
                 }
                 if let crate::request::SectionCallbacks::Held(_) = gate {
-                    self.hold.end(&mut self.heap);
+                    self.queue.end_hold();
                 }
             }
         }
@@ -2482,14 +2636,9 @@ impl PortActor {
         if !self.cells.blocks().lock().settle(token, dp) {
             return;
         }
-        let drained: Vec<ActorMessage> = self.heap.drain().collect();
-        for msg in drained {
-            if Self::is_lifecycle_op(&msg.op) || self.admits(&msg) {
-                self.heap.push(msg);
-            } else {
-                self.pending_while_blocked.push(msg);
-            }
-        }
+        let (blocks, driver) = (self.cells.blocks(), &*self.driver);
+        self.queue
+            .block(|msg| Self::is_lifecycle_op(&msg.op) || Self::admitted(blocks, driver, msg));
     }
 
     /// The port-thread side of C `unblockProcessCallback`'s signal (:1786):
@@ -2511,25 +2660,15 @@ impl PortActor {
             return;
         }
         self.woken = true;
-        let pending = std::mem::take(&mut self.pending_while_blocked);
-        for msg in pending {
-            if self.admits(&msg) {
-                self.heap.push(msg);
-            } else {
-                self.pending_while_blocked.push(msg);
-            }
-        }
+        let (blocks, driver) = (self.cells.blocks(), &*self.driver);
+        self.queue
+            .readmit(|msg| Self::admitted(blocks, driver, msg));
     }
 
     /// C `puserPvt->isQueued` for a block identity: a request of its own still
     /// waits in the queue.
     fn is_queued(&self, token: u64) -> bool {
-        self.heap
-            .iter()
-            .chain(&self.pending_while_blocked)
-            .chain(&self.parked)
-            .chain(self.hold.back())
-            .any(|msg| msg.user.block_token == Some(token))
+        self.queue.any(|msg| msg.user.block_token == Some(token))
     }
 
     /// The block identity a BlockProcess/UnblockProcess holds or releases.
@@ -2579,12 +2718,12 @@ impl PortActor {
     }
 
     /// Whether a section holding the port's callbacks lets `scope`'s `op` run.
+    // `take_idle`'s fast path: left to LLVM it is called, 11 instructions a request.
+    #[inline(always)]
     fn section_admits(&self, scope: SectionScope, op: &RequestOp) -> bool {
-        match &self.hold {
-            SectionHold::Held { scope: holder, .. } => {
-                scope == *holder || Self::runs_while_a_section_holds(op)
-            }
-            SectionHold::Free(_) => true,
+        match self.queue.holder() {
+            Some(holder) => scope == holder || Self::runs_while_a_section_holds(op),
+            None => true,
         }
     }
 
@@ -2607,10 +2746,10 @@ impl PortActor {
         // enable/auto-connect/connect/disconnect/get stalled until
         // UnblockProcess.
         if !Self::is_lifecycle_op(&msg.op) && !self.admits(&msg) {
-            self.pending_while_blocked.push(msg);
+            self.queue.divert(msg);
             return;
         }
-        self.heap.push(msg);
+        self.queue.push(msg);
     }
 
     /// C's port thread at a holder's release ([`Lend::give_back`]): it took
@@ -2628,16 +2767,18 @@ impl PortActor {
     /// `connectAttempt` with that request still queued (:776).
     fn dequeue_at_release(&mut self) {
         self.drain_channel();
-        while self.dequeued.is_none() {
-            let Some(msg) = self.heap.pop() else { return };
+        while !self.queue.has_claimed() {
+            let Some(msg) = self.queue.pop() else { return };
             match self.scan(&msg) {
                 Scan::Settle(
                     settle @ (Settle::Gone | Settle::Back | Settle::Park | Settle::Take),
                 ) => {
-                    self.dequeued = self.settle(msg, settle);
+                    if let Some(claimed) = self.settle(msg, settle) {
+                        self.queue.hold_claimed(claimed);
+                    }
                 }
                 Scan::Connect(_) | Scan::Settle(_) => {
-                    self.heap.push(msg);
+                    self.queue.push(msg);
                     return;
                 }
             }
@@ -2660,7 +2801,7 @@ impl PortActor {
 
     /// Nothing for [`Self::process_one`] to take.
     fn idle(&self) -> bool {
-        self.dequeued.is_none() && self.heap.is_empty()
+        self.queue.idle()
     }
 
     /// C `portThread` taking a request off its queue (asynManager.c:870-907):
@@ -2746,7 +2887,7 @@ impl PortActor {
         } else {
             connect
         };
-        if base.queue_gate().check(connect).is_err() {
+        if base.check_gate(connect).is_err() {
             return Scan::Settle(Settle::Park);
         }
         if let Err(e) = base.check_queue(msg.user.addr, connect) {
@@ -2788,14 +2929,11 @@ impl PortActor {
             Settle::Take => {}
             Settle::Gone => return None,
             Settle::Back => {
-                let SectionHold::Held { back, .. } = &mut self.hold else {
-                    unreachable!("a free section admits every request");
-                };
-                back.push(msg);
+                self.queue.keep_back(msg);
                 return None;
             }
             Settle::Park => {
-                self.parked.push(msg);
+                self.queue.park(msg);
                 return None;
             }
             Settle::Refuse(e) => {
@@ -2854,10 +2992,10 @@ impl PortActor {
         // already in sync (its own `set_connected` published the edge), so this
         // is a no-op for them.
         self.driver.base_mut().sync_connection_edge();
-        let msg = match self.dequeued.take() {
+        let msg = match self.queue.take_claimed() {
             Some(taken) => taken,
             None => {
-                let next = self.heap.pop()?;
+                let next = self.queue.pop()?;
                 self.take(next)?
             }
         };
@@ -3064,8 +3202,7 @@ impl PortActor {
     ) -> AsynResult<()> {
         let addr = user.addr;
         let base = self.driver.base();
-        base.queue_gate()
-            .check(connect)
+        base.check_gate(connect)
             .map_err(|r| AsynError::from(r).into_queue_refusal())?;
         if connect != ConnectCheck::SynchronousLock {
             // :1561 sits between the port-level refusals and the device-level
@@ -3924,6 +4061,7 @@ mod tests {
     use crate::port::InterfaceMask;
     use crate::port::{PortDriverBase, PortFlags};
     use crate::request::{DriverCall, OctetReadOp};
+    use std::collections::BinaryHeap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -4091,10 +4229,10 @@ mod tests {
         actor.driver.base_mut().connect_retry_at = None;
 
         let section = SectionScope::for_section(here);
-        actor.hold.hold(section);
+        actor.queue.hold(section);
         assert!(!actor.runs_next(&op, here), "past another's section");
         assert!(actor.runs_next(&op, section));
-        actor.hold = SectionHold::Free(Vec::new());
+        actor.queue.end_hold();
 
         actor.driver.base_mut().flags.can_block = true;
         assert!(!actor.runs_next(&op, here), "on a blocking port");
@@ -5031,7 +5169,7 @@ mod tests {
             ));
         }
 
-        let first = actor.heap.pop().unwrap();
+        let first = actor.queue.pop().unwrap();
         assert_eq!(
             first.seq, connect_seq,
             "the connect must be drained before the High band"
@@ -5109,7 +5247,7 @@ mod tests {
                 seqs.push(msg.seq);
                 actor.enqueue_message(msg);
             }
-            let popped: Vec<usize> = std::iter::from_fn(|| actor.heap.pop())
+            let popped: Vec<usize> = std::iter::from_fn(|| actor.queue.pop())
                 .map(|m| seqs.iter().position(|&s| s == m.seq).unwrap())
                 .collect();
             popped
@@ -5152,7 +5290,7 @@ mod tests {
             seqs.push(msg.seq);
             actor.enqueue_message(msg);
         }
-        let popped: Vec<usize> = std::iter::from_fn(|| actor.heap.pop())
+        let popped: Vec<usize> = std::iter::from_fn(|| actor.queue.pop())
             .map(|m| seqs.iter().position(|&s| s == m.seq).unwrap())
             .collect();
         assert_eq!(popped, vec![4, 1, 0, 2, 3]);
@@ -8664,7 +8802,7 @@ mod tests {
         send_and_wait(&tx, RequestOp::Int32Write { value: 99 }, owner).unwrap();
 
         // ...and a non-owner on address 0 does not: it sits in
-        // pending_while_blocked until the release. Its reply arrives only
+        // the queue, blocked, until the release. Its reply arrives only
         // after the unblock below, so hold the receiver rather than waiting.
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let stalled = AsynUser::new(0)
@@ -8800,7 +8938,7 @@ mod tests {
     /// them. A non-owner's lifecycle op must complete while the port is
     /// blocked by another owner. Before the fix only UnblockProcess was exempt
     /// from the block divert, so a non-owner SetEnable/GetEnable/Connect/
-    /// Disconnect sat in `pending_while_blocked` until UnblockProcess (the
+    /// Disconnect sat blocked in the queue until UnblockProcess (the
     /// `send_and_wait` here would hang).
     #[test]
     fn actor_nonowner_lifecycle_runs_while_blocked() {

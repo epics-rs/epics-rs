@@ -139,14 +139,13 @@ impl Capture {
     /// The lines once one ends with `want`; the io_intr pass that prints it
     /// runs after the boot returns.
     async fn until(&self, want: &str) -> Vec<String> {
-        for _ in 0..200 {
-            let lines = self.lines();
-            if lines.iter().any(|l| l.ends_with(want)) {
-                return lines;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        self.lines()
+        let mut lines = Vec::new();
+        crate::common::wait_until(|| {
+            lines = self.lines();
+            lines.iter().any(|l| l.ends_with(want))
+        })
+        .await;
+        lines
     }
 }
 
@@ -771,14 +770,12 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(HOLE,1)") fiel
     db.put_record_field_from_ca("H:m", "DHLM", EpicsValue::Double(30.0))
         .await
         .unwrap();
-    let mut lines = trace.lines();
-    for _ in 0..200 {
-        if lines.iter().filter(|l| l.ends_with(refused)).count() > before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut lines = Vec::new();
+    crate::common::wait_until(|| {
         lines = trace.lines();
-    }
+        lines.iter().filter(|l| l.ends_with(refused)).count() > before
+    })
+    .await;
     assert!(
         lines.iter().filter(|l| l.ends_with(refused)).count() > before,
         "{lines:?}"
@@ -950,23 +947,16 @@ record(motor, "K:b") { field(DTYP, "asynMotor") field(OUT, "@asyn(TWIN,0)") fiel
         .unwrap();
     assert_eq!(field(&db, "K:b.PACT"), EpicsValue::Char(0));
     let settled = |pv: &str| matches!(field(&db, pv), EpicsValue::Short(1));
-    for _ in 0..300 {
-        if settled("K:a.DMOV") && settled("K:b.DMOV") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| settled("K:a.DMOV") && settled("K:b.DMOV")).await,
+        "the records never settled"
+    );
 
     db.put_record_field_from_ca("K:a", "VAL", EpicsValue::Double(0.5))
         .await
         .unwrap();
     let at = |pv: &str| matches!(field(&db, pv), EpicsValue::Double(v) if (v - 0.5).abs() < 1e-6);
-    for _ in 0..500 {
-        if at("K:a.DRBV") && at("K:b.DRBV") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_until(|| at("K:a.DRBV") && at("K:b.DRBV")).await;
     assert!(at("K:a.DRBV"), "{:?}", field(&db, "K:a.DRBV"));
     assert!(at("K:b.DRBV"), "{:?}", field(&db, "K:b.DRBV"));
     let _ = poll_cmd_tx
@@ -993,12 +983,9 @@ record(calc, "N:n") { field(CALC, "A+1") field(INPA, "N:n NPP") }
     .await;
     db.scan_control().run();
     // The init writes' callbacks print after the boot returns.
-    for _ in 0..1000 {
-        if trace.text().matches("asynCallback").count() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_until(|| trace.text().matches("asynCallback").count() >= 2).await;
+    // absence-window: a print a process of the record would add lands in
+    // these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     // init_record's line has no newline in C, so the next print runs on.
     assert_eq!(
@@ -1021,8 +1008,8 @@ record(calc, "N:n") { field(CALC, "A+1") field(INPA, "N:n NPP") }
 #[tokio::test]
 async fn a_move_completes_while_the_ioc_is_paused() {
     register_controller_port(&open_owner(), "PAUSED", 1, ()).unwrap();
-    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> =
-        Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));
+    let (held, land) = crate::common::held_move::HeldMove::new();
+    let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(Mutex::new(held));
     let AxisSetup {
         axis,
         poll_loop,
@@ -1045,14 +1032,12 @@ record(calc, "P:n") { field(CALC, "A+1") field(INPA, "P:n NPP") }
         .await
         .unwrap();
     db.scan_control().pause();
+    land.store(true, std::sync::atomic::Ordering::SeqCst);
     let done = || matches!(field(&db, "P:m.DMOV"), EpicsValue::Short(1));
-    for _ in 0..300 {
-        if done() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(done(), "the move finished on the paused IOC");
+    assert!(
+        crate::common::wait_until(done).await,
+        "the move finished on the paused IOC"
+    );
     assert_eq!(field(&db, "P:m.DRBV"), EpicsValue::Double(0.2));
     assert_eq!(field(&db, "P:n"), EpicsValue::Double(1.0), "one FLNK");
     let _ = poll_cmd_tx
@@ -1095,16 +1080,15 @@ record(motor, "SR:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(STOPRD,0)") f
         .await
         .unwrap();
     // The stop's MOTOR_ACCEL read prints on the poller thread.
-    for _ in 0..1000 {
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text
+    crate::common::wait_until(|| {
+        std::fs::read_to_string(&path)
+            .unwrap()
             .lines()
             .any(|l| l.contains("getDoubleParam") && l.contains("MOTOR_ACCEL"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
+    // absence-window: a read the stop should not make, printed after its
+    // ACCEL read, would land in these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -1167,16 +1151,15 @@ record(motor, "PR:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(PARAMRD,0)") 
         .await
         .unwrap();
     // The stop's MOTOR_ACCEL read prints on the poller thread.
-    for _ in 0..1000 {
-        let text = std::fs::read_to_string(&path).unwrap();
-        if text
+    crate::common::wait_until(|| {
+        std::fs::read_to_string(&path)
+            .unwrap()
             .lines()
             .any(|l| l.contains("getDoubleParam") && l.contains("MOTOR_ACCEL"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
+    // absence-window: a read the stop should not make, printed after its
+    // ACCEL read, would land in these 200 ms.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -1225,14 +1208,7 @@ record(motor, "E:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(EARLY,0)") fie
     )
     .await;
     let done = || matches!(field(&db, "E:m.DMOV"), EpicsValue::Short(1));
-    let wait = || async {
-        for _ in 0..300 {
-            if done() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
+    let wait = || crate::common::wait_until(done);
     db.put_record_field_from_ca("E:m", "VAL", EpicsValue::Double(0.2))
         .await
         .unwrap();
@@ -1294,6 +1270,8 @@ record(motor, "C:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(COMM,0)") fiel
     db.put_record_field_from_ca("C:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
+    // absence-window: a put's commands are queued in its pass; 200 ms more
+    // covers a dispatch after it.
     let sent = tokio::time::timeout(Duration::from_millis(200), cmd_rx.recv()).await;
     assert!(sent.is_err(), "nothing reaches the driver in COMM_ALARM");
 }
@@ -1341,7 +1319,7 @@ record(motor, "C1:m") { field(DTYP, "TestModel1") field(OUT, "#C9 S0 @") field(M
     db.put_record_field_from_ca("C1:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
-    let sent = tokio::time::timeout(Duration::from_millis(200), cmd_rx.recv())
+    let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, cmd_rx.recv())
         .await
         .expect("the move reaches the driver")
         .unwrap();

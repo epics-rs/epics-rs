@@ -40,25 +40,6 @@ as `asynPortDriver`'s constructor calls `registerPort` first);
 publishes the port under the database gate `owner`, and hands back a
 `PortRuntimeHandle`.
 
-### Protocol and transport
-
-Inside the crate, every boundary carries pure data — no trait objects, no
-closures — so a request can one day cross a process. These types are
-crate-private:
-
-| Type | Description |
-|------|-------------|
-| `PortCommand` | one variant per `RequestOp` |
-| `PortReply` | response envelope with a typed `ReplyPayload` |
-| `ParamValue` | the serializable value union |
-| `PortRequest` | request envelope with `RequestMeta` |
-| `PortEvent` | value change / exception, with `EventPayload` |
-
-All of them derive `serde::Serialize`/`Deserialize`. `RuntimeClient` is the
-transport seam over them; `InProcessClient` is the zero-cost path that passes
-the enums straight through, and a socket client is where a multi-process
-deployment would plug in.
-
 ### Typed interfaces
 
 `InterfaceType` converts both ways against the C interface names
@@ -95,10 +76,8 @@ its C constructor registers, given to `PortDriverBase::new`, and
 └─────────────┼───────────────────────────────┘
               ↕
 ┌─────────────────────────────────────────────┐
-│  RuntimeClient trait (transport layer)       │
-│  ├── InProcessClient (zero-cost fast path)  │
-│  └── [UnixSocketClient] (future)            │
-│         ↕ PortCommand / PortReply            │
+│  PortHandle (submit_blocking/submit_async)  │
+│         ↕ RequestOp / RequestResult         │
 │  ┌─────────────────────────────────┐        │
 │  │  PortRuntime / PortActor        │        │
 │  │  - exclusive driver ownership   │        │

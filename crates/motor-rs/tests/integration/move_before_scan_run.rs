@@ -16,13 +16,8 @@ use motor_rs::devices::{device_support_factory, devices, register_axis, register
 use motor_rs::trace::TraceUser;
 
 async fn wait_done(db: &PvDatabase, rec: &str) -> bool {
-    for _ in 0..300 {
-        if db.get_pv(format!("{rec}.DMOV")).unwrap() == EpicsValue::Short(1) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    false
+    crate::common::wait_until(|| db.get_pv(format!("{rec}.DMOV")).unwrap() == EpicsValue::Short(1))
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

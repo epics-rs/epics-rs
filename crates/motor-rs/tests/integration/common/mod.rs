@@ -29,6 +29,8 @@ fn polled(motor: &mut (impl AsynMotor + ?Sized), user: &AsynUser) -> MotorStatus
 use motor_rs::device_support::MotorDeviceSupport;
 use motor_rs::flags::MstaFlags;
 
+pub mod held_move;
+
 /// Reports every commanded position as reached, with the status bits a test
 /// raises.
 pub struct ExactMotor {
@@ -275,4 +277,37 @@ pub fn drain(rx: &mut EventReader) -> Vec<EpicsValue> {
         out.push(event.value().as_value().cloned().unwrap());
     }
     out
+}
+
+/// Whether `fact` holds within `FACT_BUDGET`, so only a hang fails the wait.
+pub async fn wait_until(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(1)).await;
+    }
+    true
+}
+
+/// [`wait_until`] for a thread that may block.
+pub fn wait_until_blocking(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The poller's startup pass has posted, so the record pass or bind a test
+/// runs next reads that post instead of racing it.
+pub async fn startup_pass_ended() {
+    assert!(
+        wait_until(|| motor_rs::poll_loop::first_polls_pending_in_process() == 0).await,
+        "the startup pass never ended"
+    );
 }

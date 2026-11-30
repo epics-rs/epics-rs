@@ -12,9 +12,7 @@ tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "m
 parking_lot = "0.12"
 thiserror = "2"
 bitflags = "2"
-serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
-serde_json = { workspace = true }
 tracing = "0.1"
 epics-base-rs = { workspace = true, optional = true }
 # The run-time `src/snl`'s ipSNCServer.st runs on, IOC side only.

@@ -364,6 +364,58 @@ async fn a_put_between_a_model1_copy_and_its_pass_reads_the_copy() {
     }
 }
 
+/// motordevCom's `motor_callback` processes the record whatever a put
+/// before it read (motordevCom.cc:555-556). A jog release whose pass read
+/// the post is a CALLBACK_DATA pass the moving axis keeps from do_work
+/// (motorRecord.cc:1487-1491); the callback's own pass stops the jog.
+#[tokio::test]
+async fn a_jog_release_that_read_a_model1_post_stops_on_its_pass() {
+    use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+    let mut rig = Rig::new(model1(), 0).await;
+    for (field, value) in [
+        ("JVEL", EpicsValue::Double(1.0)),
+        ("JOGF", EpicsValue::Short(1)),
+    ] {
+        rig.db
+            .put_record_field_from_ca_no_notify("M1", field, value)
+            .await
+            .unwrap();
+    }
+    let jog = rig.commands();
+    assert!(
+        jog.iter()
+            .any(|c| matches!(c, MotorCommand::MoveVelocity { .. })),
+        "{jog:?}"
+    );
+    // motordrvCom's band (motordrvCom.cc:347), held so that the post's
+    // pass queues behind the release.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(spawn_background(CallbackPriority::Medium, async move {
+        let _ = held.recv();
+    }));
+    rig.post(MotorStatus {
+        done: false,
+        moving: true,
+        ..MotorStatus::default().with_position(1.0)
+    });
+    rig.db
+        .put_record_field_from_ca_no_notify("M1", "JOGF", EpicsValue::Short(0))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let (done, drained) = std::sync::mpsc::channel();
+    drop(spawn_background(CallbackPriority::Medium, async move {
+        let _ = done.send(());
+    }));
+    drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    let stop = rig.commands();
+    assert!(
+        stop.iter().any(|c| matches!(c, MotorCommand::Stop { .. })),
+        "{stop:?} / MIP={:?}",
+        rig.field("MIP")
+    );
+}
+
 /// The settle delay's `callbackFunc` sets MIP_DELAY_ACK before its
 /// `scanOnce` (motorRecord.cc:470-477): a put in between sees it and asks
 /// for the status (1416-1426), and the expiry's own pass ends the wait and
@@ -376,7 +428,7 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     rig.post(at(10000.0));
     rig.axis.move_done(rig.record, &mv);
     assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420));
-    tokio::time::timeout(Duration::from_secs(5), rig.delay_pulse.recv())
+    tokio::time::timeout(fact_budget::FACT_BUDGET, rig.delay_pulse.recv())
         .await
         .unwrap()
         .unwrap();

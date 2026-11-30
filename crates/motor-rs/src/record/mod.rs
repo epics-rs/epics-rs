@@ -779,13 +779,11 @@ impl Record for MotorRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // If wired to device state, determine event from shared mailbox;
         // an injected event is not overwritten.
-        if self.pending_event.is_none() && self.device_state.is_some() {
-            if let Some(event) = self.determine_event() {
-                self.pending_event = Some(event);
-            }
-        }
-
-        let effects = self.do_process();
+        let event = match self.pending_event.take() {
+            None if self.device_state.is_some() => self.determine_event(),
+            injected => injected,
+        };
+        let effects = self.process_event(event);
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
         // If a previous batch has not been consumed yet (two process() cycles

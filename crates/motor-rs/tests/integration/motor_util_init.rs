@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use asyn_rs::registry::open_owner;
 use epics_base_rs::runtime::log::ErrlogCapture;
@@ -127,12 +126,7 @@ async fn init_child() {
             })
             .collect();
         // The task logs from its own thread.
-        for _ in 0..500 {
-            if errlog.lines().concat().contains("Check prefix") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::common::wait_until_blocking(|| errlog.lines().concat().contains("Check prefix"));
         assert_eq!(errlog.lines().concat(), shell_failed);
         shell.execute_line("printChIDlist").unwrap();
         shell.execute_line("listMovingMotors").unwrap();

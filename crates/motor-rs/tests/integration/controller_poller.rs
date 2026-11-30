@@ -21,7 +21,7 @@ const PERIOD: Duration = Duration::from_millis(5);
 
 /// Waits for `done`: a slow host's timers reach it late, never not at all.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -30,7 +30,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// [`until`] on a thread that may block.
 fn until_blocking(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(1));
@@ -72,6 +72,7 @@ impl AsynMotor for Axis {
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         self.log.lock().unwrap().push((self.name, Instant::now()));
+        // not-a-wait: the poll's own duration, what the test varies.
         std::thread::sleep(self.delay);
         *status = MotorStatus::default();
         Ok(())
@@ -323,7 +324,7 @@ async fn an_axis_joining_a_running_poller_is_polled_alone_before_its_add_returns
     let controller = ControllerBuilder::new()
         .controller_poll(move || controller_log.lock().unwrap().push(("C", Instant::now())));
     let axes = controller.axes();
-    let idle = Duration::from_secs(60);
+    let idle = Duration::from_secs(3600);
     let poller = tokio::spawn(controller.build(idle, idle, 0).start());
     let names = |log: &Log| -> Vec<&'static str> {
         log.lock().unwrap().iter().map(|(name, _)| *name).collect()
@@ -441,7 +442,7 @@ async fn a_move_write_posts_before_the_pass_it_wakes() {
         (m0, record)
     };
     let axes = controller.axes();
-    let idle = Duration::from_secs(60);
+    let idle = Duration::from_secs(3600);
     let poller = tokio::spawn(controller.build(idle, idle, 0).start());
     until("the startup pass", || axes.first_polls_pending() == 0).await;
     tokio::task::spawn_blocking(move || port.write_float64_blocking(index::MOVE_ABS, 1, 3.0))
@@ -627,6 +628,8 @@ async fn an_axis_built_under_the_lock_is_polled_by_the_pass_that_waited() {
     let _b0 = tokio::task::spawn_blocking(move || {
         axes.add_built(user, || {
             wake.blocking_send(PollCommand::Wakeup).unwrap();
+            // absence-window: 100 ms of build in which a pass the build
+            // did not hold off would poll B2 between the two B2 polls.
             std::thread::sleep(Duration::from_millis(100));
             Ok::<_, String>((motor, ()))
         })
@@ -681,6 +684,8 @@ async fn no_pass_polls_between_two_builds_of_one_batch() {
         let log = log.clone();
         let build = move || {
             wake.blocking_send(PollCommand::Wakeup).unwrap();
+            // absence-window: 50 ms of build in which a pass the batch did
+            // not hold off would poll.
             std::thread::sleep(Duration::from_millis(50));
             log.lock().unwrap().push((built, Instant::now()));
             Ok::<_, String>((motor, ()))
@@ -691,6 +696,7 @@ async fn no_pass_polls_between_two_builds_of_one_batch() {
     // let the waiting pass in.
     let builds = builds.into_iter().enumerate().map(|(i, build)| {
         if i > 0 {
+            // absence-window: see above.
             std::thread::sleep(Duration::from_millis(50));
         }
         build
@@ -984,7 +990,8 @@ impl AsynMotor for Bailing {
 /// The processes `reads` sees: the first, then any other in PERIOD * 8 of
 /// polls after it.
 async fn processes(reads: &passes::Reads) -> usize {
-    let first = reads.wait(Duration::from_secs(10)).await.len();
+    let first = reads.wait().await.len();
+    // absence-window: 8 poll periods in which a second process would run.
     tokio::time::sleep(PERIOD * 8).await;
     first + reads.take().len()
 }

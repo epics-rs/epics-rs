@@ -174,6 +174,8 @@ record(motor, "V:i{card}") {{ field(DTYP, "TestInitStatus") field(OUT, "#C{card}
         .await
         .unwrap();
     db.scan_control().run();
+    // absence-window: 10 poll periods in which a read motor_task should not
+    // make, or a LOAD_POS init should not queue, would reach the card.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let set_to = set_to.lock().unwrap().clone();
     Booted {
@@ -322,7 +324,8 @@ async fn a_gain_support_card_is_read_again_by_the_init_round() {
 async fn an_answered_init_round_does_not_wait_out_the_timeout() {
     let (booted, lines, took) = logged(boot(10, gains_at_14(), "")).await;
     assert_eq!(booted.polls, 1, "one GET_INFO");
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    // A round that waited out MAX_TIMEOUT (5 s) takes at least that.
+    assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(lines, Vec::<String>::new());
 }
 

@@ -126,14 +126,12 @@ record(motor, "D:m") { field(DTYP, "TestCdir") field(OUT, "#C0 S0 @") field(MRES
     db.put_record_field_from_ca("D:m", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
-    for _ in 0..200 {
-        if db.get_pv("D:m.DMOV").unwrap() == EpicsValue::Short(1)
-            && !seen.lock().unwrap().is_empty()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The card never reports done: the move's facts are the driver's read
+    // and the CDIR it set.
+    crate::common::wait_until(|| {
+        !seen.lock().unwrap().is_empty() && db.get_pv("D:m.CDIR").unwrap() == EpicsValue::Short(0)
+    })
+    .await;
     assert_eq!(seen.lock().unwrap().first(), Some(&true), "forward move");
     assert_eq!(db.get_pv("D:m.CDIR").unwrap(), EpicsValue::Short(0));
 }

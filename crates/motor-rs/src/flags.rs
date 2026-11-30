@@ -115,21 +115,6 @@ impl MstaFlags {
     }
 }
 
-/// Motor motion phase — internal state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MotionPhase {
-    #[default]
-    Idle,
-    MainMove,
-    BacklashFinal,
-    Retry,
-    Jog,
-    JogStopping,
-    JogBacklash,
-    Homing,
-    DelayWait,
-}
-
 /// SPMG mode — command gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpmgMode {
@@ -765,6 +750,7 @@ pub struct ProcessEffects {
     pub schedule_delay: Option<std::time::Duration>,
     /// A forced poll no C GET_INFO asks for: it prints nothing and posts
     /// even an unchanged status. A C GET_INFO is a [`MotorCommand::Poll`].
+    /// Only a callback pass that deferred do_work's sections sets it.
     pub request_poll: bool,
     /// The pass leaves through C `goto process_exit` (motorRecord.cc:1379,
     /// 1425, 1454), past do_work and the RLNK put at 1495.
@@ -790,7 +776,6 @@ impl ProcessEffects {
 #[derive(Debug)]
 pub enum MotorError {
     CommunicationError(String),
-    InvalidStateTransition { from: MotionPhase, event: String },
     LimitViolation,
     InvalidFieldValue(String),
 }
@@ -799,9 +784,6 @@ impl std::fmt::Display for MotorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CommunicationError(s) => write!(f, "communication error: {s}"),
-            Self::InvalidStateTransition { from, event } => {
-                write!(f, "invalid state transition from {from:?} on {event}")
-            }
             Self::LimitViolation => write!(f, "soft limit violation"),
             Self::InvalidFieldValue(s) => write!(f, "invalid field value: {s}"),
         }

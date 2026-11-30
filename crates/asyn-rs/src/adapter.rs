@@ -429,6 +429,8 @@ pub struct AsynDeviceSupport {
     /// The C dset whose lines this record prints; settled at `init`, once
     /// the record type is known.
     dset: Dset,
+    /// The record fields the readback dispatches on, read with `dset`.
+    readback: ReadbackFields,
     /// C `devAsynInt32.c::newOutputCallbackValue` (asyn devEpics, the
     /// `devPvt` flag). Set when a driver-callback readback cycle is armed
     /// (`arm_readback_callback`, mirrors `outputCallbackCallback` setting
@@ -1027,6 +1029,7 @@ impl AsynDeviceSupport {
         Self {
             gate,
             dset: Dset::of("", iface_type),
+            readback: ReadbackFields::default(),
             handle,
             addr: link.addr,
             timeout: link.timeout,
@@ -3534,8 +3537,11 @@ impl AsynDeviceSupport {
     /// (devAsynInt32.c:1270, :1296, :1311) AND it with the record's MASK; the
     /// `asynInt32` bi/bo/ao store it as read (:1162, :1187, :1202, :956).
     fn dset_rval(&self, record: &dyn Record, raw: i32) -> i32 {
-        let masks = self.iface_type == "asynUInt32Digital"
-            || (self.iface_type == "asynInt32" && record.get_field("NOBT").is_some());
+        let masks = match self.iface {
+            Some(InterfaceType::UInt32Digital) => true,
+            Some(InterfaceType::Int32) => self.readback.nobt,
+            _ => false,
+        };
         match record.get_field("MASK") {
             Some(EpicsValue::ULong(mask)) if masks => raw & mask as i32,
             _ => raw,
@@ -3625,9 +3631,9 @@ impl AsynDeviceSupport {
     ///   (device support produced the final value, as before) — longin/longout
     ///   VAL *is* the raw (no convert).
     fn store_read_value(&mut self, record: &mut dyn Record, val: EpicsValue) -> bool {
-        if self.iface_type == "asynFloat64" {
+        if self.iface == Some(InterfaceType::Float64) {
             if let EpicsValue::Double(raw) = val {
-                if record.get_field("SMOO").is_some() {
+                if self.readback.smoo {
                     let eng = self.apply_float64_ai_conversion(record, raw);
                     let _ = record.set_val(EpicsValue::Double(eng));
                     return true;
@@ -3643,7 +3649,10 @@ impl AsynDeviceSupport {
                 }
             }
         }
-        if self.iface_type == "asynInt32" || self.iface_type == "asynUInt32Digital" {
+        if matches!(
+            self.iface,
+            Some(InterfaceType::Int32 | InterfaceType::UInt32Digital)
+        ) {
             if let EpicsValue::Long(raw) = val {
                 // Records own their `raw -> record-value` mapping: ao's
                 // engineering inverse, mbbo/bo/mbboDirect's state-table / 0-1 /
@@ -3672,13 +3681,13 @@ impl AsynDeviceSupport {
                 // runs the `raw -> eng` convert (C `processAi` return 0). Gated
                 // on ESLO (the ai linearization field); a no-ESLO record that
                 // did not claim the readback above falls through to set_val.
-                if self.iface_type == "asynInt32" && record.get_field("ESLO").is_some() {
+                if self.iface == Some(InterfaceType::Int32) && self.readback.eslo {
                     let _ = record.put_field("RVAL", EpicsValue::Long(raw));
                     return false;
                 }
             }
         }
-        store_delivered(self.iface_type == "asynOctet", record, val);
+        store_delivered(self.iface == Some(InterfaceType::Octet), record, val);
         true
     }
 
@@ -4286,6 +4295,7 @@ impl AsynDeviceSupport {
 impl DeviceSupport for AsynDeviceSupport {
     fn init(&mut self, record: &mut dyn Record) -> CaResult<DeviceInitOutcome> {
         self.dset = self.bound_dset(record.record_type());
+        self.readback = ReadbackFields::of(record);
         self.settle_ring();
         let ts_buf = match self.dset.check_ftvl(&self.record_name, record) {
             Ok(buf) => buf,
@@ -5133,6 +5143,28 @@ enum Register {
     Enum,
     /// The time-series `process`'s on BUSY 0->1.
     TimeSeries,
+}
+
+/// C binds one dset per record type, so which readback arm runs is fixed at
+/// `init_record`; these are the fields that pick it here.
+#[derive(Clone, Copy, Default)]
+struct ReadbackFields {
+    /// mbbi/mbbo: the `asynInt32` readback is ANDed with MASK.
+    nobt: bool,
+    /// ai/ao: the `asynInt32` readback is RVAL for the record's convert.
+    eslo: bool,
+    /// ai: the `asynFloat64` readback runs `processAi`'s ASLO/AOFF/SMOO.
+    smoo: bool,
+}
+
+impl ReadbackFields {
+    fn of(record: &dyn Record) -> Self {
+        Self {
+            nobt: record.get_field("NOBT").is_some(),
+            eslo: record.get_field("ESLO").is_some(),
+            smoo: record.get_field("SMOO").is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7411,21 +7443,25 @@ mod tests {
     fn readback_mask_is_the_dsets() {
         use epics_base_rs::server::records::{bo::BoRecord, mbbi::MbbiRecord};
 
+        // `init`'s binding of the readback to the record, without the rest.
         let mut ads = make_adapter(ScanType::Passive);
         let mut bo = BoRecord::new(0);
         bo.mask = 0x04;
+        ads.readback = ReadbackFields::of(&bo);
         assert!(ads.store_read_value(&mut bo, EpicsValue::Long(0x02)));
         assert_eq!((bo.rval, bo.val), (0x02, 1), "asynInt32 bo keeps the raw");
 
         let mut mbbi = MbbiRecord::new(0);
         mbbi.nobt = 4;
         mbbi.mask = 0x0F;
+        ads.readback = ReadbackFields::of(&mbbi);
         assert!(ads.store_read_value(&mut mbbi, EpicsValue::Long(0x32)));
         assert_eq!(mbbi.rval, 0x02, "asynInt32 mbbi masks");
 
         ads.set_iface_type("asynUInt32Digital");
         let mut bo = BoRecord::new(0);
         bo.mask = 0x04;
+        ads.readback = ReadbackFields::of(&bo);
         assert!(ads.store_read_value(&mut bo, EpicsValue::Long(0x02)));
         assert_eq!((bo.rval, bo.val), (0, 0), "asynUInt32Digital bo masks");
     }
@@ -13282,7 +13318,7 @@ mod tests {
                 // is the only arm whose alarm depends on the direction default,
                 // so it exercises the WRITE_ALARM-for-output mapping.
                 return Err(AsynError::Status {
-                    status: crate::protocol::status::AsynStatus::Error,
+                    status: crate::error::AsynStatus::Error,
                     message: "mock write error".into(),
                 });
             }

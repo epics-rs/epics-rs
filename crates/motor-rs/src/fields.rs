@@ -280,7 +280,6 @@ pub struct StatusFields {
     pub movn: i16,
     pub msta: MstaFlags,
     pub mip: MipFlags,
-    pub phase: MotionPhase,
     pub cdir: i16,
     pub tdir: i16,
     pub athm: i16,
@@ -302,7 +301,6 @@ impl Default for StatusFields {
             movn: 0,
             msta: MstaFlags::empty(),
             mip: MipFlags::empty(),
-            phase: MotionPhase::Idle,
             cdir: 0,
             tdir: 0,
             athm: 0,
@@ -535,7 +533,8 @@ pub struct InternalFields {
     /// never sets it — that is what keeps a paused move's target alive in
     /// VAL/DVAL for the Go resume instead of syncing it back to readback.
     pub pp: i16,
-    /// Backlash final move pending after MainMove completes
+    /// The MIP_MOVE leg in flight ends at the backlash pretarget, so its
+    /// completion dispatches the MIP_MOVE_BL final leg.
     pub backlash_pending: bool,
     /// A jog/home command that arrived while the axis was already moving.
     /// The record stops the current motion first and re-issues this once the
@@ -583,13 +582,4 @@ pub struct InternalFields {
     /// `set_resolved_input_links`, consumed by `check_alarms`, which
     /// owns the framework `CommonFields.udf` handoff.
     pub dol_udf: Option<bool>,
-    /// One-pass mark: this process pass carries an idle-phase device
-    /// status that `determine_event` consumed in place (it applies the
-    /// readback and reports no event). The C equivalent is
-    /// `process_reason == CALLBACK_DATA` — the pass must run the
-    /// idle-completion pipeline (LOAD_P collapse, pp sync, C
-    /// 1396-1409) and must NOT fire the put-pass-only implicit
-    /// GET_INFO (C 2546 gates on `proc_ind == NOTHING_DONE`). Set by
-    /// `determine_event`, consumed at `do_process_inner` entry.
-    pub idle_status_pass: bool,
 }

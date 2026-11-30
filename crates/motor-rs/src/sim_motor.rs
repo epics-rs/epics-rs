@@ -437,15 +437,18 @@ impl AsynMotor for SimMotor {
 }
 
 #[cfg(test)]
+impl SimMotor {
+    /// Run `n` steps of `motorSimTask` on from the last, whatever the wall
+    /// clock says, and read what they posted.
+    pub(crate) fn step(&mut self, n: u32) -> MotorStatus {
+        self.advance_to(deadline_after(self.last_step, PERIOD * n));
+        self.posted.clone()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Run `motor` `n` steps of `motorSimTask` on.
-    fn step(motor: &mut SimMotor, n: u32) -> MotorStatus {
-        let now = epics_libcom_rs::runtime::time::deadline_after(motor.last_step, PERIOD * n);
-        motor.advance_to(now);
-        motor.posted.clone()
-    }
 
     fn user() -> AsynUser {
         AsynUser::new(0)
@@ -478,7 +481,7 @@ mod tests {
         motor
             .move_absolute(&user(), 10.0, 0.0, 10.0, 100.0)
             .unwrap();
-        let away = step(&mut motor, 1);
+        let away = motor.step(1);
         assert!(!away.encoder_home && !away.home);
     }
 
@@ -495,15 +498,15 @@ mod tests {
         let mut motor = SimMotor::new();
         motor.move_absolute(&user(), 1.0, 0.0, 1.0, 5.0).unwrap();
         assert!(!motor.posted.done, "the move clears Done at once");
-        let first = step(&mut motor, 1);
+        let first = motor.step(1);
         assert!(
             (first.position() - ramp_after_one_step()).abs() < 1e-12,
             "{first:?}"
         );
         assert!(first.direction && first.moving);
-        let before_end = step(&mut motor, 10);
+        let before_end = motor.step(10);
         assert!(!before_end.done, "{before_end:?}");
-        let end = step(&mut motor, 1);
+        let end = motor.step(1);
         assert!(end.done && !end.moving, "{end:?}");
         assert!((end.position() - 1.0).abs() < 1e-12, "{end:?}");
     }
@@ -512,11 +515,11 @@ mod tests {
     fn test_sim_motor_stop_ramps_down() {
         let mut motor = SimMotor::new();
         motor.move_absolute(&user(), 1000.0, 0.0, 1.0, 5.0).unwrap();
-        step(&mut motor, 5);
+        motor.step(5);
         motor.stop(&user(), 5.0).unwrap();
-        let ramping = step(&mut motor, 1);
+        let ramping = motor.step(1);
         assert!(!ramping.done, "{ramping:?}");
-        let stopped = step(&mut motor, 2);
+        let stopped = motor.step(2);
         assert!(stopped.done, "{stopped:?}");
         // 0.2 s up (0.1), 0.3 s at 1 (0.3), 0.2 s down (0.1), less the
         // steps' overrun of 0.1 s.
@@ -536,7 +539,7 @@ mod tests {
         motor
             .move_absolute(&user(), 52.0, 0.0, 100.0, 1000.0)
             .unwrap();
-        let status = step(&mut motor, 3);
+        let status = motor.step(3);
         assert_eq!(status.position(), 52.0);
         assert!(!status.encoder_home);
     }
@@ -547,10 +550,10 @@ mod tests {
     fn test_sim_motor_home_crosses_the_switch_and_returns() {
         let mut motor = SimMotor::new().with_position(1.0);
         motor.home(&user(), 0.0, 1.0, 5.0, false).unwrap();
-        let mut status = step(&mut motor, 1);
+        let mut status = motor.step(1);
         let mut steps = 1;
         while !status.done {
-            status = step(&mut motor, 1);
+            status = motor.step(1);
             steps += 1;
             assert!(steps < 100, "never homed: {status:?}");
         }
@@ -564,13 +567,13 @@ mod tests {
     fn test_sim_motor_home_reverses_at_the_limit() {
         let mut motor = SimMotor::new().with_limits(-2.0, 2.0).with_position(1.0);
         motor.home(&user(), 0.0, 1.0, 5.0, true).unwrap();
-        let mut status = step(&mut motor, 1);
+        let mut status = motor.step(1);
         let mut peak = status.position();
         for _ in 0..200 {
             if status.done {
                 break;
             }
-            status = step(&mut motor, 1);
+            status = motor.step(1);
             peak = peak.max(status.position());
         }
         assert!(status.done && status.homed, "{status:?}");
@@ -586,20 +589,17 @@ mod tests {
         motor.move_absolute(&user(), 3.0, 0.0, 1.0, 5.0).unwrap();
         motor.set_deferred_moves(&user(), true).unwrap();
         motor.move_absolute(&user(), 3.0, 0.0, 1.0, 5.0).unwrap();
-        let mut status = step(&mut motor, 1);
+        let mut status = motor.step(1);
         for _ in 0..100 {
             if status.high_limit && motor.nextpoint.v == 0.0 {
                 break;
             }
-            status = step(&mut motor, 1);
+            status = motor.step(1);
         }
         assert!(status.high_limit, "{status:?}");
         assert!(motor.set_deferred_moves(&user(), false).is_ok());
         assert_eq!(motor.deferred_position, Some(3.0));
-        assert!(
-            !step(&mut motor, 1).done,
-            "the blocked move is still pending"
-        );
+        assert!(!motor.step(1).done, "the blocked move is still pending");
     }
 
     /// motorSim posts no actual velocity (motorSimDriver.cpp:470-478 never
@@ -610,7 +610,7 @@ mod tests {
         motor
             .move_absolute(&user(), 100.0, 0.0, 10.0, 50.0)
             .unwrap();
-        let status = step(&mut motor, 3);
+        let status = motor.step(3);
         assert!(status.moving && status.position() > 0.0, "{status:?}");
         assert_eq!(status.velocity(), 0.0);
     }
@@ -619,10 +619,10 @@ mod tests {
     #[test]
     fn test_sim_motor_idle_is_skipped() {
         let mut motor = SimMotor::new().with_position(3.0);
-        let status = step(&mut motor, 1_000_000);
+        let status = motor.step(1_000_000);
         assert_eq!(status.position(), 3.0);
         motor.move_absolute(&user(), 4.0, 0.0, 1.0, 5.0).unwrap();
-        let first = step(&mut motor, 1);
+        let first = motor.step(1);
         assert!(
             (first.position() - 3.0 - ramp_after_one_step()).abs() < 1e-9,
             "{first:?}"

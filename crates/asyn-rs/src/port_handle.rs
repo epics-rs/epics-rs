@@ -4228,8 +4228,8 @@ mod tests {
         handle.write_int32_blocking(0, 0, 3).unwrap();
     }
 
-    /// Boundary: a call with no closure — the second clone of a request, or one
-    /// rebuilt from a `PortCommand` — is refused rather than reported done.
+    /// Boundary: a call with no closure — the second clone of a request — is
+    /// refused rather than reported done.
     #[test]
     fn a_spent_driver_call_is_refused() {
         let handle = make_handle(TestDriver::new());

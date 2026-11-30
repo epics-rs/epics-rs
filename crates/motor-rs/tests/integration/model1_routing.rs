@@ -125,15 +125,11 @@ fn field(db: &PvDatabase, pv: &str) -> EpicsValue {
     db.get_pv(pv).unwrap()
 }
 
-/// Wait up to 2 s for `pv` to read `want`.
+/// Wait for `pv` to read `want`.
 async fn until(db: &PvDatabase, pv: &str, want: EpicsValue) {
-    for _ in 0..200 {
-        if field(db, pv) == want {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if !crate::common::wait_until(|| field(db, pv) == want).await {
+        panic!("{pv} is {:?}, not {want:?}", field(db, pv));
     }
-    panic!("{pv} is {:?}, not {want:?}", field(db, pv));
 }
 
 /// Two records on one signal: the first binds it, the second is the one
@@ -159,6 +155,8 @@ async fn an_info_reply_reaches_only_the_record_that_asked() {
         .await
         .unwrap();
     until(&db, "R1:b.RMP", EpicsValue::Long(7)).await;
+    // absence-window: a misrouted copy of the reply is dispatched with
+    // R1:b's, so its pass on R1:a would land within 50 ms of that one.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(field(&db, "R1:a.RMP"), EpicsValue::Long(0));
 }
@@ -191,9 +189,10 @@ async fn a_move_replaced_by_another_records_ends_done() {
         .await
         .unwrap();
     until(&db, "R3:a.DMOV", EpicsValue::Short(0)).await;
-    while *position.lock().unwrap() < 2.0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        crate::common::wait_until(|| *position.lock().unwrap() >= 2.0).await,
+        "the move never stepped"
+    );
     db.put_record_field_from_ca("R3:b", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();

@@ -325,7 +325,9 @@ fn ack_at_from_request(ack_any: Option<&crate::pvdata::ScalarValue>, queue_size:
 /// [`ServerConn::finish_op`]. Drop ends it any other way — a dropped
 /// future, a timeout, a lost circuit — through [`ServerConn::cancel_op`],
 /// and an op still `Creating` gets no DESTROY (`clientget.cpp:198-209`).
-/// [`Self::keep`] hands the ioid to the warm-GET cache instead.
+/// [`Self::replied`] ends a GET_FIELD, whose reply leaves the server
+/// nothing to destroy. [`Self::keep`] hands the ioid to the warm-GET cache
+/// instead.
 ///
 /// [`ServerConn::finish_op`]: super::server_conn::ServerConn::finish_op
 /// [`ServerConn::cancel_op`]: super::server_conn::ServerConn::cancel_op
@@ -372,6 +374,13 @@ impl IoidGuard {
             OpStage::Live => self.server.finish_op(self.ioid),
             OpStage::Creating | OpStage::Ended => self.server.unregister_ioid(self.ioid),
         }
+    }
+
+    /// End a GET_FIELD on its reply, which ends it on the server too
+    /// (`clientintrospect.cpp:149-150`).
+    fn replied(&mut self) {
+        self.stage = OpStage::Ended;
+        self.server.unregister_ioid(self.ioid);
     }
 
     /// `reply`, after ending the op when it is the server's refusal.
@@ -835,13 +844,11 @@ async fn op_get_field_attempt(
     let req = codec.build_get_field(sid, ioid, subfield);
     let send_result = server.send_for_channel(sid, req).await;
     if send_result.is_err() {
-        server.unregister_ioid(ioid);
         return Err(PvaError::Protocol("GET_FIELD send failed".into()));
     }
     ioid_guard.sent();
-    let frame = await_frame(&mut stream, op_timeout).await;
-    server.unregister_ioid(ioid);
-    let frame = frame?;
+    let frame = await_frame(&mut stream, op_timeout).await?;
+    ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
     if !resp.status.is_success() {
         return Err(PvaError::RemoteError(resp.status));

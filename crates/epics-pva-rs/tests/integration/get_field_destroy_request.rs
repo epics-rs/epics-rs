@@ -2,12 +2,13 @@
 //!
 //! pvxs holds an info op `Waiting` from the GET_FIELD send on
 //! (`clientintrospect.cpp:95-99`); `_cancel` destroys it from there
-//! (`:61-62`), and the reply ends it with no DESTROY (`:149-150`).
+//! (`:61-62`), whether its caller dropped it or dropped it once its wait
+//! timed out (`:223`), and the reply ends it with no DESTROY (`:149-150`).
 //!
 //! The scripted server serves one PV, answers each GET_FIELD as its test's
 //! [`Reply`] rule says, and records what the client sends.
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -200,6 +201,29 @@ async fn a_cancelled_get_field_destroys_its_op() {
         frames.contains(&Seen::Destroy { sid: SID, ioid }),
         "the cancelled GET_FIELD {ioid:#x} sent no DESTROY_REQUEST (pvxs _cancel from \
          Waiting, clientintrospect.cpp:61-62): {frames:?}"
+    );
+}
+
+/// A GET_FIELD the server never answers, ended by the client's op timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timed_out_get_field_destroys_its_op() {
+    let (addr, mut seen) = spawn_server(|_| Reply::Ignore).await;
+    let client = PvaClient::builder()
+        .server_addr(addr)
+        .timeout(Duration::from_secs(1))
+        .build();
+    let got = tokio::time::timeout(Duration::from_secs(10), client.pvinfo("B24:PV"))
+        .await
+        .expect("pvinfo outlived its op timeout");
+    assert!(got.is_err(), "the unanswered GET_FIELD returned: {got:?}");
+    let frames = frames_within_window(&mut seen).await;
+    let Some(&Seen::GetField { ioid }) = frames.first() else {
+        panic!("the server saw no GET_FIELD: {frames:?}");
+    };
+    assert!(
+        frames.contains(&Seen::Destroy { sid: SID, ioid }),
+        "the timed-out GET_FIELD {ioid:#x} sent no DESTROY_REQUEST (pvxs _cancel from \
+         Waiting, clientintrospect.cpp:61-62, :223): {frames:?}"
     );
 }
 

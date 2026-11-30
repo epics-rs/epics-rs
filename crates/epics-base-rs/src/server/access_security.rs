@@ -231,10 +231,9 @@ struct AcfShared {
     served_cv: parking_lot::Condvar,
     /// [`AcfCell::install_async`]'s wake, fired beside `served_cv`.
     served_notify: tokio::sync::Notify,
-    /// Set by the first [`spawn_asg_inp_watcher`] and [`spawn_hag_refresh`],
-    /// so the CA and PVA servers of one database start one of each.
-    inp_watcher: std::sync::atomic::AtomicBool,
-    hag_refresh: std::sync::atomic::AtomicBool,
+    /// Set by the first [`start_acf_watchers`], so the build and the CA and
+    /// PVA servers of one database start one of each watcher.
+    watchers: std::sync::atomic::AtomicBool,
 }
 
 /// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
@@ -478,13 +477,12 @@ pub fn new_acf_cell(initial: Option<AccessSecurityConfig>) -> AcfCell {
         served: Default::default(),
         served_cv: Default::default(),
         served_notify: tokio::sync::Notify::new(),
-        inp_watcher: std::sync::atomic::AtomicBool::new(false),
-        hag_refresh: std::sync::atomic::AtomicBool::new(false),
+        watchers: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
-/// `db`'s policy cell with its ASG `INP*` watcher running (C `asCa.c`, see
-/// `spawn_asg_inp_watcher`), `initial` loaded into it when given.
+/// `db`'s policy cell with its watchers running ([`start_acf_watchers`]),
+/// `initial` loaded into it when given.
 ///
 /// What every server that enforces a policy over a record database and has no
 /// IOC build of its own (a bare `CaServerBuilder`/`PvaServerBuilder`) starts
@@ -503,7 +501,7 @@ pub fn serve_acf(
     if let Some(initial) = initial {
         cell.store(Some(std::sync::Arc::new(initial)));
     }
-    spawn_asg_inp_watcher(db);
+    start_acf_watchers(db);
     cell
 }
 
@@ -518,7 +516,8 @@ pub fn serve_acf(
 /// is constructed, and both commands refuse afterwards (`callback.c:106-109`,
 /// `:162-165`). Anything that spawns on the pool before the startup script
 /// runs therefore silently disarms those two commands for the whole script.
-/// So an IOC with a lifecycle calls this from the build.
+/// So every IOC build calls this from its `asInit` step, where C's
+/// `asInitCommon` calls `asCaStart` (`asDbLib.c:147`).
 ///
 /// That leaves the cell unwatched for the length of the script, which cannot
 /// re-open the cached-grant hole [`serve_acf`] exists to close: nothing is
@@ -529,6 +528,14 @@ pub fn serve_acf(
 ///
 /// Must be called from within the runtime: it spawns.
 pub fn start_acf_watchers(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
+    if db
+        .acf()
+        .0
+        .watchers
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
     spawn_asg_inp_watcher(db);
     spawn_hag_refresh(db.acf());
 }
@@ -551,13 +558,6 @@ const HAG_DNS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 /// the INP watcher shares, keeps running. The task holds only a `Weak` to
 /// the cell and ends when the owning IOC drops it.
 fn spawn_hag_refresh(cell: &AcfCell) {
-    if cell
-        .0
-        .hag_refresh
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
-    }
     let weak = std::sync::Arc::downgrade(&cell.0);
     // Middle band: an IOC-wide HAG re-resolution owns no record and so has no
     // PRIO to read. It is one of the two entries that make `callbackQueueShow`
@@ -650,13 +650,6 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// owning IOC drops either.
 fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
     let cell = db.acf();
-    if cell
-        .0
-        .inp_watcher
-        .swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
-    }
     let weak_cell = std::sync::Arc::downgrade(&cell.0);
     let weak_db = std::sync::Arc::downgrade(db);
     let mut acf_rx = subscribe_asg_changes();

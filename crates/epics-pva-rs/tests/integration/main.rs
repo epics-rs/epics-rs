@@ -9,6 +9,7 @@ mod interop_helpers_pv_builders;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
+mod b76_server_destroyed_channel_is_echoed;
 mod b78_destroyed_sid_is_not_reused;
 mod b80_get_field_fault;
 mod b81_monitor_fault;

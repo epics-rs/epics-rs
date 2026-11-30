@@ -1530,34 +1530,26 @@ impl ServerConn {
     /// close registration owns the end, so a channel the server destroyed,
     /// or whose circuit died, sends nothing here. `flag` is the one the
     /// channel registered: a SID the server destroyed may since name
-    /// another channel's registration. The DESTROY_CHANNEL counts in the
-    /// channel's tx (`client.cpp:185`).
+    /// another channel's registration.
     pub(crate) fn release_channel(&self, sid: u32, cid: u32, flag: &Arc<AtomicBool>) {
-        let Some((_, close)) = self
+        let Some(taken) = self
             .by_sid_close
             .remove_if(&sid, |_, (f, _)| Arc::ptr_eq(f, flag))
         else {
             return;
         };
-        let stats = self.chan_stats.get(&sid).map(|s| Arc::clone(s.value()));
+        let codec = crate::codec::PvaCodec {
+            big_endian: matches!(self.byte_order(), ByteOrder::Big),
+        };
         end_sid(
-            sid,
-            close,
+            taken,
+            codec.build_destroy_channel(sid, cid),
+            |frame| self.try_send(frame),
             &self.by_ioid,
             &self.ioid_to_sid,
             &self.ioid_to_cmd,
             &self.chan_stats,
         );
-        let codec = crate::codec::PvaCodec {
-            big_endian: matches!(self.byte_order(), ByteOrder::Big),
-        };
-        let frame = codec.build_destroy_channel(sid, cid);
-        let len = frame.len() as u64;
-        if self.try_send(frame)
-            && let Some(stats) = stats
-        {
-            stats.count_tx(len);
-        }
     }
 
     /// Wait for the connection to terminate (returns when reader/writer/heartbeat
@@ -1938,18 +1930,35 @@ fn route_frame_checked(
 
     // CMD_DESTROY_CHANNEL from server.
     if cmd == Command::DestroyChannel.code() {
-        let Some(sid) = peek_u32(&frame.payload, 0, order) else {
-            // pvxs clientconn.cpp:417-421 — invalid DESTROY_CHANNEL,
+        let (Some(sid), Some(cid)) = (
+            peek_u32(&frame.payload, 0, order),
+            peek_u32(&frame.payload, 4, order),
+        ) else {
+            // pvxs clientconn.cpp:421-428 — invalid DESTROY_CHANNEL,
             // "Disconnecting...".
             return Err(FrameFault(
-                "DESTROY_CHANNEL payload too short for SID".into(),
+                "DESTROY_CHANNEL payload too short for SID and CID".into(),
             ));
         };
-        let Some((_, close)) = by_sid_close.remove(&sid) else {
+        let Some(taken) = by_sid_close.remove(&sid) else {
             tracing::debug!(sid, "server destroyed unknown channel (already torn down?)");
             return Ok(());
         };
-        let dropped_ioids = end_sid(sid, close, by_ioid, ioid_to_sid, ioid_to_cmd, chan_stats);
+        // pvxs clientconn.cpp:443 runs `Channel::disconnect`, which answers
+        // with DESTROY_CHANNEL; the server's own CID stands in for ours, as
+        // both pvxs and this crate's server key the reply on the SID.
+        let codec = crate::codec::PvaCodec {
+            big_endian: matches!(order, ByteOrder::Big),
+        };
+        let dropped_ioids = end_sid(
+            taken,
+            codec.build_destroy_channel(sid, cid),
+            |frame| writer_tx.send(frame).is_ok(),
+            by_ioid,
+            ioid_to_sid,
+            ioid_to_cmd,
+            chan_stats,
+        );
         tracing::warn!(
             sid,
             dropped_ioids,
@@ -2198,18 +2207,29 @@ fn maybe_destroy_stale_create_channel(
 /// sends are refused (`chan_stats` is the gate) before any op of the SID is
 /// woken, the order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`),
 /// so a woken op runs again on the channel's next binding. An op so unbound
-/// sends no DESTROY_REQUEST (`take_binding` finds nothing). Returns how many
-/// ops it unbound.
+/// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
+/// goes out through the caller's `send` behind the SID's last op frame, as
+/// pvxs sends it for every end of an `Active` channel on a live circuit
+/// (`client.cpp:176-186`): a release after `close` must queue nothing.
+/// Once queued it counts in the channel's tx (`client.cpp:185`).
+/// Returns how many ops it unbound.
 fn end_sid(
-    sid: u32,
-    (destroyed, notify): (Arc<AtomicBool>, Arc<tokio::sync::Notify>),
+    (sid, (destroyed, notify)): (u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)),
+    destroy_channel: Vec<u8>,
+    send: impl FnOnce(Vec<u8>) -> bool,
     by_ioid: &DashMap<u32, IoidSlot>,
     ioid_to_sid: &IoidBindings,
     ioid_to_cmd: &DashMap<u32, u8>,
     chan_stats: &DashMap<u32, Arc<ChanStat>>,
 ) -> usize {
     destroyed.store(true, Ordering::Relaxed);
-    chan_stats.remove(&sid);
+    let chan = chan_stats.remove(&sid);
+    let len = destroy_channel.len() as u64;
+    if send(destroy_channel)
+        && let Some((_, chan)) = chan
+    {
+        chan.count_tx(len);
+    }
     let detached = ioid_to_sid.detach(sid);
     for ioid in &detached {
         // A stale `ioid_to_cmd` entry would make a late frame on the IOID
@@ -2711,6 +2731,7 @@ pub(crate) mod tests {
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
         payload.put_u32(sid, order);
+        payload.put_u32(0x1234, order); // cid
         let header = PvaHeader::application(
             true,
             order,
@@ -2761,6 +2782,7 @@ pub(crate) mod tests {
         let order = ByteOrder::Little;
         let mut payload = Vec::new();
         payload.put_u32(sid, order);
+        payload.put_u32(0x1234, order); // cid
         let header = PvaHeader::application(
             true,
             order,
@@ -2811,6 +2833,7 @@ pub(crate) mod tests {
         by_sid_close.insert(sid, (flag.clone(), notify.clone()));
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
+        payload.put_u32(0x1234, ByteOrder::Little); // cid
         let header = PvaHeader::application(
             true,
             ByteOrder::Little,
@@ -2888,6 +2911,7 @@ pub(crate) mod tests {
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
+        payload.put_u32(0x1234, ByteOrder::Little); // cid
         let header = PvaHeader::application(
             true,
             ByteOrder::Little,
@@ -2916,6 +2940,69 @@ pub(crate) mod tests {
             std::pin::Pin::new(&mut rx).poll(&mut Context::from_waker(&waker)),
             Poll::Ready(Err(_))
         ));
+    }
+
+    /// A server's DESTROY_CHANNEL for a live SID is answered with
+    /// DESTROY_CHANNEL(sid, cid) (pvxs `client.cpp:176-186`); the server's
+    /// reply to that answer names a SID no longer live and is not answered,
+    /// so the exchange ends there. The answer counts in the channel's tx
+    /// (`client.cpp:185`).
+    #[test]
+    fn a_server_destroy_is_answered_once() {
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, _, cancel) = fresh_router();
+        let (writer_tx, mut written) = mpsc::unbounded_channel();
+        let (sid, cid) = (12u32, 0x1234u32);
+        let stats = ChanStat::new("B76:PV");
+        let chan_stats = Arc::new(DashMap::new());
+        chan_stats.insert(sid, stats.clone());
+        by_sid_close.insert(
+            sid,
+            (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+        );
+        let destroy = || {
+            let mut payload = Vec::new();
+            payload.put_u32(sid, ByteOrder::Little);
+            payload.put_u32(cid, ByteOrder::Little);
+            let header = PvaHeader::application(
+                true,
+                ByteOrder::Little,
+                Command::DestroyChannel.code(),
+                payload.len() as u32,
+            );
+            Frame { header, payload }
+        };
+        for _ in 0..2 {
+            route_frame(
+                destroy(),
+                ROUTER_PEER,
+                &by_ioid,
+                &DeliveryFence::new(),
+                &by_cid,
+                &by_sid_close,
+                &ioid_to_sid,
+                &ioid_to_cmd,
+                &chan_stats,
+                &writer_tx,
+                &cancel,
+            );
+        }
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        assert_eq!(
+            written.try_recv().ok(),
+            Some(codec.build_destroy_channel(sid, cid))
+        );
+        assert!(
+            written.try_recv().is_err(),
+            "the DESTROY for a SID no longer live was answered"
+        );
+        assert_eq!(
+            stats.tx.load(Ordering::Relaxed),
+            (PvaHeader::SIZE + 8) as u64
+        );
+        assert!(!cancel.is_cancelled());
     }
 
     /// route_frame on `CMD_DESTROY_CHANNEL` must also drop every
@@ -2948,6 +3035,7 @@ pub(crate) mod tests {
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
+        payload.put_u32(0x1234, ByteOrder::Little); // cid
         let header = PvaHeader::application(
             true,
             ByteOrder::Little,
@@ -3030,6 +3118,7 @@ pub(crate) mod tests {
 
         let mut payload = Vec::new();
         payload.put_u32(sid, ByteOrder::Little);
+        payload.put_u32(0x1234, ByteOrder::Little); // cid
         let header = PvaHeader::application(
             true,
             ByteOrder::Little,
@@ -3281,6 +3370,10 @@ pub(crate) mod tests {
         assert!(
             route(Command::DestroyChannel.code(), vec![0x00, 0x01]),
             "a DESTROY_CHANNEL too short for its SID must close the circuit"
+        );
+        assert!(
+            route(Command::DestroyChannel.code(), vec![0x00, 0x01, 0x02, 0x03]),
+            "a DESTROY_CHANNEL too short for its CID must close the circuit"
         );
         assert!(
             route(Command::CreateChannel.code(), vec![0x00]),

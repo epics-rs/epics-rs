@@ -42,6 +42,7 @@ mod field_redirect_lockset;
 mod field_redirect_match;
 mod gate;
 mod init_order;
+mod init_posts_before_ioc_run_returns;
 mod lock_partners_join_with_no_set_held;
 mod lso_posts;
 mod mantissa_exponent_converter;

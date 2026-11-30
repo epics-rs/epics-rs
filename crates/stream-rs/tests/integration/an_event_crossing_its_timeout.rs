@@ -106,7 +106,7 @@ fn the_event_completes_and_its_timeout_finds_the_cancel() {
             }
         }),
     );
-    assert!(core.attach_bus(name, 0, ""));
+    assert!(core.attach_bus(name, 0, "").0);
     assert!(common::parse(&core, "e.proto", b"p"));
     let errors = capture_process_stderr();
     assert!(core.start_protocol(StartMode::StartNormal));

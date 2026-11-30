@@ -4939,8 +4939,13 @@ impl DeviceSupport for AsynDeviceSupport {
                     format_args!("{rec} {driver}::getIoIntInfo {canceling} interrupt\n"),
                 );
                 self.io_intr_scan.store(false, Ordering::Relaxed);
-                if self.average.is_none() && !self.asyn_readback {
-                    self.interrupt_sub = None;
+                if self.average.is_none()
+                    && !self.asyn_readback
+                    && let Some(sub) = self.interrupt_sub.take()
+                {
+                    // Under the record's hold, which a ringSize-0 copy in
+                    // progress waits for: dropping would wait on it.
+                    sub.close();
                 }
             }
         }

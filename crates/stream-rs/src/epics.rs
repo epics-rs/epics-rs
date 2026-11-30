@@ -27,6 +27,7 @@
 //! takes a second set.
 
 use std::cell::{Cell, RefCell};
+use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
@@ -61,7 +62,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{BusInterface, Expiry, OwnedReadInput, StreamIoStatus};
+use crate::bus::{Expiry, OwnedReadInput, Released, StreamIoStatus};
 use crate::core::{
     ABORTED, ACCEPT_INPUT, Dispatch, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
     StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
@@ -549,7 +550,8 @@ struct Shared {
     reprocess: OnceLock<ProcessCallback>,
     /// The `timer`, made with the stream: a start restarts it.
     timer: Arc<CallbackCell<TimerExpiry>>,
-    /// `initDone`, set by the finish of an `@init` run.
+    /// `initDone`, set once an `@init` run has finished and posted:
+    /// [`Self::signal_init_done`].
     init_done: Mutex<bool>,
     init_signal: Condvar,
     /// Taken for a whole `streamInitRecord`, outside its holds: the lock
@@ -561,10 +563,10 @@ struct Shared {
     process_requested: AtomicU64,
     process_served: Mutex<u64>,
     process_signal: Condvar,
-    /// What the [`Self::with_held`] holding the record owes once it lets
-    /// go, `None` while none holds it: a process callback request then goes
-    /// out at once.
-    owed: Mutex<Option<Owed>>,
+    /// What the [`Self::with_held`]s holding the record owe once the
+    /// outermost lets go; with none holding it, a process callback request
+    /// goes out at once.
+    owed: Mutex<Owing>,
     /// The `db_post_events` calls of the record's `readData`, for whoever
     /// holds the record to post before it lets go.
     posts: Mutex<Vec<DevicePost>>,
@@ -595,10 +597,13 @@ impl Shared {
                 lock.link_put_callback(run, status);
             }
         }
+        if owed.init_done {
+            self.issue_init_done();
+        }
         // C's callback requests processCallback after its `dbPutField`s and
         // posts, which this hold makes once it lets the record go.
         if let Some(request) = owed.process {
-            self.issue_process(request);
+            self.issue_process(request.get());
         }
         Some(r)
     }
@@ -606,27 +611,43 @@ impl Shared {
     /// `callbackRequest(&processCallback)`, once no [`Self::with_held`]
     /// holds the record.
     fn request_process(&self) {
-        let request = self.process_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut owed = self.owed.lock();
-        match &mut *owed {
-            Some(owed) => owed.process = Some(request),
-            None => {
-                drop(owed);
-                self.issue_process(request);
-            }
+        let request =
+            NonZeroU64::MIN.saturating_add(self.process_requested.fetch_add(1, Ordering::AcqRel));
+        let mut owing = self.owed.lock();
+        if owing.depth > 0 {
+            owing.owed.process = Some(request);
+        } else {
+            drop(owing);
+            self.issue_process(request.get());
         }
+    }
+
+    /// `initDone.signal()`, once no [`Self::with_held`] holds the record:
+    /// C's `readData` posted before the finish signalling it, and a put
+    /// the wait lets through must not post first.
+    fn signal_init_done(&self) {
+        let mut owing = self.owed.lock();
+        if owing.depth > 0 {
+            owing.owed.init_done = true;
+        } else {
+            drop(owing);
+            self.issue_init_done();
+        }
+    }
+
+    fn issue_init_done(&self) {
+        *self.init_done.lock() = true;
+        self.init_signal.notify_all();
     }
 
     /// Owe `put` to the [`Self::with_held`] holding the record, for `run`
     /// to go on with its status; `false` with none holding it.
     fn owe_link_put(&self, put: UnheldLinkPut, run: RunId) -> bool {
-        match &mut *self.owed.lock() {
-            Some(owed) => {
-                owed.link_puts.push((put, run));
-                true
-            }
-            None => false,
+        let mut owing = self.owed.lock();
+        if owing.depth > 0 {
+            owing.owed.link_puts.push((put, run));
         }
+        owing.depth > 0
     }
 
     fn issue_process(&self, request: u64) {
@@ -788,26 +809,33 @@ impl Shared {
 #[derive(Default)]
 struct Owed {
     /// The last process callback request's number.
-    process: Option<u64>,
+    process: Option<NonZeroU64>,
     /// matchValue's link field puts, each with the run waiting for it.
     link_puts: Vec<(UnheldLinkPut, RunId)>,
+    /// An `@init` run finished: `initDone`, after the posts.
+    init_done: bool,
+}
+
+/// [`Shared::owed`]: the record's set keeps holds on other threads out,
+/// so the [`OwedScope`]s open are one thread's nested holds.
+#[derive(Default)]
+struct Owing {
+    /// The [`OwedScope`]s open: the outermost's close takes [`Self::owed`].
+    depth: u32,
+    owed: Owed,
 }
 
 /// What a [`Shared::with_held`] comes to owe, opened and closed under its
-/// hold: the record's set is what keeps two holds from sharing
-/// [`Shared::owed`].
+/// hold.
 struct OwedScope<'a> {
     shared: &'a Shared,
-    outer: Option<Option<Owed>>,
+    open: bool,
 }
 
 impl<'a> OwedScope<'a> {
     fn open(shared: &'a Shared) -> Self {
-        let outer = shared.owed.lock().replace(Owed::default());
-        Self {
-            shared,
-            outer: Some(outer),
-        }
+        shared.owed.lock().depth += 1;
+        Self { shared, open: true }
     }
 
     /// What to do once the hold lets go: nothing when a `with_held` further
@@ -817,32 +845,28 @@ impl<'a> OwedScope<'a> {
     }
 
     fn restore(&mut self) -> Option<Owed> {
-        let outer = self.outer.take()?;
-        let mut owed = self.shared.owed.lock();
-        let mine = std::mem::replace(&mut *owed, outer).unwrap_or_default();
-        match &mut *owed {
-            Some(outer) => {
-                if mine.process.is_some() {
-                    outer.process = mine.process;
-                }
-                outer.link_puts.extend(mine.link_puts);
-                None
-            }
-            None => Some(mine),
+        if !std::mem::take(&mut self.open) {
+            return None;
         }
+        let mut owing = self.shared.owed.lock();
+        owing.depth -= 1;
+        (owing.depth == 0).then(|| std::mem::take(&mut owing.owed))
     }
 }
 
 impl Drop for OwedScope<'_> {
-    /// Unwinding out of the hold: the request goes out under it, and a link
-    /// put, which must not be made there, is not made.
+    /// Unwinding out of the hold: the request and `initDone` go out under
+    /// it, the posts are dropped, and a link put, which must not be made
+    /// there, is not made.
     fn drop(&mut self) {
-        if let Some(Owed {
-            process: Some(request),
-            ..
-        }) = self.restore()
-        {
-            self.shared.issue_process(request);
+        let Some(owed) = self.restore() else {
+            return;
+        };
+        if owed.init_done {
+            self.shared.issue_init_done();
+        }
+        if let Some(request) = owed.process {
+            self.shared.issue_process(request.get());
         }
     }
 }
@@ -1515,8 +1539,7 @@ impl StreamCoreHooks for StreamHooks {
                 "Stream::protocolFinishHook {}: signalling init done\n",
                 core.name()
             ));
-            *self.shared.init_done.lock() = true;
-            self.shared.init_signal.notify_all();
+            self.shared.signal_init_done();
             return;
         }
         if result != ProtocolResult::Abort && io_intr {
@@ -1993,13 +2016,12 @@ pub struct Stream {
     shared: Arc<Shared>,
 }
 
-/// One `streamInitRecord` at a time, keeping the bus its `attachBus` may
-/// replace until the pass ends, past its holds: the bus's drop waits for its
-/// running callback (cancelRequest, asynManager.c:1647-1655), which may be
-/// waiting for the record. C's streamReload holds no record lock
-/// (StreamEpics.cc:193) and deletes it inside attachBus.
+/// One `streamInitRecord` at a time, keeping the bus its `attachBus`
+/// replaces until the pass ends, past its holds: the bus's drops wait for
+/// its running callbacks (cancelRequest, asynManager.c:1647-1655), which may
+/// be waiting for the record or the core.
 struct InitPass<'a> {
-    _replaced: Option<Arc<BusInterface>>,
+    replaced: Released,
     _pass: parking_lot::MutexGuard<'a, ()>,
 }
 
@@ -2035,7 +2057,7 @@ impl Stream {
             process_requested: AtomicU64::new(0),
             process_served: Mutex::new(0),
             process_signal: Condvar::new(),
-            owed: Mutex::new(None),
+            owed: Mutex::new(Owing::default()),
             posts: Mutex::new(Vec::new()),
         });
         if let Some(db) = db {
@@ -2077,6 +2099,7 @@ impl Stream {
         &self,
         held: &HeldInstance<'_>,
         args: &StreamInitArgs,
+        replaced: &mut Released,
     ) -> Result<(Parsed<DbAddr>, bool), i64> {
         let name = self.name();
         {
@@ -2109,7 +2132,7 @@ impl Stream {
         *self.lock.lock().hooks.link.borrow_mut() = link.to_string();
         self.shared
             .slot
-            .lend(held, || self.init_protocol(link))
+            .lend(held, || self.init_protocol(link, replaced))
             .map_err(|status| self.init_done(status))
     }
 
@@ -2170,7 +2193,11 @@ impl Stream {
     /// lent: the core's protocol as the parse wrote it, whose
     /// `%(record.FIELD)` formats every entry puts to and processes holding
     /// this record, and whether it compiled.
-    fn init_protocol(&self, linkstring: &str) -> Result<(Parsed<DbAddr>, bool), i64> {
+    fn init_protocol(
+        &self,
+        linkstring: &str,
+        replaced: &mut Released,
+    ) -> Result<(Parsed<DbAddr>, bool), i64> {
         let name = self.name();
         debug!(format!(
             "Stream::initRecord {name}: parse link string \"{linkstring}\"\n"
@@ -2198,10 +2225,11 @@ impl Stream {
             "Stream::initRecord {name}: attachBus(\"{}\", {}, \"{}\")\n",
             link.busname, link.addr, link.busparam
         ));
-        if !self
-            .lock
-            .attach_bus(link.busname, link.addr as i32, link.busparam)
-        {
+        let (attached, released) =
+            self.lock
+                .attach_bus(link.busname, link.addr as i32, link.busparam);
+        replaced.keep(released);
+        if !attached {
             stream_error(&cmsg!(format!(
                 "{name}: Can't attach to bus {} {}\n",
                 link.busname, link.addr
@@ -2331,7 +2359,7 @@ impl Stream {
     fn init_pass(&self) -> InitPass<'_> {
         let pass = self.shared.init_pass.lock();
         InitPass {
-            _replaced: self.lock.lock().bus(),
+            replaced: Released::default(),
             _pass: pass,
         }
     }
@@ -2361,7 +2389,7 @@ impl Stream {
     fn reinit_record(&self, db: &AsyncDbHandle) -> Option<i64> {
         let name = self.name();
         let record_type = self.shared.record_type.get()?;
-        let _pass = self.init_pass();
+        let mut pass = self.init_pass();
         let status = db.with_init_hold(name, |hold| {
             let (args, staged) = hold.held(|held| {
                 let args = held.with(|record, common| {
@@ -2373,7 +2401,7 @@ impl Stream {
                     args
                 });
                 self.stop_running_protocol(held);
-                let staged = self.stage(held, &args);
+                let staged = self.stage(held, &args, &mut pass.replaced);
                 (args, staged)
             });
             // C races here: streamReload (StreamEpics.cc:193) runs init_record
@@ -2647,7 +2675,7 @@ impl DeviceSupport for StreamDevice {
                 self.record_type.clone(),
             )
         });
-        let _pass = stream.init_pass();
+        let mut pass = stream.init_pass();
         let record_type = &self.record_type;
         let (args, staged) = hold.held(|held| {
             let args = held.with(|record, common| {
@@ -2666,7 +2694,7 @@ impl DeviceSupport for StreamDevice {
             } else {
                 stream.stop_running_protocol(held);
             }
-            let staged = stream.stage(held, &args);
+            let staged = stream.stage(held, &args, &mut pass.replaced);
             (args, staged)
         });
         let status = staged.map_or_else(
@@ -2847,7 +2875,93 @@ mod tests {
         let inner = OwedScope::open(&stream.shared);
         stream.shared.request_process();
         assert_eq!(inner.close().process, None, "issued under the outer hold");
-        assert_eq!(outer.close().process, Some(1));
+        assert_eq!(outer.close().process.map(NonZeroU64::get), Some(1));
+    }
+
+    /// Whether `initHookAtIocRun`'s wait has ended.
+    fn init_wait_ended(stream: &Stream) -> bool {
+        *stream.shared.init_done.lock()
+    }
+
+    /// The VAL an `init` longout's stream has posted once `hold`, which
+    /// runs the `@init` finish, has ended `initHookAtIocRun`'s wait.
+    fn posted_by_the_init_wait_end(hold: impl FnOnce(&Stream, &AsyncDbHandle)) -> Option<f64> {
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_base_rs::server::records::longout::LongoutRecord;
+
+        epics_base_rs::runtime::task::test_block_on(async {
+            let db = PvDatabase::new();
+            db.add_record("init", Box::new(LongoutRecord::default()))
+                .await
+                .unwrap();
+            let mut sub =
+                DbSubscription::subscribe_with_mask(&db, "init", 0, EventMask::VALUE.bits())
+                    .await
+                    .unwrap();
+            while sub.try_recv_event().is_ok() {}
+            let handle = db.async_handle();
+            let stream = Stream::new(
+                "init",
+                RecordBand::default(),
+                Some(handle.clone()),
+                Arc::new(NoRecordType),
+            );
+            hold(&stream, &handle);
+            assert!(init_wait_ended(&stream), "the wait never ended");
+            let posted = sub.try_recv_event().ok()?;
+            posted.value().as_value().and_then(|v| v.to_f64())
+        })
+    }
+
+    /// `readData`'s post of VAL.
+    fn post_val(stream: &Stream) {
+        stream.shared.posts.lock().push(DevicePost {
+            field: "VAL",
+            mask: EventMask::VALUE,
+            value: EpicsValue::Long(5),
+        });
+    }
+
+    /// The `@init` run's finish.
+    fn finish_init(stream: &Stream) {
+        let core = stream.lock.lock();
+        core.flags.set(core.flags.get() | INIT_RUN);
+        core.hooks
+            .protocol_finish_hook(&core, ProtocolResult::Success);
+    }
+
+    /// An `@init` run a bus callback finishes holding the record ends
+    /// `initHookAtIocRun`'s wait only once its `readData` posts are out, as
+    /// C's do before `protocolFinishHook` signals `initDone`
+    /// (`StreamEpics.cc:1026-1029`): a put after `iocRun` cannot post first.
+    #[test]
+    fn an_init_runs_wait_ends_after_its_posts() {
+        let posted = posted_by_the_init_wait_end(|stream, handle| {
+            stream.shared.with_held(handle, |_| {
+                post_val(stream);
+                finish_init(stream);
+                assert!(!init_wait_ended(stream), "the wait ended under the hold");
+            });
+        });
+        assert_eq!(posted, Some(5.0));
+    }
+
+    /// An `@init` finish in a hold nested in another of the record ends
+    /// the wait only once the outer hold has let go and posted.
+    #[test]
+    fn a_nested_holds_init_finish_waits_for_the_outer_holds_posts() {
+        let posted = posted_by_the_init_wait_end(|stream, handle| {
+            stream.shared.with_held(handle, |_| {
+                stream.shared.with_held(handle, |_| finish_init(stream));
+                post_val(stream);
+                assert!(
+                    !init_wait_ended(stream),
+                    "the wait ended under the outer hold"
+                );
+            });
+        });
+        assert_eq!(posted, Some(5.0));
     }
 
     /// `Stream::startTimer` restarts the stream's one timer

@@ -23,6 +23,7 @@ mod asyn_record_refused_io_intr_is_passive;
 mod asyn_special_posts_in_c_order;
 #[cfg(feature = "epics")]
 mod asyn_specials_under_the_hold;
+mod b83_sync_callback_drop;
 mod blocking_read_completes_on_the_callback_band;
 #[cfg(feature = "epics")]
 mod blocking_write_completes_on_the_callback_band;

@@ -845,7 +845,7 @@ fn a_released_interface_hears_the_port_no_more() {
     let (released, _) = attach(&gone_client, "RL");
     let released = released.unwrap();
     assert!(released.bus().supports_async_read());
-    released.bus().release();
+    drop(released.bus().release());
 
     handle
         .submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
@@ -2584,5 +2584,279 @@ fn a_port_without_octet_interrupts_refuses_async_input() {
         ["rec: asyn port IN 0 does not support asynchronous input: \
              asynManager:getInterruptPvt Driver does not support interrupts on interface \
              asynOctet"]
+    );
+}
+
+/// A record whose eventCallback marks its begin and end, dropping `bus`
+/// and waiting for `hold` in between. Its timer expiries and holds take
+/// one lock, as StreamCoreLock's take the core.
+struct Expiring {
+    core: parking_lot::ReentrantMutex<()>,
+    marks: Mutex<Sender<&'static str>>,
+    hold: Mutex<Receiver<()>>,
+    bus: Mutex<Option<bus::BusInterface>>,
+}
+
+impl Expiring {
+    fn new(marks: Sender<&'static str>, hold: Receiver<()>) -> Self {
+        Self {
+            core: Default::default(),
+            marks: Mutex::new(marks),
+            hold: Mutex::new(hold),
+            bus: Mutex::new(None),
+        }
+    }
+}
+
+impl Client for Expiring {
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        let _core = self.core.lock();
+        expire.run();
+    }
+    fn hold(&self, f: &mut dyn FnMut()) {
+        let _core = self.core.lock();
+        f();
+    }
+    fn lock_callback(&self, _status: StreamIoStatus) {}
+    fn event_callback(&self, _status: StreamIoStatus) {
+        let _ = self.marks.lock().unwrap().send("begun");
+        let bus = self.bus.lock().unwrap().take();
+        drop(bus);
+        let _ = self
+            .hold
+            .lock()
+            .unwrap()
+            .recv_timeout(fact_budget::FACT_BUDGET);
+        let _ = self.marks.lock().unwrap().send("ended");
+    }
+    fn interrupt_accept(&self) -> bool {
+        true
+    }
+    fn get_in_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn get_out_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn name(&self) -> String {
+        "rec".into()
+    }
+}
+
+/// ~AsynDriverInterface's cancelTimer waits out an expire already running
+/// (timer.cpp:154-167), so no handler runs once it returns
+/// (AsynDriverInterface.cc:310): the drop's cancel, held as the expiry
+/// is, ends after the reply timeout's eventCallback.
+#[test]
+fn a_drop_waits_out_a_timer_expiry_in_progress() {
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    stream_rs::asyn::register();
+    let handle = port("EXW", InterfaceMask::OCTET_TRANSPORT);
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    let client: Arc<dyn Client> = Arc::new(Expiring::new(marks.clone(), hold));
+    let bus = attach(&client, "EXW").0.unwrap();
+    assert!(bus.bus().accept_event(4, 1));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    let dropper = std::thread::spawn(move || {
+        drop(bus);
+        let _ = marks.send("dropped");
+    });
+    // Only a drop that does not wait can mark within the hold.
+    let early = marked.recv_timeout(Duration::from_millis(200));
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    let rest: Vec<_> = marked.try_iter().collect();
+    assert!(
+        early.is_err(),
+        "{early:?} while the expiry held, then {rest:?}"
+    );
+    assert_eq!(rest, ["ended", "dropped"]);
+}
+
+/// timer::cancel from the expire's own thread does not wait (timer.cpp:156):
+/// an eventCallback that drops the interface, holding what the expiry
+/// holds, returns.
+#[test]
+fn a_drop_from_inside_a_timer_expiry_returns() {
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    stream_rs::asyn::register();
+    let handle = port("EXI", InterfaceMask::OCTET_TRANSPORT);
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    release.send(()).unwrap();
+    let expiring = Arc::new(Expiring::new(marks, hold));
+    let client: Arc<dyn Client> = expiring.clone();
+    *expiring.bus.lock().unwrap() = attach(&client, "EXI").0;
+    let accepted = expiring
+        .bus
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|b| b.bus().accept_event(4, 1));
+    assert!(accepted);
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("ended"));
+    assert!(expiring.bus.lock().unwrap().is_none());
+}
+
+/// ~AsynDriverInterface's cancelInterruptUser (AsynDriverInterface.cc:
+/// 287-292) waits out an intrCallbackInt32 in progress
+/// (asynManager.c:2616-2625), so no handler runs once it returns (:310):
+/// the drop ends after the event's eventCallback.
+#[test]
+fn b83_a_drop_waits_out_an_event_interrupt_in_progress() {
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    stream_rs::asyn::register();
+    let handle = port_interrupting(
+        "EVW",
+        INT32_PORT,
+        true,
+        InterfaceMask::OCTET | InterfaceMask::INT32,
+    );
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let (marks, marked) = channel();
+    let (release, hold) = channel();
+    let client: Arc<dyn Client> = Arc::new(Expiring::new(marks.clone(), hold));
+    let bus = attach(&client, "EVW").0.unwrap();
+    assert!(bus.bus().supports_event());
+    assert!(bus.bus().accept_event(4, 0));
+    let signaller = std::thread::spawn(move || signal(&handle, ParamValue::Int32(4)));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    let dropper = std::thread::spawn(move || {
+        drop(bus);
+        let _ = marks.send("dropped");
+    });
+    // Only a drop that does not wait can mark within the hold.
+    let early = marked.recv_timeout(Duration::from_millis(200));
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    signaller.join().unwrap();
+    let rest: Vec<_> = marked.try_iter().collect();
+    assert!(
+        early.is_err(),
+        "{early:?} while the event callback held, then {rest:?}"
+    );
+    assert_eq!(rest, ["ended", "dropped"]);
+}
+
+/// A client whose callbacks take the lock its releaser holds, as
+/// StreamCore's take the core lock `attach_bus` releases the bus under.
+struct CoreLocked {
+    core: Arc<parking_lot::ReentrantMutex<()>>,
+    marks: Mutex<Sender<&'static str>>,
+}
+
+impl CoreLocked {
+    fn take_core(&self) {
+        let _ = self.marks.lock().unwrap().send("begun");
+        let _core = self.core.lock();
+        let _ = self.marks.lock().unwrap().send("ended");
+    }
+}
+
+impl Client for CoreLocked {
+    fn lock_callback(&self, _status: StreamIoStatus) {}
+    fn event_callback(&self, _status: StreamIoStatus) {
+        self.take_core();
+    }
+    fn connect_callback(&self, _status: StreamIoStatus) {
+        self.take_core();
+    }
+    fn interrupt_accept(&self) -> bool {
+        true
+    }
+    fn get_in_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn get_out_terminator(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn name(&self) -> String {
+        "rec".into()
+    }
+}
+
+/// `release` under the lock a callback of the bus in progress waits for,
+/// as `attach_bus` releases under the core lock StreamCore's callbacks take:
+/// it returns, and what it hands back waits that callback out once the lock
+/// is let go. C deletes the bus holding no lock (StreamEpics.cc:193).
+fn release_under_the_lock_a_callback_waits_for(
+    portname: &'static str,
+    listen: fn(&bus::BusInterface),
+    start: impl FnOnce(&asyn_rs::port_handle::PortHandle) + Send + 'static,
+) {
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    stream_rs::asyn::register();
+    let handle = port_interrupting(
+        portname,
+        INT32_PORT,
+        true,
+        InterfaceMask::OCTET | InterfaceMask::INT32,
+    );
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let core = Arc::new(parking_lot::ReentrantMutex::new(()));
+    let (marks, marked) = channel();
+    let client: Arc<dyn Client> = Arc::new(CoreLocked {
+        core: core.clone(),
+        marks: Mutex::new(marks.clone()),
+    });
+    let bus = attach(&client, portname).0.unwrap();
+    listen(&bus);
+    let (go, went) = channel::<()>();
+    let _releaser = std::thread::spawn(move || {
+        let held = core.lock();
+        let _ = marks.send("locked");
+        went.recv().unwrap();
+        let released = bus.bus().release();
+        let _ = marks.send("released");
+        drop(held);
+        drop(released);
+        let _ = marks.send("dropped");
+    });
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("locked"));
+    let starter = std::thread::spawn(move || start(&handle));
+    assert_eq!(marked.recv_timeout(fact_budget::FACT_BUDGET), Ok("begun"));
+    go.send(()).unwrap();
+    let rest: Vec<_> = (0..3)
+        .map_while(|_| marked.recv_timeout(fact_budget::FACT_BUDGET).ok())
+        .collect();
+    assert_eq!(rest, ["released", "ended", "dropped"]);
+    starter.join().unwrap();
+}
+
+#[test]
+fn a_release_under_the_lock_an_event_callback_waits_for_returns() {
+    release_under_the_lock_a_callback_waits_for(
+        "EVRL",
+        |bus| {
+            assert!(bus.bus().supports_event());
+            assert!(bus.bus().accept_event(4, 0));
+        },
+        |handle| signal(handle, ParamValue::Int32(4)),
+    );
+}
+
+#[test]
+fn a_release_under_the_lock_a_connect_callback_waits_for_returns() {
+    // No request is in progress, so the connect is announced to the client.
+    release_under_the_lock_a_callback_waits_for(
+        "CNRL",
+        |_| {},
+        |handle| {
+            for op in [RequestOp::Disconnect, RequestOp::Connect] {
+                handle.submit_blocking(op, AsynUser::new(0)).unwrap();
+            }
+        },
     );
 }

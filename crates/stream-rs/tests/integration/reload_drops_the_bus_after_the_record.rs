@@ -45,9 +45,10 @@ impl StreamBusInterface for Waiting {
     fn write_request(&self, _: &[u8], _: u64) -> bool {
         true
     }
-    fn release(&self) {
+    fn release(&self) -> bus::Released {
         *self.released.0.lock() = true;
         self.released.1.notify_all();
+        bus::Released::default()
     }
 }
 

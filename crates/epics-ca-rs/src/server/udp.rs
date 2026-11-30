@@ -1743,6 +1743,9 @@ mod responder_bind_tests {
     #[cfg(unix)]
     #[test]
     fn a_stranger_on_a_later_interface_restarts_an_ephemeral_set() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let later = Ipv4Addr::new(127, 0, 0, 4);
         let mut held = Vec::new();
         let mut theirs = std::collections::HashSet::new();

@@ -148,6 +148,11 @@ alias("MU:m1", "MU:m1a")
         assert!(l.starts_with(&format!("chid_{what} = 0x")), "{l}");
     }
 
+    // A stop before the axis reports motion syncs the target to the
+    // pre-move readback, and HeldMove's stop step then retries to it
+    // (motorRecord.cc:1890-1896), so stop only moving axes.
+    until(&db, "MU:m1.MOVN", EpicsValue::Short(1)).await;
+    until(&db, "MU:m2.MOVN", EpicsValue::Short(1)).await;
     // allstop stops both: neither held move is landed, and each reads
     // where its axis stopped.
     db.put_record_field_from_ca("MU:allstop", "VAL", EpicsValue::Short(1))

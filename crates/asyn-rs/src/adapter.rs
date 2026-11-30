@@ -338,6 +338,9 @@ pub struct AsynDeviceSupport {
     /// The `asynOctet` read request size: `octet_val_size`, cut to
     /// `octet_len_cap`.
     octet_max_size: usize,
+    /// The record's octet read buffer, which each read borrows and the
+    /// consuming pass hands back, as C reads into the record's own buffer.
+    octet_buf: Vec<u8>,
     /// Per-record octet length cap from `drv_user_create` (C
     /// `modbusDrvUser_t.len` parsed from a `TYPE=N` drvInfo). `Some(n)` caps
     /// `octet_max_size` to `min(octet_max_size, n)` at init, mirroring C
@@ -1038,6 +1041,7 @@ impl AsynDeviceSupport {
             max_array_elements: 307200,
             octet_val_size: 256,
             octet_max_size: 256,
+            octet_buf: Vec::new(),
             octet_len_cap: None,
             drv_user: None,
             octet_cmd: None,
@@ -2662,7 +2666,7 @@ impl CellBody for DeviceJob {
         let ran = match self.write_read.get() {
             Some(src) if !src.fill(&mut op, None) => src.failed(line.as_ref()),
             _ => {
-                let mut ran = port.call(&op, user);
+                let mut ran = port.call(&mut op, user);
                 // C prints in the callback the port thread ran.
                 if let (Some(t), Some(line)) = (self.trace.get(), &line) {
                     if let Ok(result) = &mut ran {
@@ -2899,7 +2903,7 @@ impl AsynDeviceSupport {
 
     /// Build a `RequestOp` for reading the current interface type; an array
     /// read carries `record`'s buffer.
-    fn read_op(&self, record: &dyn Record) -> Option<RequestOp> {
+    fn read_op(&mut self, record: &dyn Record) -> Option<RequestOp> {
         match self.iface_type.as_str() {
             "asynInt32" => Some(RequestOp::Int32Read),
             "asynInt64" => Some(RequestOp::Int64Read),
@@ -2910,29 +2914,34 @@ impl AsynDeviceSupport {
             // into VAL). flush=false: C does plain writeIt → readIt on the raw
             // asynOctet interface with NO pre-flush, so the reply includes any
             // bytes already on the warm line (unlike asynOctetSyncIO::writeRead).
-            "asynOctet" => Some(match &self.octet_cmd {
-                Some(cmd) => RequestOp::OctetWriteRead {
-                    data: {
-                        let mut data = self.recycled();
-                        data.extend_from_slice(cmd);
-                        data
+            "asynOctet" => {
+                let entry = ReadEntry::with(std::mem::take(&mut self.octet_buf));
+                Some(match &self.octet_cmd {
+                    Some(cmd) => RequestOp::OctetWriteRead {
+                        data: {
+                            let mut data = self.recycled();
+                            data.extend_from_slice(cmd);
+                            data
+                        },
+                        buf_size: self.octet_max_size,
+                        flush: false,
+                        entry,
                     },
-                    buf_size: self.octet_max_size,
-                    flush: false,
-                    entry: ReadEntry::new(),
-                },
-                // asynOctetWriteRead: the command is read where the request runs.
-                None if self.device_job.write_read.get().is_some() => RequestOp::OctetWriteRead {
-                    data: self.recycled(),
-                    buf_size: self.octet_max_size,
-                    flush: false,
-                    entry: ReadEntry::new(),
-                },
-                None => RequestOp::OctetRead {
-                    buf_size: self.octet_max_size,
-                    entry: ReadEntry::new(),
-                },
-            }),
+                    // asynOctetWriteRead: the command is read where the request runs.
+                    None if self.device_job.write_read.get().is_some() => {
+                        RequestOp::OctetWriteRead {
+                            data: self.recycled(),
+                            buf_size: self.octet_max_size,
+                            flush: false,
+                            entry,
+                        }
+                    }
+                    None => RequestOp::OctetRead {
+                        buf_size: self.octet_max_size,
+                        entry,
+                    },
+                })
+            }
             "asynUInt32Digital" => Some(RequestOp::UInt32DigitalRead { mask: self.mask }),
             "asynEnum" => Some(RequestOp::EnumRead),
             "asynInt8Array" => Some(RequestOp::Int8ArrayRead {
@@ -4218,6 +4227,7 @@ impl AsynDeviceSupport {
                                 DeviceReadOutcome::ok()
                             };
                         }
+                        self.octet_buf = data;
                         // A parameter's status failed it in `readOctet`, which
                         // set the parameter's alarm and time (asynPortDriver.cpp:
                         // 2617-2619); a driver's failure carries neither.
@@ -4240,6 +4250,9 @@ impl AsynDeviceSupport {
                             // nothing, and processCommon still succeeds
                             // (devAsynOctet.c:853-860, :816-818).
                             read_outcome = stored(true);
+                        }
+                        if let Some(read) = result.octet.take() {
+                            self.octet_buf = read.into_parts().0;
                         }
                         self.last_alarm_status = result.alarm_status;
                         self.last_alarm_severity = result.alarm_severity;

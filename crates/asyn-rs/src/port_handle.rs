@@ -2498,7 +2498,7 @@ mod tests {
         struct Ran(std_mpsc::SyncSender<()>);
         impl CellBody for Ran {
             fn process(&self, port: &mut dyn PortCalls) {
-                let _ = port.call(&RequestOp::Int32Read, AsynUser::new(0));
+                let _ = port.call(&mut RequestOp::Int32Read, AsynUser::new(0));
                 self.0.send(()).unwrap();
             }
             fn unrun(&self, why: Unrun) {
@@ -2540,11 +2540,11 @@ mod tests {
         }
         impl CellBody for Holder {
             fn process(&self, port: &mut dyn PortCalls) {
-                let (op, said) = match self.runs.fetch_add(1, Ordering::SeqCst) {
+                let (mut op, said) = match self.runs.fetch_add(1, Ordering::SeqCst) {
                     0 => (RequestOp::BlockProcess { all_devices: true }, "blocked"),
                     _ => (RequestOp::UnblockProcess { all_devices: true }, "unblocked"),
                 };
-                port.call(&op, AsynUser::new(0)).unwrap();
+                port.call(&mut op, AsynUser::new(0)).unwrap();
                 self.tx.send(said).unwrap();
             }
             fn unrun(&self, why: Unrun) {
@@ -2897,7 +2897,8 @@ mod tests {
         struct Read;
         impl CellBody for Read {
             fn process(&self, port: &mut dyn PortCalls) {
-                port.call(&RequestOp::Int32Read, AsynUser::new(0)).unwrap();
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(0))
+                    .unwrap();
             }
             fn unrun(&self, why: Unrun) {
                 panic!("the read did not run: {why:?}");
@@ -2935,7 +2936,7 @@ mod tests {
         struct Where(std_mpsc::SyncSender<Option<String>>);
         impl CellBody for Where {
             fn process(&self, port: &mut dyn PortCalls) {
-                let _ = port.call(&RequestOp::Int32Read, AsynUser::new(0));
+                let _ = port.call(&mut RequestOp::Int32Read, AsynUser::new(0));
                 let name = std::thread::current().name().map(str::to_owned);
                 self.0.send(name).unwrap();
             }
@@ -3036,7 +3037,7 @@ mod tests {
         struct Read(usize);
         impl CellBody for Read {
             fn process(&self, port: &mut dyn PortCalls) {
-                port.call(&RequestOp::Int32Read, AsynUser::new(self.0))
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(self.0))
                     .unwrap();
             }
             fn unrun(&self, why: Unrun) {
@@ -3051,11 +3052,13 @@ mod tests {
         }
         impl CellBody for Outer {
             fn process(&self, port: &mut dyn PortCalls) {
-                port.call(&RequestOp::Int32Read, AsynUser::new(1)).unwrap();
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(1))
+                    .unwrap();
                 let (handle, cell) = self.inner.get().unwrap();
                 let handle = handle.upgrade().unwrap();
                 *self.nested.lock() = Some(handle.queue_request(cell, &AsynUser::new(0)));
-                port.call(&RequestOp::Int32Read, AsynUser::new(3)).unwrap();
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(3))
+                    .unwrap();
             }
             fn unrun(&self, why: Unrun) {
                 panic!("the outer body did not run: {why:?}");
@@ -3137,7 +3140,9 @@ mod tests {
 
         handle
             .lock_port_blocking(AsynUser::default(), |calls| {
-                calls.call(&RequestOp::Int32Read, AsynUser::new(0)).unwrap();
+                calls
+                    .call(&mut RequestOp::Int32Read, AsynUser::new(0))
+                    .unwrap();
             })
             .unwrap();
         let user = AsynUser::new(0).locking_port(&handle);
@@ -3184,10 +3189,12 @@ mod tests {
         struct TwoCalls(std_mpsc::SyncSender<()>);
         impl CellBody for TwoCalls {
             fn process(&self, port: &mut dyn PortCalls) {
-                port.call(&RequestOp::Int32Read, AsynUser::new(1)).unwrap();
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(1))
+                    .unwrap();
                 self.0.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
-                port.call(&RequestOp::Int32Read, AsynUser::new(2)).unwrap();
+                port.call(&mut RequestOp::Int32Read, AsynUser::new(2))
+                    .unwrap();
             }
             fn unrun(&self, why: Unrun) {
                 panic!("a synchronous port runs or refuses, never unruns: {why:?}");

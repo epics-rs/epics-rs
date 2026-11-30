@@ -264,8 +264,9 @@ mod tests {
 
     #[test]
     fn pvxs_log_env_configures_the_loggers() {
-        // SAFETY: nextest runs each test alone in its process.
-        unsafe { std::env::set_var("PVXS_LOG", "pvxs.tcp.*=CRIT") };
+        if own_process::rerun_with_env(&[("PVXS_LOG", "pvxs.tcp.*=CRIT")]) {
+            return;
+        }
         let lines = logged(|| {
             logger_config_env();
             log(TCP_SETUP, Level::Err, format_args!("hidden"));

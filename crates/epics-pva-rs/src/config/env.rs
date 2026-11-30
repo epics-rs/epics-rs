@@ -1485,9 +1485,11 @@ mod tests {
 
     #[test]
     fn seed_env_overrides_writes_when_unset_and_skips_when_set_unless_replace() {
-        unsafe {
-            std::env::remove_var("EPICS_RS_AUDIT_DEFS_A");
-            std::env::set_var("EPICS_RS_AUDIT_DEFS_B", "preset");
+        if own_process::rerun_with_env(&[
+            ("EPICS_RS_AUDIT_DEFS_A", None),
+            ("EPICS_RS_AUDIT_DEFS_B", Some("preset")),
+        ]) {
+            return;
         }
         let mut map = HashMap::new();
         map.insert("EPICS_RS_AUDIT_DEFS_A".to_string(), "from-defs".to_string());
@@ -1506,10 +1508,6 @@ mod tests {
             std::env::var("EPICS_RS_AUDIT_DEFS_B").unwrap(),
             "would-replace"
         );
-        unsafe {
-            std::env::remove_var("EPICS_RS_AUDIT_DEFS_A");
-            std::env::remove_var("EPICS_RS_AUDIT_DEFS_B");
-        }
     }
 
     #[test]
@@ -1517,17 +1515,14 @@ mod tests {
         // pvxs `Config::applyDefs` contract: definitions are scoped to the
         // config object and the process environment is left unchanged, so
         // two configs built from two maps cannot contaminate each other.
-        // Use a guaranteed-unset, uniquely-named key so the env-fallback
-        // assertion is not racy with parallel tests.
         const KEY_ADDR: &str = "EPICS_PVA_ADDR_LIST";
         const KEY_PORT: &str = "EPICS_PVAS_SERVER_PORT";
         const UNSET: &str = "EPICS_RS_AUDIT_PVACFG_UNSET";
         // A uniquely-named scoped key that is also placed in the map, so
         // its absence from the env after apply_defs proves no global write.
         const AUDIT_KEY: &str = "EPICS_RS_AUDIT_PVACFG_SCOPED";
-        unsafe {
-            std::env::remove_var(UNSET);
-            std::env::remove_var(AUDIT_KEY);
+        if own_process::rerun_with_env(&[(UNSET, None::<&str>), (AUDIT_KEY, None)]) {
+            return;
         }
 
         let mut a = HashMap::new();
@@ -1575,11 +1570,10 @@ mod tests {
     /// scoped config — that ambient fallback was the contamination this
     /// primitive exists to prevent.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn pva_config_defs_get_does_not_fall_back_to_ambient_env() {
         const KEY: &str = "EPICS_PVA_NAME_SERVERS";
-        unsafe {
-            std::env::set_var(KEY, "10.9.9.9:5075");
+        if own_process::rerun_with_env(&[(KEY, "10.9.9.9:5075")]) {
+            return;
         }
         // Scoped defs deliberately omit KEY.
         let scoped = PvaConfigDefs::apply_defs(&HashMap::new());
@@ -1587,9 +1581,6 @@ mod tests {
         // The ambient-env source (pvxs `useenv=true`) still holds the value
         // — the two sources are distinct, not chained.
         let env_seen = std::env::var(KEY).ok();
-        unsafe {
-            std::env::remove_var(KEY);
-        }
         assert!(
             scoped_got.is_none(),
             "scoped get() must not fall back to ambient env (pvxs useenv=false)"
@@ -1604,11 +1595,10 @@ mod tests {
     /// A key absent from one config's defs must not bleed in from another
     /// config's map nor from the process environment.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn pva_config_defs_absent_key_does_not_bleed_between_maps_or_env() {
         const KEY: &str = "EPICS_PVA_ADDR_LIST";
-        unsafe {
-            std::env::set_var(KEY, "172.16.0.1");
+        if own_process::rerun_with_env(&[(KEY, "172.16.0.1")]) {
+            return;
         }
         let mut a = HashMap::new();
         a.insert(KEY.to_string(), "10.0.0.1".to_string());
@@ -1617,9 +1607,6 @@ mod tests {
         let cfg_b = PvaConfigDefs::apply_defs(&HashMap::new());
         let a_got = cfg_a.get(KEY);
         let b_got = cfg_b.get(KEY);
-        unsafe {
-            std::env::remove_var(KEY);
-        }
         assert_eq!(
             a_got.as_deref(),
             Some("10.0.0.1"),
@@ -1665,78 +1652,96 @@ mod tests {
         assert_eq!(parse_bool(N, ""), None);
     }
 
-    /// Caller side: a
-    /// non-pvxs bool value on a default-enabled var must leave the default
-    /// ON, matching pvxs leaving `autoAddrList` untouched on an invalid
-    /// value — `N`, `FALSE`, and `" NO "` no longer disable discovery.
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn auto_addr_list_non_pvxs_bool_preserves_default_enabled() {
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free under `cargo test`,
-        // which runs all lib tests as threads in one process (unlike
-        // nextest, which isolates each test in its own process).
-        for invalid in ["N", "FALSE", " NO ", "false"] {
-            unsafe { std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", invalid) };
-            assert!(
-                auto_addr_list_enabled(),
-                "non-pvxs bool {invalid:?} must preserve default true (pvxs keeps auto-addr ON)"
-            );
+    /// Caller side: a non-pvxs bool value on a default-enabled var must leave
+    /// the default ON, matching pvxs leaving `autoAddrList` untouched on an
+    /// invalid value. One test per value, each read in a process of its own.
+    fn auto_addr_list_is(raw: Option<&str>, want: bool) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", raw)]) {
+            return;
         }
-        // The exact pvxs false token still disables.
-        unsafe { std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO") };
-        assert!(!auto_addr_list_enabled(), "exact NO disables");
-        unsafe { std::env::remove_var("EPICS_PVA_AUTO_ADDR_LIST") };
-    }
-
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn auto_addr_list_invalid_value_preserves_default_enabled() {
-        // pvxs: a misspelled EPICS_PVA_AUTO_ADDR_LIST keeps auto-addr ON;
-        // the old truthy-collapse turned it OFF on any non-true string.
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free under `cargo test`,
-        // which runs all lib tests as threads in one process.
-        unsafe { std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "maybe") };
-        assert!(
+        assert_eq!(
             auto_addr_list_enabled(),
-            "invalid value must preserve default true"
+            want,
+            "EPICS_PVA_AUTO_ADDR_LIST={raw:?}"
         );
-        unsafe { std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO") };
-        assert!(!auto_addr_list_enabled(), "explicit NO disables");
-        unsafe { std::env::remove_var("EPICS_PVA_AUTO_ADDR_LIST") };
-        assert!(auto_addr_list_enabled(), "unset defaults to enabled");
     }
 
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn broadcast_port_zero_falls_back_to_5076_client_only() {
-        // pvxs ignores EPICS_PVA_BROADCAST_PORT=0 and restores 5076 for the
-        // client (a SEARCH to UDP port 0 can never reach a server).
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free under `cargo test`,
-        // which runs all lib tests as threads in one process.
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "0") };
-        assert_eq!(
-            broadcast_port(),
-            5076,
-            "client port 0 must fall back to 5076"
-        );
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "5099") };
-        assert_eq!(broadcast_port(), 5099, "explicit non-zero port honored");
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "garbage") };
-        assert_eq!(broadcast_port(), 5076, "unparseable falls back to 5076");
-        // Server path is distinct: pvxs allows EPICS_PVAS_BROADCAST_PORT=0
-        // for a server random bind/readback, so 0 is preserved there.
-        unsafe { std::env::remove_var("EPICS_PVA_BROADCAST_PORT") };
-        unsafe { std::env::set_var("EPICS_PVAS_BROADCAST_PORT", "0") };
-        assert_eq!(
-            server_broadcast_port(),
-            0,
-            "server port 0 is preserved (distinct from the client rule)"
-        );
-        unsafe { std::env::remove_var("EPICS_PVAS_BROADCAST_PORT") };
-        assert_eq!(broadcast_port(), 5076, "unset defaults to 5076");
+    fn auto_addr_list_n_keeps_the_default() {
+        auto_addr_list_is(Some("N"), true);
+    }
+
+    #[test]
+    fn auto_addr_list_upper_false_keeps_the_default() {
+        auto_addr_list_is(Some("FALSE"), true);
+    }
+
+    #[test]
+    fn auto_addr_list_padded_no_keeps_the_default() {
+        auto_addr_list_is(Some(" NO "), true);
+    }
+
+    #[test]
+    fn auto_addr_list_lower_false_keeps_the_default() {
+        auto_addr_list_is(Some("false"), true);
+    }
+
+    /// The old truthy-collapse turned it OFF on any non-true string.
+    #[test]
+    fn auto_addr_list_misspelt_keeps_the_default() {
+        auto_addr_list_is(Some("maybe"), true);
+    }
+
+    #[test]
+    fn auto_addr_list_exact_no_disables() {
+        auto_addr_list_is(Some("NO"), false);
+    }
+
+    #[test]
+    fn auto_addr_list_unset_is_enabled() {
+        auto_addr_list_is(None, true);
+    }
+
+    /// pvxs ignores `EPICS_PVA_BROADCAST_PORT=0` and restores 5076 for the
+    /// client (a SEARCH to UDP port 0 can never reach a server).
+    fn broadcast_port_is(raw: Option<&str>, want: u16) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_BROADCAST_PORT", raw)]) {
+            return;
+        }
+        assert_eq!(broadcast_port(), want, "EPICS_PVA_BROADCAST_PORT={raw:?}");
+    }
+
+    #[test]
+    fn broadcast_port_zero_falls_back_to_5076() {
+        broadcast_port_is(Some("0"), 5076);
+    }
+
+    #[test]
+    fn broadcast_port_explicit_is_honoured() {
+        broadcast_port_is(Some("5099"), 5099);
+    }
+
+    #[test]
+    fn broadcast_port_unparsable_falls_back_to_5076() {
+        broadcast_port_is(Some("garbage"), 5076);
+    }
+
+    #[test]
+    fn broadcast_port_unset_is_5076() {
+        broadcast_port_is(None, 5076);
+    }
+
+    /// The server path is distinct: pvxs allows `EPICS_PVAS_BROADCAST_PORT=0`
+    /// for a server random bind/readback, so 0 is preserved there.
+    #[test]
+    fn server_broadcast_port_zero_is_preserved() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_BROADCAST_PORT", None),
+            ("EPICS_PVAS_BROADCAST_PORT", Some("0")),
+        ]) {
+            return;
+        }
+        assert_eq!(server_broadcast_port(), 0);
     }
 
     #[test]
@@ -1764,38 +1769,25 @@ mod tests {
         assert!(parse_port_env("999999999999999999999999999").is_err());
     }
 
+    /// `EPICS_PVAS_SERVER_PORT=70000` is pvxs TCP port 4464, not the default
+    /// 5075 a strict u16 parse fell back to.
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn port_getters_truncate_out_of_range_like_pvxs() {
-        // The finding's named cases, exercised through the getters.
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free under `cargo test`,
-        // which runs all lib tests as threads in one process.
-        // EPICS_PVAS_SERVER_PORT=70000 -> pvxs TCP port 4464, not the
-        // default 5075 a strict u16 parse fell back to.
-        unsafe { std::env::set_var("EPICS_PVAS_SERVER_PORT", "70000") };
-        assert_eq!(
-            pvas_server_port(),
-            4464,
-            "server bind port truncates 70000 -> 4464"
-        );
-        unsafe { std::env::remove_var("EPICS_PVAS_SERVER_PORT") };
+    fn server_port_getter_truncates_out_of_range_like_pvxs() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_SERVER_PORT", "70000")]) {
+            return;
+        }
+        assert_eq!(pvas_server_port(), 4464);
+    }
 
-        // EPICS_PVA_BROADCAST_PORT=70000 -> 4464 (nonzero, no fallback).
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "70000") };
-        assert_eq!(
-            broadcast_port(),
-            4464,
-            "client broadcast port truncates 70000 -> 4464"
-        );
-        // A whitespace-wrapped valid port is accepted (was rejected before).
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", " 5099 ") };
-        assert_eq!(
-            broadcast_port(),
-            5099,
-            "whitespace-wrapped port accepted -> 5099"
-        );
-        unsafe { std::env::remove_var("EPICS_PVA_BROADCAST_PORT") };
+    /// Nonzero after truncation, so no fallback.
+    #[test]
+    fn broadcast_port_getter_truncates_out_of_range_like_pvxs() {
+        broadcast_port_is(Some("70000"), 4464);
+    }
+
+    #[test]
+    fn broadcast_port_getter_accepts_a_whitespace_wrapped_port() {
+        broadcast_port_is(Some(" 5099 "), 5099);
     }
 
     #[test]
@@ -1995,27 +1987,20 @@ mod tests {
 
     #[test]
     fn expand_dollar_vars_substitutes_set_var() {
-        // Use a long-named test var to avoid collisions with parallel
-        // tests; expand should pull the value verbatim.
-        // SAFETY: std::env::set_var is unsafe in 2024 edition; tests
-        // run before any background task observes the variable.
-        unsafe {
-            std::env::set_var("EPICS_RS_AUDIT_X", "10.1.2.3");
+        if own_process::rerun_with_env(&[("EPICS_RS_AUDIT_X", "10.1.2.3")]) {
+            return;
         }
         let out = expand_dollar_vars("$(EPICS_RS_AUDIT_X):5076");
         assert_eq!(out, "10.1.2.3:5076");
         let out2 = expand_dollar_vars("${EPICS_RS_AUDIT_X}");
         assert_eq!(out2, "10.1.2.3");
-        unsafe {
-            std::env::remove_var("EPICS_RS_AUDIT_X");
-        }
     }
 
     #[test]
     fn expand_dollar_vars_unset_collapses_to_empty() {
         // Unset variables match pvxs Config::expand semantics: empty.
-        unsafe {
-            std::env::remove_var("EPICS_RS_AUDIT_UNSET");
+        if own_process::rerun_with_env(&[("EPICS_RS_AUDIT_UNSET", None::<&str>)]) {
+            return;
         }
         let out = expand_dollar_vars("a$(EPICS_RS_AUDIT_UNSET)b");
         assert_eq!(out, "ab");
@@ -2061,16 +2046,17 @@ mod tests {
     /// the wiring, ops who templated their st.cmd-style addr lists
     /// see literal `$(IFACE_IP)` tokens silently dropped as invalid.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn intf_and_ignore_addr_lists_expand_dollar_vars() {
-        unsafe {
-            std::env::set_var("EPICS_RS_AUDIT_IFACE", "127.0.0.1");
-            std::env::set_var("EPICS_PVA_INTF_ADDR_LIST", "$(EPICS_RS_AUDIT_IFACE)");
-            std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "${EPICS_RS_AUDIT_IFACE}");
-            std::env::set_var(
+        if own_process::rerun_with_env(&[
+            ("EPICS_RS_AUDIT_IFACE", "127.0.0.1"),
+            ("EPICS_PVA_INTF_ADDR_LIST", "$(EPICS_RS_AUDIT_IFACE)"),
+            ("EPICS_PVAS_INTF_ADDR_LIST", "${EPICS_RS_AUDIT_IFACE}"),
+            (
                 "EPICS_PVAS_IGNORE_ADDR_LIST",
                 "$(EPICS_RS_AUDIT_IFACE):5076",
-            );
+            ),
+        ]) {
+            return;
         }
         let client = list_intf_addresses();
         let server = server_intf_addr_list().unwrap();
@@ -2093,12 +2079,6 @@ mod tests {
             vec![(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 5076)],
             "EPICS_PVAS_IGNORE_ADDR_LIST $(VAR) must expand"
         );
-        unsafe {
-            std::env::remove_var("EPICS_RS_AUDIT_IFACE");
-            std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVAS_IGNORE_ADDR_LIST");
-        }
     }
 
     /// A DNS hostname in `EPICS_PVA_INTF_ADDR_LIST` /
@@ -2108,18 +2088,15 @@ mod tests {
     /// literal IP, so `localhost` produced `[]` — the all-NIC / wildcard
     /// default — broadening the bind/search surface beyond pvxs.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn intf_addr_list_resolves_hostname_to_loopback() {
-        unsafe {
-            std::env::set_var("EPICS_PVA_INTF_ADDR_LIST", "localhost");
-            std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "localhost");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_INTF_ADDR_LIST", "localhost"),
+            ("EPICS_PVAS_INTF_ADDR_LIST", "localhost"),
+        ]) {
+            return;
         }
         let client = list_intf_addresses();
         let server = server_intf_addr_list().unwrap();
-        unsafe {
-            std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-        }
         assert_eq!(
             client,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
@@ -2166,18 +2143,18 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn server_intf_list_ignores_the_client_variable() {
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-            std::env::set_var("EPICS_PVA_INTF_ADDR_LIST", "10.99.99.99");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_INTF_ADDR_LIST", None),
+            ("EPICS_PVA_INTF_ADDR_LIST", Some("10.99.99.99")),
+        ]) {
+            return;
         }
         let got = (
             server_intf_addr_list_opt(),
             server_intf_addr_list(),
             list_intf_addresses(),
         );
-        unsafe { std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST") };
         let client = IpAddr::V4(Ipv4Addr::new(10, 99, 99, 99));
         assert_eq!(got, (Ok(None), Ok(Vec::new()), vec![client]));
     }
@@ -2205,42 +2182,61 @@ mod tests {
     /// lists (`config.cpp:418-424`): unset or blank leaves the caller's value,
     /// and one invalid entry fails the list, the valid ones beside it
     /// included, where dropping it would bind or filter less than was asked.
+    /// One test per value, which both lists read in a process of its own.
+    fn required_lists_read(raw: Option<&str>, check: impl Fn(&str, Result<Option<usize>, String>)) {
+        const VARS: [&str; 2] = ["EPICS_PVAS_INTF_ADDR_LIST", "EPICS_PVAS_IGNORE_ADDR_LIST"];
+        if own_process::rerun_with_env(&VARS.map(|var| (var, raw))) {
+            return;
+        }
+        check(
+            VARS[0],
+            server_intf_addr_list_opt().map(|v| v.map(|v| v.len())),
+        );
+        check(
+            VARS[1],
+            server_ignore_addr_list_opt().map(|v| v.map(|v| v.len())),
+        );
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn server_required_lists_fail_on_any_invalid_entry() {
-        type Read = fn() -> Result<Option<usize>, String>;
-        let intf: Read = || server_intf_addr_list_opt().map(|v| v.map(|v| v.len()));
-        let ignore: Read = || server_ignore_addr_list_opt().map(|v| v.map(|v| v.len()));
-        for (var, read) in [
-            ("EPICS_PVAS_INTF_ADDR_LIST", intf),
-            ("EPICS_PVAS_IGNORE_ADDR_LIST", ignore),
-        ] {
-            let with = |value: Option<&str>| {
-                // SAFETY: serialised by `epics_env`.
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(var, v),
-                        None => std::env::remove_var(var),
-                    }
-                }
-                let got = read();
-                unsafe { std::env::remove_var(var) };
-                got
-            };
-            assert_eq!(with(None), Ok(None), "{var}");
-            assert_eq!(with(Some("   ")), Ok(Some(0)), "{var}");
-            assert_eq!(with(Some("127.0.0.1 localhost:7")), Ok(Some(2)), "{var}");
+    fn server_required_lists_unset_leave_the_callers_value() {
+        required_lists_read(None, |var, got| assert_eq!(got, Ok(None), "{var}"));
+    }
+
+    #[test]
+    fn server_required_lists_blank_is_empty() {
+        required_lists_read(Some("   "), |var, got| {
+            assert_eq!(got, Ok(Some(0)), "{var}")
+        });
+    }
+
+    #[test]
+    fn server_required_lists_take_addresses_and_hosts() {
+        required_lists_read(Some("127.0.0.1 localhost:7"), |var, got| {
+            assert_eq!(got, Ok(Some(2)), "{var}")
+        });
+    }
+
+    #[test]
+    fn server_required_lists_fail_on_a_malformed_entry() {
+        required_lists_read(Some("127.0.0.1 127.0.0.2@lo,5"), |var, got| {
             assert_eq!(
-                with(Some("127.0.0.1 127.0.0.2@lo,5")),
+                got,
                 Err(
                     "invalid endpoint \"127.0.0.2@lo,5\" \"127.0.0.2@lo,5\" comma \
                      expected before @"
                         .to_string()
                 ),
                 "{var}"
-            );
-            // RFC 6761: `.invalid` never resolves.
-            let err = with(Some("nosuchhost.invalid 127.0.0.1")).unwrap_err();
+            )
+        });
+    }
+
+    /// RFC 6761: `.invalid` never resolves.
+    #[test]
+    fn server_required_lists_fail_on_an_unresolvable_entry() {
+        required_lists_read(Some("nosuchhost.invalid 127.0.0.1"), |var, got| {
+            let err = got.unwrap_err();
             assert!(
                 err.starts_with(
                     "invalid endpoint \"nosuchhost.invalid\" Error resolving \
@@ -2248,7 +2244,7 @@ mod tests {
                 ),
                 "{var}: {err}"
             );
-        }
+        });
     }
 
     /// Interface lists deduplicate after resolution, preserving
@@ -2256,15 +2252,14 @@ mod tests {
     /// hostname that resolves to an IP already listed collapses into the
     /// existing entry.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn intf_addr_list_dedups_after_resolution() {
-        unsafe {
-            std::env::set_var("EPICS_PVA_INTF_ADDR_LIST", "127.0.0.1 localhost 127.0.0.1");
+        if own_process::rerun_with_env(&[(
+            "EPICS_PVA_INTF_ADDR_LIST",
+            "127.0.0.1 localhost 127.0.0.1",
+        )]) {
+            return;
         }
         let client = list_intf_addresses();
-        unsafe {
-            std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST");
-        }
         assert_eq!(
             client,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
@@ -2276,19 +2271,14 @@ mod tests {
     /// is a wildcard (port 0 matches any port from that IP), `ip:port` and
     /// `host:port` keep theirs — and a hostname resolves.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn server_ignore_addr_list_resolves_hostname_tokens() {
-        // SAFETY: serialised by `epics_env`.
-        unsafe {
-            std::env::set_var(
-                "EPICS_PVAS_IGNORE_ADDR_LIST",
-                "localhost localhost:5076 10.0.0.1:5075 192.168.1.1",
-            );
+        if own_process::rerun_with_env(&[(
+            "EPICS_PVAS_IGNORE_ADDR_LIST",
+            "localhost localhost:5076 10.0.0.1:5075 192.168.1.1",
+        )]) {
+            return;
         }
         let list = server_ignore_addr_list().unwrap();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_IGNORE_ADDR_LIST");
-        }
         // In `split_order`: "10.0.0.1:5075" < "127.0.0.1" < "127.0.0.1:5076".
         let ports: Vec<u16> = list.iter().map(|(_, port)| *port).collect();
         assert_eq!(ports, [5075, 0, 5076, 0], "{list:?}");
@@ -2306,12 +2296,8 @@ mod tests {
     /// connections allowed").
     #[test]
     fn server_caps_fall_back_to_defaults_when_unset() {
-        // SAFETY: clearing env vars is process-global; the helpers here
-        // are pure functions with no parallel-test shared state, but we
-        // still scope explicitly with remove_var so leftover values from
-        // previous tests don't bleed in.
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_MAX_CONNECTIONS");
+        if own_process::rerun_with_env(&[("EPICS_PVAS_MAX_CONNECTIONS", None::<&str>)]) {
+            return;
         }
         assert_eq!(max_connections(), 1024);
     }
@@ -2319,67 +2305,52 @@ mod tests {
     /// server TLS options resolve PVAS-first, then shared PVA (pvxs
     /// `pickone({EPICS_PVAS_TLS_OPTIONS, EPICS_PVA_TLS_OPTIONS})`,
     /// config.cpp:483, `tls` `b3a10bf0`) — first present wins, no merge.
+    fn server_tls_options_is(pvas: Option<&str>, pva: Option<&str>, want: &str) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_OPTIONS", pvas),
+            ("EPICS_PVA_TLS_OPTIONS", pva),
+        ]) {
+            return;
+        }
+        assert_eq!(server_tls_options(), want, "PVAS={pvas:?} PVA={pva:?}");
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn server_tls_options_prefers_pvas_then_pva() {
-        let prev_pvas = std::env::var("EPICS_PVAS_TLS_OPTIONS").ok();
-        let prev_pva = std::env::var("EPICS_PVA_TLS_OPTIONS").ok();
-        unsafe {
-            std::env::set_var("EPICS_PVAS_TLS_OPTIONS", "client_cert=require");
-            std::env::set_var("EPICS_PVA_TLS_OPTIONS", "client_cert=optional");
-        }
-        assert_eq!(server_tls_options(), "client_cert=require", "PVAS must win");
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_TLS_OPTIONS");
-        }
-        assert_eq!(
-            server_tls_options(),
-            "client_cert=optional",
-            "PVA fallback when PVAS unset"
+    fn server_tls_options_prefers_pvas() {
+        server_tls_options_is(
+            Some("client_cert=require"),
+            Some("client_cert=optional"),
+            "client_cert=require",
         );
-        unsafe {
-            std::env::remove_var("EPICS_PVA_TLS_OPTIONS");
-        }
-        assert_eq!(server_tls_options(), "", "neither set → empty");
-        unsafe {
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVAS_TLS_OPTIONS"),
-            }
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVA_TLS_OPTIONS"),
-            }
-        }
+    }
+
+    #[test]
+    fn server_tls_options_falls_back_to_pva() {
+        server_tls_options_is(None, Some("client_cert=optional"), "client_cert=optional");
+    }
+
+    #[test]
+    fn server_tls_options_neither_set_is_empty() {
+        server_tls_options_is(None, None, "");
     }
 
     /// pvxs `pickone` takes the first variable `getenv` returns, bytes and
     /// all: a PVAS value that is not UTF-8 still wins over the PVA one.
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial(epics_env)]
     fn server_tls_options_takes_a_pvas_value_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
-        let prev_pvas = std::env::var_os("EPICS_PVAS_TLS_OPTIONS");
-        let prev_pva = std::env::var_os("EPICS_PVA_TLS_OPTIONS");
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", "client_cert=optional")]) {
+            return;
+        }
+        // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            std::env::set_var(
+            own_process::set_in_own_process(
                 "EPICS_PVAS_TLS_OPTIONS",
-                std::ffi::OsStr::from_bytes(b"client_cert=require \xff"),
-            );
-            std::env::set_var("EPICS_PVA_TLS_OPTIONS", "client_cert=optional");
-        }
+                OsStr::from_bytes(b"client_cert=require \xff"),
+            )
+        };
         assert_eq!(server_tls_options(), "client_cert=require \u{FFFD}");
-        unsafe {
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVAS_TLS_OPTIONS"),
-            }
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVA_TLS_OPTIONS"),
-            }
-        }
     }
 
     /// `disable_plaintext` is parsed out of the server TLS options the way
@@ -2387,86 +2358,84 @@ mod tests {
     /// `fork/fix/tls-peer-identity-and-downgrade` `6547f25`): `true` /
     /// `false` set the flag, an unknown value is ignored, and an absent key
     /// yields `None` so `with_env` preserves the caller value.
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn server_tls_disable_plaintext_parses_like_pvxs() {
-        let prev_pvas = std::env::var("EPICS_PVAS_TLS_OPTIONS").ok();
-        let prev_pva = std::env::var("EPICS_PVA_TLS_OPTIONS").ok();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_TLS_OPTIONS");
-            std::env::remove_var("EPICS_PVA_TLS_OPTIONS");
+    fn disable_plaintext_is(pvas: Option<&str>, want: Option<bool>) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_OPTIONS", pvas),
+            ("EPICS_PVA_TLS_OPTIONS", None),
+        ]) {
+            return;
         }
-        // Absent key → None (preserve caller value).
-        assert_eq!(server_tls_disable_plaintext_opt(), None);
-        unsafe { std::env::set_var("EPICS_PVAS_TLS_OPTIONS", "client_cert=require") };
         assert_eq!(
             server_tls_disable_plaintext_opt(),
-            None,
-            "options present but no disable_plaintext key → None"
+            want,
+            "EPICS_PVAS_TLS_OPTIONS={pvas:?}"
         );
-        // Explicit true / false; coexists with other tokens.
-        unsafe {
-            std::env::set_var(
-                "EPICS_PVAS_TLS_OPTIONS",
-                "client_cert=require disable_plaintext=true",
-            )
-        };
-        assert_eq!(server_tls_disable_plaintext_opt(), Some(true));
-        unsafe { std::env::set_var("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=false") };
-        assert_eq!(server_tls_disable_plaintext_opt(), Some(false));
-        // Unknown value is ignored (pvxs logs + leaves the field unchanged).
-        unsafe { std::env::set_var("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=maybe") };
-        assert_eq!(server_tls_disable_plaintext_opt(), None);
-        unsafe {
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVAS_TLS_OPTIONS"),
-            }
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_TLS_OPTIONS", v),
-                None => std::env::remove_var("EPICS_PVA_TLS_OPTIONS"),
-            }
-        }
+    }
+
+    #[test]
+    fn disable_plaintext_without_options_is_none() {
+        disable_plaintext_is(None, None);
+    }
+
+    #[test]
+    fn disable_plaintext_without_its_key_is_none() {
+        disable_plaintext_is(Some("client_cert=require"), None);
+    }
+
+    #[test]
+    fn disable_plaintext_true_beside_other_tokens() {
+        disable_plaintext_is(
+            Some("client_cert=require disable_plaintext=true"),
+            Some(true),
+        );
+    }
+
+    #[test]
+    fn disable_plaintext_false() {
+        disable_plaintext_is(Some("disable_plaintext=false"), Some(false));
+    }
+
+    /// pvxs logs and leaves the field unchanged.
+    #[test]
+    fn disable_plaintext_unknown_value_is_ignored() {
+        disable_plaintext_is(Some("disable_plaintext=maybe"), None);
     }
 
     /// server TLS keychain resolves PVAS-first, then shared PVA (pvxs
     /// `pickone({EPICS_PVAS_TLS_KEYCHAIN, EPICS_PVA_TLS_KEYCHAIN})`,
     /// config.cpp:479, `tls` `b3a10bf0`). The client path stays PVA-only
     /// (config.cpp:654).
+    fn server_tls_keychain_is(pvas: Option<&str>, pva: Option<&str>, want: Option<&str>) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", pvas),
+            ("EPICS_PVA_TLS_KEYCHAIN", pva),
+        ]) {
+            return;
+        }
+        assert_eq!(
+            server_tls_keychain().as_deref(),
+            want.map(OsStr::new),
+            "PVAS={pvas:?} PVA={pva:?}"
+        );
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn server_tls_keychain_prefers_pvas_then_pva() {
-        let prev_pvas = std::env::var("EPICS_PVAS_TLS_KEYCHAIN").ok();
-        let prev_pva = std::env::var("EPICS_PVA_TLS_KEYCHAIN").ok();
-        unsafe {
-            std::env::set_var("EPICS_PVAS_TLS_KEYCHAIN", "/srv/server.p12");
-            std::env::set_var("EPICS_PVA_TLS_KEYCHAIN", "/cli/client.p12");
-        }
-        assert_eq!(
-            server_tls_keychain().as_deref(),
-            Some(OsStr::new("/srv/server.p12"))
+    fn server_tls_keychain_prefers_pvas() {
+        server_tls_keychain_is(
+            Some("/srv/server.p12"),
+            Some("/cli/client.p12"),
+            Some("/srv/server.p12"),
         );
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_TLS_KEYCHAIN");
-        }
-        assert_eq!(
-            server_tls_keychain().as_deref(),
-            Some(OsStr::new("/cli/client.p12"))
-        );
-        unsafe {
-            std::env::remove_var("EPICS_PVA_TLS_KEYCHAIN");
-        }
-        assert_eq!(server_tls_keychain(), None);
-        unsafe {
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_TLS_KEYCHAIN", v),
-                None => std::env::remove_var("EPICS_PVAS_TLS_KEYCHAIN"),
-            }
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_TLS_KEYCHAIN", v),
-                None => std::env::remove_var("EPICS_PVA_TLS_KEYCHAIN"),
-            }
-        }
+    }
+
+    #[test]
+    fn server_tls_keychain_falls_back_to_pva() {
+        server_tls_keychain_is(None, Some("/cli/client.p12"), Some("/cli/client.p12"));
+    }
+
+    #[test]
+    fn server_tls_keychain_neither_set_is_none() {
+        server_tls_keychain_is(None, None, None);
     }
 
     /// `split_keychain_spec` matches pvxs `ossl.cpp:223-229` (`tls`
@@ -2512,17 +2481,21 @@ mod tests {
     /// reach the loader unchanged, `$(VAR)` values included.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_non_utf8_keychain_spec_keeps_its_bytes() {
         use std::os::unix::ffi::OsStrExt;
-        let key = "EPICS_RS_TEST_KEYCHAIN_DIR";
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, OsStr::from_bytes(b"/d\xff")) };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_RS_TEST_KEYCHAIN_DIR",
+                OsStr::from_bytes(b"/d\xff"),
+            )
+        };
         let spec = expand_dollar_vars(OsStr::from_bytes(
             b"$(EPICS_RS_TEST_KEYCHAIN_DIR)/k\xfe.p12;p\xfdw",
         ));
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
         let (path, password) = split_keychain_spec(&spec);
         assert_eq!(path.as_os_str().as_bytes(), b"/d\xff/k\xfe.p12");
         assert_eq!(
@@ -2537,11 +2510,9 @@ mod tests {
     /// here (the pre-fix `as u64`) shortened e.g. `2.5` to `2` before any
     /// owner scaled it.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn conn_tmo_preserves_fractional_seconds() {
-        let prev = std::env::var("EPICS_PVA_CONN_TMO").ok();
-        unsafe {
-            std::env::set_var("EPICS_PVA_CONN_TMO", "2.5");
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", "2.5")]) {
+            return;
         }
         assert_eq!(
             conn_timeout_secs_opt(),
@@ -2549,17 +2520,15 @@ mod tests {
             "fractional CONN_TMO must survive un-truncated"
         );
         assert_eq!(conn_timeout_secs(), 2.5);
-        unsafe {
-            std::env::remove_var("EPICS_PVA_CONN_TMO");
+    }
+
+    #[test]
+    fn conn_tmo_unset_is_the_30s_default() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", None::<&str>)]) {
+            return;
         }
-        assert_eq!(conn_timeout_secs_opt(), None, "unset → None");
-        assert_eq!(conn_timeout_secs(), 30.0, "unset → 30s default");
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("EPICS_PVA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_PVA_CONN_TMO"),
-            }
-        }
+        assert_eq!(conn_timeout_secs_opt(), None);
+        assert_eq!(conn_timeout_secs(), 30.0);
     }
 
     /// R16-32: every PVA timeout/period env double goes through
@@ -2609,48 +2578,38 @@ mod tests {
     /// default; so does the port now. Also covers the whitespace-tolerant
     /// values pvxs accepts but the port silently dropped.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn conn_tmo_out_of_range_keeps_default_instead_of_panicking() {
-        let prev = std::env::var("EPICS_PVA_CONN_TMO").ok();
-        unsafe {
-            std::env::set_var("EPICS_PVA_CONN_TMO", "1e300");
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", "1e300")]) {
+            return;
         }
         assert_eq!(conn_timeout_secs_opt(), None, "out of range → keep default");
         assert_eq!(conn_timeout_secs(), 30.0);
         // The consumers' conversion is what panicked; exercise it.
         let _ = Duration::from_secs_f64((conn_timeout_secs() * 4.0 / 3.0).max(2.0));
-        unsafe {
-            std::env::set_var("EPICS_PVA_CONN_TMO", " 45 ");
+    }
+
+    /// pvxs stod/parseTo tolerate surrounding whitespace.
+    #[test]
+    fn conn_tmo_takes_a_whitespace_wrapped_value() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", " 45 ")]) {
+            return;
         }
-        assert_eq!(
-            conn_timeout_secs_opt(),
-            Some(45.0),
-            "pvxs stod/parseTo tolerate surrounding whitespace"
-        );
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("EPICS_PVA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_PVA_CONN_TMO"),
-            }
-        }
+        assert_eq!(conn_timeout_secs_opt(), Some(45.0));
     }
 
     /// R16-32 siblings: the port-only timeout/period doubles carry the same
     /// unguarded chain into `Duration::from_secs_f64`.
+    const PORT_ONLY_TIMEOUT_VARS: [&str; 4] = [
+        "EPICS_PVAS_BEACON_PERIOD",
+        "EPICS_PVAS_BEACON_PERIOD_LONG",
+        "EPICS_PVAS_SEND_TMO",
+        "EPICS_PVAS_TLS_HANDSHAKE_TMO",
+    ];
+
     #[test]
-    #[serial_test::serial(epics_env)]
     fn port_only_timeout_vars_reject_out_of_range() {
-        let names = [
-            "EPICS_PVAS_BEACON_PERIOD",
-            "EPICS_PVAS_BEACON_PERIOD_LONG",
-            "EPICS_PVAS_SEND_TMO",
-            "EPICS_PVAS_TLS_HANDSHAKE_TMO",
-        ];
-        let prev: Vec<_> = names.iter().map(|n| std::env::var(n).ok()).collect();
-        unsafe {
-            for n in names {
-                std::env::set_var(n, "1e300");
-            }
+        if own_process::rerun_with_env(&PORT_ONLY_TIMEOUT_VARS.map(|n| (n, "1e300"))) {
+            return;
         }
         assert_eq!(beacon_period_opt(), None);
         assert_eq!(beacon_period(), Duration::from_secs(15));
@@ -2659,23 +2618,17 @@ mod tests {
         assert_eq!(send_timeout_secs(), 5.0);
         assert_eq!(tls_handshake_timeout_secs_opt(), None);
         assert_eq!(tls_handshake_timeout_secs(), 10.0);
-        unsafe {
-            for n in names {
-                std::env::set_var(n, " 3 ");
-            }
+    }
+
+    #[test]
+    fn port_only_timeout_vars_take_a_whitespace_wrapped_value() {
+        if own_process::rerun_with_env(&PORT_ONLY_TIMEOUT_VARS.map(|n| (n, " 3 "))) {
+            return;
         }
         assert_eq!(beacon_period_opt(), Some(Duration::from_secs(3)));
         assert_eq!(beacon_period_long(), Some(Duration::from_secs(3)));
         assert_eq!(send_timeout_secs_opt(), Some(3.0));
         assert_eq!(tls_handshake_timeout_secs_opt(), Some(3.0));
-        unsafe {
-            for (n, p) in names.iter().zip(prev) {
-                match p {
-                    Some(v) => std::env::set_var(n, v),
-                    None => std::env::remove_var(n),
-                }
-            }
-        }
     }
 
     /// `EPICS_PVA_SERVER_PORT=0` is a valid server ephemeral-bind request
@@ -2683,165 +2636,87 @@ mod tests {
     /// port expands a zero back to 5075 (pvxs `Config::expand()`,
     /// config.cpp:631-632). An explicit non-zero value and the unset
     /// default are unchanged.
+    fn server_port_is(pva: Option<&str>, want: u16) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_SERVER_PORT", None),
+            ("EPICS_PVA_SERVER_PORT", pva),
+        ]) {
+            return;
+        }
+        assert_eq!(server_port(), want, "EPICS_PVA_SERVER_PORT={pva:?}");
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
     fn server_port_zero_expands_to_protocol_default() {
-        let prev_pva = std::env::var("EPICS_PVA_SERVER_PORT").ok();
-        let prev_pvas = std::env::var("EPICS_PVAS_SERVER_PORT").ok();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::set_var("EPICS_PVA_SERVER_PORT", "0");
+        server_port_is(Some("0"), 5075);
+    }
+
+    #[test]
+    fn server_port_explicit_is_preserved() {
+        server_port_is(Some("1234"), 1234);
+    }
+
+    #[test]
+    fn server_port_unset_is_5075() {
+        server_port_is(None, 5075);
+    }
+
+    /// The ports `Config::from_client_env` takes for the name servers, with
+    /// `EPICS_PVAS_SERVER_PORT` unset.
+    fn name_server_ports_are(
+        pva_server_port: Option<&str>,
+        name_servers: Option<&str>,
+        want: &[u16],
+    ) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_SERVER_PORT", None),
+            ("EPICS_PVA_SERVER_PORT", pva_server_port),
+            ("EPICS_PVA_NAME_SERVERS", name_servers),
+        ]) {
+            return;
         }
-        assert_eq!(server_port(), 5075, "zero must expand to the 5075 default");
-        unsafe {
-            std::env::set_var("EPICS_PVA_SERVER_PORT", "1234");
-        }
-        assert_eq!(server_port(), 1234, "explicit non-zero port is preserved");
-        unsafe {
-            std::env::remove_var("EPICS_PVA_SERVER_PORT");
-        }
-        assert_eq!(server_port(), 5075, "unset → 5075 default");
-        unsafe {
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVA_SERVER_PORT"),
-            }
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVAS_SERVER_PORT"),
-            }
-        }
+        let ports: Vec<u16> = Config::from_client_env()
+            .name_servers
+            .iter()
+            .map(SocketAddr::port)
+            .collect();
+        assert_eq!(
+            ports, want,
+            "EPICS_PVA_SERVER_PORT={pva_server_port:?} EPICS_PVA_NAME_SERVERS={name_servers:?}"
+        );
     }
 
     /// With `EPICS_PVA_SERVER_PORT=0`, a bare `EPICS_PVA_NAME_SERVERS`
-    /// token must resolve to the expanded default port 5075, not `:0`; an
-    /// explicit `host:port` token keeps its literal port; an empty list
-    /// yields no addresses.
+    /// token must resolve to the expanded default port 5075, not `:0`.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn name_servers_bare_token_uses_expanded_port_under_server_port_zero() {
-        let prev_pva = std::env::var("EPICS_PVA_SERVER_PORT").ok();
-        let prev_pvas = std::env::var("EPICS_PVAS_SERVER_PORT").ok();
-        let prev_ns = std::env::var("EPICS_PVA_NAME_SERVERS").ok();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::set_var("EPICS_PVA_SERVER_PORT", "0");
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", "127.0.0.1");
-        }
-        let bare = Config::from_client_env().name_servers;
-        assert_eq!(
-            bare.iter().map(SocketAddr::port).collect::<Vec<_>>(),
-            vec![5075],
-            "bare name-server token must use the expanded default port, not 0"
-        );
-
-        unsafe {
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", "127.0.0.1:9876");
-        }
-        let explicit = Config::from_client_env().name_servers;
-        assert_eq!(
-            explicit.iter().map(SocketAddr::port).collect::<Vec<_>>(),
-            vec![9876],
-            "an explicit name-server port is preserved verbatim"
-        );
-
-        unsafe {
-            std::env::remove_var("EPICS_PVA_NAME_SERVERS");
-        }
-        assert!(
-            Config::from_client_env().name_servers.is_empty(),
-            "no name-server list → no addresses"
-        );
-
-        unsafe {
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVA_SERVER_PORT"),
-            }
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVAS_SERVER_PORT"),
-            }
-            match prev_ns {
-                Some(v) => std::env::set_var("EPICS_PVA_NAME_SERVERS", v),
-                None => std::env::remove_var("EPICS_PVA_NAME_SERVERS"),
-            }
-        }
+        name_server_ports_are(Some("0"), Some("127.0.0.1"), &[5075]);
     }
 
-    /// An explicit
-    /// `host:0` in `EPICS_PVA_NAME_SERVERS` must normalize to the effective
-    /// client TCP port (5075), not survive as a literal port-0 TCP
-    /// destination — pvxs `split_addr_into` (`config.cpp:167-168`) sets the
-    /// list default on any `port==0` token. This holds both with default env
-    /// and under `EPICS_PVA_SERVER_PORT=0` (which expands to 5075). A
-    /// non-zero explicit port is still preserved verbatim.
     #[test]
-    #[serial_test::serial(epics_env)]
+    fn name_servers_explicit_port_is_preserved_verbatim() {
+        name_server_ports_are(Some("0"), Some("127.0.0.1:9876"), &[9876]);
+    }
+
+    #[test]
+    fn name_servers_unset_yields_no_addresses() {
+        name_server_ports_are(Some("0"), None, &[]);
+    }
+
+    /// An explicit `host:0` in `EPICS_PVA_NAME_SERVERS` must normalize to the
+    /// effective client TCP port (5075), not survive as a literal port-0 TCP
+    /// destination — pvxs `split_addr_into` (`config.cpp:167-168`) sets the
+    /// list default on any `port==0` token.
+    #[test]
     fn name_servers_explicit_zero_port_normalizes_to_effective_tcp_port() {
-        let prev_pva = std::env::var("EPICS_PVA_SERVER_PORT").ok();
-        let prev_pvas = std::env::var("EPICS_PVAS_SERVER_PORT").ok();
-        let prev_ns = std::env::var("EPICS_PVA_NAME_SERVERS").ok();
+        name_server_ports_are(None, Some("127.0.0.1:0"), &[5075]);
+    }
 
-        // Default env (no server-port override): `:0` → 5075.
-        unsafe {
-            std::env::remove_var("EPICS_PVA_SERVER_PORT");
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", "127.0.0.1:0");
-        }
-        assert_eq!(
-            Config::from_client_env()
-                .name_servers
-                .iter()
-                .map(SocketAddr::port)
-                .collect::<Vec<_>>(),
-            vec![5075],
-            "explicit `:0` must normalize to the effective TCP port, not 0"
-        );
-
-        // EPICS_PVA_SERVER_PORT=0 expands to 5075 (server_port zero rule),
-        // and `:0` resolves through it to 5075.
-        unsafe {
-            std::env::set_var("EPICS_PVA_SERVER_PORT", "0");
-        }
-        assert_eq!(
-            Config::from_client_env()
-                .name_servers
-                .iter()
-                .map(SocketAddr::port)
-                .collect::<Vec<_>>(),
-            vec![5075],
-            "explicit `:0` under EPICS_PVA_SERVER_PORT=0 must still resolve to 5075"
-        );
-
-        // A non-zero explicit port survives unchanged.
-        unsafe {
-            std::env::set_var("EPICS_PVA_NAME_SERVERS", "127.0.0.1:9876");
-        }
-        assert_eq!(
-            Config::from_client_env()
-                .name_servers
-                .iter()
-                .map(SocketAddr::port)
-                .collect::<Vec<_>>(),
-            vec![9876],
-            "a non-zero explicit name-server port is preserved verbatim"
-        );
-
-        unsafe {
-            match prev_pva {
-                Some(v) => std::env::set_var("EPICS_PVA_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVA_SERVER_PORT"),
-            }
-            match prev_pvas {
-                Some(v) => std::env::set_var("EPICS_PVAS_SERVER_PORT", v),
-                None => std::env::remove_var("EPICS_PVAS_SERVER_PORT"),
-            }
-            match prev_ns {
-                Some(v) => std::env::set_var("EPICS_PVA_NAME_SERVERS", v),
-                None => std::env::remove_var("EPICS_PVA_NAME_SERVERS"),
-            }
-        }
+    /// `EPICS_PVA_SERVER_PORT=0` expands to 5075 (server_port zero rule),
+    /// and `:0` resolves through it to 5075.
+    #[test]
+    fn name_servers_explicit_zero_port_under_server_port_zero_is_5075() {
+        name_server_ports_are(Some("0"), Some("127.0.0.1:0"), &[5075]);
     }
 
     // ---- Config::expand() ----
@@ -3064,28 +2939,17 @@ mod tests {
     /// parsing the address list against the UDP port (pvxs
     /// `client::Config::fromEnv`, `config.cpp:552-599`).
     #[test]
-    #[serial_test::serial(epics_env)]
     fn config_from_client_env_reads_pva_vars() {
-        let keys = [
-            "EPICS_PVA_BROADCAST_PORT",
-            "EPICS_PVA_SERVER_PORT",
-            "EPICS_PVA_ADDR_LIST",
-            "EPICS_PVA_AUTO_ADDR_LIST",
-            "EPICS_PVA_CONN_TMO",
-            "EPICS_PVA_INTF_ADDR_LIST",
-            "EPICS_PVA_NAME_SERVERS",
-        ];
-        let saved: Vec<_> = keys.iter().map(|k| std::env::var(k).ok()).collect();
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes the whole block race-free.
-        unsafe {
-            std::env::set_var("EPICS_PVA_BROADCAST_PORT", "5099");
-            std::env::set_var("EPICS_PVA_SERVER_PORT", "5098");
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "10.0.0.5");
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_PVA_CONN_TMO", "30");
-            std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVA_NAME_SERVERS");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_BROADCAST_PORT", Some("5099")),
+            ("EPICS_PVA_SERVER_PORT", Some("5098")),
+            ("EPICS_PVA_ADDR_LIST", Some("10.0.0.5")),
+            ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+            ("EPICS_PVA_CONN_TMO", Some("30")),
+            ("EPICS_PVA_INTF_ADDR_LIST", None),
+            ("EPICS_PVA_NAME_SERVERS", None),
+        ]) {
+            return;
         }
         let c = Config::from_client_env();
         assert_eq!(c.udp_port, 5099);
@@ -3100,14 +2964,5 @@ mod tests {
             "addr list must parse against the UDP port: {:?}",
             c.address_list
         );
-        // SAFETY: restore, same serial guard.
-        unsafe {
-            for (k, v) in keys.iter().zip(saved) {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
     }
 }

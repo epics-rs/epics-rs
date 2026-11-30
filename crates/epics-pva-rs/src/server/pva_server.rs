@@ -554,16 +554,21 @@ mod tests {
     /// softIocPVX 1.5.3 with 5281/5287 binds TCP 5281 and UDP 5287. The
     /// pvxget half is `interop_pvxs::server_ports_env`.
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn search_port_is_the_broadcast_port_not_tcp_plus_one() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Both numbers are named and bound on every NIC, so a lost one is a
         // retry: TCP falls back to another port (`bind_serv_iface` does that
         // only on a refused bind), UDP fails the start while still held.
         for _ in 0..named_port::ATTEMPTS {
             let tcp = named_port::free_for_tcp_and_udp();
             let udp = named_port::free_for_tcp_and_udp();
-            // SAFETY: `serial(epics_env)` holds every env-touching test off.
-            unsafe { std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string()) };
+            // SAFETY: no other thread of the child reads the environment; the
+            // previous attempt's server was aborted and awaited.
+            unsafe {
+                own_process::set_in_own_process("EPICS_PVAS_BROADCAST_PORT", udp.to_string())
+            };
             let server = PvaServer::from_parts(Arc::new(PvDatabase::new()), Some(tcp), None, None);
             let (tx, mut rx) = watch::channel(None);
             let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
@@ -577,7 +582,6 @@ mod tests {
             };
             run.abort();
             let ended = run.await;
-            unsafe { std::env::remove_var("EPICS_PVAS_BROADCAST_PORT") };
             match report {
                 Some(report) if report.tcp_port != tcp => continue,
                 Some(report) => {
@@ -598,15 +602,14 @@ mod tests {
     /// else: softIocPVX 1.5.3 under it listens on an ephemeral TCP port and
     /// still searches on 5076 (here, `EPICS_PVAS_BROADCAST_PORT`'s).
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn env_server_port_zero_leaves_the_search_port() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_SERVER_PORT", "0")]) {
+            return;
+        }
         let udp_held = named_port::HeldPort::udp();
         let udp = udp_held.port;
-        // SAFETY: `serial(epics_env)` holds every env-touching test off.
-        unsafe {
-            std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
-            std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
-        }
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_BROADCAST_PORT", udp.to_string()) };
         let server = PvaServer::from_parts(Arc::new(PvDatabase::new()), None, None, None);
         let (tx, mut rx) = watch::channel(None);
         let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
@@ -617,10 +620,6 @@ mod tests {
             rx.changed().await.expect("server reports its ports");
         };
         run.abort();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::remove_var("EPICS_PVAS_BROADCAST_PORT");
-        }
         assert_ne!(report.tcp_port, 0);
         assert_eq!(report.udp_port, udp);
     }
@@ -630,8 +629,13 @@ mod tests {
     /// at bind. qsrv-rs `--port`, dual-ioc-rs `--pva-port` and oracle_ioc's
     /// `Some(0)` reach `from_parts`; the builder sets the same field.
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn explicit_port_survives_the_interface_list() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_SERVER_PORT", None),
+            ("EPICS_PVAS_INTF_ADDR_LIST", Some("127.0.0.1")),
+        ]) {
+            return;
+        }
         async fn bound_tcp(server: PvaServer) -> u16 {
             let (tx, mut rx) = watch::channel(None);
             let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
@@ -649,12 +653,8 @@ mod tests {
             |port| PvaServer::from_parts(Arc::new(PvDatabase::new()), Some(port), None, None);
         let udp_held = named_port::HeldPort::udp();
         let udp = udp_held.port;
-        // SAFETY: `serial(epics_env)` holds every env-touching test off.
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1");
-            std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
-        }
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_BROADCAST_PORT", udp.to_string()) };
         let explicit_held = named_port::HeldPort::tcp();
         let explicit = explicit_held.port;
         let got_explicit = bound_tcp(from_parts(explicit)).await;
@@ -662,10 +662,6 @@ mod tests {
         let built_held = named_port::HeldPort::tcp();
         let built = built_held.port;
         let got_built = bound_tcp(PvaServer::builder().port(built).build().await.unwrap()).await;
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVAS_BROADCAST_PORT");
-        }
         assert_eq!(got_explicit, explicit);
         assert!(
             got_zero != 0 && got_zero != 5075,

@@ -1242,6 +1242,7 @@ dependencies = [
  "hostname",
  "libc",
  "named-port",
+ "own-process",
  "p12",
  "parking_lot",
  "pkcs5",

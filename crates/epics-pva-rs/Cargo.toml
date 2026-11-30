@@ -226,6 +226,9 @@ tokio = { version = "1", features = ["test-util"] }
 # It depends on this crate; a dev-dependency cycle is legal, and those tests
 # hand it no type of this crate's.
 epics-oracle-rs = { path = "../epics-oracle-rs" }
+# Dev-only, path-only: the re-run that gives a test setting the PVA
+# environment a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 
 # The `pv*` command-line tools ARE the native client, so they carry
 # `required-features = ["client"]` — with the feature off there is no client

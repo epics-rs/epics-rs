@@ -3161,12 +3161,12 @@ mod tests {
     async fn pva_fr_12_one_shot_ops_fail_at_op_timeout_not_hang() {
         use std::time::Duration;
         // Suppress broadcast so no LAN server resolves the channel out
-        // from under the test. SAFETY: env vars are process-global;
-        // `current_thread` keeps other tokio tests from observing partial
-        // state, and the per-client engine reads these at spawn time.
-        unsafe {
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "");
+        // from under the test.
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
         }
         let op_timeout = Duration::from_millis(400);
         // share_udp default false → per-client engine spawned with no

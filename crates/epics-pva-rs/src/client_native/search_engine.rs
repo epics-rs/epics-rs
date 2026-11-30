@@ -3262,7 +3262,6 @@ mod tests {
     use crate::decode::Frame;
     use crate::proto::HeaderFlags;
     use crate::proto::{ByteOrder, WriteExt, encode_string_into};
-    use serial_test::serial;
 
     // ---- name-server dedup (pvxs split_addr_into sort+unique) ----
     //
@@ -3360,46 +3359,6 @@ mod tests {
         assert!(last.unwrap() > prev, "granted poke must advance last_poke");
     }
 
-    /// RAII guard for the process-global `EPICS_PVA_*` env vars the
-    /// tests below set to pin search behaviour (suppress real broadcast
-    /// fan-out, fix the beacon port). It snapshots each key's prior
-    /// value on construction and restores it on drop — so a panicking
-    /// assertion can never leak a mutated var into a sibling test that
-    /// shares this process.
-    ///
-    /// `nextest` isolates each test in its own process, but `cargo test`
-    /// runs them as threads in one process — there the leak is real,
-    /// which is why every env-mutating test here also carries
-    /// `#[serial(epics_env)]` (the same cross-crate group key used by
-    /// the `auth::tls` and `epics-base-rs` net tests) so no two of them
-    /// mutate the shared environment concurrently. The earlier
-    /// `flavor = "current_thread"` "SAFETY" rationale was wrong: that
-    /// flavor only constrains the test's own async executor, not the
-    /// test harness's cross-test thread parallelism.
-    struct EnvVarGuard {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvVarGuard {
-        /// Snapshot then set each `(key, value)`; restored on drop.
-        fn set(vars: &[(&'static str, &str)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(k, _)| (*k, std::env::var(k).ok()))
-                .collect();
-            // SAFETY: only constructed inside `#[serial(epics_env)]`
-            // tests, so no other thread reads or writes these keys
-            // concurrently — the reason `set_var` is `unsafe` in the
-            // 2024 edition.
-            unsafe {
-                for (k, v) in vars {
-                    std::env::set_var(k, v);
-                }
-            }
-            Self { saved }
-        }
-    }
-
     #[cfg(tokio_backend)]
     /// A UDP port no PVA speaker on this host or its LAN is sending to.
     ///
@@ -3440,20 +3399,6 @@ mod tests {
                 step.tick().await;
             }
         });
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: same serialization guarantee as `set`.
-            unsafe {
-                for (k, prev) in &self.saved {
-                    match prev {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -4867,15 +4812,15 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
     async fn find_all_returns_empty_when_no_responder() {
         // Suppress UDP fan-out — we don't want the engine bound to
-        // 5076 in CI / racing with a real PVA server. The guard
-        // restores the prior values on drop.
-        let _env = EnvVarGuard::set(&[
+        // 5076 in CI / racing with a real PVA server.
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
@@ -4918,19 +4863,21 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    #[serial(epics_env)]
     async fn reconnect_search_broadcasts_within_one_tick() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        step_the_paused_clock();
         // Suppress real broadcast targets so the only destination
         // is our sniffer below.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
 
         // Sniffer on loopback ephemeral. The engine will be told
         // about it via `extra_targets`.
@@ -5020,15 +4967,17 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "current_thread")]
-    #[serial(epics_env)]
     async fn reconnect_find_does_not_complete_without_response() {
         // Suppress real broadcast so no actual SEARCH leaves the
         // process to potentially get answered by some other PVA
         // server on the LAN.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
+
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
             .expect("spawn engine");
@@ -5105,21 +5054,28 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    #[serial(epics_env)]
     async fn hurry_up_kicks_pending_searches_at_fast_tick_cadence() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        step_the_paused_clock();
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
-            // this test's poke before `hurry_up()` asks for it.
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // See `quiet_beacon_port`: on 5076 a stranger's BEACON can spend
+        // this test's poke before `hurry_up()` asks for it.
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5215,21 +5171,28 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    #[serial(epics_env)]
     async fn retry_escalation_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        step_the_paused_clock();
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
-            // engine on the 200 ms cadence and collapse the gaps measured here.
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // See `quiet_beacon_port`: on 5076 a stranger's BEACON can put the
+        // engine on the 200 ms cadence and collapse the gaps measured here.
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5299,19 +5262,26 @@ mod tests {
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    #[serial(epics_env)]
     async fn initial_search_retries_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        step_the_paused_clock();
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5381,19 +5351,26 @@ mod tests {
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    #[serial(epics_env)]
     async fn poked_search_comes_round_one_revolution_after_the_poke() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
-        step_the_paused_clock();
-        let beacon_port = quiet_beacon_port().to_string();
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_BROADCAST_PORT", &beacon_port),
-        ]);
+        ]) {
+            return;
+        }
+
+        step_the_paused_clock();
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process(
+                "EPICS_PVA_BROADCAST_PORT",
+                quiet_beacon_port().to_string(),
+            )
+        };
         let sniffer = AsyncUdpV4::bind_single(
             Ipv4Addr::LOCALHOST,
             0,
@@ -5467,7 +5444,6 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn client_search_resolves_over_ipv6() {
         use crate::nt::typed::TypedNT;
         use crate::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
@@ -5475,10 +5451,12 @@ mod tests {
 
         // Suppress NIC broadcast so accidental v4 traffic to a sibling
         // pva-rs server on this host can't resolve the PV name.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&2.5)).unwrap();
@@ -5558,16 +5536,17 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial(epics_env)]
     async fn v6_search_advertises_v6_socket_port() {
         use std::net::{Ipv6Addr, SocketAddrV6};
 
         // No auto broadcast / no addr-list: the engine sends only to our
         // explicit v6 sniffer target.
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        ]) {
+            return;
+        }
 
         // v6 sniffer the engine will broadcast its discover SEARCH to.
         let sniffer = tokio::net::UdpSocket::bind("[::1]:0")
@@ -5635,7 +5614,6 @@ mod tests {
     /// without it the recv arm in `run_engine` never fires for v6 beacons.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial(epics_env)]
     async fn v6_beacon_socket_binds_the_broadcast_port() {
         // Use a unique broadcast port for this test so we don't fight
         // a parallel test or a local pva-rs IOC for the well-known
@@ -5664,21 +5642,23 @@ mod tests {
     // is covered at the primitive instead, by `search_udp`'s own tests.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn v6_beacon_arriving_at_engine_is_observed_by_tracker() {
         use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt};
+
+        // Suppress v4 search destinations so the engine's broadcast
+        // loop has nothing useful to fire.
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         // The engine's v6 beacon socket and our sender both target this
         // port.
         let (holder, port) = hold_v6_beacon_port();
-        let port_str = port.to_string();
-        // Suppress v4 search destinations so the engine's broadcast
-        // loop has nothing useful to fire.
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_BROADCAST_PORT", &port_str),
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_BROADCAST_PORT", port.to_string()) };
 
         let engine = SearchEngine::spawn(&crate::test_reactor(), Vec::new(), Vec::new())
             .await
@@ -5959,20 +5939,21 @@ mod tests {
     // backend (stage 3).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn ns_circuit_echoes_like_an_ordinary_connection() {
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+            ("EPICS_PVA_CONN_TMO", "2"),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-            ("EPICS_PVA_CONN_TMO", "2"),
-        ]);
 
         let (echo_tx, echo_rx) = oneshot::channel();
         let ns_handle =
@@ -6081,19 +6062,21 @@ mod tests {
     /// more later.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn a_search_skipped_before_the_name_server_validates_is_sent_when_it_does() {
         use tokio::net::TcpListener;
         const HOLD: Duration = Duration::from_millis(1100);
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
         let ns_handle = spawn_mock_name_server_watch(ns_listener, ns_addr, None, HOLD);
         let engine = SearchEngine::spawn_name_servers_only(
             &crate::test_reactor(),
@@ -6135,20 +6118,21 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn pva_r4_tcp_nameserver_persistent_peer() {
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         // Bind mock NS before spawning engine so the port is known.
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         let ns_handle = spawn_mock_name_server(ns_listener, ns_addr);
 
@@ -6206,20 +6190,21 @@ mod tests {
     // vouch for it.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn stage1_name_servers_only_resolves_without_binding_udp() {
         use tokio::net::TcpListener;
+
+        // The stage-1 configuration: no UDP SEARCH destinations whatsoever.
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        // The stage-1 configuration: no UDP SEARCH destinations whatsoever.
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         // Runtime observation, and the reason this is not a tautology: the
         // UDP transport built from the very same environment DOES bind
@@ -6284,20 +6269,21 @@ mod tests {
     // `SearchUdpSocket` on either backend, and this runs in the exec-backend
     // suite (counted by the file's census marker).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial(epics_env)]
     async fn pva_rs_51_tcp_nameserver_selects_ca_with_credentials() {
         use std::io::Cursor as IoCursor;
         use tokio::net::TcpListener;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_ADDR_LIST", ""),
+        ]) {
+            return;
+        }
 
         let ns_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock NS listener bind");
         let ns_addr = ns_listener.local_addr().unwrap();
-
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
-            ("EPICS_PVA_ADDR_LIST", ""),
-        ]);
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
 
@@ -6939,8 +6925,14 @@ mod tests {
     /// Each `fromEnv` owner logs an invalid port once, at pvxs's level and
     /// logger: WARN on `pvxs.client.setup`, ERR on `pvxs.server.setup`.
     #[test]
-    #[serial(epics_env)]
     fn invalid_ports_log_once_per_from_env() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_BROADCAST_PORT", "0"),
+            ("EPICS_PVA_SERVER_PORT", "[::1"),
+        ]) {
+            return;
+        }
+
         let logged = |f: &dyn Fn()| {
             let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
             f();
@@ -6950,10 +6942,6 @@ mod tests {
                 .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
                 .collect::<String>()
         };
-        let _env = EnvVarGuard::set(&[
-            ("EPICS_PVA_BROADCAST_PORT", "0"),
-            ("EPICS_PVA_SERVER_PORT", "[::1"),
-        ]);
         let client = logged(&|| {
             let cfg = ClientSearchConfig::from_env();
             assert_eq!((cfg.broadcast_port, cfg.server_port), (5076, 5075));
@@ -6980,13 +6968,15 @@ mod tests {
     /// A client builder reads the environment once, in pvxs `_fromDefs` order
     /// (`config.cpp:552-599`): ports, lists, the bool, then `CONN_TMO`.
     #[test]
-    #[serial(epics_env)]
     fn a_builder_logs_the_client_env_once_in_from_defs_order() {
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_BROADCAST_PORT", "0x"),
             ("EPICS_PVA_AUTO_ADDR_LIST", "maybe"),
             ("EPICS_PVA_CONN_TMO", "abc"),
-        ]);
+        ]) {
+            return;
+        }
+
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let client = crate::client_native::context::PvaClient::builder().build();
         let heard: String = errlog
@@ -7009,15 +6999,17 @@ mod tests {
     /// starts from (pvxs `Config::fromEnv`, `config.cpp`). The address list
     /// is parsed against the configured broadcast port, not 5076.
     #[test]
-    #[serial(epics_env)]
     fn client_search_config_from_env_reads_pva_vars() {
-        let _env = EnvVarGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVA_BROADCAST_PORT", "5099"),
             ("EPICS_PVA_SERVER_PORT", "5098"),
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
             ("EPICS_PVA_ADDR_LIST", "10.0.0.7 192.168.1.9:5080"),
             ("EPICS_PVA_INTF_ADDR_LIST", "127.0.0.1"),
-        ]);
+        ]) {
+            return;
+        }
+
         let cfg = ClientSearchConfig::from_env();
         assert_eq!(
             cfg.interfaces,

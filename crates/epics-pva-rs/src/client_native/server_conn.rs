@@ -2446,47 +2446,46 @@ pub(crate) mod tests {
     /// echoed every 50 s (C: 15 s), and an out-of-range CONN_TMO — whose
     /// effective timeout resets to 40 s — echoed every ~3.5e18 s, i.e.
     /// never.
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn heartbeat_interval_is_capped_at_fifteen_seconds() {
-        let prev = std::env::var("EPICS_PVA_CONN_TMO").ok();
-        let set = |v: &str| unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", v) };
-
-        // Default 30 s → effective 40 s → pvxs's documented 15 s period.
-        set("30");
-        assert_eq!(heartbeat_interval(), Duration::from_secs_f64(15.0));
-
-        // Interior: 8 s → effective 10.667 s → 4 s.
-        set("8");
-        assert_eq!(heartbeat_interval(), Duration::from_secs_f64(4.0));
-
-        // Above the cap: pre-fix this was CONN_TMO/2 = 50 s.
-        set("100");
-        assert_eq!(
-            heartbeat_interval(),
-            Duration::from_secs_f64(15.0),
-            "echo period must be capped at 15s"
-        );
-
-        // Out-of-range CONN_TMO: effective timeout resets to 40 s, so the
-        // cadence is 15 s — pre-fix it was ~3.5e18 s.
-        set("7e18");
-        assert_eq!(
-            heartbeat_interval(),
-            Duration::from_secs_f64(15.0),
-            "an out-of-range CONN_TMO must still echo on C's 40s-derived clock"
-        );
-
-        // Floor: 1 s → effective 2 s → 0.75 s raw → floored at 1 s.
-        set("1");
-        assert_eq!(heartbeat_interval(), Duration::from_secs_f64(1.0));
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("EPICS_PVA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_PVA_CONN_TMO"),
-            }
+    fn heartbeat_interval_is(conn_tmo: &str, want: f64) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", conn_tmo)]) {
+            return;
         }
+        assert_eq!(
+            heartbeat_interval(),
+            Duration::from_secs_f64(want),
+            "EPICS_PVA_CONN_TMO={conn_tmo}"
+        );
+    }
+
+    /// Default 30 s → effective 40 s → pvxs's documented 15 s period.
+    #[test]
+    fn heartbeat_interval_of_the_default_conn_tmo_is_fifteen_seconds() {
+        heartbeat_interval_is("30", 15.0);
+    }
+
+    /// Interior: 8 s → effective 10.667 s → 4 s.
+    #[test]
+    fn heartbeat_interval_inside_the_bounds_is_three_eighths_of_the_timeout() {
+        heartbeat_interval_is("8", 4.0);
+    }
+
+    /// Above the cap: pre-fix this was CONN_TMO/2 = 50 s.
+    #[test]
+    fn heartbeat_interval_is_capped_at_fifteen_seconds() {
+        heartbeat_interval_is("100", 15.0);
+    }
+
+    /// Out-of-range CONN_TMO: effective timeout resets to 40 s, so the
+    /// cadence is 15 s — pre-fix it was ~3.5e18 s.
+    #[test]
+    fn heartbeat_interval_of_an_out_of_range_conn_tmo_is_fifteen_seconds() {
+        heartbeat_interval_is("7e18", 15.0);
+    }
+
+    /// Floor: 1 s → effective 2 s → 0.75 s raw → floored at 1 s.
+    #[test]
+    fn heartbeat_interval_is_floored_at_one_second() {
+        heartbeat_interval_is("1", 1.0);
     }
 
     /// pvxs `enforceTimeout` (config.cpp:373-391) runs on the SCALED
@@ -2497,23 +2496,15 @@ pub(crate) mod tests {
     /// (≈ 3e11 years) window to the dead-connection detector, i.e. the
     /// client never timed out a dead server (R17-34).
     #[test]
-    #[serial_test::serial(epics_env)]
     fn heartbeat_timeout_resets_out_of_range_conn_tmo_to_40s() {
-        let prev = std::env::var("EPICS_PVA_CONN_TMO").ok();
-
-        unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", "7e18") };
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", "7e18")]) {
+            return;
+        }
         assert_eq!(
             heartbeat_timeout(),
             Duration::from_secs_f64(40.0),
             "scaled CONN_TMO >= time_t::max must reset to pvxs's 40s default"
         );
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("EPICS_PVA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_PVA_CONN_TMO"),
-            }
-        }
     }
 
     /// `heartbeat_timeout` is the effective TCP idle-timeout owner: it
@@ -2522,40 +2513,34 @@ pub(crate) mod tests {
     /// fractional CONN_TMO must scale from the full double, not a value
     /// truncated to integer seconds first. Boundaries: below the 2s
     /// effective floor, exactly at it, and above it.
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn heartbeat_timeout_scales_fractional_conn_tmo_with_floor() {
-        let prev = std::env::var("EPICS_PVA_CONN_TMO").ok();
-        let set = |v: &str| unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", v) };
-
-        // Below floor: 1.0 × 4/3 = 1.333 < 2 → clamped to 2s.
-        set("1.0");
-        assert_eq!(heartbeat_timeout(), Duration::from_secs_f64(2.0));
-
-        // At floor: 1.5 × 4/3 = 2.0 exactly.
-        set("1.5");
-        assert_eq!(heartbeat_timeout(), Duration::from_secs_f64(2.0));
-
-        // Above floor: 2.5 × 4/3 = 3.333…s. Pre-fix truncation to 2s gave
-        // 2 × 4/3 = 2.667s, so assert both the exact value and the
-        // inequality against the truncated result.
-        set("2.5");
+    fn heartbeat_timeout_is(conn_tmo: &str, want: f64) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", conn_tmo)]) {
+            return;
+        }
         assert_eq!(
             heartbeat_timeout(),
-            Duration::from_secs_f64(2.5 * 4.0 / 3.0)
+            Duration::from_secs_f64(want),
+            "EPICS_PVA_CONN_TMO={conn_tmo}"
         );
-        assert_ne!(
-            heartbeat_timeout(),
-            Duration::from_secs_f64(2.0 * 4.0 / 3.0),
-            "fractional CONN_TMO must not be truncated to integer seconds"
-        );
+    }
 
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("EPICS_PVA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_PVA_CONN_TMO"),
-            }
-        }
+    /// Below floor: 1.0 × 4/3 = 1.333 < 2 → clamped to 2s.
+    #[test]
+    fn heartbeat_timeout_below_the_floor_is_two_seconds() {
+        heartbeat_timeout_is("1.0", 2.0);
+    }
+
+    /// At floor: 1.5 × 4/3 = 2.0 exactly.
+    #[test]
+    fn heartbeat_timeout_at_the_floor_is_two_seconds() {
+        heartbeat_timeout_is("1.5", 2.0);
+    }
+
+    /// Above floor: 2.5 × 4/3 = 3.333…s. Pre-fix truncation to 2s gave
+    /// 2 × 4/3 = 2.667s.
+    #[test]
+    fn heartbeat_timeout_scales_fractional_conn_tmo_above_the_floor() {
+        heartbeat_timeout_is("2.5", 2.5 * 4.0 / 3.0);
     }
 
     fn build_message_payload(order: ByteOrder, ioid: u32, mtype: u8, msg: &str) -> Vec<u8> {

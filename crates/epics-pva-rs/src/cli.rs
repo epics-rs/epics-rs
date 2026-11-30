@@ -644,18 +644,16 @@ mod tests {
     /// always reads `NO` because `expand()` folds the broadcast fan-out into
     /// the list and clears the flag — exactly what pvxs prints, since it too
     /// renders `ctxt.config()` post-`expand()` (src/client.cpp:542-547,
-    /// config.cpp:640-644). Serialised on `epics_env` because it mutates the
-    /// process-global environment.
+    /// config.cpp:640-644).
     #[test]
     #[cfg(feature = "client")]
-    #[serial_test::serial(epics_env)]
     fn effective_config_shows_expanded_addr_list_not_raw_env() {
-        // SAFETY: std::env mutation is unsafe in edition 2024; the `epics_env`
-        // serial guard makes it race-free.
-        unsafe {
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "1.2.3.4");
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::remove_var("EPICS_PVA_BROADCAST_PORT");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_ADDR_LIST", Some("1.2.3.4")),
+            ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+            ("EPICS_PVA_BROADCAST_PORT", None),
+        ]) {
+            return;
         }
         let s =
             effective_config_string(&crate::client_native::context::PvaClient::builder().build());
@@ -669,21 +667,26 @@ mod tests {
         // AUTO_ADDR_LIST=NO disables broadcast fan-out, so the effective list
         // is exactly the one configured address.
         assert!(s.contains("\nEPICS_PVA_AUTO_ADDR_LIST=NO\n"), "got:\n{s}");
+    }
 
-        // With AUTO_ADDR_LIST=YES the *raw* env says YES, but the effective
-        // (post-`expand()`) config always reports NO — the parity fix.
-        unsafe { std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "YES") };
+    /// With AUTO_ADDR_LIST=YES the *raw* env says YES, but the effective
+    /// (post-`expand()`) config always reports NO — the parity fix.
+    #[test]
+    #[cfg(feature = "client")]
+    fn effective_config_reads_auto_addr_list_no_when_the_env_says_yes() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_ADDR_LIST", Some("1.2.3.4")),
+            ("EPICS_PVA_AUTO_ADDR_LIST", Some("YES")),
+            ("EPICS_PVA_BROADCAST_PORT", None),
+        ]) {
+            return;
+        }
         let s =
             effective_config_string(&crate::client_native::context::PvaClient::builder().build());
         assert!(
             s.contains("\nEPICS_PVA_AUTO_ADDR_LIST=NO\n"),
             "post-expand AUTO_ADDR_LIST must read NO even when env=YES, got:\n{s}"
         );
-
-        unsafe {
-            std::env::remove_var("EPICS_PVA_ADDR_LIST");
-            std::env::remove_var("EPICS_PVA_AUTO_ADDR_LIST");
-        }
     }
 
     /// The `-v` block is the client's own config, pvxs `ctxt.config()`: a
@@ -692,14 +695,13 @@ mod tests {
     /// `EPICS_PVA_CONN_TMO` is `tcpTimeout/tmoScale` of the client's timeout.
     #[test]
     #[cfg(feature = "client")]
-    #[serial_test::serial(epics_env)]
     fn effective_config_is_the_clients_not_the_environments() {
-        // SAFETY: std::env mutation is unsafe in edition 2024; the `epics_env`
-        // serial guard makes it race-free.
-        unsafe {
-            std::env::set_var("EPICS_PVA_ADDR_LIST", "1.2.3.4");
-            std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
-            std::env::remove_var("EPICS_PVA_INTF_ADDR_LIST");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_ADDR_LIST", Some("1.2.3.4")),
+            ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+            ("EPICS_PVA_INTF_ADDR_LIST", None),
+        ]) {
+            return;
         }
         let client = crate::client_native::context::PvaClient::builder()
             .addr_list(vec![crate::config::Endpoint::from(
@@ -717,10 +719,6 @@ mod tests {
             "got:\n{s}"
         );
         assert!(s.contains("\nEPICS_PVA_CONN_TMO=3\n"), "got:\n{s}");
-        unsafe {
-            std::env::remove_var("EPICS_PVA_ADDR_LIST");
-            std::env::remove_var("EPICS_PVA_AUTO_ADDR_LIST");
-        }
     }
 
     /// The `pvinfo -D` server block emits the pvxs `EPICS_PVAS_*` key set

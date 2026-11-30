@@ -101,6 +101,12 @@ fn all_first_leaves(pvxmonitor: &Path, tcp: u16, dir: &Path) -> Vec<BTreeSet<Str
     })
 }
 
+/// The Rust server's two ports, from the kernel.
+const RS_PORTS: [(&str, &str); 2] = [
+    ("EPICS_PVAS_SERVER_PORT", "0"),
+    ("EPICS_PVAS_BROADCAST_PORT", "0"),
+];
+
 /// softIocPVX and the Rust server, each serving `R` as [`DB`] does.
 struct Servers {
     dir: tempfile::TempDir,
@@ -124,11 +130,6 @@ async fn start(ioc_bin: &Path) -> Servers {
         .expect("write db");
     let (_ioc, c_tcp) = spawn_soft_ioc_pvx(ioc_bin, &db_path, dir.path());
 
-    // SAFETY: nextest runs this test alone in its process.
-    unsafe {
-        std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
-        std::env::set_var("EPICS_PVAS_BROADCAST_PORT", "0");
-    }
     let db = Arc::new(PvDatabase::new());
     db.add_record("R", Box::new(AiRecord::new(1.5)))
         .await
@@ -157,6 +158,9 @@ async fn start(ioc_bin: &Path) -> Servers {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_update_carries_the_leaves_its_dbe_assigns_as_softiocpvx() {
+    if own_process::rerun_with_env(&RS_PORTS) {
+        return;
+    }
     let (ioc_bin, pvxmonitor) = (require_pvxs(SOFT_IOC_PVX), require_pvxs(PVXMONITOR));
     let servers = start(&ioc_bin).await;
     let (dir, c_tcp, rs_tcp) = (&servers.dir, servers.c_tcp, servers.rs_tcp);
@@ -231,6 +235,9 @@ async fn after_resume(tcp: u16) -> Vec<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_monitor_gets_the_current_value_again_as_softiocpvx() {
+    if own_process::rerun_with_env(&RS_PORTS) {
+        return;
+    }
     let ioc_bin = require_pvxs(SOFT_IOC_PVX);
     let servers = start(&ioc_bin).await;
     let c = after_resume(servers.c_tcp).await;

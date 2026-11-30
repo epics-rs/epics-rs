@@ -205,43 +205,63 @@ mod tests {
     /// `PVXS_LOG` for pvxs `logger_config_env()` parity, with the documented
     /// precedence `PVXS_LOG` > `EPICS_PVA_LOG` > `RUST_LOG`, an empty value
     /// treated as unset (pvxs `if(!*env)`), and `None` when nothing is set.
-    /// One case per boundary. Serialised on `epics_env` because the three
-    /// variables are process-global and shared with other env-driven tests.
+    /// One case per boundary.
+    fn log_env_base_is(
+        pvxs_log: Option<&str>,
+        epics_pva_log: Option<&str>,
+        rust_log: Option<&str>,
+        want: Option<&str>,
+    ) {
+        if own_process::rerun_with_env(&[
+            ("PVXS_LOG", pvxs_log),
+            ("EPICS_PVA_LOG", epics_pva_log),
+            ("RUST_LOG", rust_log),
+        ]) {
+            return;
+        }
+        assert_eq!(log_env_base().as_deref(), want);
+    }
+
+    /// Nothing set → None (caller defaults to "info").
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn log_env_base_pvxs_precedence_and_empty_skip() {
-        // SAFETY: std::env::{set,remove}_var are unsafe in edition 2024;
-        // the `epics_env` serial guard makes the mutation race-free.
-        unsafe {
-            for k in ["PVXS_LOG", "EPICS_PVA_LOG", "RUST_LOG"] {
-                std::env::remove_var(k);
-            }
-        }
+    fn log_env_base_of_nothing_is_none() {
+        log_env_base_is(None, None, None, None);
+    }
 
-        // Nothing set → None (caller defaults to "info").
-        assert_eq!(log_env_base(), None);
+    #[test]
+    fn log_env_base_falls_back_to_rust_log() {
+        log_env_base_is(None, None, Some("rust_log_spec"), Some("rust_log_spec"));
+    }
 
-        // RUST_LOG alone is the fallback.
-        unsafe { std::env::set_var("RUST_LOG", "rust_log_spec") };
-        assert_eq!(log_env_base().as_deref(), Some("rust_log_spec"));
+    #[test]
+    fn log_env_base_prefers_epics_pva_log_to_rust_log() {
+        log_env_base_is(
+            None,
+            Some("epics_pva_spec"),
+            Some("rust_log_spec"),
+            Some("epics_pva_spec"),
+        );
+    }
 
-        // EPICS_PVA_LOG wins over RUST_LOG.
-        unsafe { std::env::set_var("EPICS_PVA_LOG", "epics_pva_spec") };
-        assert_eq!(log_env_base().as_deref(), Some("epics_pva_spec"));
+    /// PVXS_LOG wins over both (pvxs compatibility variable).
+    #[test]
+    fn log_env_base_prefers_pvxs_log_to_both() {
+        log_env_base_is(
+            Some("epics_pva_rs=debug"),
+            Some("epics_pva_spec"),
+            Some("rust_log_spec"),
+            Some("epics_pva_rs=debug"),
+        );
+    }
 
-        // PVXS_LOG wins over both (pvxs compatibility variable).
-        unsafe { std::env::set_var("PVXS_LOG", "epics_pva_rs=debug") };
-        assert_eq!(log_env_base().as_deref(), Some("epics_pva_rs=debug"));
-
-        // An empty PVXS_LOG is treated as unset, so EPICS_PVA_LOG wins —
-        // an exported-but-empty PVXS_LOG must not shadow a real setting.
-        unsafe { std::env::set_var("PVXS_LOG", "") };
-        assert_eq!(log_env_base().as_deref(), Some("epics_pva_spec"));
-
-        unsafe {
-            for k in ["PVXS_LOG", "EPICS_PVA_LOG", "RUST_LOG"] {
-                std::env::remove_var(k);
-            }
-        }
+    /// An exported-but-empty PVXS_LOG must not shadow a real setting.
+    #[test]
+    fn log_env_base_skips_an_empty_pvxs_log() {
+        log_env_base_is(
+            Some(""),
+            Some("epics_pva_spec"),
+            Some("rust_log_spec"),
+            Some("epics_pva_spec"),
+        );
     }
 }

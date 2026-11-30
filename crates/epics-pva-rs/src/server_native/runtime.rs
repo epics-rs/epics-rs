@@ -1,6 +1,6 @@
 //! Top-level [`PvaServer`] runtime: spawns UDP responder + TCP listener.
 
-// RTEMS-EXEC-MODEL-ALLOW(19): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(21): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] mod runtime;.
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -957,6 +957,28 @@ mod tcp_fallback_tests {
         );
     }
 
+    /// The pvxs lines a server on `EPICS_PVAS_INTF_ADDR_LIST=list` and
+    /// `EPICS_PVAS_SERVER_PORT=port` prints as it fails to start. Called once
+    /// per test, in the test's process of its own, before any server runs.
+    fn failed_start_on(list: &str, port: u16) -> String {
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe {
+            own_process::set_in_own_process("EPICS_PVAS_INTF_ADDR_LIST", list);
+            own_process::set_in_own_process("EPICS_PVAS_SERVER_PORT", port.to_string());
+        }
+        let config = PvaServerConfig::default().with_env().unwrap();
+        let config = PvaServerConfig {
+            udp_port: 0,
+            auto_beacon: false,
+            beacon_destinations: Vec::new(),
+            ..config
+        };
+        let (err, logged) =
+            pvxs_logged(|| PvaServer::start(Arc::new(SharedSource::new()), config).err());
+        assert!(err.is_some(), "{logged}");
+        logged
+    }
+
     /// The first interface is the lowest by pvxs's printed text, not the
     /// first listed: softIocPVX 1.5.3 with `EPICS_PVAS_SERVER_PORT=5291`
     /// prints `Bind to 192.0.2.1:5291 fails after fallback with 99` for
@@ -964,46 +986,37 @@ mod tcp_fallback_tests {
     /// 10.99.99.99:5291 fails with 99` for `"9.9.9.9 10.99.99.99"` (text, not
     /// numeric, order).
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn interface_list_binds_in_pvxs_sorted_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let held = named_port::HeldPort::tcp();
         let port = held.port;
         let errno = std::net::TcpListener::bind(("192.0.2.1", port))
             .unwrap_err()
             .raw_os_error()
             .unwrap();
-        let start = |list: &str| {
-            // SAFETY: `serial(epics_env)` holds every env-touching test off.
-            unsafe {
-                std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", list);
-                std::env::set_var("EPICS_PVAS_SERVER_PORT", port.to_string());
-            }
-            let config = PvaServerConfig::default().with_env().unwrap();
-            unsafe {
-                std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-                std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            }
-            let config = PvaServerConfig {
-                udp_port: 0,
-                auto_beacon: false,
-                beacon_destinations: Vec::new(),
-                ..config
-            };
-            pvxs_logged(|| PvaServer::start(Arc::new(SharedSource::new()), config).err())
-        };
-
-        let (err, logged) = start("192.0.2.1 127.0.0.1");
-        assert!(err.is_some());
         assert_eq!(
-            logged,
+            failed_start_on("192.0.2.1 127.0.0.1", port),
             format!(
                 "ERR pvxs.tcp.setup Bind to 192.0.2.1:{port} fails after fallback with {errno}\n"
             )
         );
-        let (err, logged) = start("9.9.9.9 192.0.2.1");
-        assert!(err.is_some());
+    }
+
+    #[tokio::test]
+    async fn interface_list_sorts_by_text_not_number() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let held = named_port::HeldPort::tcp();
+        let port = held.port;
+        let errno = std::net::TcpListener::bind(("192.0.2.1", port))
+            .unwrap_err()
+            .raw_os_error()
+            .unwrap();
         assert_eq!(
-            logged,
+            failed_start_on("9.9.9.9 192.0.2.1", port),
             format!("ERR pvxs.tcp.setup Bind to 192.0.2.1:{port} fails with {errno}\n")
         );
     }
@@ -1015,36 +1028,17 @@ mod tcp_fallback_tests {
     /// fallback with 99`; port 5291, list `192.0.2.1:6000 127.0.0.1`:
     /// `ERR Bind to 192.0.2.1:6000 fails after fallback with 99`.
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn later_interfaces_bind_their_own_port() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
         let errno = std::net::TcpListener::bind(("192.0.2.1", port))
             .unwrap_err()
             .raw_os_error()
             .unwrap();
-        let start = |list: &str, port: u16| {
-            // SAFETY: `serial(epics_env)` holds every env-touching test off.
-            unsafe {
-                std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", list);
-                std::env::set_var("EPICS_PVAS_SERVER_PORT", port.to_string());
-            }
-            let config = PvaServerConfig::default().with_env().unwrap();
-            unsafe {
-                std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-                std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-            }
-            let config = PvaServerConfig {
-                udp_port: 0,
-                auto_beacon: false,
-                beacon_destinations: Vec::new(),
-                ..config
-            };
-            pvxs_logged(|| PvaServer::start(Arc::new(SharedSource::new()), config).err())
-        };
-
-        let (err, logged) = start("127.0.0.1 192.0.2.1", port);
-        assert!(err.is_some());
+        let logged = failed_start_on("127.0.0.1 192.0.2.1", port);
         let (warn, err_line) = logged.split_once('\n').unwrap();
         assert!(
             warn.starts_with(&format!(
@@ -1058,12 +1052,24 @@ mod tcp_fallback_tests {
                 "ERR pvxs.tcp.setup Bind to 192.0.2.1:{port} fails after fallback with {errno}\n"
             )
         );
-        drop(held);
+    }
 
-        let (err, logged) = start("192.0.2.1:6000 127.0.0.1", port);
-        assert!(err.is_some());
+    #[tokio::test]
+    async fn a_later_interface_with_its_own_port_fails_on_that_port() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let errno = std::net::TcpListener::bind(("192.0.2.1", port))
+            .unwrap_err()
+            .raw_os_error()
+            .unwrap();
         assert_eq!(
-            logged,
+            failed_start_on("192.0.2.1:6000 127.0.0.1", port),
             format!(
                 "ERR pvxs.tcp.setup Bind to 192.0.2.1:6000 fails after fallback with {errno}\n"
             )
@@ -1080,33 +1086,16 @@ mod tcp_fallback_tests {
     // both on those platforms.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[serial_test::serial(epics_env)]
     async fn wildcard_entry_binds_after_a_specific_one() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let held = named_port::HeldPort::tcp();
         let port = held.port;
         // The server's own 127.0.0.1 listener refuses its wildcard.
         let in_use = libc::EADDRINUSE;
-        // SAFETY: `serial(epics_env)` holds every env-touching test off.
-        unsafe {
-            std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1 0.0.0.0:7000");
-            std::env::set_var("EPICS_PVAS_SERVER_PORT", port.to_string());
-        }
-        let config = PvaServerConfig::default().with_env().unwrap();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_INTF_ADDR_LIST");
-            std::env::remove_var("EPICS_PVAS_SERVER_PORT");
-        }
-        let config = PvaServerConfig {
-            udp_port: 0,
-            auto_beacon: false,
-            beacon_destinations: Vec::new(),
-            ..config
-        };
-        let (err, logged) =
-            pvxs_logged(|| PvaServer::start(Arc::new(SharedSource::new()), config).err());
-        assert!(err.is_some());
         assert_eq!(
-            logged,
+            failed_start_on("127.0.0.1 0.0.0.0:7000", port),
             format!("ERR pvxs.tcp.setup Bind to [::]:{port} fails after fallback with {in_use}\n")
         );
     }
@@ -1126,16 +1115,22 @@ mod tcp_fallback_tests {
     /// `init_canIPv6`'s lines are `pvxs.sock`'s, Info for `NO` (below the
     /// default Warn) and Warn for a value it does not know.
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn ipv6_probe_logs_on_pvxs_sock() {
-        let probe = |v: &str| {
-            unsafe { std::env::set_var("PVXS_ENABLE_IPV6", v) };
-            let got = pvxs_logged(crate::sock_attach::probe_ipv6);
-            unsafe { std::env::remove_var("PVXS_ENABLE_IPV6") };
-            got
-        };
-        assert_eq!(probe("NO"), (false, String::new()));
-        let (_, logged) = probe("maybe");
+    fn ipv6_probe_no_logs_below_warn() {
+        if own_process::rerun_with_env(&[("PVXS_ENABLE_IPV6", "NO")]) {
+            return;
+        }
+        assert_eq!(
+            pvxs_logged(crate::sock_attach::probe_ipv6),
+            (false, String::new())
+        );
+    }
+
+    #[test]
+    fn ipv6_probe_unknown_value_warns_on_pvxs_sock() {
+        if own_process::rerun_with_env(&[("PVXS_ENABLE_IPV6", "maybe")]) {
+            return;
+        }
+        let (_, logged) = pvxs_logged(crate::sock_attach::probe_ipv6);
         assert_eq!(
             logged,
             "WARN pvxs.sock PVXS_ENABLE_IPV6=maybe ignoring unrecognized\n"
@@ -1799,28 +1794,7 @@ mod with_env_preserve_tests {
     // `Duration` left this module with `PvaServerConfig` (now `super::config`).
     use std::time::Duration;
 
-    /// Clear the env vars a test depends on, run `f`, then restore them.
-    /// nextest isolates each test in its own process, but we still save +
-    /// restore so a `cargo test` (thread-shared) run stays coherent.
-    fn with_cleared_env<R>(vars: &[&str], f: impl FnOnce() -> R) -> R {
-        let saved: Vec<(String, Option<String>)> = vars
-            .iter()
-            .map(|v| ((*v).to_string(), std::env::var(v).ok()))
-            .collect();
-        for v in vars {
-            unsafe { std::env::remove_var(v) };
-        }
-        let out = f();
-        for (k, val) in saved {
-            match val {
-                Some(s) => unsafe { std::env::set_var(&k, s) },
-                None => unsafe { std::env::remove_var(&k) },
-            }
-        }
-        out
-    }
-
-    const PORT_VARS: &[&str] = &[
+    const PORT_VARS: [&str; 4] = [
         "EPICS_PVAS_SERVER_PORT",
         "EPICS_PVA_SERVER_PORT",
         "EPICS_PVAS_BROADCAST_PORT",
@@ -1828,48 +1802,49 @@ mod with_env_preserve_tests {
     ];
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn with_env_preserves_caller_fields_when_vars_absent() {
-        with_cleared_env(PORT_VARS, || {
-            let cfg = PvaServerConfig {
-                tcp_port: 12345,
-                udp_port: 11111,
-                ..Default::default()
-            }
-            .with_env()
-            .unwrap();
-            assert_eq!(
-                cfg.tcp_port, 12345,
-                "absent server-port var must not reset tcp_port"
-            );
-            assert_eq!(
-                cfg.udp_port, 11111,
-                "absent broadcast-port var must not reset udp_port"
-            );
-        });
+        if own_process::rerun_with_env(&PORT_VARS.map(|v| (v, None::<&str>))) {
+            return;
+        }
+        let cfg = PvaServerConfig {
+            tcp_port: 12345,
+            udp_port: 11111,
+            ..Default::default()
+        }
+        .with_env()
+        .unwrap();
+        assert_eq!(
+            cfg.tcp_port, 12345,
+            "absent server-port var must not reset tcp_port"
+        );
+        assert_eq!(
+            cfg.udp_port, 11111,
+            "absent broadcast-port var must not reset udp_port"
+        );
     }
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn with_env_overrides_only_the_present_var() {
-        with_cleared_env(PORT_VARS, || {
-            unsafe { std::env::set_var("EPICS_PVAS_SERVER_PORT", "6789") };
-            let cfg = PvaServerConfig {
-                tcp_port: 12345,
-                udp_port: 11111,
-                ..Default::default()
-            }
-            .with_env()
-            .unwrap();
-            assert_eq!(
-                cfg.tcp_port, 6789,
-                "present EPICS_PVAS_SERVER_PORT must override tcp_port"
-            );
-            assert_eq!(
-                cfg.udp_port, 11111,
-                "absent broadcast-port var must leave udp_port"
-            );
-        });
+        if own_process::rerun_with_env(
+            &PORT_VARS.map(|v| (v, (v == "EPICS_PVAS_SERVER_PORT").then_some("6789"))),
+        ) {
+            return;
+        }
+        let cfg = PvaServerConfig {
+            tcp_port: 12345,
+            udp_port: 11111,
+            ..Default::default()
+        }
+        .with_env()
+        .unwrap();
+        assert_eq!(
+            cfg.tcp_port, 6789,
+            "present EPICS_PVAS_SERVER_PORT must override tcp_port"
+        );
+        assert_eq!(
+            cfg.udp_port, 11111,
+            "absent broadcast-port var must leave udp_port"
+        );
     }
 
     /// `with_env` derives `idle_timeout` from `EPICS_PVA_CONN_TMO` through
@@ -1879,156 +1854,147 @@ mod with_env_preserve_tests {
     /// but its scaled form (≈9.33e18) crosses time_t::max, so pvxs falls
     /// back to 40 s. Pre-fix this site applied only the floor and armed the
     /// inactivity reaper with a ~3e11-year window (R17-34).
-    #[test]
-    #[serial_test::serial(epics_env)]
-    fn with_env_idle_timeout_applies_both_enforce_timeout_bounds() {
-        with_cleared_env(&["EPICS_PVA_CONN_TMO"], || {
-            let base = PvaServerConfig {
-                idle_timeout: Duration::from_secs(45),
-                ..Default::default()
-            };
-
-            // Absent → caller value preserved.
-            assert_eq!(
-                base.clone().with_env().unwrap().idle_timeout,
-                Duration::from_secs(45)
-            );
-
-            // Default-shaped value: 30 × 4/3 = 40 s.
-            unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", "30") };
-            assert_eq!(
-                base.clone().with_env().unwrap().idle_timeout,
-                Duration::from_secs_f64(40.0)
-            );
-
-            // Below the floor: 1.0 × 4/3 = 1.333 → 2 s.
-            unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", "1.0") };
-            assert_eq!(
-                base.clone().with_env().unwrap().idle_timeout,
-                Duration::from_secs_f64(2.0)
-            );
-
-            // Upper reset: scaled >= time_t::max → 40 s.
-            unsafe { std::env::set_var("EPICS_PVA_CONN_TMO", "7e18") };
-            assert_eq!(
-                base.with_env().unwrap().idle_timeout,
-                Duration::from_secs_f64(40.0),
-                "scaled CONN_TMO >= time_t::max must reset to pvxs's 40s default"
-            );
-        });
+    fn idle_timeout_is(conn_tmo: Option<&str>, want: Duration) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_CONN_TMO", conn_tmo)]) {
+            return;
+        }
+        let cfg = PvaServerConfig {
+            idle_timeout: Duration::from_secs(45),
+            ..Default::default()
+        }
+        .with_env()
+        .unwrap();
+        assert_eq!(cfg.idle_timeout, want, "EPICS_PVA_CONN_TMO={conn_tmo:?}");
     }
 
-    const TLS_PORT_VARS: &[&str] = &["EPICS_PVAS_TLS_PORT", "EPICS_PVA_TLS_PORT"];
+    #[test]
+    fn with_env_idle_timeout_absent_keeps_the_callers() {
+        idle_timeout_is(None, Duration::from_secs(45));
+    }
+
+    /// 30 × 4/3 = 40 s.
+    #[test]
+    fn with_env_idle_timeout_scales_by_four_thirds() {
+        idle_timeout_is(Some("30"), Duration::from_secs_f64(40.0));
+    }
+
+    /// 1.0 × 4/3 = 1.333 → 2 s.
+    #[test]
+    fn with_env_idle_timeout_applies_the_floor() {
+        idle_timeout_is(Some("1.0"), Duration::from_secs_f64(2.0));
+    }
+
+    /// Scaled >= time_t::max → pvxs's 40 s default.
+    #[test]
+    fn with_env_idle_timeout_applies_the_upper_reset() {
+        idle_timeout_is(Some("7e18"), Duration::from_secs_f64(40.0));
+    }
 
     /// `EPICS_PVAS_TLS_PORT` overrides `tls_port`; with only the shared
     /// `EPICS_PVA_TLS_PORT` set that form wins (pvxs `config.cpp:495`, `tls`
     /// `b3a10bf0`, `PickOne{EPICS_PVAS_TLS_PORT, EPICS_PVA_TLS_PORT}`); an
     /// absent var preserves the caller value.
+    fn tls_port_is(pvas: Option<&str>, pva: Option<&str>, want: u16) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_PORT", pvas),
+            ("EPICS_PVA_TLS_PORT", pva),
+        ]) {
+            return;
+        }
+        let cfg = PvaServerConfig {
+            tls_port: 5555,
+            ..Default::default()
+        }
+        .with_env()
+        .unwrap();
+        assert_eq!(cfg.tls_port, want, "PVAS={pvas:?} PVA={pva:?}");
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
-    fn with_env_tls_port_pvas_first_then_shared_then_preserve() {
-        with_cleared_env(TLS_PORT_VARS, || {
-            // Absent → caller value preserved.
-            let cfg = PvaServerConfig {
-                tls_port: 5555,
-                ..Default::default()
-            }
-            .with_env()
-            .unwrap();
-            assert_eq!(cfg.tls_port, 5555, "absent TLS-port var must not reset");
+    fn with_env_tls_port_absent_keeps_the_callers() {
+        tls_port_is(None, None, 5555);
+    }
 
-            // Shared form alone is honoured.
-            unsafe { std::env::set_var("EPICS_PVA_TLS_PORT", "5077") };
-            let cfg = PvaServerConfig::default().with_env().unwrap();
-            assert_eq!(cfg.tls_port, 5077, "shared EPICS_PVA_TLS_PORT must apply");
+    #[test]
+    fn with_env_tls_port_takes_the_shared_form_alone() {
+        tls_port_is(None, Some("5077"), 5077);
+    }
 
-            // Server-specific form takes precedence over the shared form.
-            unsafe { std::env::set_var("EPICS_PVAS_TLS_PORT", "5078") };
-            let cfg = PvaServerConfig::default().with_env().unwrap();
-            assert_eq!(
-                cfg.tls_port, 5078,
-                "EPICS_PVAS_TLS_PORT must win over EPICS_PVA_TLS_PORT"
-            );
-        });
+    #[test]
+    fn with_env_tls_port_prefers_the_server_form() {
+        tls_port_is(Some("5078"), Some("5077"), 5078);
     }
 
     /// `applyEnv` appends each list to the caller's and orders the whole list,
     /// keyed by the config's own ports.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn with_env_appends_address_lists_to_the_callers() {
-        let vars = [
-            "EPICS_PVAS_INTF_ADDR_LIST",
-            "EPICS_PVAS_IGNORE_ADDR_LIST",
-            "EPICS_PVAS_BEACON_ADDR_LIST",
-            "EPICS_PVA_ADDR_LIST",
-            "EPICS_PVAS_SERVER_PORT",
-            "EPICS_PVA_SERVER_PORT",
-            "EPICS_PVAS_BROADCAST_PORT",
-            "EPICS_PVA_BROADCAST_PORT",
-        ];
-        with_cleared_env(&vars, || {
-            unsafe {
-                std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "10.0.0.1 10.0.0.3");
-                std::env::set_var("EPICS_PVAS_IGNORE_ADDR_LIST", "10.0.0.1");
-                std::env::set_var("EPICS_PVAS_BEACON_ADDR_LIST", "10.0.0.1 10.0.0.3:7");
-            }
-            let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
-            let cfg = PvaServerConfig {
-                udp_port: 6000,
-                interfaces: vec![sa("10.0.0.2:0").into(), sa("10.0.0.1:0").into()],
-                ignore_addrs: vec![(sa("10.0.0.2:0").ip(), 0)],
-                beacon_destinations: vec![sa("10.0.0.2:6000").into()],
-                ..Default::default()
-            }
-            .with_env()
-            .unwrap();
-            let addrs = |eps: &[crate::config::Endpoint]| {
-                eps.iter().map(|e| e.addr.to_string()).collect::<Vec<_>>()
-            };
-            assert_eq!(
-                addrs(&cfg.interfaces),
-                ["10.0.0.1:0", "10.0.0.2:0", "10.0.0.3:0"]
-            );
-            let ignore: Vec<_> = cfg
-                .ignore_addrs
-                .iter()
-                .map(|(ip, _)| ip.to_string())
-                .collect();
-            assert_eq!(ignore, ["10.0.0.1", "10.0.0.2"]);
-            assert_eq!(
-                addrs(&cfg.beacon_destinations),
-                ["10.0.0.1:6000", "10.0.0.2:6000", "10.0.0.3:7"]
-            );
-        });
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_INTF_ADDR_LIST", Some("10.0.0.1 10.0.0.3")),
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", Some("10.0.0.1")),
+            ("EPICS_PVAS_BEACON_ADDR_LIST", Some("10.0.0.1 10.0.0.3:7")),
+            ("EPICS_PVA_ADDR_LIST", None),
+            ("EPICS_PVAS_SERVER_PORT", None),
+            ("EPICS_PVA_SERVER_PORT", None),
+            ("EPICS_PVAS_BROADCAST_PORT", None),
+            ("EPICS_PVA_BROADCAST_PORT", None),
+        ]) {
+            return;
+        }
+        let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let cfg = PvaServerConfig {
+            udp_port: 6000,
+            interfaces: vec![sa("10.0.0.2:0").into(), sa("10.0.0.1:0").into()],
+            ignore_addrs: vec![(sa("10.0.0.2:0").ip(), 0)],
+            beacon_destinations: vec![sa("10.0.0.2:6000").into()],
+            ..Default::default()
+        }
+        .with_env()
+        .unwrap();
+        let addrs = |eps: &[crate::config::Endpoint]| {
+            eps.iter().map(|e| e.addr.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            addrs(&cfg.interfaces),
+            ["10.0.0.1:0", "10.0.0.2:0", "10.0.0.3:0"]
+        );
+        let ignore: Vec<_> = cfg
+            .ignore_addrs
+            .iter()
+            .map(|(ip, _)| ip.to_string())
+            .collect();
+        assert_eq!(ignore, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(
+            addrs(&cfg.beacon_destinations),
+            ["10.0.0.1:6000", "10.0.0.2:6000", "10.0.0.3:7"]
+        );
     }
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn isolated_with_env_stays_isolated_in_empty_env() {
-        let vars = [
-            "EPICS_PVAS_SERVER_PORT",
-            "EPICS_PVA_SERVER_PORT",
-            "EPICS_PVAS_BROADCAST_PORT",
-            "EPICS_PVA_BROADCAST_PORT",
-            "EPICS_PVAS_AUTO_BEACON_ADDR_LIST",
-            "EPICS_PVA_AUTO_ADDR_LIST",
-        ];
-        with_cleared_env(&vars, || {
-            let cfg = PvaServerConfig::isolated().with_env().unwrap();
-            assert_eq!(
-                cfg.tcp_port, 0,
-                "isolated().with_env().unwrap() must keep the ephemeral tcp_port"
-            );
-            assert_eq!(
-                cfg.udp_port, 0,
-                "isolated().with_env().unwrap() must keep the ephemeral udp_port"
-            );
-            assert!(
-                !cfg.auto_beacon,
-                "isolated().with_env().unwrap() must keep auto_beacon off"
-            );
-        });
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_SERVER_PORT", None::<&str>),
+            ("EPICS_PVA_SERVER_PORT", None),
+            ("EPICS_PVAS_BROADCAST_PORT", None),
+            ("EPICS_PVA_BROADCAST_PORT", None),
+            ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", None),
+            ("EPICS_PVA_AUTO_ADDR_LIST", None),
+        ]) {
+            return;
+        }
+        let cfg = PvaServerConfig::isolated().with_env().unwrap();
+        assert_eq!(
+            cfg.tcp_port, 0,
+            "isolated().with_env().unwrap() must keep the ephemeral tcp_port"
+        );
+        assert_eq!(
+            cfg.udp_port, 0,
+            "isolated().with_env().unwrap() must keep the ephemeral udp_port"
+        );
+        assert!(
+            !cfg.auto_beacon,
+            "isolated().with_env().unwrap() must keep auto_beacon off"
+        );
     }
 }
 

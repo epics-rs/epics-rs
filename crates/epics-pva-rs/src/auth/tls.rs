@@ -1506,58 +1506,36 @@ fn der_sequence_wrap(content: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
-    // Both tests in this module mutate process-wide env vars, so
-    // they must NOT run in parallel — cargo's default test
-    // parallelism would race the set_var/remove_var calls. Use the
-    // same `epics_env` group key as `epics-base-rs::runtime::net`
-    // tests so cross-crate env-mutating tests serialize together
-    // when the workspace runs them in one harness.
-    #[test]
-    #[serial(epics_env)]
-    fn tls_disabled_respects_env() {
-        let prev = std::env::var("EPICS_PVA_TLS_DISABLE").ok();
-        unsafe {
-            std::env::set_var("EPICS_PVA_TLS_DISABLE", "YES");
+    fn tls_disabled_is(raw: &str, want: bool) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_DISABLE", raw)]) {
+            return;
         }
-        assert!(tls_disabled());
-        unsafe {
-            std::env::set_var("EPICS_PVA_TLS_DISABLE", "NO");
-        }
-        assert!(!tls_disabled());
-        match prev {
-            Some(v) => unsafe { std::env::set_var("EPICS_PVA_TLS_DISABLE", v) },
-            None => unsafe { std::env::remove_var("EPICS_PVA_TLS_DISABLE") },
-        }
+        assert_eq!(tls_disabled(), want, "EPICS_PVA_TLS_DISABLE={raw}");
     }
 
     #[test]
-    #[serial(epics_env)]
+    fn tls_disable_yes_disables() {
+        tls_disabled_is("YES", true);
+    }
+
+    #[test]
+    fn tls_disable_no_enables() {
+        tls_disabled_is("NO", false);
+    }
+
+    /// The server keychain falls back to the shared `EPICS_PVA_TLS_KEYCHAIN`
+    /// (pvxs config.cpp:479, `tls` `b3a10bf0`), so both are unset.
+    #[test]
     fn unset_env_yields_none() {
-        let prev_keychain = std::env::var("EPICS_PVAS_TLS_KEYCHAIN").ok();
-        // The server keychain now falls back to the shared
-        // EPICS_PVA_TLS_KEYCHAIN (pvxs config.cpp:479, `tls` `b3a10bf0`), so
-        // this test must also clear it — otherwise a shared client keychain
-        // in the ambient env would enable server TLS and defeat the
-        // assertion.
-        let prev_pva_keychain = std::env::var("EPICS_PVA_TLS_KEYCHAIN").ok();
-        let prev_disable = std::env::var("EPICS_PVA_TLS_DISABLE").ok();
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_TLS_KEYCHAIN");
-            std::env::remove_var("EPICS_PVA_TLS_KEYCHAIN");
-            std::env::remove_var("EPICS_PVA_TLS_DISABLE");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", None::<&str>),
+            ("EPICS_PVA_TLS_KEYCHAIN", None),
+            ("EPICS_PVA_TLS_DISABLE", None),
+        ]) {
+            return;
         }
         assert!(load_server_config().unwrap().is_none());
-        if let Some(v) = prev_keychain {
-            unsafe { std::env::set_var("EPICS_PVAS_TLS_KEYCHAIN", v) }
-        }
-        if let Some(v) = prev_pva_keychain {
-            unsafe { std::env::set_var("EPICS_PVA_TLS_KEYCHAIN", v) }
-        }
-        if let Some(v) = prev_disable {
-            unsafe { std::env::set_var("EPICS_PVA_TLS_DISABLE", v) }
-        }
     }
 
     // ─── format auto-detection ──────────────────────────────────────
@@ -2021,22 +1999,23 @@ mod tests {
 
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_config_loads_from_pkcs12_env() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-
         // Drive the full env-var path: keychain + password env vars.
         // Clear both TLS_OPTIONS forms (server now reads PVAS-first).
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(path.to_str().unwrap())),
+        if own_process::rerun_with_env(&[
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", Some("kc-pw")),
             ("EPICS_PVA_TLS_DISABLE", None),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
         let cfg = load_server_config()
             .expect("load_server_config")
             .expect("Some(config)");
@@ -2054,21 +2033,22 @@ mod tests {
     /// no-client-auth path left `trust_roots` empty); `require` stays off.
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_default_requests_client_cert() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-
         // No client_cert option set → the pvxs `Default` mode.
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(path.to_str().unwrap())),
+        if own_process::rerun_with_env(&[
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", Some("kc-pw")),
             ("EPICS_PVA_TLS_DISABLE", None),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
         let cfg = load_server_config()
             .expect("load_server_config")
             .expect("Some(config)");
@@ -2091,23 +2071,24 @@ mod tests {
     /// string was fed to `PathBuf::from`, so the file never opened.
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_config_inline_keychain_password_splits_at_semicolon() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-        let spec = format!("{};kc-pw", path.to_str().unwrap());
-
         // Inline `;password`, NO separate _PASSWORD env var.
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(spec.as_str())),
-            ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", None),
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", None::<&str>),
             ("EPICS_PVA_TLS_KEYCHAIN_PASSWORD", None),
             ("EPICS_PVA_TLS_DISABLE", None),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        let spec = format!("{};kc-pw", path.to_str().unwrap());
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", spec) };
         let cfg = load_server_config()
             .expect(
                 "inline `;password` keychain spec must open \
@@ -2122,23 +2103,24 @@ mod tests {
     /// inline password opens even when a WRONG `_PASSWORD` env var is set.
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_config_inline_keychain_password_beats_env_fallback() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-        let spec = format!("{};kc-pw", path.to_str().unwrap());
-
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(spec.as_str())),
+        if own_process::rerun_with_env(&[
             // Wrong env-var password: inline must win, so this is ignored.
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", Some("not-the-password")),
             ("EPICS_PVA_TLS_KEYCHAIN_PASSWORD", None),
             ("EPICS_PVA_TLS_DISABLE", None),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        let spec = format!("{};kc-pw", path.to_str().unwrap());
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", spec) };
         let cfg = load_server_config()
             .expect("inline password must take precedence over the env fallback")
             .expect("Some(config)");
@@ -2147,20 +2129,21 @@ mod tests {
 
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_config_pkcs12_wrong_password_env_errors() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(path.to_str().unwrap())),
+        if own_process::rerun_with_env(&[
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", Some("not-the-password")),
             ("EPICS_PVA_TLS_DISABLE", None),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
         match load_server_config() {
             Err(TlsConfigError::Pkcs12 { .. }) => {}
             Err(other) => panic!("expected Pkcs12 error, got {other:?}"),
@@ -2176,20 +2159,21 @@ mod tests {
     /// clients.
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_honors_pvas_only_tls_options_require() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-
-        let _g = EnvGuard::set(&[
-            ("EPICS_PVAS_TLS_KEYCHAIN", Some(path.to_str().unwrap())),
+        if own_process::rerun_with_env(&[
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", Some("kc-pw")),
             ("EPICS_PVAS_TLS_OPTIONS", Some("client_cert=require")),
             ("EPICS_PVA_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_DISABLE", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
         let cfg = load_server_config()
             .expect("load_server_config")
             .expect("Some(config)");
@@ -2205,62 +2189,26 @@ mod tests {
     /// Reading the server-specific form alone left it silently disabled.
     #[test]
     #[cfg(feature = "pkcs12")]
-    #[serial(epics_env)]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
     fn server_falls_back_to_shared_pva_keychain() {
-        let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
-        let (_dir, path) = write_temp(&p12);
-
-        let _g = EnvGuard::set(&[
+        if own_process::rerun_with_env(&[
             ("EPICS_PVAS_TLS_KEYCHAIN", None),
-            ("EPICS_PVA_TLS_KEYCHAIN", Some(path.to_str().unwrap())),
             ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", None),
             ("EPICS_PVA_TLS_KEYCHAIN_PASSWORD", Some("kc-pw")),
             ("EPICS_PVAS_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_OPTIONS", None),
             ("EPICS_PVA_TLS_DISABLE", None),
-        ]);
+        ]) {
+            return;
+        }
+        let pem = gen_self_signed("epics-pkcs12-server");
+        let p12 = make_p12(&pem, None, "kc-pw");
+        let (_dir, path) = write_temp(&p12);
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", &path) };
         load_server_config()
             .expect("load_server_config")
             .expect("Some(config) — server must fall back to shared EPICS_PVA_TLS_KEYCHAIN");
-    }
-
-    /// RAII env-var guard: sets the given vars on construction (or
-    /// removes them when the value is `None`) and restores the prior
-    /// state on drop. Keeps env-mutating tests hermetic.
-    #[cfg(feature = "pkcs12")]
-    struct EnvGuard {
-        prev: Vec<(&'static str, Option<String>)>,
-    }
-
-    #[cfg(feature = "pkcs12")]
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let prev = vars
-                .iter()
-                .map(|(k, _)| (*k, std::env::var(k).ok()))
-                .collect();
-            for (k, v) in vars {
-                match v {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-            Self { prev }
-        }
-    }
-
-    #[cfg(feature = "pkcs12")]
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, v) in &self.prev {
-                match v {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-        }
     }
 
     // ─── X.509 credential extraction ────────────────────────────────

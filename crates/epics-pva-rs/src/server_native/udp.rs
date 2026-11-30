@@ -2855,21 +2855,15 @@ mod tests {
     /// beacon list never produced a join. Drive the real config path
     /// (`server_beacon_addr_list_opt`) and assert the group is selected.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn pvas_beacon_addr_list_without_pva_addr_list_joins_multicast() {
-        // SAFETY: std::env::{set,remove}_var are unsafe in the 2024
-        // edition; the `epics_env` serial guard makes the mutation
-        // race-free under `cargo test`, which runs all lib tests as
-        // threads in one process.
-        unsafe {
-            std::env::remove_var("EPICS_PVA_ADDR_LIST");
-            std::env::set_var("EPICS_PVAS_BEACON_ADDR_LIST", "224.0.7.7");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_ADDR_LIST", None),
+            ("EPICS_PVAS_BEACON_ADDR_LIST", Some("224.0.7.7")),
+        ]) {
+            return;
         }
         let dests =
             crate::config::env::server_beacon_endpoints_opt().expect("PVAS beacon list present");
-        unsafe {
-            std::env::remove_var("EPICS_PVAS_BEACON_ADDR_LIST");
-        }
         let nics = [Ipv4Addr::new(10, 0, 0, 1)];
         assert_eq!(
             beacon_groups(&dests, &nics),

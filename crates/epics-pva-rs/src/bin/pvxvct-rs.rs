@@ -734,32 +734,38 @@ mod tests {
     /// The bind default is the literal 5076 (pvxs `pvxvct` hard-codes it,
     /// `tools/pvxvct.cpp:155,172`), and `EPICS_PVA_BROADCAST_PORT` must
     /// NOT change it — pvxvct has no env-driven default. `-p` (the
-    /// `Some(..)` arm) is the only override. Serialised on `epics_env`
-    /// because the variable is process-global.
+    /// `Some(..)` arm) is the only override.
+    fn bind_port_is(broadcast_port: Option<&str>, flag: Option<u16>, want: u16) {
+        if own_process::rerun_with_env(&[("EPICS_PVA_BROADCAST_PORT", broadcast_port)]) {
+            return;
+        }
+        assert_eq!(
+            default_bind_port(flag),
+            want,
+            "EPICS_PVA_BROADCAST_PORT={broadcast_port:?} -p {flag:?}"
+        );
+    }
+
     #[test]
-    #[serial_test::serial(epics_env)]
+    fn default_bind_port_without_the_env_is_5076() {
+        bind_port_is(None, None, 5076);
+    }
+
+    /// pvxs listens on 5076 regardless; the old code bound port 0.
+    #[test]
+    fn default_bind_port_ignores_a_zero_broadcast_port_env() {
+        bind_port_is(Some("0"), None, 5076);
+    }
+
+    /// The regression the fix closes: 5099 moved the default off 5076.
+    #[test]
     fn default_bind_port_ignores_broadcast_port_env() {
-        // SAFETY: std::env mutation is unsafe in edition 2024; the
-        // `epics_env` serial guard makes it race-free.
-        unsafe { std::env::remove_var("EPICS_PVA_BROADCAST_PORT") };
-        // Unset env, no `-p` → 5076.
-        assert_eq!(default_bind_port(None), 5076);
+        bind_port_is(Some("5099"), None, 5076);
+    }
 
-        // EPICS_PVA_BROADCAST_PORT=0 must still yield 5076 (pvxs listens
-        // on 5076 regardless; the old code bound port 0).
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "0") };
-        assert_eq!(default_bind_port(None), 5076);
-
-        // EPICS_PVA_BROADCAST_PORT=5099 must NOT move the default off
-        // 5076 — this is the regression the fix closes.
-        unsafe { std::env::set_var("EPICS_PVA_BROADCAST_PORT", "5099") };
-        assert_eq!(default_bind_port(None), 5076);
-
-        // `-p 5099` is the only thing that overrides, and it does so even
-        // with the env set.
-        assert_eq!(default_bind_port(Some(5099)), 5099);
-
-        unsafe { std::env::remove_var("EPICS_PVA_BROADCAST_PORT") };
+    #[test]
+    fn bind_port_flag_overrides_with_the_env_set() {
+        bind_port_is(Some("5099"), Some(5099), 5099);
     }
 
     /// With the env-free default, `-B 0.0.0.0` (no `:port`) binds 5076

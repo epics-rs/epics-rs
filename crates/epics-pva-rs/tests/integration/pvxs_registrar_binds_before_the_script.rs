@@ -45,22 +45,21 @@ fn db_servers() -> Vec<String> {
         .collect()
 }
 
-/// Loopback only, no beacons, both ports from `udp`.
-fn pvas_env(udp: u16) {
-    // SAFETY: nextest runs each test alone in its process.
-    unsafe {
-        std::env::set_var("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1");
-        std::env::set_var("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_PVAS_BEACON_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVAS_SERVER_PORT", "0");
-        std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
-        std::env::remove_var("PVXS_SERVER_PORT");
-    }
-}
+/// Loopback only, no beacons, both ports from the kernel.
+const PVAS_ENV: [(&str, Option<&str>); 6] = [
+    ("EPICS_PVAS_INTF_ADDR_LIST", Some("127.0.0.1")),
+    ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
+    ("EPICS_PVAS_BEACON_ADDR_LIST", Some("")),
+    ("EPICS_PVAS_SERVER_PORT", Some("0")),
+    ("EPICS_PVAS_BROADCAST_PORT", Some("0")),
+    ("PVXS_SERVER_PORT", None),
+];
 
 #[epics_macros_rs::epics_test]
 async fn the_script_sees_the_port_the_registrar_holds() {
-    pvas_env(0);
+    if own_process::rerun_with_env(&PVAS_ENV) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(None));
     let app = pvxs_base_registrar(
         IocApplication::new()
@@ -108,11 +107,15 @@ async fn the_script_sees_the_port_the_registrar_holds() {
 
 #[epics_macros_rs::epics_test]
 async fn a_held_search_port_leaves_the_ioc_without_pvaccess() {
+    if own_process::rerun_with_env(&PVAS_ENV) {
+        return;
+    }
     // pvxs binds the search port on the wildcard with fanout
     // (`udp_collector.cpp:136-151`), which a plain loopback socket refuses
     // only on Linux.
     let held = named_port::HeldPort::closed_udp();
-    pvas_env(held.port);
+    // SAFETY: no other thread of the child reads the environment.
+    unsafe { own_process::set_in_own_process("EPICS_PVAS_BROADCAST_PORT", held.port.to_string()) };
     let seen = Arc::new(Mutex::new(None));
     let app = pvxs_base_registrar(
         IocApplication::new()

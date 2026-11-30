@@ -22,10 +22,11 @@ use tokio::sync::watch;
 /// Start the server on `tcp`/`udp` from the environment. `None` when it did
 /// not bind them and one of the two is held by another socket.
 async fn serve_on(tcp: u16, udp: u16) -> Option<tokio::task::JoinHandle<CaResult<()>>> {
-    // SAFETY: nextest runs this test alone in its process.
+    // SAFETY: no other thread of the child reads the environment: a server
+    // reads it only when it binds, and an earlier attempt's has ended.
     unsafe {
-        std::env::set_var("EPICS_PVAS_SERVER_PORT", tcp.to_string());
-        std::env::set_var("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
+        own_process::set_in_own_process("EPICS_PVAS_SERVER_PORT", tcp.to_string());
+        own_process::set_in_own_process("EPICS_PVAS_BROADCAST_PORT", udp.to_string());
     }
     let db = Arc::new(PvDatabase::new());
     db.add_pv("PORTS:X", EpicsValue::Double(4.5)).await.unwrap();
@@ -91,6 +92,9 @@ fn pvxget(pvxget: &std::path::Path, env: &[(&str, String)]) -> std::process::Out
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pvxget_reaches_the_server_on_each_env_port() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bin = require_pvxs(PVXGET);
     // The named numbers are the subject: the server must bind exactly the
     // two the environment gives it. A server that did not, while the kernel

@@ -1440,11 +1440,13 @@ pub(super) mod close {
         });
     }
 
-    /// An established circuit's close, shared by its map entry and its two
-    /// pumps and sent as the last of them lets go. C's send thread joins the
-    /// receive thread (`tcpiiu.cpp:205`) before `cac::destroyIIU` disconnects
-    /// the circuit's channels (`tcpiiu.cpp:229`), so nothing the circuit
-    /// reads reaches the coordinator after its close.
+    /// A dialed circuit's close, made before the dial, so a dial that fails or
+    /// panics closes through it too. Once established it is shared by the
+    /// circuit's map entry and its two pumps, and sent as the last of them
+    /// lets go. C's send thread joins the receive thread (`tcpiiu.cpp:205`)
+    /// before `cac::destroyIIU` disconnects the circuit's channels
+    /// (`tcpiiu.cpp:229`), so nothing the circuit reads reaches the
+    /// coordinator after its close.
     pub(super) struct Report {
         event_tx: mpsc::UnboundedSender<TransportEvent>,
         key: CircuitKey,
@@ -1481,16 +1483,6 @@ pub(super) mod close {
         if rides(connections, key, &io) {
             connections.remove(&key);
         }
-    }
-
-    /// A dial that failed: the circuit never entered the map, so this is its
-    /// only close.
-    pub(super) fn dial_failed(
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
-        key: CircuitKey,
-        io: Arc<CircuitIo>,
-    ) {
-        emit(event_tx, key, io);
     }
 }
 
@@ -1664,8 +1656,9 @@ pub(crate) async fn run_transport_manager(
                         let circuit_dead_clone = circuit_dead_tx.clone();
                         let connect_reactor = reactor.clone();
                         pending_connects.spawn(&reactor, async move {
+                            use futures_util::FutureExt as _;
                             #[cfg(feature = "experimental-rust-tls")]
-                            let conn = connect_server(
+                            let dial = connect_server(
                                 &connect_reactor,
                                 server_addr,
                                 priority,
@@ -1677,10 +1670,9 @@ pub(crate) async fn run_transport_manager(
                                 circuit_dead_clone,
                                 tls_clone.as_ref(),
                                 sni.as_deref(),
-                            )
-                            .await;
+                            );
                             #[cfg(not(feature = "experimental-rust-tls"))]
-                            let conn = connect_server(
+                            let dial = connect_server(
                                 &connect_reactor,
                                 server_addr,
                                 priority,
@@ -1690,8 +1682,17 @@ pub(crate) async fn run_transport_manager(
                                 exception_slot_clone,
                                 identity_clone,
                                 circuit_dead_clone,
-                            )
-                            .await;
+                            );
+                            // A dial that panics has failed, and still hands
+                            // its key back. C leaks this circuit: an exception
+                            // in connect (`tcpiiu.cpp:444`) precedes the send
+                            // thread (`:458`), so the shutdown ends at
+                            // `initiateAbortShutdown` (`:847-849`) and
+                            // `destroyIIU` (`:229`) never runs.
+                            let conn = std::panic::AssertUnwindSafe(dial)
+                                .catch_unwind()
+                                .await
+                                .unwrap_or(None);
                             (circuit, io, conn)
                         });
                         // Queue this CreateChannel so its
@@ -1711,10 +1712,8 @@ pub(crate) async fn run_transport_manager(
             Some(joined) = pending_connects.join_next() => {
                 let (circuit, io, result) = match joined {
                     Ok(v) => v,
-                    // Task panicked or was aborted before
-                    // returning. Treat as "no result" — drop the
-                    // queue (a panic in connect_server is a bug
-                    // we can't recover from here) and continue.
+                    // Cancelled, not panicked: the dial catches its own
+                    // panic.
                     Err(_) => continue,
                 };
                 let queued = queued_per_server
@@ -1737,13 +1736,13 @@ pub(crate) async fn run_transport_manager(
                         }
                     }
                     None => {
-                        // Connect failed. The close comes first, while the
-                        // queued creates still ride the circuit, as C's
-                        // receive thread runs `cac::destroyIIU` on a failed
-                        // connect (`tcpiiu.cpp:436-450`); then a
-                        // ChannelCreateFailed per queued CreateChannel puts
-                        // the server in the search penalty box.
-                        close::dial_failed(&event_tx, circuit, io.clone());
+                        // Connect failed. The dial's `close::Report` has
+                        // closed the circuit while the queued creates still
+                        // ride it, as C's receive thread runs
+                        // `cac::destroyIIU` on a failed connect
+                        // (`tcpiiu.cpp:436-450`); then a ChannelCreateFailed
+                        // per queued CreateChannel puts the server in the
+                        // search penalty box.
                         for queued_cmd in queued {
                             if let TransportCommand::CreateChannel { cid, .. } = queued_cmd {
                                 let _ = event_tx.send(TransportEvent::ChannelCreateFailed {
@@ -2150,6 +2149,39 @@ fn build_client_handshake(priority: u8, identity: &super::types::ClientIdentityS
     handshake
 }
 
+/// A panic planted in [`connect_server`], standing in for a bug in the dial.
+#[cfg(all(test, feature = "client", tokio_backend))]
+mod dial_panic {
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    /// Where the planted panic strikes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Stage {
+        /// Before the dial.
+        Dial,
+        /// After the dial connected, just before its pumps.
+        Pumps,
+    }
+
+    static PLANTED: Mutex<Vec<(SocketAddr, Stage)>> = Mutex::new(Vec::new());
+
+    /// The next dial to `addr` panics at `stage`.
+    pub(super) fn plant(addr: SocketAddr, stage: Stage) {
+        PLANTED.lock().unwrap().push((addr, stage));
+    }
+
+    pub(super) fn strike(addr: SocketAddr, stage: Stage) {
+        let mut planted = PLANTED.lock().unwrap();
+        if let Some(i) = planted.iter().position(|p| *p == (addr, stage)) {
+            planted.swap_remove(i);
+            // Unlocked first, so the panic does not poison the plant.
+            drop(planted);
+            panic!("planted dial panic for {addr} at {stage:?}");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_server(
     reactor: &epics_base_rs::runtime::task::Reactor,
@@ -2176,6 +2208,10 @@ async fn connect_server(
 ) -> Option<ServerConnection> {
     let circuit: CircuitKey = (server_addr, priority);
     tracing::debug!(server = %server_addr, "establishing TCP virtual circuit");
+    // The circuit's one close, whichever way this returns or unwinds.
+    let report = close::Report::new(event_tx.clone(), circuit, io.clone());
+    #[cfg(all(test, feature = "client", tokio_backend))]
+    dial_panic::strike(server_addr, dial_panic::Stage::Dial);
     // The dial, its socket options and its receive-queue probe are one step
     // and one seam — see `dial_ca`. It selects the transport at compile time,
     // so nothing below this line knows which one it got.
@@ -2220,7 +2256,7 @@ async fn connect_server(
     // `tokio_rustls::TlsStream` first; the plaintext path splits the
     // raw TcpStream. Both feed identical-shape generic loops.
     #[cfg(feature = "experimental-rust-tls")]
-    let (read_task, write_task, report) = if let Some(tls_cfg) = tls {
+    let (read_task, write_task) = if let Some(tls_cfg) = tls {
         // Prefer the operator-supplied SNI / cert-hostname-verification
         // name (e.g. EPICS_CA_TLS_SERVER_NAME=ioc.example.com); fall back
         // to the server's IP literal when nothing is configured. The IP
@@ -2275,7 +2311,8 @@ async fn connect_server(
         // takes one by value, which is what makes that unskippable.
         let (reader, writer) = tokio::io::split(tls_stream);
         let watchdog = CircuitWatchdog::new();
-        let report = close::Report::new(event_tx.clone(), circuit, io.clone());
+        #[cfg(all(test, feature = "client", tokio_backend))]
+        dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         let write_task = spawn_guarded_pump(
             reactor,
             circuit_dead.clone(),
@@ -2312,10 +2349,11 @@ async fn connect_server(
                 watchdog,
             ),
         );
-        (read_task, write_task, report)
+        (read_task, write_task)
     } else {
         let (reader, writer, watchdog) = split_circuit(stream);
-        let report = close::Report::new(event_tx.clone(), circuit, io.clone());
+        #[cfg(all(test, feature = "client", tokio_backend))]
+        dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         let write_task = spawn_guarded_pump(
             reactor,
             circuit_dead.clone(),
@@ -2352,13 +2390,14 @@ async fn connect_server(
                 watchdog,
             ),
         );
-        (read_task, write_task, report)
+        (read_task, write_task)
     };
 
     #[cfg(not(feature = "experimental-rust-tls"))]
-    let (read_task, write_task, report) = {
+    let (read_task, write_task) = {
         let (reader, writer, watchdog) = split_circuit(stream);
-        let report = close::Report::new(event_tx.clone(), circuit, io.clone());
+        #[cfg(all(test, feature = "client", tokio_backend))]
+        dial_panic::strike(server_addr, dial_panic::Stage::Pumps);
         let write_task = spawn_guarded_pump(
             reactor,
             circuit_dead.clone(),
@@ -2395,7 +2434,7 @@ async fn connect_server(
                 watchdog,
             ),
         );
-        (read_task, write_task, report)
+        (read_task, write_task)
     };
 
     Some(ServerConnection {
@@ -7480,6 +7519,69 @@ mod circuit_retirement_tests {
             retired,
             "a circuit whose peer closed cleanly must also be retired at once"
         );
+    }
+
+    /// A dial that panics has failed: the circuit closes once, then every
+    /// create queued on it fails on it, and its key is free for the next
+    /// dial. C leaks a circuit whose connect throws (see the dial task).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panicking_dial_fails_its_creates_and_frees_its_key() {
+        a_dial_that_panics_at(super::dial_panic::Stage::Dial).await;
+    }
+
+    /// The same once the dial has connected, where a close made after the
+    /// dial would exist beside the failed dial's: the one made before the
+    /// dial is still the circuit's only close.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dial_that_panics_once_connected_closes_its_circuit_once() {
+        a_dial_that_panics_at(super::dial_panic::Stage::Pumps).await;
+    }
+
+    // On one thread, so the second create queues before the dial task runs.
+    async fn a_dial_that_panics_at(stage: super::dial_panic::Stage) {
+        let (_listener, addr) = std_listener();
+        super::dial_panic::plant(addr, stage);
+        let (cmd_tx, mut event_rx) = spawn_manager();
+        let create = |cid| TransportCommand::CreateChannel {
+            cid,
+            pv_name: "PANIC:PV".into(),
+            server_addr: addr,
+            priority: 0,
+            minor: crate::protocol::CA_MINOR_VERSION,
+        };
+        cmd_tx.send(create(1)).unwrap();
+        cmd_tx.send(create(2)).unwrap();
+
+        let mut closed = Vec::new();
+        // Each failed create, with the closes seen before it.
+        let mut failed = Vec::new();
+        while failed.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await {
+                Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
+                Ok(Some(TransportEvent::ChannelCreateFailed { cid, circuit })) => {
+                    failed.push((cid, circuit, closed.len()))
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert_eq!(closed.len(), 1, "the panicked dial closes its circuit once");
+        assert_eq!(
+            failed.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            [(1, 1), (2, 1)],
+            "both queued creates fail, after the close"
+        );
+        assert!(failed.iter().all(|f| Arc::ptr_eq(&f.1, &closed[0])));
+
+        cmd_tx.send(create(3)).unwrap();
+        let redialed = loop {
+            match tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await {
+                Ok(Some(TransportEvent::ServerConnected { .. })) => break true,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break false,
+            }
+        };
+        assert!(redialed, "the key is free, so the next create dials again");
     }
 }
 

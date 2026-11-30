@@ -842,10 +842,7 @@ async fn op_get_field_attempt(
     let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
 
     let req = codec.build_get_field(sid, ioid, subfield);
-    let send_result = server.send_for_channel(sid, req).await;
-    if send_result.is_err() {
-        return Err(PvaError::Protocol("GET_FIELD send failed".into()));
-    }
+    server.send_for_channel(sid, req).await?;
     ioid_guard.sent();
     let frame = await_frame(&mut stream, op_timeout).await?;
     ioid_guard.replied();

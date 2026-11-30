@@ -17,6 +17,7 @@ mod create_channel_backpressure;
 mod get_destroy_request;
 mod get_exec_after_init_reply;
 mod get_field_destroy_request;
+mod get_field_send_requeues;
 mod heartbeat_echo;
 mod interop_pvxs;
 mod json5_round_trip;

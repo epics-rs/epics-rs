@@ -308,8 +308,9 @@ fn push_str(updates: &mut Vec<ParamUpdate>, idx: Option<usize>, value: String) {
 /// (`validateXML` refuses any other): each `<dimension name="N"/>` appends a
 /// dimension, and each `<position .../>` with attributes builds a
 /// `map<dimension, value>` over the dimensions declared before it. A position
-/// missing a dimension's attribute, or whose value does not parse as f64, is
-/// dropped (C `addPosition` returns `asynError` and pushes nothing).
+/// missing a dimension's attribute, or whose value has no number for
+/// [`stream_double`], is dropped (C `addPosition` returns `asynError` and
+/// pushes nothing).
 fn parse_positions_xml(xml: &[u8]) -> Result<Vec<HashMap<String, f64>>, String> {
     let doc = xml::parse(xml, Front::Reader).map_err(|e| e.0)?;
     let mut dimensions: Vec<&str> = Vec::new();
@@ -321,13 +322,28 @@ fn parse_positions_xml(xml: &[u8]) -> Result<Vec<HashMap<String, f64>>, String> 
             "position" if e.attrs().next().is_some() => positions.extend(
                 dimensions
                     .iter()
-                    .map(|&d| Some((d.to_string(), e.attr(d)?.parse::<f64>().ok()?)))
+                    .map(|&d| Some((d.to_string(), stream_double(e.attr(d)?)?)))
                     .collect::<Option<HashMap<_, _>>>(),
             ),
             _ => {}
         }
     }
     Ok(positions)
+}
+
+/// C's `std::stringstream(value) >> index` (NDPosPluginFileReader.cpp:196-198):
+/// skips C-locale whitespace, then reads the longest number and ignores the
+/// rest, so `" 3"` reads 3 and `"4abc"` 4. A value that is one finite
+/// number whole reads as that number in both, so only the rest is scanned.
+fn stream_double(value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            let value = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+            crate::file_hdf5::read_double(value).map(|(v, _)| v)
+        })
 }
 
 impl NDPluginProcess for PosPluginProcessor {
@@ -1234,6 +1250,42 @@ mod tests {
     fn a_position_value_reads_through_its_references() {
         let xml = r#"<pos_layout><dimensions><dimension name="&#120;"/></dimensions><positions><position x="&#49;.5"/></positions></pos_layout>"#;
         assert_eq!(loaded_xml(xml), Ok(vec![x(1.5)]));
+    }
+
+    #[test]
+    fn a_position_value_reads_as_c_stringstream_does() {
+        // libstdc++ `>> double`: leading whitespace skipped, trailing text
+        // ignored; no number, an exponent without digits, inf or nan, or an
+        // overflow fails the read and drops the position.
+        let doc = |values: &[&str]| {
+            let positions: String = values
+                .iter()
+                .map(|v| format!(r#"<position x="{v}"/>"#))
+                .collect();
+            format!(
+                r#"<pos_layout><dimensions><dimension name="x"/></dimensions><positions>{positions}</positions></pos_layout>"#
+            )
+        };
+        assert_eq!(loaded_xml(&doc(&[" 3", "4abc"])), Ok(vec![x(3.0), x(4.0)]));
+        let read = [
+            ("&#9;&#10;&#13; +7", 7.0),
+            ("-.5e2x", -50.0),
+            ("5.", 5.0),
+            ("1.5e+3.2", 1500.0),
+            ("1..2", 1.0),
+            ("3,4", 3.0),
+            ("0x1p3", 0.0),
+            ("1e-400", 0.0),
+            ("1.7976931348623157e308", f64::MAX),
+        ];
+        for (v, want) in read {
+            assert_eq!(loaded_xml(&doc(&[v])), Ok(vec![x(want)]), "{v:?}");
+        }
+        for v in [
+            "", " ", ".", "-", "+-3", "e5", ".e5", "1e", "1e+", "inf", "nan", "1e400", "-1e400",
+        ] {
+            assert_eq!(loaded_xml(&doc(&[v])), Ok(vec![]), "{v:?}");
+        }
     }
 
     #[test]

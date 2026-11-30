@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::CaClient;
@@ -98,9 +97,7 @@ impl Served {
             .await
             .expect("fill the waveform");
 
-        let server = Arc::new(
-            BlockingCaServer::bind("127.0.0.1:0", db, new_acf_cell(None)).expect("bind server"),
-        );
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind server"));
         let circuit = SocketAddrV4::new(Ipv4Addr::LOCALHOST, server.tcp_port());
         let server_udp =
             bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind search");

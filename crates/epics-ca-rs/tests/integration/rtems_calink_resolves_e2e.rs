@@ -115,12 +115,8 @@ fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
     // has to name, and `bind` returning IS it listening.
     let upstream = build_db(UPSTREAM_DB);
     let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            upstream,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind the upstream CA server on an ephemeral loopback port"),
+        BlockingCaServer::bind("127.0.0.1:0", upstream)
+            .expect("bind the upstream CA server on an ephemeral loopback port"),
     );
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();

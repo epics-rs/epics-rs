@@ -26,7 +26,8 @@ use epics_base_rs::server::database::{
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
-    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult,
+    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome, CommandResult, ival,
+    sval,
 };
 use epics_base_rs::server::iocsh::vars::{VarAccess, VarDef, register_variable};
 use epics_base_rs::server::snapshot::Snapshot;
@@ -2529,17 +2530,7 @@ fn req_entries(path: &str, macros: &str) -> (Vec<String>, Vec<(String, String)>)
 }
 
 fn arg_str(args: &[ArgValue], i: usize) -> String {
-    match args.get(i) {
-        Some(ArgValue::String(s)) => s.to_str_lossy().into_owned(),
-        _ => String::new(),
-    }
-}
-
-fn arg_int(args: &[ArgValue], i: usize) -> i32 {
-    match args.get(i) {
-        Some(ArgValue::Int(v)) => *v as i32,
-        _ => 0,
-    }
+    sval(args, i).map_or_else(String::new, |s| s.to_str_lossy().into_owned())
 }
 
 /// `saveDataRegistrar`: the seven commands and three variables.
@@ -2580,7 +2571,7 @@ pub fn register_save_data() {
         vec![int("priority")],
         "",
         |args: &[ArgValue], _: &CommandContext| -> CommandResult {
-            save_data_priority(arg_int(args, 0));
+            save_data_priority(ival(args, 0) as i32);
             Ok(CommandOutcome::Continue)
         },
     ));
@@ -2589,7 +2580,7 @@ pub fn register_save_data() {
         vec![int("ms")],
         "",
         |args: &[ArgValue], _: &CommandContext| -> CommandResult {
-            save_data_set_cpt_wait_ms(arg_int(args, 0));
+            save_data_set_cpt_wait_ms(ival(args, 0) as i32);
             Ok(CommandOutcome::Continue)
         },
     ));

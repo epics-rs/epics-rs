@@ -3981,7 +3981,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ///
     /// A compress VAL is writable under BALG=FIFO and refused under BALG=LIFO —
     /// a per-record-state fact no static `FieldDesc` can express. The one gate
-    /// that owns field immutability (`field_io::check_no_mod`) consults this
+    /// that owns field immutability (`field_io::check_no_mod_in_db_put`) consults this
     /// hook alongside the static set, so the dynamic refusal reaches EVERY put
     /// route exactly as the static one does.
     ///

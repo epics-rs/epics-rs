@@ -121,7 +121,6 @@ async fn run(args: Args) -> Result<(), String> {
         PvaServer::from_parts(
             config.db,
             port,
-            config.acf,
             config.autosave_config,
             config.autosave_manager,
         )

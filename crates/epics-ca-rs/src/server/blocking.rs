@@ -164,12 +164,6 @@ use crate::server::tcp::{
 };
 use crate::server::udp::{self, SearchReplyBatch};
 
-/// The ACF handle type [`ClientState::new`] expects. Lock-free: a check takes
-/// an `Arc` snapshot of the policy and never blocks, so a `CAS-client` thread
-/// at EPICS 20 cannot hold an operator reload — or any higher-priority
-/// checker — off while it is preempted.
-type SharedAcf = epics_base_rs::server::access_security::AcfCell;
-
 /// The EPICS priority the TCP accept loop runs at.
 ///
 /// C parity: `rsrv` builds a descending ladder from
@@ -384,13 +378,12 @@ static CAS_CLIENT_POOL: LazyLock<WorkerPool<2>> =
 
 /// A blocking, thread-per-client CA TCP server.
 ///
-/// Owns the listening socket and the shared database/ACF handed to every
-/// client thread. Analogue of C `req_server` / the `CAS-TCP` accept thread
+/// Owns the listening socket and the database handed to every client
+/// thread, whose policy cell gates them. Analogue of C `req_server` / the `CAS-TCP` accept thread
 /// (`caservertask.c:62`).
 pub struct BlockingCaServer {
     listener: TcpListener,
     db: Arc<PvDatabase>,
-    acf: SharedAcf,
     tcp_port: u16,
     /// Read when the server is built, by `rsrv_init` for a serving.
     caps: ServerCaps,
@@ -545,15 +538,10 @@ pub fn refused_clients() -> u64 {
 impl BlockingCaServer {
     /// Bind the accept socket. The server does not start accepting until
     /// [`serve`](Self::serve) is called.
-    pub fn bind<A: ToSocketAddrs>(
-        addr: A,
-        db: Arc<PvDatabase>,
-        acf: SharedAcf,
-    ) -> std::io::Result<Self> {
+    pub fn bind<A: ToSocketAddrs>(addr: A, db: Arc<PvDatabase>) -> std::io::Result<Self> {
         Self::from_listener(
             TcpListener::bind(addr)?,
             db,
-            acf,
             Arc::new(ServerStats::default()),
         )
     }
@@ -562,13 +550,11 @@ impl BlockingCaServer {
     pub fn from_listener(
         listener: TcpListener,
         db: Arc<PvDatabase>,
-        acf: SharedAcf,
         stats: Arc<ServerStats>,
     ) -> std::io::Result<Self> {
         Self::with_run(
             listener,
             db,
-            acf,
             stats,
             ServerCaps::from_env(),
             Arc::new(RunControl::running()),
@@ -580,7 +566,6 @@ impl BlockingCaServer {
     pub(crate) fn with_run(
         listener: TcpListener,
         db: Arc<PvDatabase>,
-        acf: SharedAcf,
         stats: Arc<ServerStats>,
         caps: ServerCaps,
         run: Arc<RunControl>,
@@ -611,7 +596,6 @@ impl BlockingCaServer {
         Ok(Self {
             listener,
             db,
-            acf,
             tcp_port,
             caps,
             run,
@@ -719,7 +703,6 @@ impl BlockingCaServer {
                         }
                     };
                     let db = self.db.clone();
-                    let acf = self.acf.clone();
                     let tcp_port = self.tcp_port;
                     let caps = self.caps;
                     let stats = self.stats.clone();
@@ -768,7 +751,7 @@ impl BlockingCaServer {
                         // slot however this job ends, panic included.
                         let _slot = ClientSlot::take(stats.clone());
                         let state =
-                            ClientState::new(acf, tcp_port, db.clone(), Some(stats.clone()), caps);
+                            ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {
@@ -2226,9 +2209,8 @@ mod tests {
         let taken = held.local_addr().expect("held addr");
 
         let db = Arc::new(PvDatabase::new());
-        let acf: SharedAcf = epics_base_rs::server::access_security::new_acf_cell(None);
         // `expect_err` would need `Debug` on the server type; match instead.
-        let msg = match BlockingCaServer::bind(taken, db, acf) {
+        let msg = match BlockingCaServer::bind(taken, db) {
             Ok(_) => panic!("binding an occupied port must fail"),
             Err(e) => e.to_string(),
         };
@@ -2594,7 +2576,6 @@ mod tests {
                 let _lease = lease;
                 let stats = Arc::new(ServerStats::default());
                 let state = ClientState::new(
-                    new_acf(),
                     5064,
                     db.clone(),
                     Some(stats.clone()),
@@ -2715,10 +2696,6 @@ mod tests {
         db
     }
 
-    fn new_acf() -> SharedAcf {
-        epics_base_rs::server::access_security::new_acf_cell(None)
-    }
-
     /// Read exactly one whole CA frame (header + declared payload) so the
     /// next read starts on a frame boundary.
     fn read_one_frame(sock: &mut TcpStream) -> Vec<u8> {
@@ -2806,8 +2783,7 @@ mod tests {
         ioid: u32,
         dbr_type: u16,
     ) -> Vec<u8> {
-        let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -2847,7 +2823,7 @@ mod tests {
     /// gate: a server shut down first would otherwise return `Ok`.
     #[cfg(tokio_backend)]
     fn assert_serve_refused_inside(rt: tokio::runtime::Runtime) {
-        let server = BlockingCaServer::bind("127.0.0.1:0", seed_db(&[]), new_acf()).unwrap();
+        let server = BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap();
         server.shutdown();
         let _entered = rt.enter();
         let res = server.serve();
@@ -2886,8 +2862,7 @@ mod tests {
     #[test]
     fn a_served_client_is_counted_and_gives_the_slot_back() {
         let db = seed_db(&[("BLK:CNT", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         assert_eq!(
             server.active_connections(),
@@ -2931,8 +2906,7 @@ mod tests {
     fn a_stop_behind_a_full_backlog_returns_while_the_loop_is_busy() {
         use fact_budget::FACT_BUDGET;
 
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[]), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
         let addr = server.local_addr().unwrap();
         // Up to the first connect the full backlog leaves unanswered.
         let waiting: Vec<TcpStream> = std::iter::from_fn(|| {
@@ -2978,9 +2952,7 @@ mod tests {
         crate::fresh_process::with_a_process_of_its_own(
             "server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port",
             || {
-                let server = Arc::new(
-                    BlockingCaServer::bind("127.0.0.1:0", seed_db(&[]), new_acf()).unwrap(),
-                );
+                let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
                 let addr = server.local_addr().unwrap();
                 let (done, ended) = std::sync::mpsc::channel();
                 let srv = server.clone();
@@ -3104,8 +3076,7 @@ mod tests {
     fn read_notify_over_real_socket_matches_shared_dispatch() {
         const DBR_DOUBLE: u16 = 6;
         let db = seed_db(&[("BLK:PV", EpicsValue::Double(42.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
 
         let srv = server.clone();
@@ -3174,8 +3145,7 @@ mod tests {
     #[test]
     fn byte_counters_move_with_a_request_and_its_reply() {
         let db = seed_db(&[("BLK:BYTES", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let stats = server.stats();
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
@@ -3262,8 +3232,7 @@ mod tests {
     #[test]
     fn channel_and_subscription_counters_move_with_create_and_clear() {
         let db = seed_db(&[("BLK:TALLY", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let stats = server.stats();
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
@@ -3312,8 +3281,7 @@ mod tests {
     #[test]
     fn a_disconnect_closes_the_channel_and_subscription_left_open() {
         let db = seed_db(&[("BLK:LEFT", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let stats = server.stats();
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
@@ -3345,8 +3313,7 @@ mod tests {
     #[test]
     fn a_put_callback_is_answered_after_the_update_it_posted() {
         let db = seed_ao_db("BLK:ORD");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -3388,7 +3355,7 @@ mod tests {
     #[test]
     fn client_disconnect_terminates_client_thread_cleanly() {
         let db = seed_db(&[("BLK:D", EpicsValue::Long(1))]);
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -3471,7 +3438,7 @@ mod tests {
     #[test]
     fn an_extended_body_over_the_ceiling_earns_eca_tolarge_without_closing() {
         let db = seed_db(&[("BLK:TL", EpicsValue::Double(7.0))]);
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -3530,7 +3497,7 @@ mod tests {
     #[test]
     fn an_extended_body_exactly_at_the_ceiling_is_not_refused() {
         let db = seed_db(&[("BLK:AT", EpicsValue::Double(1.0))]);
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -3568,7 +3535,7 @@ mod tests {
     #[test]
     fn bytes_owed_to_a_refused_body_are_drained_not_parsed() {
         let db = seed_db(&[("BLK:DR", EpicsValue::Double(3.5))]);
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -3889,8 +3856,7 @@ mod tests {
     #[test]
     fn udp_search_reply_over_real_socket_matches_shared_decode() {
         let db = seed_db(&[("BLK:UDP", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let tcp_port = server.tcp_port();
 
         // Ephemeral UDP responder socket — never the real 5064 (workspace rule).
@@ -3955,8 +3921,7 @@ mod tests {
     #[test]
     fn a_cas_udp2_search_is_answered_from_the_interface_socket() {
         let db = seed_db(&[("BLK:UDP2", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let any = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         let (bcast, reply) = (UdpSocket::bind(any).unwrap(), UdpSocket::bind(any).unwrap());
         let (bcast_addr, reply_addr) = (bcast.local_addr().unwrap(), reply.local_addr().unwrap());
@@ -4155,7 +4120,7 @@ mod tests {
     #[test]
     fn nonexistent_pv_gets_no_udp_reply() {
         let db = seed_db(&[("BLK:EXISTS", EpicsValue::Long(1))]);
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let resp = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let resp_addr = resp.local_addr().unwrap();
         let srv = server.clone();
@@ -4207,8 +4172,7 @@ mod tests {
     #[test]
     fn udp_same_source_burst_coalesces_into_one_reply() {
         let db = seed_db(&[("BLK:BURST", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let tcp_port = server.tcp_port();
 
         let resp = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -4317,8 +4281,7 @@ mod tests {
     #[test]
     fn udp_source_change_flushes_held_batch_to_prior_peer() {
         let db = seed_db(&[("BLK:SRC", EpicsValue::Double(2.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let tcp_port = server.tcp_port();
 
         let resp = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -4423,8 +4386,7 @@ mod tests {
     fn tcp_pipelined_read_notifies_each_get_correct_reply() {
         const DBR_DOUBLE: u16 = 6;
         let db = seed_db(&[("BLK:PIPE", EpicsValue::Double(7.5))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -4541,8 +4503,7 @@ mod tests {
             .expect("no async runtime on this thread")
             .expect("add_pv");
 
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -4608,8 +4569,7 @@ mod tests {
             }
         }));
 
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -4696,8 +4656,7 @@ mod tests {
             .expect("no async runtime on this thread")
             .expect("add_pv");
 
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -4779,8 +4738,7 @@ mod tests {
     #[test]
     fn event_add_with_truncated_mon_info_drops_silently() {
         let db = seed_db(&[("SHORT:MON", EpicsValue::Double(1.0))]);
-        let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -4879,8 +4837,7 @@ mod tests {
         OutboxDrain,
         u32,
     ) {
-        let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -5203,8 +5160,7 @@ mod tests {
     /// under test.
     fn reference_monitor_frames(seed: f64, update: f64, sub_id: u32) -> (Vec<u8>, Vec<u8>) {
         let db = seed_db(&[("REF:MON", EpicsValue::Double(seed))]);
-        let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, mut drain) = outbox::channel();
@@ -5279,8 +5235,7 @@ mod tests {
     #[test]
     fn monitor_delivers_initial_and_update_matching_shared_path() {
         let db = seed_db(&[("BLK:MON", EpicsValue::Double(42.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5332,8 +5287,7 @@ mod tests {
     #[test]
     fn a_failed_get_keeps_the_monitor_camessage_c_545() {
         let db = seed_db(&[("BLK:GF", EpicsValue::String("abc".into()))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5373,10 +5327,10 @@ mod tests {
         const ACF: &str =
             "UAG(nobody) { nosuchuser }\nASG(DEFAULT) {\n RULE(1, READ) { UAG(nobody) }\n}\n";
         let db = seed_db(&[("BLK:NORD", EpicsValue::Double(42.0))]);
-        let acf = epics_base_rs::server::access_security::new_acf_cell(Some(
+        db.acf().store(Some(Arc::new(
             epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
-        ));
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, acf).unwrap());
+        )));
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5408,14 +5362,15 @@ mod tests {
     #[test]
     fn an_acf_reload_moves_a_live_channels_rights() {
         use crate::protocol::{CA_PROTO_ACCESS_RIGHTS, ECA_NORMAL, ECA_NOWTACCESS};
-        use epics_base_rs::server::access_security::{new_acf_cell, parse_acf};
+        use epics_base_rs::server::access_security::parse_acf;
         const READ_WRITE: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
         const READ_ONLY: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
         let word = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
 
         let db = seed_db(&[("BLK:AR", EpicsValue::Double(0.0))]);
-        let acf = new_acf_cell(Some(parse_acf(READ_WRITE).unwrap()));
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db, acf.clone()).unwrap());
+        let acf = db.acf().clone();
+        acf.store(Some(Arc::new(parse_acf(READ_WRITE).unwrap())));
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5452,8 +5407,7 @@ mod tests {
     #[test]
     fn events_off_then_on_gates_delivery() {
         let db = seed_db(&[("BLK:GATE", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5523,8 +5477,7 @@ mod tests {
     #[test]
     fn client_disconnect_terminates_event_thread_cleanly() {
         let db = seed_db(&[("BLK:LEAK", EpicsValue::Double(7.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5764,8 +5717,7 @@ mod tests {
     /// perturb the server under test.
     fn reference_write_notify_completion(put_val: f64, ioid: u32) -> Vec<u8> {
         let db = seed_async_db("REF:ASYW");
-        let acf = new_acf();
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
         let (outbox, _drain) = outbox::channel();
@@ -5829,8 +5781,7 @@ mod tests {
     #[test]
     fn write_notify_async_completion_matches_reference() {
         let db = seed_async_db("BLK:ASYW");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5885,8 +5836,7 @@ mod tests {
     #[test]
     fn plain_write_performs_write_with_no_reply() {
         let db = seed_db(&[("BLK:PW", EpicsValue::Double(0.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5938,8 +5888,7 @@ mod tests {
     #[test]
     fn compound_dbr_write_notify_is_putfail_and_keeps_the_circuit() {
         let db = seed_ao_db("BLK:CMPWN");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -5996,8 +5945,7 @@ mod tests {
     #[test]
     fn compound_dbr_plain_write_strips_metadata_and_writes_the_value() {
         let db = seed_ao_db("BLK:CMPW");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6056,8 +6004,7 @@ mod tests {
     #[test]
     fn metadata_only_dbr_plain_write_is_putfail_and_keeps_the_circuit() {
         let db = seed_ao_db("BLK:MDO");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6124,8 +6071,7 @@ mod tests {
         }));
 
         let db = seed_ao_db("BLK:TRAPREF");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6201,8 +6147,7 @@ mod tests {
     #[test]
     fn dbr_type_above_last_buffer_type_still_drops_the_circuit() {
         let db = seed_ao_db("BLK:BADT");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6236,8 +6181,7 @@ mod tests {
     #[test]
     fn dispatch_thread_stays_responsive_while_write_notify_pending() {
         let db = seed_async_db("BLK:ASYR");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6299,8 +6243,7 @@ mod tests {
         block_on_sync(db.add_pv("BLK:OTHER", EpicsValue::Double(0.0)))
             .expect("no runtime on test thread")
             .expect("add_pv");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6345,8 +6288,7 @@ mod tests {
     fn a_put_callback_whose_channel_retires_during_its_wait_is_refused_badchid() {
         use crate::protocol::{CA_PROTO_SERVER_DISCONN, ECA_BADCHID, ECA_PUTFAIL};
         let db = seed_async_db("BLK:ASYR");
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6407,8 +6349,7 @@ mod tests {
                 })
             }
         }));
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6480,8 +6421,7 @@ mod tests {
                 })
             }
         }));
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6633,8 +6573,7 @@ mod tests {
                 })
             }
         }));
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6689,8 +6628,7 @@ mod tests {
     #[test]
     fn an_event_add_on_a_destroyed_channel_leaves_it_to_the_sweep() {
         let db = seed_db(&[("BLK:EAG", EpicsValue::Double(0.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());
@@ -6749,8 +6687,7 @@ mod tests {
     #[test]
     fn clear_channel_stops_the_channels_monitors() {
         let db = seed_db(&[("BLK:CLR", EpicsValue::Double(1.0))]);
-        let server =
-            Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone(), new_acf()).unwrap());
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).unwrap());
         let addr = server.local_addr().unwrap();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve());

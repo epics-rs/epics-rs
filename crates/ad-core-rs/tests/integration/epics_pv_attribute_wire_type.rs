@@ -17,7 +17,6 @@ use ad_core_rs::attributes::{NDAttrValue, NDAttributeSource};
 use ad_core_rs::driver::ndarray_driver::NDArrayDriverBase;
 use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::waveform::WaveformRecord;
@@ -100,14 +99,8 @@ async fn epics_pv_attributes_request_c_dbr_type_fixed_at_first_connect() {
         .build_served()
         .await
         .expect("build the database");
-    let server = BlockingCaServing::start(
-        0,
-        0,
-        sdb.clone(),
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve CA");
+    let server = BlockingCaServing::start(0, 0, sdb.clone(), Arc::new(ServerStats::default()))
+        .expect("serve CA");
     let port = server.udp_port();
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own

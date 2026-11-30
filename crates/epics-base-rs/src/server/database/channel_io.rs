@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use crate::server::database::field_io::PutAt;
 use crate::server::database::filters::{ChannelCreateError, FilterChain};
 use crate::server::database::{PvDatabase, PvEntry};
 use crate::server::event_queue::{DeliveryContext, EventReader, EventUser};
@@ -490,7 +491,7 @@ pub async fn put(
             )),
         },
         ChannelTarget::RecordField { record, field } => {
-            let name: &[u8] = record.name();
+            let at = PutAt::Cell(record);
             let value = match write {
                 PvWrite::Value(value) => value,
                 // `dbPut` dispatches on the request type (`dbAccess.c:1333-1336`)
@@ -501,9 +502,7 @@ pub async fn put(
                         EpicsValue::ShortArray(a) => a.first().map_or(0, |v| *v as u16),
                         _ => 0,
                     };
-                    return Ok(db
-                        .put_alarm_ack_from_ca(name, field, ack, level)
-                        .await
+                    return Ok(put_alarm_ack(db, record, field, ack, level)
                         .map(|()| PutStarted::Started(ProcessCompletion::Sync))?);
                 }
             };
@@ -518,9 +517,7 @@ pub async fn put(
                 _ => field,
             };
             if notify {
-                db.put_record_field_notify(name, field, value)
-                    .await
-                    .map(PutStarted::Started)
+                db.put_notify_at(at, field, value).map(PutStarted::Started)
             } else {
                 // C `write_action` (`rsrv/camessage.c:781-789`)
                 // routes CA_PROTO_WRITE through `dbPutField` —
@@ -532,12 +529,24 @@ pub async fn put(
                 // legitimate WRITE_NOTIFY on the record with
                 // ECA_PUTCBINPROG in the meantime.
                 Ok(db
-                    .put_record_field_from_ca_no_notify(name, field, value)
-                    .await
+                    .put_no_notify_at(at, field, value, 0)
                     .map(|()| PutStarted::Started(ProcessCompletion::Sync))?)
             }
         }
     }
+}
+
+/// A `DBR_PUT_ACKT`/`DBR_PUT_ACKS` put down a channel to `record`.`field`,
+/// the record the channel was opened on: see
+/// [`PvDatabase::put_alarm_ack_from_ca`].
+pub fn put_alarm_ack(
+    db: &PvDatabase,
+    record: &Arc<RecordCell>,
+    field: &str,
+    ack: crate::server::record::AlarmAck,
+    value: u16,
+) -> crate::error::CaResult<()> {
+    db.put_alarm_ack_at(PutAt::Cell(record), field, ack, value)
 }
 
 /// C `db_add_event` (`dbEvent.c`) followed by `db_post_single_event`: attach
@@ -694,6 +703,54 @@ mod tests {
         }
         assert!(!seen.is_empty());
         assert!(seen.iter().all(|v| *v == Some(2.0)), "{seen:?}");
+    }
+
+    /// A channel puts to the record it was opened on: once that record is
+    /// deleted, no arm of the put writes the record created under its name
+    /// since.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_whose_record_was_replaced_puts_to_no_record() {
+        use crate::server::record::AlarmAck;
+        let ao = || Box::new(crate::server::records::ao::AoRecord::new(0.0));
+        let db = PvDatabase::new();
+        db.add_record("R", ao()).await.unwrap();
+        let old = ChannelTarget::RecordField {
+            record: db.get_record("R").unwrap(),
+            field: "VAL".into(),
+        };
+        assert!(db.remove_record("R").await);
+        db.add_record("R", ao()).await.unwrap();
+        let ackt = db.get_pv("R.ACKT").unwrap();
+        let writes = [
+            (PvWrite::Value(EpicsValue::Double(5.0)), false),
+            (PvWrite::Value(EpicsValue::Double(6.0)), true),
+            (
+                PvWrite::AlarmAck(AlarmAck::Transient, EpicsValue::Short(0)),
+                false,
+            ),
+        ];
+        for (write, notify) in writes {
+            let what = format!("{write:?} notify={notify}");
+            let put = put(
+                &db,
+                &old,
+                LongStringMode::Plain,
+                write,
+                notify,
+                Default::default,
+            )
+            .await;
+            let Err(refused) = put else {
+                panic!("{what}: put to the replaced record landed");
+            };
+            let e = refused.into_error();
+            assert!(
+                matches!(&e, crate::error::CaError::ChannelNotFound(name) if name == "R.VAL"),
+                "{what}: {e:?}"
+            );
+        }
+        assert_eq!(db.get_pv("R").unwrap(), EpicsValue::Double(0.0));
+        assert_eq!(db.get_pv("R.ACKT").unwrap(), ackt);
     }
 
     /// One record of every base type, the array ones in several element

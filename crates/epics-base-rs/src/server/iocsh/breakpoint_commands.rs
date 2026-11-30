@@ -36,19 +36,10 @@ pub(crate) fn register(registry: &mut CommandRegistry) {
 /// C `iocshArgStringRecord` reaches the handler as `args[0].sval`, which is
 /// `NULL` when the argument was omitted. Every command but `dbc`/`dbs` treats
 /// that as its usage error; those two treat it as "the default lock set".
-fn sval(args: &[ArgValue], index: usize) -> Option<&[u8]> {
+fn record_arg(args: &[ArgValue], index: usize) -> Option<&[u8]> {
     match args.get(index) {
         Some(ArgValue::String(s)) if !s.is_empty() => Some(s.as_bytes()),
         _ => None,
-    }
-}
-
-/// The first positional argument as C's `args[1].ival`: an omitted
-/// `iocshArgInt` reaches the handler as 0.
-fn ival(args: &[ArgValue], index: usize) -> i32 {
-    match args.get(index) {
-        Some(ArgValue::Int(n)) => *n as i32,
-        _ => 0,
     }
 }
 
@@ -109,7 +100,7 @@ fn cmd_dbb() -> CommandDef {
          This command spawns one breakpoint continuation task per lockset, \
          in which further record execution is run",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(name) = sval(args, 0) else {
+            let Some(name) = record_arg(args, 0) else {
                 return usage(ctx, "dbb");
             };
             let table = table_with_printer(ctx);
@@ -164,7 +155,7 @@ fn cmd_dbd() -> CommandDef {
         }],
         "dbd <record name> — Remove breakpoint from a record.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(name) = sval(args, 0) else {
+            let Some(name) = record_arg(args, 0) else {
                 return usage(ctx, "dbd");
             };
             // No `breakpoints_or_install` here: with nothing being debugged
@@ -194,7 +185,7 @@ fn cmd_dbc() -> CommandDef {
             arg_type: ArgType::Record,
         }],
         "dbc <record name> — Continue processing in a lockset until next breakpoint is found.",
-        |args: &[ArgValue], ctx: &CommandContext| resume(ctx, sval(args, 0), false),
+        |args: &[ArgValue], ctx: &CommandContext| resume(ctx, record_arg(args, 0), false),
     )
 }
 
@@ -208,7 +199,7 @@ fn cmd_dbs() -> CommandDef {
         }],
         "dbs <record name> — Step through record processing within a lockset.\n\
          If called without an argument, automatically steps with the last breakpoint.",
-        |args: &[ArgValue], ctx: &CommandContext| resume(ctx, sval(args, 0), true),
+        |args: &[ArgValue], ctx: &CommandContext| resume(ctx, record_arg(args, 0), true),
     )
 }
 
@@ -282,11 +273,11 @@ fn cmd_dbp() -> CommandDef {
             let Some(table) = ctx.db().breakpoints() else {
                 return refuse(ctx, &BkptError::NoneStopped);
             };
-            let target = match table.print_target(ctx.db(), sval(args, 0)) {
+            let target = match table.print_target(ctx.db(), record_arg(args, 0)) {
                 Ok(name) => name,
                 Err(e) => return refuse(ctx, &e),
             };
-            let level = ival(args, 1);
+            let level = ival(args, 1) as i32;
             let level = if level == 0 { 2 } else { level };
             super::commands::dbpr_report(ctx, &target, level);
             Ok(CommandOutcome::Continue)
@@ -307,7 +298,7 @@ fn cmd_dbap() -> CommandDef {
         "dbap <record name> — Auto Print.\n\
          Toggle automatic printing after processing a record that has a breakpoint.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(name) = sval(args, 0) else {
+            let Some(name) = record_arg(args, 0) else {
                 return usage(ctx, "dbap");
             };
             match breakpoint::toggle_autoprint(ctx.db(), name) {

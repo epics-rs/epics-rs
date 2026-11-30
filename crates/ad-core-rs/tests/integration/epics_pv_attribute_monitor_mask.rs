@@ -17,7 +17,6 @@ use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::longin::LonginRecord;
 use epics_ca_rs::EpicsValue;
@@ -96,14 +95,8 @@ async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
         .build_served()
         .await
         .expect("build the database");
-    let server = BlockingCaServing::start(
-        0,
-        0,
-        db,
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve CA");
+    let server =
+        BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default())).expect("serve CA");
     let port = server.udp_port();
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own

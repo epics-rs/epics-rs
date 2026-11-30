@@ -75,18 +75,15 @@ pub fn mqtt_driver_configure_command(
     )
 }
 
-/// Resolve the iocsh `qos` argument to a [`QoS`].
+/// Resolve the iocsh `qos` argument, `args[3]`, to a [`QoS`].
 ///
 /// C registers `qos` as an optional `iocshArgInt` and passes `args[3].ival`
 /// straight through (drvMqtt.cpp:745,764). iocsh zero-fills an omitted int arg,
 /// so `mqttDriverConfigure` with no qos uses QoS 0 / AtMostOnce — not the
 /// library-ergonomic `QoS::default()` (AtLeastOnce), which would publish and
 /// subscribe one delivery tier above C on the omitted-arg path.
-fn resolve_iocsh_qos(arg: &ArgValue) -> QoS {
-    match arg {
-        ArgValue::Int(v) => QoS::from_int(*v as i32),
-        _ => QoS::from_int(0),
-    }
+fn resolve_iocsh_qos(args: &[ArgValue]) -> QoS {
+    QoS::from_int(ival(args, 3) as i32)
 }
 
 struct MqttConfigHandler {
@@ -107,7 +104,7 @@ impl CommandHandler for MqttConfigHandler {
             ArgValue::String(s) => s.to_str()?.to_owned(),
             _ => return Err("clientId required".into()),
         };
-        let qos = resolve_iocsh_qos(&args[3]);
+        let qos = resolve_iocsh_qos(args);
         let conn_pv_name = match &args[4] {
             ArgValue::String(s) if !s.is_empty() => Some(s.to_str()?.to_owned()),
             _ => None,
@@ -273,18 +270,31 @@ pub fn register_mqtt_commands(
 mod tests {
     use super::*;
 
+    /// `mqttDriverConfigure`'s arguments with `qos` set to `qos`.
+    fn qos_args(qos: ArgValue) -> [ArgValue; 5] {
+        [
+            ArgValue::String("P".into()),
+            ArgValue::String("mqtt://h:1883".into()),
+            ArgValue::String("C".into()),
+            qos,
+            ArgValue::Missing,
+        ]
+    }
+
     #[test]
     fn omitted_qos_defaults_to_atmostonce_like_c_iocsh_zerofill() {
         // C iocsh zero-fills the omitted `iocshArgInt` qos to 0 → AtMostOnce.
-        assert_eq!(resolve_iocsh_qos(&ArgValue::Missing), QoS::AtMostOnce);
+        let qos = resolve_iocsh_qos(&qos_args(ArgValue::Missing));
+        assert_eq!(qos, QoS::AtMostOnce);
     }
 
     #[test]
     fn explicit_qos_arg_is_honoured() {
-        assert_eq!(resolve_iocsh_qos(&ArgValue::Int(0)), QoS::AtMostOnce);
-        assert_eq!(resolve_iocsh_qos(&ArgValue::Int(1)), QoS::AtLeastOnce);
-        assert_eq!(resolve_iocsh_qos(&ArgValue::Int(2)), QoS::ExactlyOnce);
+        let qos = |v| resolve_iocsh_qos(&qos_args(ArgValue::Int(v)));
+        assert_eq!(qos(0), QoS::AtMostOnce);
+        assert_eq!(qos(1), QoS::AtLeastOnce);
+        assert_eq!(qos(2), QoS::ExactlyOnce);
         // Out-of-range falls back to AtLeastOnce via QoS::from_int.
-        assert_eq!(resolve_iocsh_qos(&ArgValue::Int(99)), QoS::AtLeastOnce);
+        assert_eq!(qos(99), QoS::AtLeastOnce);
     }
 }

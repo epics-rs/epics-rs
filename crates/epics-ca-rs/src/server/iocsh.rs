@@ -606,7 +606,6 @@ mod tests {
             Arc::new(PvDatabase::new()),
             0,
             None,
-            epics_base_rs::server::access_security::new_acf_cell(None),
             None,
             None,
         )
@@ -634,14 +633,8 @@ mod tests {
         use epics_base_rs::server::database::PvDatabase;
 
         let stats = Arc::new(ServerStats::default());
-        let serving = BlockingCaServing::start(
-            0,
-            0,
-            Arc::new(PvDatabase::new()),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            stats.clone(),
-        )
-        .expect("bind an ephemeral server");
+        let serving = BlockingCaServing::start(0, 0, Arc::new(PvDatabase::new()), stats.clone())
+            .expect("bind an ephemeral server");
 
         let detailed = casr_report_lines(1);
         assert!(

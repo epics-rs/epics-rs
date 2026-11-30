@@ -125,7 +125,7 @@ async fn a_held_search_port_leaves_the_ioc_without_pvaccess() {
         .run_outcome(move |mut config| async move {
             assert_eq!(*seen.lock().unwrap(), None, "no server, no port");
             assert_eq!(db_servers(), Vec::<String>::new());
-            let server = PvaServer::from_parts(config.db, None, config.acf, None, None)
+            let server = PvaServer::from_parts(config.db, None, None, None)
                 .bound_at_registrar(&mut config.servers);
             // Serving nothing is pending until the runner ends; a server that
             // bound for itself here would fail on the held port at once.

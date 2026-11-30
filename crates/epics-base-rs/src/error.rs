@@ -188,6 +188,18 @@ impl CaError {
             e => Err(e),
         }
     }
+
+    /// What pvxs's `doDbPut` tells a PVA client about a refused database put:
+    /// `errSymLookup(status)` (`iocsource.cpp:455-467`). A
+    /// [`Self::ReadOnlyField`] reads as `S_db_noMod`, the status `dbPut`
+    /// refuses a no-modify field with; an error with no C status keeps its
+    /// own text.
+    pub fn db_put_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::ReadOnlyField(_) => DbStatus::NO_MOD.text(),
+            other => other.to_string().into(),
+        }
+    }
 }
 
 /// A non-zero C `long` status a record's `process()` returned. A `Copy` word,
@@ -206,6 +218,8 @@ impl DbStatus {
     pub const NO_LSET: Self = Self::of((511 << 16) | 21);
     /// `S_db_badDbrtype`.
     pub const BAD_DBRTYPE: Self = Self::of((511 << 16) | 3);
+    /// `S_db_noMod`: `dbPut` refusing a no-modify field.
+    pub const NO_MOD: Self = Self::of((511 << 16) | 5);
     /// `S_dev_missingSup`: a `process()` whose dset routine is absent.
     pub const MISSING_SUP: Self = Self::of((514 << 16) | 5);
     /// pcas `S_casApp_canceledAsyncIO` (`casdef.h:95`), which no `errSymTbl`
@@ -964,5 +978,18 @@ mod db_status_tests {
             assert_eq!(text(12), "Not enough space");
             assert_eq!(text(18), "Improper link");
         }
+    }
+
+    /// pvxs puts `errSymLookup(S_db_noMod)` on the wire for a no-modify
+    /// field; an error with no C status is not given one.
+    #[test]
+    fn db_put_message_is_the_status_text() {
+        use super::CaError;
+        assert_eq!(
+            CaError::ReadOnlyField("AFVL".into()).db_put_message(),
+            "Attempt to modify noMod field"
+        );
+        let other = CaError::InvalidValue("x".into());
+        assert_eq!(other.db_put_message(), other.to_string());
     }
 }

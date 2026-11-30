@@ -852,7 +852,7 @@ fn impl_epics_record(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let get_arms = members.get_arms();
 
     // A `read_only` member is stored like any other: `SPC_NOMOD` is refused
-    // to a client by the database's `check_no_mod` alone.
+    // to a client by the database's `check_no_mod_in_db_put` alone.
     let put_arms: Vec<_> = field_infos
         .iter()
         .map(|fi| {

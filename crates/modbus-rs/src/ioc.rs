@@ -2245,22 +2245,19 @@ pub fn modbus_interpose_config_command() -> CommandDef {
 /// back to `DEFAULT_TIMEOUT` (2 s = `READ_TIMEOUT`) when 0/unset; the write
 /// delay is `writeDelayMsec/1000`, zero when 0/unset.
 fn parse_interpose_args(args: &[ArgValue]) -> Result<(String, InterposeSettings), String> {
-    let port = match args.first() {
-        Some(ArgValue::String(s)) => s.to_str()?.to_owned(),
-        _ => return Err("portName required".into()),
+    let port = match sval(args, 0) {
+        Some(s) => s.to_str()?.to_owned(),
+        None => return Err("portName required".into()),
     };
-    let link = match args.get(1) {
-        Some(ArgValue::Int(v)) => {
-            LinkType::from_i32(*v as i32).ok_or_else(|| format!("invalid link type {v}"))?
-        }
-        _ => return Err("linkType required".into()),
-    };
-    let timeout = match args.get(2) {
-        Some(ArgValue::Int(v)) if *v > 0 => Duration::from_millis(*v as u64),
+    let link = ival(args, 1);
+    let link =
+        LinkType::from_i32(link as i32).ok_or_else(|| format!("invalid link type {link}"))?;
+    let timeout = match ival(args, 2) {
+        v if v > 0 => Duration::from_millis(v as u64),
         _ => crate::driver::READ_TIMEOUT,
     };
-    let write_delay = match args.get(3) {
-        Some(ArgValue::Int(v)) if *v > 0 => Duration::from_millis(*v as u64),
+    let write_delay = match ival(args, 3) {
+        v if v > 0 => Duration::from_millis(v as u64),
         _ => Duration::ZERO,
     };
     Ok((
@@ -2346,14 +2343,11 @@ struct ConfigureArgs {
 /// the one argument C resolves before the constructor registers the port
 /// (drvModbusAsyn.cpp:3117-3133), so the one refusal here frees the name.
 fn parse_configure_args(args: &[ArgValue]) -> Result<ConfigureArgs, String> {
-    let s = |i: usize| match &args[i] {
-        ArgValue::String(v) => v.to_str().map(str::to_owned),
-        _ => Err(format!("argument {i} must be a string")),
+    let s = |i: usize| match sval(args, i) {
+        Some(v) => v.to_str().map(str::to_owned),
+        None => Err(format!("argument {i} must be a string")),
     };
-    let n = |i: usize| match &args[i] {
-        ArgValue::Int(v) => Ok(*v as i32),
-        _ => Err(format!("argument {i} must be an integer")),
-    };
+    let n = |i: usize| ival(args, i) as i32;
     let dt_str = s(6)?;
     // drvModbusAsyn.cpp:3120 `atoi`. C hands an index past the table to the
     // constructor unchecked, which later reads `modbusDataTypes[]` out of
@@ -2368,17 +2362,13 @@ fn parse_configure_args(args: &[ArgValue]) -> Result<ConfigureArgs, String> {
     Ok(ConfigureArgs {
         port_name: s(0)?,
         octet_port: s(1)?,
-        slave: n(2)?,
-        function: n(3)?,
-        start_address: n(4)?,
-        length: n(5)?,
+        slave: n(2),
+        function: n(3),
+        start_address: n(4),
+        length: n(5),
         data_type,
-        poll_msec: n(7)?,
-        plc_type: if args.len() > 8 {
-            s(8).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        poll_msec: n(7),
+        plc_type: s(8).unwrap_or_default(),
     })
 }
 
@@ -7814,6 +7804,15 @@ mod tests {
         assert_eq!(s.timeout, crate::driver::READ_TIMEOUT);
         assert_eq!(s.write_delay, Duration::ZERO);
 
+        // An omitted linkType is C's `args[1].ival` 0, Modbus/TCP
+        // (modbusInterpose.c:521).
+        let (_, s) = parse_interpose_args(&args(vec![
+            ArgValue::String("OCTET4".into()),
+            ArgValue::Missing,
+        ]))
+        .unwrap();
+        assert_eq!(s.link, LinkType::Tcp);
+
         // record/take round-trip preserves the settings.
         record_interpose(
             "OCTET_RT",
@@ -7898,6 +7897,24 @@ mod tests {
         assert_eq!(
             config(3, 126),
             "drvModbusAsyn::drvModbusAsyn, port P memory length=126 too large, max=125"
+        );
+        // An omitted int is C's `ival` 0 (drvModbusAsyn.cpp:3172), so it
+        // reaches the constructor's check rather than a parse refusal.
+        let omitted = parse_configure_args(&args(vec![
+            ArgValue::String("P".into()),
+            ArgValue::String("O".into()),
+            ArgValue::Int(1),
+            ArgValue::Int(3),
+            ArgValue::Int(0),
+            ArgValue::Missing,
+            ArgValue::String("UINT16".into()),
+            ArgValue::Missing,
+        ]))
+        .unwrap();
+        assert_eq!((omitted.length, omitted.poll_msec), (0, 0));
+        assert_eq!(
+            omitted.config().unwrap_err(),
+            "drvModbusAsyn::drvModbusAsyn, port P memory length<=0"
         );
     }
 

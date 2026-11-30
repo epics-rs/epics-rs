@@ -45,8 +45,7 @@ async fn serve() -> u16 {
     db.put_pv(SRC, EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
         .await
         .unwrap();
-    let acf = epics_base_rs::server::access_security::new_acf_cell_watching(None, &db);
-    let server = CaServerBuilder::serving(db, acf, None, None)
+    let server = CaServerBuilder::serving(db, None, None)
         .port(0)
         .build()
         .await

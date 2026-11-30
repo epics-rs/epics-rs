@@ -36,7 +36,8 @@ fn sub_thread_sleep(rec: &mut dyn Record) -> epics_base_rs::error::CaResult<i64>
     Ok(0)
 }
 
-/// seqMain's `-d <stem>.db` and `iocInit`.
+/// seqMain's `-d <stem>.db` and `iocInit`: the database, which carries the
+/// policy cell its servers enforce.
 async fn ioc_init(stem: &str) -> Arc<PvDatabase> {
     let ioc = IocBuilder::new()
         .register_subroutine("subThreadSleep", sub_thread_sleep)
@@ -383,7 +384,6 @@ mod ioc {
     use super::*;
 
     use epics_base_rs::runtime::task::Reactor;
-    use epics_base_rs::server::access_security::new_acf_cell_watching;
     use epics_ca_rs::calink::install_calink_resolver;
     use epics_ca_rs::server::CaServerBuilder;
 
@@ -394,8 +394,7 @@ mod ioc {
         timeout: Duration,
     ) {
         let ioc_db = ioc_init(stem).await;
-        let acf = new_acf_cell_watching(None, &ioc_db);
-        let server = CaServerBuilder::serving(ioc_db, acf, None, None)
+        let server = CaServerBuilder::serving(ioc_db, None, None)
             .port(0)
             .build()
             .await

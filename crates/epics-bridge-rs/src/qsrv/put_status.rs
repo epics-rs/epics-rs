@@ -6,13 +6,13 @@
 //! (`groupsource.cpp:656-667`, `singlesource.cpp` `onPut` catch). The texts
 //! are a fixed contract:
 //!
-//! - `"Unable to put value: Modifications not allowed: S_db_noMod"` —
-//!   `iocsource.cpp:366` (`special == SPC_ATTRIBUTE`)
 //! - `"Unable to put value: Field Disabled: S_db_putDisabled"` —
 //!   `iocsource.cpp:367-368` (`precord->disp`)
 //! - `"Put not permitted"` — `iocsource.cpp:385` (`!securityClient.canWrite()`)
 //! - `"Links not supported for put"` — `groupsource.cpp:605`
 //! - `"No fields changed"` — `groupsource.cpp:658`
+//! - `errSymLookup(status)` of a refused `dbChannelPut`, e.g. `"Attempt to
+//!   modify noMod field"` — `iocsource.cpp:455-467` (`doDbPut`)
 //!
 //! None of them carries record/group/member identity, a user/host, or a
 //! source citation: pvxs keeps that detail in `log_debug_printf`
@@ -31,8 +31,6 @@ pub(crate) const PUT_NOT_PERMITTED: &str = "Put not permitted";
 pub(crate) const LINKS_NOT_SUPPORTED: &str = "Links not supported for put";
 /// `groupsource.cpp:658` — client marked fields but nothing was written.
 pub(crate) const NO_FIELDS_CHANGED: &str = "No fields changed";
-/// `iocsource.cpp:366` — `dbChannel` bound to an `SPC_ATTRIBUTE` field.
-pub(crate) const UNABLE_NO_MOD: &str = "Unable to put value: Modifications not allowed: S_db_noMod";
 /// `iocsource.cpp:368` — record `DISP=1`.
 pub(crate) const UNABLE_PUT_DISABLED: &str =
     "Unable to put value: Field Disabled: S_db_putDisabled";
@@ -52,9 +50,8 @@ pub(crate) async fn check_preconditions(
         .await
         .map_err(|e| {
             let msg = match &e {
-                CaError::ReadOnlyField(_) => UNABLE_NO_MOD.to_string(),
                 CaError::PutDisabled(_) => UNABLE_PUT_DISABLED.to_string(),
-                // `check_external_put_preconditions` raises only those two;
+                // `check_external_put_preconditions` raises only that one;
                 // any future precondition keeps pvxs's `"Unable to put
                 // value: <detail>"` shape rather than inventing a new one.
                 other => format!("Unable to put value: {other}"),
@@ -86,6 +83,13 @@ pub(crate) fn links_not_supported(detail: &str) -> BridgeError {
 pub(crate) fn no_fields_changed(detail: &str) -> BridgeError {
     tracing::debug!("QSRV PUT rejected: {NO_FIELDS_CHANGED} ({detail})");
     BridgeError::PutRejected(NO_FIELDS_CHANGED.to_string())
+}
+
+/// `doDbPut` (`iocsource.cpp:455-467`) — the database refused the put.
+pub(crate) fn db_put_refused(e: CaError) -> BridgeError {
+    let msg = e.db_put_message().into_owned();
+    tracing::debug!("QSRV PUT rejected: {msg} ({e})");
+    BridgeError::PutRejected(msg)
 }
 
 /// The `Status.message` a failed QSRV operation puts on the wire.

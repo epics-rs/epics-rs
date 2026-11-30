@@ -66,7 +66,6 @@ async fn run_pva_ioc(mut config: IocRunConfig) -> CaResult<()> {
     let server = PvaServer::from_parts(
         config.db,
         None,
-        config.acf,
         config.autosave_config,
         config.autosave_manager,
     )

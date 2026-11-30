@@ -14,7 +14,7 @@ use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::services::PortServices;
 use asyn_rs::trace::{TraceFile, TraceMask};
-use epics_base_rs::server::access_security::{new_acf_cell, parse_acf};
+use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::protocol::ECA_NORDACCESS;
@@ -90,22 +90,14 @@ async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_glob
         .build_served()
         .await
         .expect("build the read-denied database");
-    let readable = BlockingCaServing::start(
-        0,
-        0,
-        readable_db.clone(),
-        new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve the readable PV");
-    let denied = BlockingCaServing::start(
-        0,
-        0,
-        denied_db,
-        new_acf_cell(Some(parse_acf(DENY_READ).unwrap())),
-        Arc::new(ServerStats::default()),
-    )
-    .expect("serve the read-denied PV");
+    denied_db
+        .acf()
+        .store(Some(Arc::new(parse_acf(DENY_READ).unwrap())));
+    let readable =
+        BlockingCaServing::start(0, 0, readable_db.clone(), Arc::new(ServerStats::default()))
+            .expect("serve the readable PV");
+    let denied = BlockingCaServing::start(0, 0, denied_db, Arc::new(ServerStats::default()))
+        .expect("serve the read-denied PV");
 
     // SAFETY: under nextest, the repo's runner, each test runs in its own
     // process, and this sets the environment before `CaClient::new`

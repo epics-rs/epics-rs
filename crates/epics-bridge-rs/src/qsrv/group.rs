@@ -4,7 +4,7 @@
 //! A group PV combines fields from multiple EPICS database records
 //! into a single PvStructure.
 
-// RTEMS-EXEC-MODEL-ALLOW(34): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(35): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;
@@ -1477,7 +1477,7 @@ impl GroupChannel {
         // async output wrote one value to the device where C writes both.
         self.db
             .put_driven_process_already_locked(record_name, PutSplit::PvxsPostProcessing)
-            .map_err(|e| BridgeError::PutRejected(e.to_string()))
+            .map_err(super::put_status::db_put_refused)
     }
 
     /// [`Self::member_process_it`], applied — the non-atomic-PUT entry. No
@@ -1495,7 +1495,7 @@ impl GroupChannel {
         self.db
             .put_driven_process(record_name, PutSplit::PvxsPostProcessing)
             .await
-            .map_err(|e| BridgeError::PutRejected(e.to_string()))
+            .map_err(super::put_status::db_put_refused)
     }
 
     /// Apply one ordinary (value) group-member write under the
@@ -1555,7 +1555,7 @@ impl GroupChannel {
         // is a plain `fn`, so this reaches the end of the atomic PUT's
         // `lock_records` window with zero `.await`s.
         super::trap_write::put_with_trap_already_locked(grant, meta, value, |value| {
-            let to_err = |e: epics_base_rs::error::CaError| BridgeError::PutRejected(e.to_string());
+            let to_err = super::put_status::db_put_refused;
             match process {
                 ProcessMode::Inhibit => {
                     puts.put_pv(record, field_name, value).map_err(to_err)?;
@@ -1728,9 +1728,10 @@ impl GroupChannel {
             // on every channeled member in this prep pass
             // (groupsource.cpp:599-602) — before any marked/putable
             // filtering and in every process mode — rejecting the whole
-            // group PUT if a member's backing record is DISP-disabled or the
-            // bound field is read-only. An UNMARKED DISP=1 member still fails
-            // the operation, matching C. This runs before the link-class
+            // group PUT if a member's backing record is DISP-disabled; a
+            // read-only member is refused only when its put reaches `dbPut`.
+            // An UNMARKED DISP=1 member still fails the operation, matching
+            // C. This runs before the link-class
             // check to mirror C's per-field ordering (doPreProcessing, then
             // the link throw). Same gate the single-record path enforces —
             // the `Force`/`Inhibit` group routes go through `put_pv`, which
@@ -1775,8 +1776,8 @@ impl GroupChannel {
         // checked — INCLUDING a Meta member that writes nothing — and a `proc`
         // trigger never is (it is not changing; `dbProcess` is not a
         // `dbPutField`, so gating it on write access is a category error). A
-        // proc member's DISP/read-only prep gate (`doPreProcessing`) still ran
-        // in the precondition pass above.
+        // proc member's DISP prep gate (`doPreProcessing`) still ran in the
+        // precondition pass above.
         let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
         for m in &ordered {
             let acf_checked = match classify(m) {
@@ -4662,6 +4663,87 @@ mod tests {
             wire_message(&err),
             "Unable to put value: Field Disabled: S_db_putDisabled"
         );
+    }
+
+    /// A NOMOD member is refused by `dbPut`, the put itself: pvxs's prep pass
+    /// (`doPreProcessing`) tests only DISP, so the per-member ACF answers
+    /// first, an unmarked NOMOD member fails nothing, and a marked one fails
+    /// with the field unchanged and `doDbPut`'s text.
+    #[tokio::test]
+    async fn group_put_refuses_a_nomod_member_in_the_put() {
+        use super::super::provider::{AccessContext, AccessControl};
+        use super::super::put_status::wire_message;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        struct DenyChannel(&'static str);
+        #[async_trait::async_trait]
+        impl AccessControl for DenyChannel {
+            async fn can_write(&self, channel: &[u8], _: &[u8], _: &str) -> bool {
+                channel != self.0.as_bytes()
+            }
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NM:rec", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let def = || {
+            let mut defs = super::super::group_config::parse_group_config(
+                r#"{ "NM:GRP": {
+                    "v":  {"+type": "plain", "+channel": "NM:rec.VAL", "+putorder": 0},
+                    "ro": {"+type": "plain", "+channel": "NM:rec.AFVL", "+putorder": 1}
+                } }"#,
+            )
+            .unwrap();
+            defs.pop().unwrap()
+        };
+        let marked = |name: &str| {
+            let mut v = PvStructure::new("structure");
+            v.set(name, PvField::Scalar(ScalarValue::Double(2.0)));
+            v
+        };
+        let afvl = || db.get_pv("NM:rec.AFVL").unwrap();
+        let before = afvl();
+
+        let denied =
+            GroupChannel::new(db.clone(), def()).with_access(AccessContext::with_identity(
+                Arc::new(DenyChannel("NM:rec.AFVL")),
+                "alice".into(),
+                "host1".into(),
+            ));
+        let err = denied
+            .put(&marked("ro"))
+            .await
+            .expect_err("the member's ACF must reject");
+        assert_eq!(wire_message(&err), "Put not permitted");
+
+        GroupChannel::new(db.clone(), def())
+            .put(&marked("v"))
+            .await
+            .expect("an unmarked NOMOD member must not fail the put");
+        assert_eq!(db.get_pv("NM:rec.VAL").unwrap(), EpicsValue::Double(2.0));
+
+        // Atomic and per-member puts alike carry `doDbPut`'s
+        // `errSymLookup(S_db_noMod)`.
+        for atomic in [true, false] {
+            let err = GroupChannel::new(db.clone(), def())
+                .put_with_options(
+                    &marked("ro"),
+                    super::super::channel::PutOptions::default(),
+                    Some(atomic),
+                    &RemoteLog::default(),
+                )
+                .await
+                .expect_err("a marked NOMOD member must be refused");
+            assert_eq!(
+                wire_message(&err),
+                "Attempt to modify noMod field",
+                "atomic={atomic}"
+            );
+            assert_eq!(afvl(), before);
+        }
     }
 
     /// A QSRV group scalar member must derive its NT shape and DBF type

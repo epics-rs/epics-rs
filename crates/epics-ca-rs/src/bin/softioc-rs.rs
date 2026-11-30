@@ -979,7 +979,6 @@ async fn run_ioc_app(args: Args) -> Result<(), Failure> {
         move |mut config: epics_base_rs::server::ioc_app::IocRunConfig| async move {
             let mut builder = epics_ca_rs::server::CaServerBuilder::serving(
                 config.db,
-                config.acf,
                 config.autosave_config,
                 config.autosave_manager,
             )

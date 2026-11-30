@@ -210,16 +210,85 @@ pub type AsgAslResolver = std::sync::Arc<
 /// QSRV grant cache) and the CA server's `reeval_access_rights` path key
 /// on. A raw `ArcSwapOption` swap would update enforcement (checks load
 /// per-op) but leave those caches and the wire ACCESS_RIGHTS stale.
+///
+/// An IOC's cell is its [`PvDatabase::acf`](crate::server::database::PvDatabase::acf),
+/// and it also holds the rest of C `asInitCommon`'s state for that IOC: its
+/// `firstTime` and `asActive` (`AsPhase`) and the file and substitutions
+/// `asInit` reads (`AsSource`). So what an `asInit` loads, and whether it
+/// is refused, depends on that IOC's cell alone. [`new_acf_cell`] is for
+/// cells that gate no database.
 #[derive(Clone)]
 pub struct AcfCell(std::sync::Arc<AcfShared>);
 
 struct AcfShared {
-    policy: arc_swap::ArcSwapOption<AccessSecurityConfig>,
+    phase: arc_swap::ArcSwap<AsPhase>,
+    /// Held across every phase transition, each of which reads the phase it
+    /// replaces, so `asInit` reads its source in the same hold that clears
+    /// `firstTime`. Readers of the phase take no lock.
+    transition: parking_lot::Mutex<AsSource>,
     /// What the `INP*` watcher has attached, for [`AcfCell::wait_served`].
     served: parking_lot::Mutex<Served>,
     served_cv: parking_lot::Condvar,
     /// [`AcfCell::install_async`]'s wake, fired beside `served_cv`.
     served_notify: tokio::sync::Notify,
+    /// Set by the first [`spawn_asg_inp_watcher`] and [`spawn_hag_refresh`],
+    /// so the CA and PVA servers of one database start one of each.
+    inp_watcher: std::sync::atomic::AtomicBool,
+    hag_refresh: std::sync::atomic::AtomicBool,
+}
+
+/// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
+/// with the policy they gate, as one state of one cell. Every combination is
+/// reachable and means one thing.
+struct AsPhase {
+    /// C `firstTime`: no `asInit` has run on this cell since it was made or
+    /// shut down.
+    first_time: bool,
+    active: AsActive,
+}
+
+/// C `asActive` with the policy it stands for.
+#[derive(Clone)]
+enum AsActive {
+    /// FALSE: no policy was loaded since the cell was made or shut down, so
+    /// a re-init is refused (`asDbLib.c:130-134`).
+    No,
+    /// TRUE, enforcing this policy.
+    Policy(std::sync::Arc<AccessSecurityConfig>),
+    /// TRUE with its policy cleared by [`AcfCell::store`]: nothing is
+    /// enforced, and as C's `asActive`, set only at `asLibRoutines.c:169`,
+    /// stays TRUE, a re-init reloads the file (`asDbLib.c:135-147`).
+    Cleared,
+}
+
+impl AsPhase {
+    fn policy(&self) -> Option<&std::sync::Arc<AccessSecurityConfig>> {
+        match &self.active {
+            AsActive::Policy(policy) => Some(policy),
+            AsActive::No | AsActive::Cleared => None,
+        }
+    }
+}
+
+/// C's `pacf` (`asDbLib.c:39`) and `psubstitutions` (`:40`): what this
+/// cell's next `asInit` loads.
+#[derive(Clone, Default)]
+pub(crate) struct AsSource {
+    /// Set by `asSetFilename`.
+    pub(crate) filename: Option<Vec<u8>>,
+    /// Set by `asSetSubstitutions`.
+    pub(crate) substitutions: Option<Vec<u8>>,
+}
+
+/// How [`AcfCell::begin_as_init`] found the cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsInitStart {
+    /// C's `wasFirstTime`.
+    First,
+    /// A re-init of active access security.
+    Again,
+    /// A re-init of access security that never came up.
+    NotActive,
 }
 
 #[derive(Default)]
@@ -237,23 +306,43 @@ fn load_ident(policy: Option<&std::sync::Arc<AccessSecurityConfig>>) -> usize {
 }
 
 impl AcfCell {
-    /// Snapshot the current policy (lock-free guard).
-    pub fn load(&self) -> arc_swap::Guard<Option<std::sync::Arc<AccessSecurityConfig>>> {
-        self.0.policy.load()
-    }
-
     /// Snapshot the current policy as an owned `Option<Arc<..>>`.
     pub fn load_full(&self) -> Option<std::sync::Arc<AccessSecurityConfig>> {
-        self.0.policy.load_full()
+        self.0.phase.load().policy().cloned()
     }
 
-    /// Publish a new policy (or `None` to clear it) and fire the
-    /// process-wide access-policy change notification so live
-    /// connections re-evaluate their rights and derived caches drop
-    /// their entries.
+    /// Publish a new policy, or `None` to clear it, and fire the process-wide
+    /// access-policy change notification so live connections re-evaluate
+    /// their rights and derived caches drop their entries.
+    ///
+    /// A policy is a load, which turns access security on as C's
+    /// `asInitialize` does (`asLibRoutines.c:169`); before the first `asInit`
+    /// it is the load that `asInit` finds active. `None` stops enforcing it
+    /// but leaves access security on, so a later `asInit` reloads the file.
     pub fn store(&self, value: Option<std::sync::Arc<AccessSecurityConfig>>) {
-        self.0.policy.store(value);
+        self.transition(|phase| {
+            let active = match (&phase.active, value) {
+                (_, Some(policy)) => AsActive::Policy(policy),
+                (AsActive::No, None) => AsActive::No,
+                (AsActive::Policy(_) | AsActive::Cleared, None) => AsActive::Cleared,
+            };
+            Some(AsPhase {
+                first_time: phase.first_time,
+                active,
+            })
+        });
         notify_asg_field_changed();
+    }
+
+    /// Replace the phase with what `next` makes of it, if anything, under the
+    /// transition lock. True if it was replaced. The caller signals.
+    fn transition(&self, next: impl FnOnce(&AsPhase) -> Option<AsPhase>) -> bool {
+        let _transition = self.0.transition.lock();
+        let Some(next) = next(&self.0.phase.load()) else {
+            return false;
+        };
+        self.0.phase.store(std::sync::Arc::new(next));
+        true
     }
 
     /// Publish `derived`, computed from `from`, only while `from` is still the
@@ -265,17 +354,59 @@ impl AcfCell {
         from: &std::sync::Arc<AccessSecurityConfig>,
         derived: AccessSecurityConfig,
     ) -> bool {
-        let prev = self
-            .0
-            .policy
-            .compare_and_swap(from, Some(std::sync::Arc::new(derived)));
-        let replaced = prev
-            .as_ref()
-            .is_some_and(|p| std::sync::Arc::ptr_eq(p, from));
+        let replaced = self.transition(|phase| match &phase.active {
+            AsActive::Policy(p) if std::sync::Arc::ptr_eq(p, from) => Some(AsPhase {
+                first_time: phase.first_time,
+                active: AsActive::Policy(std::sync::Arc::new(derived)),
+            }),
+            _ => None,
+        });
         if replaced {
             notify_asg_field_changed();
         }
         replaced
+    }
+
+    /// C `asSetFilename`'s store (`asDbLib.c:70-89`); `None` clears it.
+    pub(crate) fn set_as_filename(&self, filename: Option<Vec<u8>>) {
+        self.0.transition.lock().filename = filename;
+    }
+
+    /// C `asSetSubstitutions` (`asDbLib.c:91-105`); `None` clears them.
+    pub(crate) fn set_as_substitutions(&self, substitutions: Option<Vec<u8>>) {
+        self.0.transition.lock().substitutions = substitutions;
+    }
+
+    /// C `asInitCommon`'s state half (`asDbLib.c:121-134`): clear `firstTime`,
+    /// and refuse a re-init when access security is not active, giving back
+    /// the source to load.
+    pub(crate) fn begin_as_init(&self) -> (AsInitStart, AsSource) {
+        let source = self.0.transition.lock();
+        let phase = self.0.phase.load();
+        let start = if phase.first_time {
+            self.0.phase.store(std::sync::Arc::new(AsPhase {
+                first_time: false,
+                active: phase.active.clone(),
+            }));
+            AsInitStart::First
+        } else if matches!(phase.active, AsActive::No) {
+            AsInitStart::NotActive
+        } else {
+            AsInitStart::Again
+        };
+        (start, source.clone())
+    }
+
+    /// C `asShutdown` (`asDbLib.c:157-164`) for this cell: the policy freed
+    /// and `firstTime` TRUE again. The source stays, as C's `pacf` does.
+    pub(crate) fn shut_down(&self) {
+        self.transition(|_| {
+            Some(AsPhase {
+                first_time: true,
+                active: AsActive::No,
+            })
+        });
+        notify_asg_field_changed();
     }
 
     /// Block until the `INP*` watcher has added the current policy's inputs,
@@ -291,7 +422,7 @@ impl AcfCell {
     }
 
     fn is_served(&self, served: &Served) -> bool {
-        !served.watching || served.load == load_ident(self.load().as_ref())
+        !served.watching || served.load == load_ident(self.0.phase.load().policy())
     }
 
     /// C `asInit` for a parsed file: publish it as a new load, then
@@ -333,65 +464,73 @@ impl AcfCell {
     }
 }
 
-/// Build a shared [`AcfCell`] holding `initial`. The single construction
-/// point, so no caller has to name `arc_swap` or get the `Arc` nesting right.
+/// Build a shared [`AcfCell`] holding `initial`, for a cell that gates no
+/// database: a gateway's proxied namespace or control RPCs. A database's cell
+/// is [`PvDatabase::acf`](crate::server::database::PvDatabase::acf), which
+/// every server and shell of that database is handed.
 pub fn new_acf_cell(initial: Option<AccessSecurityConfig>) -> AcfCell {
     AcfCell(std::sync::Arc::new(AcfShared {
-        policy: arc_swap::ArcSwapOption::new(initial.map(std::sync::Arc::new)),
+        phase: arc_swap::ArcSwap::from_pointee(AsPhase {
+            first_time: true,
+            active: initial.map_or(AsActive::No, |c| AsActive::Policy(std::sync::Arc::new(c))),
+        }),
+        transition: Default::default(),
         served: Default::default(),
         served_cv: Default::default(),
         served_notify: tokio::sync::Notify::new(),
+        inp_watcher: std::sync::atomic::AtomicBool::new(false),
+        hag_refresh: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
-/// Build a shared [`AcfCell`] that serves `db`, with its ASG `INP*` watcher
-/// already running (C `asCa.c`, see `spawn_asg_inp_watcher`).
+/// `db`'s policy cell with its ASG `INP*` watcher running (C `asCa.c`, see
+/// `spawn_asg_inp_watcher`), `initial` loaded into it when given.
 ///
-/// The constructor every server that enforces a policy over a record database
-/// must use. Access levels are cached per channel, so a policy cell without
-/// the watcher silently keeps a `CALC`-gated grant alive after the gate
-/// closes; welding the watcher to construction is what stops the next serving
-/// entry point from re-opening that hole. [`new_acf_cell`] stays for the cells
-/// that gate no database — the gateways' proxied namespace, fixtures.
+/// What every server that enforces a policy over a record database and has no
+/// IOC build of its own (a bare `CaServerBuilder`/`PvaServerBuilder`) starts
+/// from. Access levels are cached per channel, so a policy cell without the
+/// watcher silently keeps a `CALC`-gated grant alive after the gate closes;
+/// welding the watcher to the serving entry point is what stops the next one
+/// from re-opening that hole. A second call for the same database starts no
+/// second watcher.
 ///
 /// Must be called from within the runtime: it spawns.
-pub fn new_acf_cell_watching(
-    initial: Option<AccessSecurityConfig>,
+pub fn serve_acf(
     db: &std::sync::Arc<crate::server::database::PvDatabase>,
+    initial: Option<AccessSecurityConfig>,
 ) -> AcfCell {
-    let cell = new_acf_cell(initial);
-    spawn_asg_inp_watcher(db, &cell);
+    let cell = db.acf().clone();
+    if let Some(initial) = initial {
+        cell.store(Some(std::sync::Arc::new(initial)));
+    }
+    spawn_asg_inp_watcher(db);
     cell
 }
 
-/// Start the housekeeping an [`AcfCell`] that gates `db` must have: the ASG
-/// `INP*` watcher (C `asCaStart`, `asCa.c:180-205`) and the HAG DNS
-/// refresher.
+/// Start the housekeeping `db`'s policy cell must have: the ASG `INP*`
+/// watcher (C `asCaStart`, `asCa.c:180-205`) and the HAG DNS refresher, each
+/// once per database.
 ///
-/// Split from [`new_acf_cell_watching`] for one reason. Both tasks run on the
+/// Split from [`serve_acf`] for one reason. Both tasks run on the
 /// process-global callback pool, and building that pool is `iocInit`'s job in
 /// C — `callbackInit` sits inside `iocBuild_1` (`iocInit.c:152`) — because the
 /// pool reads `callbackSetQueueSize` / `callbackParallelThreads` once, when it
 /// is constructed, and both commands refuse afterwards (`callback.c:106-109`,
 /// `:162-165`). Anything that spawns on the pool before the startup script
 /// runs therefore silently disarms those two commands for the whole script.
-/// So an IOC with a lifecycle creates its cell with [`new_acf_cell`] before
-/// the script and calls this from the build.
+/// So an IOC with a lifecycle calls this from the build.
 ///
 /// That leaves the cell unwatched for the length of the script, which cannot
-/// re-open the cached-grant hole [`new_acf_cell_watching`] exists to close:
-/// nothing is serving the database yet, so no channel is holding an access
-/// level to go stale. A caller with no such lifecycle — a bare
+/// re-open the cached-grant hole [`serve_acf`] exists to close: nothing is
+/// serving the database yet, so no channel is holding an access level to go
+/// stale. A caller with no such lifecycle — a bare
 /// `CaServerBuilder`/`PvaServerBuilder`, already past `iocInit` by
-/// construction — keeps using [`new_acf_cell_watching`].
+/// construction — uses [`serve_acf`].
 ///
 /// Must be called from within the runtime: it spawns.
-pub fn start_acf_watchers(
-    db: &std::sync::Arc<crate::server::database::PvDatabase>,
-    cell: &AcfCell,
-) {
-    spawn_asg_inp_watcher(db, cell);
-    spawn_hag_refresh(cell);
+pub fn start_acf_watchers(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
+    spawn_asg_inp_watcher(db);
+    spawn_hag_refresh(db.acf());
 }
 
 /// HAG DNS re-resolution cadence — the same 60 s the CA client's
@@ -412,6 +551,13 @@ const HAG_DNS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 /// the INP watcher shares, keeps running. The task holds only a `Weak` to
 /// the cell and ends when the owning IOC drops it.
 fn spawn_hag_refresh(cell: &AcfCell) {
+    if cell
+        .0
+        .hag_refresh
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
     let weak = std::sync::Arc::downgrade(&cell.0);
     // Middle band: an IOC-wide HAG re-resolution owns no record and so has no
     // PRIO to read. It is one of the two entries that make `callbackQueueShow`
@@ -442,7 +588,7 @@ where
     if !as_check_client_ip() {
         return true;
     }
-    let Some(config) = inner.policy.load_full() else {
+    let Some(config) = AcfCell(inner.clone()).load_full() else {
         return true;
     };
     drop(inner);
@@ -502,7 +648,15 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 ///
 /// The task holds only `Weak`s to the cell and the database, and ends when the
 /// owning IOC drops either.
-fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase>, cell: &AcfCell) {
+fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase>) {
+    let cell = db.acf();
+    if cell
+        .0
+        .inp_watcher
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
     let weak_cell = std::sync::Arc::downgrade(&cell.0);
     let weak_db = std::sync::Arc::downgrade(db);
     let mut acf_rx = subscribe_asg_changes();
@@ -5978,7 +6132,7 @@ mod as_ca_task_tests {
             .await
             .unwrap();
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         let good = wait_state(&cell, |s| s.bad(1) == 0).await;
         assert_eq!((good.values.vars[0], good.result(0)), (5.0, true));
 
@@ -6001,7 +6155,7 @@ mod as_ca_task_tests {
     async fn a_removed_input_record_is_bad_until_it_returns() {
         let db = rv_db(5.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         wait_state(&cell, |s| s.bad(1) == 0).await;
 
         assert!(db.remove_record("rv").await);
@@ -6020,7 +6174,7 @@ mod as_ca_task_tests {
     async fn a_reload_starts_from_a_fresh_state() {
         let db = rv_db(5.0).await;
         let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#;
-        let cell = new_acf_cell_watching(Some(parse_acf(acf).unwrap()), &db);
+        let cell = serve_acf(&db, Some(parse_acf(acf).unwrap()));
         wait_state(&cell, |s| s.bad(1) == 0).await;
 
         let reloaded = Arc::new(parse_acf(acf).unwrap());
@@ -6036,7 +6190,7 @@ mod as_ca_task_tests {
     #[epics_macros_rs::epics_test]
     async fn wait_served_returns_with_the_first_readings_in_place() {
         let db = rv_db(5.0).await;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         // Two ASGs on one record: C opens a channel per input, so each takes
         // its own first event.
         let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }
@@ -6091,7 +6245,7 @@ mod as_ca_task_tests {
     #[epics_macros_rs::epics_test]
     async fn install_async_completes_on_the_watchers_band() {
         let db = rv_db(5.0).await;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
         // Hold `rv`'s lock so the first reading lands only after the install
         // is waiting for it.
@@ -6143,7 +6297,7 @@ mod as_ca_task_tests {
                 ] {
                     db.put_pv(&format!("bi.{field}"), value).await.unwrap();
                 }
-                let cell = new_acf_cell_watching(None, &db);
+                let cell = serve_acf(&db, None);
                 cell.store(Some(Arc::new(parse_acf(acf).unwrap())));
                 cell.wait_served_async().await;
                 let order = if last == "g" {
@@ -6192,7 +6346,7 @@ mod as_ca_task_tests {
         }
         let acf = r#"HAG(local) { localhost }
             ASG(DEFAULT) { INPA(g) INPA(bi) RULE(1,READ) { CALC("A>1") } }"#;
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         cell.store(Some(Arc::new(parse_acf(acf).unwrap())));
         cell.wait_served_async().await;
         for (name, value) in [("bi", 20.0), ("g", 5.0)] {
@@ -6226,7 +6380,7 @@ mod as_ca_task_tests {
     async fn the_change_signal_follows_the_published_state() {
         let db = rv_db(0.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
-        let cell = new_acf_cell_watching(Some(cfg), &db);
+        let cell = serve_acf(&db, Some(cfg));
         cell.wait_served_async().await;
         for k in 1..=50 {
             let before = asg_change_generation();
@@ -6358,7 +6512,7 @@ mod as_ca_task_tests {
         }
 
         let db = std::sync::Arc::new(crate::server::database::PvDatabase::new());
-        let cell = new_acf_cell_watching(None, &db);
+        let cell = serve_acf(&db, None);
         assert!(
             !table().contains("asCaTask"),
             "a cell built with no policy registered the access-security task"

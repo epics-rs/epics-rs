@@ -392,7 +392,8 @@ pub(crate) use epics_base_rs::server::database::channel_io::ChannelTarget;
 /// libca's own local statuses — `ECA_TIMEOUT`, `ECA_TOLARGE`, `ECA_BADTYPE`
 /// — which by the time rsrv reaches `dbChannel_put` have already been
 /// answered by the gates above it. Every error left at this point is a
-/// database refusal, so this table has only the access gate to distinguish.
+/// database refusal: C's `SPC_NOMOD` refusal is `rsrvCheckPut`'s, above the
+/// put, and here that is the channel's access gate, not this table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PutStatus(u32);
 
@@ -404,21 +405,18 @@ impl PutStatus {
     fn of_failure(err: &epics_base_rs::error::CaError) -> Self {
         use epics_base_rs::error::CaError;
         Self(match err {
-            // C reports the channel's own write refusal from `rsrvCheckPut`,
-            // above the put: measured on the C softIoc, `caput REC.STAT 3`
-            // (a `special(SPC_NOMOD)` field) answers "Write access denied".
-            CaError::ReadOnlyField(_) => ECA_NOWTACCESS,
             // Not an rsrv case — its database is local — but this server also
             // backs the CA gateway, whose shadow PV can be destroyed under a
             // write; its channel is going too.
             CaError::Disconnected | CaError::Shutdown | CaError::Io(_) => ECA_DISCONN,
             // Every way the database can refuse a put — a value the field's
             // converter rejects, a menu string that names no choice, a
-            // record-side veto, the status a plain put's process cycle
-            // returned — is C's `dbStatus < 0`. A second put-callback
-            // for the record is not among them: the database queues it on the
-            // record's restart list, so [`PutNotifySlot`] is this server's only
-            // source of ECA_PUTCBINPROG and it answers a timed-out predecessor.
+            // record-side veto or `S_db_noMod` raised inside `dbPutField`,
+            // the status a plain put's process cycle returned — is C's
+            // `dbStatus < 0`. A second put-callback for the record is not
+            // among them: the database queues it on the record's restart
+            // list, so [`PutNotifySlot`] is this server's only source of
+            // ECA_PUTCBINPROG and it answers a timed-out predecessor.
             _ => ECA_PUTFAIL,
         })
     }
@@ -433,13 +431,11 @@ impl PutStatus {
 mod put_status_tests {
     //! The boundary this type exists to hold: a refusal from INSIDE the
     //! database put is `ECA_PUTFAIL` no matter which error the record layer
-    //! raised, while the refusal from ABOVE it keeps its own status.
+    //! raised.
     //!
     //! Measured on the C softIoc (`record(ai,"MEAS:A") {}`):
     //! `caput MEAS:A.PHAS 32768` and `caput MEAS:A.RVAL notanumber` both print
-    //! "Channel write request failed" (`ECA_PUTFAIL`), while
-    //! `caput MEAS:A.STAT 3` — a `special(SPC_NOMOD)` field — prints
-    //! "Write access denied" (`ECA_NOWTACCESS`).
+    //! "Channel write request failed" (`ECA_PUTFAIL`).
 
     use super::*;
     use epics_base_rs::error::{CaError, DbStatus};
@@ -459,6 +455,9 @@ mod put_status_tests {
             CaError::BadChoice("S_db_badChoice".into()),
             CaError::PutDisabled("DISP".into()),
             CaError::FieldNotFound("NOSUCH".into()),
+            // `S_db_noMod` from inside `dbPutField` (`dbAccess.c:1254-1255`):
+            // only `SPC_NOMOD` is refused above the put.
+            CaError::ReadOnlyField("RTYP".into()),
             // A positive status too: `dbChannel_put` folds every non-zero
             // `dbPutField` status to -1 before rsrv tests `< 0`
             // (`db_access.c:980`).
@@ -478,15 +477,6 @@ mod put_status_tests {
                  ECA_PUTFAIL (camessage.c:781-789)"
             );
         }
-    }
-
-    /// The refusal C reports from `rsrvCheckPut`, above the put.
-    #[test]
-    fn a_field_the_channel_cannot_write_stays_nowtaccess() {
-        assert_eq!(
-            PutStatus::of_failure(&CaError::ReadOnlyField("STAT".into())).eca(),
-            ECA_NOWTACCESS
-        );
     }
 
     /// An accepted put is not a failure status.
@@ -1271,13 +1261,14 @@ pub(crate) struct CircuitRights {
     /// receiver makes the circuit's client loop its single writer. Each
     /// change stores a new `Arc`, which is what [`ChannelRights`] keys on.
     identity: arc_swap::ArcSwap<ClientIdentity>,
+    /// The served database's policy cell.
     acf: epics_base_rs::server::access_security::AcfCell,
 }
 
 impl CircuitRights {
     /// C's default identity: `""` for host and user until the client
-    /// names them.
-    pub(crate) fn new(acf: epics_base_rs::server::access_security::AcfCell) -> Self {
+    /// names them, under `db`'s policy.
+    pub(crate) fn new(db: &PvDatabase) -> Self {
         Self {
             identity: arc_swap::ArcSwap::from_pointee(ClientIdentity {
                 hostname: HostIdentity::Claimed(Vec::new()),
@@ -1285,7 +1276,7 @@ impl CircuitRights {
                 auth_method: String::new(),
                 auth_authority: String::new(),
             }),
-            acf,
+            acf: db.acf().clone(),
         }
     }
 
@@ -1480,7 +1471,6 @@ impl ClientState {
     }
 
     pub(crate) fn new(
-        acf: epics_base_rs::server::access_security::AcfCell,
         tcp_port: u16,
         db: Arc<PvDatabase>,
         stats: Option<Arc<super::stats::ServerStats>>,
@@ -1490,7 +1480,7 @@ impl ClientState {
             channels: HashMap::new(),
             advertised_access: HashMap::new(),
             retired: HashMap::new(),
-            rights: Arc::new(CircuitRights::new(acf)),
+            rights: Arc::new(CircuitRights::new(&db)),
             db,
             tcp_port,
             caps,
@@ -1941,7 +1931,6 @@ pub(crate) fn announce_tcp_port(configured: u16, bound: u16) {
 pub async fn run_tcp_listener(
     db: Arc<PvDatabase>,
     bound: BoundTcp,
-    acf: epics_base_rs::server::access_security::AcfCell,
     acf_reload_tx: broadcast::Sender<()>,
     conn_events: Option<broadcast::Sender<ServerConnectionEvent>>,
     audit: Option<crate::audit::AuditLogger>,
@@ -2018,7 +2007,6 @@ pub async fn run_tcp_listener(
 
     for (listener, intf) in listeners {
         let db_t = db.clone();
-        let acf_t = acf.clone();
         let acf_reload_tx_t = acf_reload_tx.clone();
         let conn_events_t = conn_events.clone();
         let audit_t = audit.clone();
@@ -2034,7 +2022,6 @@ pub async fn run_tcp_listener(
             actual_port,
             caps,
             db_t,
-            acf_t,
             acf_reload_tx_t,
             conn_events_t,
             audit_t,
@@ -2075,7 +2062,6 @@ async fn accept_loop(
     actual_port: u16,
     caps: ServerCaps,
     db: Arc<PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
     acf_reload_tx: broadcast::Sender<()>,
     conn_events: Option<broadcast::Sender<ServerConnectionEvent>>,
     audit: Option<crate::audit::AuditLogger>,
@@ -2146,7 +2132,6 @@ async fn accept_loop(
         metrics::counter!("ca_server_accepts_total").increment(1);
         metrics::gauge!("ca_server_clients_active").increment(1.0);
         let db = db.clone();
-        let acf = acf.clone();
         if let Some(tx) = &conn_events {
             let _ = tx.send(ServerConnectionEvent::Connected(peer));
         }
@@ -2262,7 +2247,6 @@ async fn accept_loop(
                                     tls_stream,
                                     peer,
                                     db,
-                                    acf,
                                     acf_reload_rx,
                                     actual_port,
                                     caps,
@@ -2289,7 +2273,6 @@ async fn accept_loop(
                             stream,
                             peer,
                             db,
-                            acf,
                             acf_reload_rx,
                             actual_port,
                             caps,
@@ -2313,7 +2296,6 @@ async fn accept_loop(
                         stream,
                         peer,
                         db,
-                        acf,
                         acf_reload_rx,
                         actual_port,
                         caps,
@@ -2576,7 +2558,6 @@ async fn handle_client<S>(
     stream: S,
     peer: SocketAddr,
     db: Arc<PvDatabase>,
-    acf: epics_base_rs::server::access_security::AcfCell,
     mut acf_reload_rx: broadcast::Receiver<()>,
     tcp_port: u16,
     caps: ServerCaps,
@@ -2648,7 +2629,7 @@ where
     // the spawned monitor / put-notify tasks); `outbox_drain` goes to the
     // circuit writer. See `super::outbox` for the invariant this establishes.
     let (outbox, outbox_drain) = crate::server::outbox::channel();
-    let mut state = ClientState::new(acf, tcp_port, db.clone(), stats.clone(), caps);
+    let mut state = ClientState::new(tcp_port, db.clone(), stats.clone(), caps);
     #[cfg(feature = "cap-tokens")]
     {
         state.cap_token_verifier = cap_token_verifier;
@@ -5060,11 +5041,12 @@ async fn write_admitted(
         AdmittedKind::Value { wire_type, count } => (wire_type, count),
         AdmittedKind::AlarmAck { ack, value, count } => {
             let result = match &entry.target {
+                // The acknowledgement itself is immediate: no record
+                // processes, so there is no completion to await.
                 ChannelTarget::RecordField { record, field } => {
-                    let name: &[u8] = record.name();
-                    // The acknowledgement itself is immediate: no record
-                    // processes, so there is no completion to await.
-                    db.put_alarm_ack_from_ca(name, field, ack, value).await
+                    epics_base_rs::server::database::channel_io::put_alarm_ack(
+                        db, record, field, ack, value,
+                    )
                 }
                 ChannelTarget::SimplePv(_) => Err(epics_base_rs::error::CaError::Protocol(
                     "PUT_ACKT/PUT_ACKS only valid on record-backed channels".to_string(),
@@ -8137,9 +8119,7 @@ mod delivery_reads_options {
     ) -> CircuitMonitor {
         CircuitMonitor {
             rights: Arc::new(ChannelRights::new(
-                Arc::new(CircuitRights::new(
-                    epics_base_rs::server::access_security::new_acf_cell(None),
-                )),
+                Arc::new(CircuitRights::new(db)),
                 target.clone(),
             )),
             target,
@@ -10355,7 +10335,7 @@ mod postponed_put_resume_tests {
     };
     use super::*;
     use epics_base_rs::error::CaError;
-    use epics_base_rs::server::access_security::{new_acf_cell, parse_acf};
+    use epics_base_rs::server::access_security::parse_acf;
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record, RecordProcessResult};
     use epics_base_rs::types::{DbFieldType, EpicsValue};
@@ -10443,7 +10423,6 @@ mod postponed_put_resume_tests {
     /// ACF reload sender stands in for `asInit`.
     pub(super) async fn open_circuit(
         db: &Arc<PvDatabase>,
-        acf: epics_base_rs::server::access_security::AcfCell,
         name: &str,
     ) -> (
         tokio::io::DuplexStream,
@@ -10469,7 +10448,6 @@ mod postponed_put_resume_tests {
                     server_io,
                     "127.0.0.1:55312".parse().unwrap(),
                     db,
-                    acf,
                     acf_reload_rx,
                     5064,
                     ServerCaps::from_env(),
@@ -10514,9 +10492,11 @@ mod postponed_put_resume_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_put_callback_granted_before_its_wait_survives_a_revoke_during_it() {
         let db = Arc::new(PvDatabase::new());
-        let acf = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap()));
-        let (mut client, acf_reload_tx, handle, sid) =
-            open_circuit(&db, acf.clone(), "PR:ASY").await;
+        let acf = db.acf().clone();
+        acf.store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap(),
+        )));
+        let (mut client, acf_reload_tx, handle, sid) = open_circuit(&db, "PR:ASY").await;
         hold_second_put(&mut client, sid).await;
 
         acf.store(Some(Arc::new(
@@ -10551,8 +10531,10 @@ mod postponed_put_resume_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_put_callback_whose_channel_retires_during_its_wait_is_refused_badchid() {
         let db = Arc::new(PvDatabase::new());
-        let acf = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap()));
-        let (mut client, acf_reload_tx, handle, sid) = open_circuit(&db, acf, "PR:RET").await;
+        db.acf().store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap(),
+        )));
+        let (mut client, acf_reload_tx, handle, sid) = open_circuit(&db, "PR:RET").await;
         hold_second_put(&mut client, sid).await;
 
         assert!(db.remove_record("PR:RET").await, "record was registered");
@@ -10593,7 +10575,6 @@ mod put_reply_order_tests {
     use super::non_graceful_disconnect_teardown_tests::event_add_frame;
     use super::postponed_put_resume_tests::{open_circuit, write_notify_frame};
     use super::*;
-    use epics_base_rs::server::access_security::new_acf_cell;
     use epics_base_rs::server::database::PvDatabase;
     use std::sync::Arc;
     use std::time::Duration;
@@ -10642,8 +10623,7 @@ mod put_reply_order_tests {
         tokio::task::JoinHandle<CaResult<()>>,
         u32,
     ) {
-        let (mut client, acf_reload_tx, handle, sid) =
-            open_circuit(db, new_acf_cell(None), name).await;
+        let (mut client, acf_reload_tx, handle, sid) = open_circuit(db, name).await;
         client
             .write_all(&event_add_frame(sid, 1))
             .await
@@ -10767,7 +10747,6 @@ mod multi_nic_listener_tests {
     /// process env (caller manages it).
     async fn start_listener() -> (u16, tokio::task::JoinHandle<()>) {
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, _) = broadcast::channel::<()>(4);
         let drain = Arc::new(AtomicBool::new(false));
         let bound = bind_tcp_listeners(0).await.expect("listener bound");
@@ -10776,7 +10755,6 @@ mod multi_nic_listener_tests {
             let _ = run_tcp_listener(
                 db,
                 bound,
-                acf,
                 acf_reload_tx,
                 None,
                 None,
@@ -10929,7 +10907,6 @@ mod drain_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connected_client_keeps_being_served_after_a_connect_during_drain() {
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, _) = broadcast::channel::<()>(4);
         let drain = Arc::new(AtomicBool::new(false));
         let bound = bind_tcp_listeners(0).await.expect("listener bound");
@@ -10937,7 +10914,6 @@ mod drain_tests {
         let server = tokio::spawn(run_tcp_listener(
             Arc::new(PvDatabase::new()),
             bound,
-            acf,
             acf_reload_tx,
             None,
             None,
@@ -11010,7 +10986,6 @@ mod pre_v49_peer_tests {
         tokio::task::JoinHandle<CaResult<()>>,
     ) {
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let peer: SocketAddr = "127.0.0.1:55987".parse().unwrap();
@@ -11019,7 +10994,6 @@ mod pre_v49_peer_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -11419,7 +11393,6 @@ mod extended_header_split_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partial_extended_header_waits_not_disconnects() {
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         // A ONE-byte pipe, so the write below cannot outrun the handler. On a
@@ -11434,7 +11407,6 @@ mod extended_header_split_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -11685,7 +11657,6 @@ mod oversize_request_tests {
         );
 
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let peer: SocketAddr = "127.0.0.1:55124".parse().unwrap();
@@ -11695,7 +11666,6 @@ mod oversize_request_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -11998,7 +11968,6 @@ mod non_graceful_disconnect_teardown_tests {
             assert_eq!(replied, found, "UDP SEARCH {name:?}");
         }
 
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, mut conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -12008,7 +11977,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 server_db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12096,7 +12064,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_record("longstr:rec", Box::new(StringinRecord::new("hello")))
             .await
             .expect("add stringin record");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -12107,7 +12074,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12158,7 +12124,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("longstr:simple", EpicsValue::String("hi".into()))
             .await
             .expect("add string pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -12169,7 +12134,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12216,7 +12180,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("gf:simple", EpicsValue::String("abc".into()))
             .await
             .expect("add string pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (client_io, server_io) = tokio::io::duplex(4096);
         let peer: SocketAddr = "127.0.0.1:55226".parse().unwrap();
@@ -12226,7 +12189,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 server_db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12294,7 +12256,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("num:simple", EpicsValue::Double(1.0))
             .await
             .expect("add double pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -12305,7 +12266,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12350,7 +12310,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_record("spell:rec", Box::new(StringinRecord::new("abc")))
             .await
             .expect("add stringin record");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -12360,7 +12319,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12405,7 +12363,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("a\u{FFFD}", EpicsValue::Double(1.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -12415,7 +12372,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12462,7 +12418,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("teardown:test:pv", EpicsValue::Double(1.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, mut conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -12474,7 +12429,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12563,7 +12517,6 @@ mod non_graceful_disconnect_teardown_tests {
         db.add_pv("teardown:test:pv2", EpicsValue::Double(1.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, mut conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -12575,7 +12528,6 @@ mod non_graceful_disconnect_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12750,7 +12702,7 @@ mod write_gate_order_tests {
         .await
         .expect("add record");
         let cfg = parse_acf("ASG(DEFAULT) { RULE(0, READ) }").expect("parse acf");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(Some(cfg));
+        db.acf().store(Some(Arc::new(cfg)));
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -12760,7 +12712,6 @@ mod write_gate_order_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -12975,7 +12926,6 @@ mod deprecated_read_autosize_tests {
         db.put_pv("rd:arr", EpicsValue::DoubleArray(elems.into()))
             .await
             .expect("seed waveform");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -12985,7 +12935,6 @@ mod deprecated_read_autosize_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -13151,7 +13100,6 @@ mod deprecated_read_autosize_tests {
         )
         .await
         .expect("add waveform record");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (client_io, server_io) = tokio::io::duplex(4096);
         let peer: SocketAddr = format!("127.0.0.1:{peer_port}").parse().unwrap();
@@ -13160,7 +13108,6 @@ mod deprecated_read_autosize_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -13791,7 +13738,6 @@ mod bfr7_event_context_filter_tests {
         broadcast::Receiver<ServerConnectionEvent>,
         broadcast::Sender<()>,
     ) {
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
         let (client_io, server_io) = tokio::io::duplex(4096);
@@ -13801,7 +13747,6 @@ mod bfr7_event_context_filter_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -13995,7 +13940,6 @@ mod r46_zero_mask_event_add_tests {
         db.add_pv("r46:pv", EpicsValue::Double(0.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -14007,7 +13951,6 @@ mod r46_zero_mask_event_add_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -14126,7 +14069,6 @@ mod r46_zero_mask_event_add_tests {
         db.add_pv("r46:pv", EpicsValue::Double(0.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -14138,7 +14080,6 @@ mod r46_zero_mask_event_add_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -14241,7 +14182,6 @@ mod r46_zero_mask_event_add_tests {
         db.add_pv("r46:pv", EpicsValue::Double(0.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -14253,7 +14193,6 @@ mod r46_zero_mask_event_add_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -14403,7 +14342,6 @@ mod r46_zero_mask_event_add_tests {
         db.add_pv("a41:pv", EpicsValue::Double(0.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -14415,7 +14353,6 @@ mod r46_zero_mask_event_add_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -14498,7 +14435,6 @@ mod r46_zero_mask_event_add_tests {
         )
         .await
         .expect("add record");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, _conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
 
@@ -14510,7 +14446,6 @@ mod r46_zero_mask_event_add_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -15133,7 +15068,6 @@ mod destroyed_channel_teardown_tests {
         broadcast::Sender<()>,
         tokio::task::JoinHandle<CaResult<()>>,
     ) {
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (conn_tx, conn_rx) = broadcast::channel::<ServerConnectionEvent>(64);
         let (client_io, server_io) = tokio::io::duplex(8192);
@@ -15142,7 +15076,6 @@ mod destroyed_channel_teardown_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -15378,13 +15311,7 @@ mod destroyed_channel_teardown_tests {
     async fn circuit_on_pending(
         db: &Arc<PvDatabase>,
     ) -> (ClientState, Outbox, crate::server::outbox::OutboxDrain, u32) {
-        let mut state = ClientState::new(
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            5064,
-            db.clone(),
-            None,
-            ServerCaps::from_env(),
-        );
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, drain) = crate::server::outbox::channel();
         for frame in [version_frame(), create_chan_frame(1, "AR4:pending")] {
             dispatch_async(&mut state, db, &outbox, frame)
@@ -17318,8 +17245,7 @@ mod destroyed_channel_teardown_tests {
         db.add_pv("BR3:unswept", EpicsValue::Double(1.0))
             .await
             .expect("add pv");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55308".parse().unwrap();
         let version = CaHeader::from_bytes(&version_frame()).expect("header");
@@ -17479,7 +17405,6 @@ mod cancel_confirmation_ordering_tests {
             .await
             .expect("add pv");
         let pv = db.find_pv("cancel:mon").expect("pv present");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         let (client_io, server_io) = tokio::io::duplex(1 << 20);
@@ -17489,7 +17414,6 @@ mod cancel_confirmation_ordering_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -17607,7 +17531,6 @@ mod cancel_confirmation_ordering_tests {
             .await
             .expect("add pv");
         let pv = db.find_pv("overflow:mon").expect("pv present");
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
 
         // Small enough that the server's writer blocks almost at once, which
@@ -17619,7 +17542,6 @@ mod cancel_confirmation_ordering_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -17915,7 +17837,6 @@ mod string_as_enum_getfail_tests {
         db.add_record("SN", Box::new(StringinRecord::new("3")))
             .await
             .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (mut client, server_io) = tokio::io::duplex(1 << 16);
         let peer: SocketAddr = "127.0.0.1:55360".parse().unwrap();
@@ -17924,7 +17845,6 @@ mod string_as_enum_getfail_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -18043,7 +17963,6 @@ mod string_as_enum_getfail_tests {
         db.put_pv("B.DESC", EpicsValue::String("High".into()))
             .await
             .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (mut client, server_io) = tokio::io::duplex(1 << 16);
         let peer: SocketAddr = "127.0.0.1:55361".parse().unwrap();
@@ -18053,7 +17972,6 @@ mod string_as_enum_getfail_tests {
                 server_io,
                 peer,
                 served,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -18205,7 +18123,6 @@ record(ai, "AK") { field(INP, "5") }"#,
             .build()
             .await
             .unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (mut client, server_io) = tokio::io::duplex(1 << 16);
         let peer: SocketAddr = "127.0.0.1:55361".parse().unwrap();
@@ -18214,7 +18131,6 @@ record(ai, "AK") { field(INP, "5") }"#,
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -18381,7 +18297,6 @@ mod scalar_string_without_nul_tests {
             db.add_record("SO", Box::new(StringoutRecord::new("x")))
                 .await
                 .unwrap();
-            let acf = epics_base_rs::server::access_security::new_acf_cell(None);
             let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
             let (mut client, server_io) = tokio::io::duplex(1 << 16);
             let peer: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -18391,7 +18306,6 @@ mod scalar_string_without_nul_tests {
                     server_io,
                     peer,
                     served,
-                    acf,
                     acf_reload_rx,
                     5064,
                     ServerCaps::from_env(),
@@ -18468,7 +18382,6 @@ mod scalar_string_without_nul_tests {
     async fn a_receive_gate_teardown_prints_forcing_disconnect() {
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         let db = Arc::new(PvDatabase::new());
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_reload_tx, acf_reload_rx) = broadcast::channel::<()>(4);
         let (mut client, server_io) = tokio::io::duplex(1 << 16);
         let peer: SocketAddr = "127.0.0.1:55376".parse().unwrap();
@@ -18477,7 +18390,6 @@ mod scalar_string_without_nul_tests {
                 server_io,
                 peer,
                 db,
-                acf,
                 acf_reload_rx,
                 5064,
                 ServerCaps::from_env(),
@@ -18578,14 +18490,12 @@ mod circuit_event_order_tests {
                 .await
                 .expect("add pv");
         }
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let (_acf_tx, acf_rx) = broadcast::channel::<()>(4);
         let (mut client, server_io) = tokio::io::duplex(8192);
         let server = tokio::spawn(handle_client(
             server_io,
             "127.0.0.1:55401".parse().unwrap(),
             db.clone(),
-            acf,
             acf_rx,
             5064,
             ServerCaps::from_env(),
@@ -18697,10 +18607,10 @@ mod access_change_walk_tests {
     async fn an_access_change_reaches_a_monitor_on_its_channel() {
         let db = Arc::new(PvDatabase::new());
         db.add_pv("AR:VAL", EpicsValue::Double(1.5)).await.unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(Some(
+        db.acf().store(Some(Arc::new(
             epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
-        ));
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        )));
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         state.update_identity(|id| id.username = "ops".into());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55990".parse().unwrap();
@@ -18768,15 +18678,9 @@ mod access_change_walk_tests {
     /// compares a HAG host with them byte for byte.
     #[tokio::test]
     async fn a_non_utf8_host_name_reaches_the_acf_check_byte_for_byte() {
-        use epics_base_rs::server::access_security::{AccessLevel, new_acf_cell, parse_acf};
+        use epics_base_rs::server::access_security::{AccessLevel, parse_acf};
         let db = Arc::new(PvDatabase::new());
-        let mut state = ClientState::new(
-            new_acf_cell(None),
-            5064,
-            db.clone(),
-            None,
-            ServerCaps::from_env(),
-        );
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, _drain) = crate::server::outbox::channel();
         let payload = b"h\xff\0\0\0\0\0\0".to_vec();
         let mut hdr = CaHeader::new(CA_PROTO_HOST_NAME);
@@ -18813,13 +18717,7 @@ mod access_change_walk_tests {
         db.add_pv("a\u{FFFD}", EpicsValue::Double(1.0))
             .await
             .expect("add pv");
-        let mut state = ClientState::new(
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            5064,
-            db.clone(),
-            None,
-            ServerCaps::from_env(),
-        );
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         for (name, want) in [
             ("a\u{FFFD}".as_bytes(), CA_PROTO_SEARCH),
@@ -18851,18 +18749,12 @@ mod access_change_walk_tests {
 
     #[tokio::test]
     async fn a_non_utf8_client_name_reaches_the_acf_check_byte_for_byte() {
-        use epics_base_rs::server::access_security::{AccessLevel, new_acf_cell, parse_acf};
+        use epics_base_rs::server::access_security::{AccessLevel, parse_acf};
         // The member is what a lossy decode of the name would produce.
         let acf =
             "UAG(ops) { \"op\u{fffd}\" }\nASG(DEFAULT) {\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
         let db = Arc::new(PvDatabase::new());
-        let mut state = ClientState::new(
-            new_acf_cell(Some(parse_acf(acf).unwrap())),
-            5064,
-            db.clone(),
-            None,
-            ServerCaps::from_env(),
-        );
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, _drain) = crate::server::outbox::channel();
         let payload = b"op\xff\0\0\0\0\0".to_vec();
         let mut hdr = CaHeader::new(CA_PROTO_CLIENT_NAME);
@@ -18917,13 +18809,7 @@ mod unrouted_command_tests {
     #[tokio::test]
     async fn an_unrouted_command_is_answered_as_bad_tcp_cmd_action() {
         let db = Arc::new(PvDatabase::new());
-        let mut state = ClientState::new(
-            epics_base_rs::server::access_security::new_acf_cell(None),
-            5064,
-            db.clone(),
-            None,
-            ServerCaps::from_env(),
-        );
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         state.minor.set(13);
         let (outbox, mut drain) = crate::server::outbox::channel();
         let mut hdr = CaHeader::new(5);
@@ -18965,13 +18851,7 @@ mod unrouted_command_tests {
         let diag = crate::protocol::BAD_TCP_COMMAND_DIAGNOSTIC.as_bytes();
         let mut refused = Vec::new();
         for cmmd in (0..=u16::MAX).filter(|&c| c == 5 || crate::protocol::is_legal_tcp_command(c)) {
-            let mut state = ClientState::new(
-                epics_base_rs::server::access_security::new_acf_cell(None),
-                5064,
-                db.clone(),
-                None,
-                ServerCaps::from_env(),
-            );
+            let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
             state.minor.set(13);
             let (outbox, mut drain) = crate::server::outbox::channel();
             let _ = dispatch_message(
@@ -19008,7 +18888,7 @@ mod access_change_tests {
         CA_MINOR_VERSION, CA_PROTO_ERROR, CA_PROTO_VERSION, ECA_NORDACCESS, ECA_NORMAL,
         ECA_NOWTACCESS, pad_string,
     };
-    use epics_base_rs::server::access_security::{AcfCell, new_acf_cell, parse_acf};
+    use epics_base_rs::server::access_security::{AcfCell, parse_acf};
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
 
@@ -19058,9 +18938,9 @@ mod access_change_tests {
         u32,
     ) {
         db.add_pv("AR:LIVE", EpicsValue::Double(1.5)).await.unwrap();
-        let acf = new_acf_cell(Some(parse_acf(READ_WRITE).unwrap()));
-        let mut state =
-            ClientState::new(acf.clone(), 5064, db.clone(), None, ServerCaps::from_env());
+        let acf = db.acf().clone();
+        acf.store(Some(Arc::new(parse_acf(READ_WRITE).unwrap())));
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let mut version = CaHeader::new(CA_PROTO_VERSION);
         version.count = CA_MINOR_VERSION;
@@ -19244,6 +19124,78 @@ mod access_change_tests {
         task.await;
     }
 
+    /// A put to a record's `special(SPC_NOMOD)` field under a read-write ACF
+    /// never reaches `dbPut`: `rsrvCheckPut` refuses it first
+    /// (`camessage.c:772-781`, `:1696-1699`), so both opcodes answer
+    /// ECA_NOWTACCESS rather than `dbPut`'s `S_db_noMod` folded to ECA_PUTFAIL.
+    // RTEMS-EXEC-MODEL-ALLOW(1): runs and passes under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn a_nomod_field_put_is_refused_by_the_access_gate() {
+        use crate::protocol::{CA_PROTO_ACCESS_RIGHTS, CA_PROTO_WRITE_NOTIFY};
+        use epics_base_rs::server::records::ai::AiRecord;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+        db.add_record("NM:ai", Box::new(AiRecord::new(1.0)))
+            .await
+            .unwrap();
+        let before = db.get_pv("NM:ai.AFVL").unwrap();
+
+        let name = pad_string("NM:ai.AFVL");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 0x5678;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        dispatch(&mut state, &db, &outbox, create, &name).await;
+        let out = frames(&mut drain);
+        let cmmd = |f: &[u8]| u16::from_be_bytes([f[0], f[1]]);
+        let rights = out.iter().find(|f| cmmd(f) == CA_PROTO_ACCESS_RIGHTS);
+        assert_eq!(rights.map(|f| word(f, 12)), Some(1), "read, no write");
+        let sid = word(
+            out.iter()
+                .find(|f| cmmd(f) == CA_PROTO_CREATE_CHAN)
+                .expect("channel created"),
+            12,
+        );
+
+        let put = |cmmd: u16, ioid: u32| {
+            let mut put = CaHeader::new(cmmd);
+            put.data_type = DBR_DOUBLE;
+            put.count = 1;
+            put.cid = sid;
+            put.available = ioid;
+            put.postsize = 8;
+            put
+        };
+        dispatch(
+            &mut state,
+            &db,
+            &outbox,
+            put(CA_PROTO_WRITE, 1),
+            &2.0f64.to_be_bytes(),
+        )
+        .await;
+        dispatch(
+            &mut state,
+            &db,
+            &outbox,
+            put(CA_PROTO_WRITE_NOTIFY, 7),
+            &2.0f64.to_be_bytes(),
+        )
+        .await;
+        let out = frames(&mut drain);
+        assert_eq!(
+            out.iter()
+                .map(|f| (cmmd(f), word(f, 8), word(f, 12)))
+                .collect::<Vec<_>>(),
+            [
+                (CA_PROTO_ERROR, 0x5678, ECA_NOWTACCESS),
+                (CA_PROTO_WRITE_NOTIFY, ECA_NOWTACCESS, 7),
+            ]
+        );
+        assert_eq!(db.get_pv("NM:ai.AFVL").unwrap(), before);
+    }
+
     /// Every frame read until `done` holds, as (command, cid word).
     #[cfg(tokio_backend)]
     async fn read_until(
@@ -19299,7 +19251,6 @@ mod access_change_tests {
             server_io,
             PEER.parse().unwrap(),
             db.clone(),
-            acf.clone(),
             acf_rx,
             5064,
             ServerCaps::from_env(),
@@ -19383,7 +19334,7 @@ mod access_change_tests {
         use super::non_graceful_disconnect_teardown_tests::{
             create_chan_frame, event_add_frame, read_create_chan_sid, version_frame,
         };
-        use epics_base_rs::server::access_security::new_acf_cell_watching;
+        use epics_base_rs::server::access_security::serve_acf;
         use epics_base_rs::server::records::ai::AiRecord;
         use tokio::io::AsyncWriteExt;
 
@@ -19395,7 +19346,7 @@ mod access_change_tests {
         db.put_record_field_from_ca("AR:GATE", "VAL", EpicsValue::Double(1.0))
             .await
             .unwrap();
-        let acf = new_acf_cell_watching(None, &db);
+        let acf = serve_acf(&db, None);
         acf.install_async(
             parse_acf(r#"ASG(DEFAULT) { INPA("AR:GATE") RULE(1, READ) { CALC("A=1") } }"#).unwrap(),
         )
@@ -19406,7 +19357,6 @@ mod access_change_tests {
             server_io,
             PEER.parse().unwrap(),
             db.clone(),
-            acf.clone(),
             acf_rx,
             5064,
             ServerCaps::from_env(),
@@ -19476,19 +19426,18 @@ mod access_change_tests {
         db.add_record("AR:REC", Box::new(AiRecord::new(1.0)))
             .await
             .unwrap();
-        let acf = new_acf_cell(Some(
+        db.acf().store(Some(Arc::new(
             parse_acf(
                 "ASG(DEFAULT) {\n    RULE(1, READ)\n}\nASG(LOCKED) {\n    RULE(1, NONE)\n}\n",
             )
             .unwrap(),
-        ));
+        )));
         let (_acf_tx, acf_rx) = broadcast::channel(4);
         let (mut client, server_io) = tokio::io::duplex(4096);
         let server = tokio::spawn(handle_client(
             server_io,
             PEER.parse().unwrap(),
             db.clone(),
-            acf,
             acf_rx,
             5064,
             ServerCaps::from_env(),
@@ -19550,8 +19499,7 @@ mod clear_channel_revoke_tests {
     async fn clear_channel_closes_its_monitors_gate_before_the_echo() {
         let db = Arc::new(PvDatabase::new());
         db.add_pv("CC:VAL", EpicsValue::Double(1.5)).await.unwrap();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
-        let mut state = ClientState::new(acf, 5064, db.clone(), None, ServerCaps::from_env());
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55991".parse().unwrap();
 
@@ -19832,7 +19780,6 @@ mod circuit_writer_tests {
             },
             "127.0.0.1:55501".parse().unwrap(),
             db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
             acf_reload_rx,
             5064,
             ServerCaps::from_env(),

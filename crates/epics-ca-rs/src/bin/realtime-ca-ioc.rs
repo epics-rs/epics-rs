@@ -984,9 +984,9 @@ mod ioc {
 
         // (3) The CA front-end. UDP search port and TCP port are the same
         //     value, as under a C IOC (caservertask.c:492-500). No ACF is
-        //     configured, so access control is the permissive default.
+        //     named, so `asInit` left the cell empty and access control is
+        //     the permissive default.
         let port = cas_server_port();
-        let acf = epics_base_rs::server::access_security::new_acf_cell(None);
         let db_for_status = db.clone();
         let db_for_names = db.clone();
         // (3b) The status PVs. Nothing on this target has a shell, so these
@@ -1040,7 +1040,7 @@ mod ioc {
         let mut names = db_for_names.all_record_names();
         names.sort();
 
-        let serving = match BlockingCaServing::start(port, port, db, acf, stats.clone()) {
+        let serving = match BlockingCaServing::start(port, port, db, stats.clone()) {
             Ok(s) => s,
             Err(e) => {
                 epics_libcom_rs::stderr_println!("realtime-ca-ioc: {e}");

@@ -18,15 +18,8 @@ async fn a_held_udp_search_port_fails_from_parts_instead_of_hanging() {
     // bind on a specific address share a port held on the wildcard.
     let held = std::net::UdpSocket::bind("127.0.0.1:0").expect("take a UDP port");
     let port = held.local_addr().unwrap().port();
-    let started = CaServer::from_parts(
-        Arc::new(PvDatabase::new()),
-        port,
-        Some(0),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .await;
+    let started =
+        CaServer::from_parts(Arc::new(PvDatabase::new()), port, Some(0), None, None).await;
     assert!(started.is_err(), "the server started on a held UDP port");
 }
 

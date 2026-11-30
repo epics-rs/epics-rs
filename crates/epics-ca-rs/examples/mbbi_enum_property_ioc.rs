@@ -132,15 +132,10 @@ record(mbbi, "RIG:MBBI") {
         )
         .build_ioc()
         .await?;
-    let server = CaServerBuilder::serving(
-        ioc.database().clone(),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .port(port)
-    .tcp_port(port)
-    .bound_at_init(ioc.servers());
+    let server = CaServerBuilder::serving(ioc.database().clone(), None, None)
+        .port(port)
+        .tcp_port(port)
+        .bound_at_init(ioc.servers());
     ioc.run().await;
     let server = server.build().await?;
     epics_libcom_rs::stderr_println!("[ioc] serving RIG:MBBI on CA port {port}");

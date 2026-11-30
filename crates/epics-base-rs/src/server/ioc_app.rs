@@ -459,6 +459,8 @@ pub fn ioc_shutdown() -> i32 {
     // drains its queue and is joined.
     crate::runtime::task::background_scan_once_stop();
     let db = lifecycle().db.take();
+    // `asShutdown` below is for this IOC's cell, which outlives the database.
+    let acf = db.as_ref().map(|db| db.acf().clone());
     // A parked owner — the database was claimed by another start — trips
     // nothing on drop, so the published database's facility stops here.
     if let Some(db) = &db {
@@ -486,7 +488,9 @@ pub fn ioc_shutdown() -> i32 {
         // `scanStop`'s join above, and the periodic and I/O Intr lists are
         // the database's, freed when it drops.
         crate::runtime::task::background_callback_cleanup();
-        crate::server::iocsh::as_shutdown();
+        if let Some(acf) = &acf {
+            crate::server::iocsh::as_shutdown(acf);
+        }
         crate::server::iocsh::iocsh_free();
     }
 
@@ -639,12 +643,12 @@ pub type DynamicDeviceSupportFactory =
 /// — is what makes a Passive holder of an external CP/CPP link warm at
 /// iocInit: `setup_cp_links`'s `resolve_external_pv` open path is a no-op
 /// unless the matching link set is already installed.
-/// An async consumer of `initHookAfterInitDatabase`, handed the database and
-/// the IOC's one ACF cell. See [`IocApplication::register_after_init_database`].
+/// An async consumer of `initHookAfterInitDatabase`, handed the database,
+/// whose [`PvDatabase::acf`] is the IOC's one ACF cell. See
+/// [`IocApplication::register_after_init_database`].
 pub type AfterInitDatabaseHook = Box<
     dyn FnOnce(
             Arc<PvDatabase>,
-            access_security::AcfCell,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
         + Send
         + 'static,
@@ -658,6 +662,139 @@ pub type LinkSetInstaller = Box<
         > + Send
         + 'static,
 >;
+
+/// What the `register_*` calls of an [`IocApplication`] and of an
+/// [`IocBuilder`](crate::server::ioc_builder::IocBuilder) collect: the
+/// output of C's registrars, which have all run by the first
+/// `dbLoadRecords`.
+pub(crate) struct Registrations {
+    device_factories: HashMap<String, DeviceSupportFactory>,
+    dynamic_device_factory: DynamicDeviceSupportFactory,
+    record_factories: HashMap<String, super::RecordFactory>,
+    subroutines: HashMap<String, Arc<Subroutine>>,
+    link_set_installers: Vec<LinkSetInstaller>,
+    /// The link types those installers serve, in registration order.
+    link_types: Vec<String>,
+}
+
+/// What a build still holds of its [`Registrations`] once
+/// [`Registrations::install`] has put the rest on the database.
+pub(crate) struct Installed {
+    pub(crate) record_factories: HashMap<String, super::RecordFactory>,
+    pub(crate) link_set_installers: Vec<LinkSetInstaller>,
+}
+
+impl Default for Registrations {
+    fn default() -> Self {
+        Self {
+            // No context-free built-in device support: every base builtin
+            // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the
+            // record's INST_IO `INP`/`OUT`, which only the dynamic factory's
+            // `DeviceSupportContext` carries.
+            device_factories: HashMap::new(),
+            // The base of the dynamic-factory chain, so a registered factory
+            // is tried first and falls through to the builtins.
+            dynamic_device_factory: Box::new(
+                crate::server::builtin_devices::builtin_dynamic_factory,
+            ),
+            record_factories: HashMap::new(),
+            subroutines: HashMap::new(),
+            link_set_installers: Vec::new(),
+            link_types: Vec::new(),
+        }
+    }
+}
+
+impl Registrations {
+    /// `factory` under `devsup.choice`, and `devsup` as a row of
+    /// `record_type`'s device menu.
+    pub(crate) fn device_support<F>(
+        &mut self,
+        record_type: &str,
+        devsup: &'static crate::server::record::DevSup,
+        factory: F,
+    ) where
+        F: Fn() -> Box<dyn DeviceSupport> + Send + Sync + 'static,
+    {
+        crate::server::record::register_device_object_row(record_type, devsup);
+        self.device_factories
+            .insert(devsup.choice.to_string(), Box::new(factory));
+    }
+
+    /// `factory` ahead of the dynamic factories registered before it, and
+    /// `devices` on the device menus now: a `.db` may name only a menu choice.
+    pub(crate) fn dynamic_device_support<F>(
+        &mut self,
+        devices: &[(&str, &'static [crate::server::record::DevSup])],
+        factory: F,
+    ) where
+        F: Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static,
+    {
+        for (record_type, rows) in devices {
+            crate::server::record::register_device_menu(record_type, rows);
+        }
+        let existing = std::mem::replace(&mut self.dynamic_device_factory, Box::new(|_| None));
+        self.dynamic_device_factory =
+            Box::new(move |ctx: &DeviceSupportContext| factory(ctx).or_else(|| existing(ctx)));
+    }
+
+    pub(crate) fn record_type<F>(&mut self, type_name: &str, factory: F)
+    where
+        F: Fn() -> Box<dyn Record> + Send + Sync + 'static,
+    {
+        let factory: super::RecordFactory = Box::new(factory);
+        super::db_loader::snapshot_declared_fields(type_name, &factory);
+        self.record_factories.insert(type_name.to_string(), factory);
+    }
+
+    pub(crate) fn subroutine(&mut self, name: &str, subroutine: Subroutine) {
+        self.subroutines
+            .insert(name.to_string(), Arc::new(subroutine));
+    }
+
+    /// [`Self::subroutine`] unless `name` is registered already.
+    pub(crate) fn default_subroutine(&mut self, name: &str, subroutine: Subroutine) {
+        self.subroutines
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(subroutine));
+    }
+
+    /// # Panics
+    ///
+    /// When `key` already has an installer.
+    pub(crate) fn link_type<F, Fut>(&mut self, key: &str, installer: F)
+    where
+        F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Vec<CommandDef>> + Send + 'static,
+    {
+        assert!(
+            !self.link_types.iter().any(|k| k == key),
+            "link type '{key}' already has its link set installer"
+        );
+        self.link_types.push(key.to_string());
+        self.link_set_installers
+            .push(Box::new(move |db| Box::pin(installer(db))));
+    }
+
+    /// Puts these on `db` as C's registrars have before its first record is
+    /// created (`softMain.cpp:181-232`): each link type declared and bound,
+    /// the device support table that binds a dset ahead of `init_record(0)`,
+    /// and the function registry pass 1 resolves INAM/SNAM against.
+    pub(crate) async fn install(self, db: &PvDatabase) -> Installed {
+        for key in &self.link_types {
+            db.declare_link_type(key);
+        }
+        db.install_device_support_resolver(device_support_resolver(
+            self.device_factories,
+            Some(self.dynamic_device_factory),
+        ));
+        db.install_subroutine_registry(self.subroutines).await;
+        Installed {
+            record_factories: self.record_factories,
+            link_set_installers: self.link_set_installers,
+        }
+    }
+}
 
 /// The ports a server init binds ([`IocApplication::register_server_init`]),
 /// as the protocol runner would be given them in [`IocRunConfig`].
@@ -682,6 +819,14 @@ type ServerInit = Box<
             >,
         > + Send
         + 'static,
+>;
+
+/// A [`ServerInit`] with its ports bound, as [`BuildSequence::finish`] runs
+/// it at `dbInitServers`.
+pub(crate) type BoundServerInit = Box<
+    dyn FnOnce() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = CaResult<Box<dyn std::any::Any + Send>>> + Send>,
+        > + Send,
 >;
 
 /// What each [`IocApplication::register_server_init`] init produced, by the
@@ -724,13 +869,6 @@ pub struct IocRunConfig {
     /// (epics-base PR #69, `EPICS_CAS_SERVER_PORT`) while keeping the
     /// canonical UDP discovery port.
     pub tcp_port: Option<u16>,
-    /// The IOC's single live Access Security policy cell, seeded from
-    /// [`IocApplication::acf`] and shared with the startup/interactive
-    /// iocsh shells (whose `asInit` stores into it). A protocol runner
-    /// must hand this cell to every server it builds — never re-wrap
-    /// the config in a fresh cell — so a later `asInit`/ACF reload
-    /// reaches all of them at once.
-    pub acf: access_security::AcfCell,
     pub autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     pub autosave_manager: Option<Arc<autosave::AutosaveManager>>,
     pub shell_commands: Vec<CommandDef>,
@@ -766,9 +904,9 @@ impl IocRunConfig {
         };
 
         let bridge = crate::runtime::task::BlockingBridge::capture();
-        let (db, acf, shell_commands) = (self.db, self.acf, self.shell_commands);
+        let (db, shell_commands) = (self.db, self.shell_commands);
         let started = crate::runtime::task::run_on_main_thread(move || {
-            let shell = iocsh::IocShell::new_with_acf(db, bridge, acf);
+            let shell = iocsh::IocShell::new(db, bridge);
             for cmd in server_commands.into_iter().chain(shell_commands) {
                 shell.register(cmd);
             }
@@ -1020,7 +1158,6 @@ enum SoftMainEnd {
 fn soft_main_to_ioc_init(
     db: Arc<PvDatabase>,
     bridge: crate::runtime::task::BlockingBridge,
-    acf: access_security::AcfCell,
     startup_lines: &[String],
     startup_script: Option<&str>,
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
@@ -1031,7 +1168,7 @@ fn soft_main_to_ioc_init(
     // must be visible to the script exactly as it is to a later script line.
     let has_script = startup_script.is_some();
     if has_script || !startup_lines.is_empty() {
-        let shell = iocsh::IocShell::new_with_acf(db, bridge.clone(), acf);
+        let shell = iocsh::IocShell::new(db, bridge.clone());
         if let Err(e) = run_startup_phase(&shell, startup_lines, startup_script) {
             return SoftMainEnd::Failed(e);
         }
@@ -1139,9 +1276,7 @@ fn soft_main_to_ioc_init(
             Some(decision) => SoftMainEnd::NotRunning {
                 interactive: decision.interactive,
             },
-            None => SoftMainEnd::Failed(IocRunFailure::Startup(CaError::InvalidValue(
-                "iocBuild: asInit Failed.".into(),
-            ))),
+            None => SoftMainEnd::Failed(IocRunFailure::Startup(as_init_failed())),
         },
     }
 }
@@ -1161,7 +1296,6 @@ fn soft_main_to_ioc_init(
 async fn run_uninitialized_tail(
     db: Arc<PvDatabase>,
     bridge: crate::runtime::task::BlockingBridge,
-    acf: access_security::AcfCell,
     interactive: bool,
     mut cannot_proceed_rx: crate::runtime::sync::oneshot::Receiver<()>,
 ) -> Result<(), IocRunFailure> {
@@ -1176,7 +1310,7 @@ async fn run_uninitialized_tail(
     // This IS the process on this arm, so a `_main_` that will not start is a
     // boot failure and not something to carry on without.
     let rx = crate::runtime::task::run_on_main_thread(move || {
-        iocsh::IocShell::new_with_acf(db, bridge, acf).run_main_prompt()
+        iocsh::IocShell::new(db, bridge).run_main_prompt()
     })
     .map_err(|e| CaError::InvalidValue(format!("could not start the _main_ thread: {e}")))?;
 
@@ -1244,7 +1378,6 @@ struct ProtocolStart {
     bridge: crate::runtime::task::BlockingBridge,
     port: u16,
     tcp_port: Option<u16>,
-    acf: access_security::AcfCell,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     runner: ProtocolRunner,
 }
@@ -1360,7 +1493,6 @@ impl Drop for ArmedLifecycle {
 
 struct IocBuild {
     db: Arc<PvDatabase>,
-    acf: access_security::AcfCell,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     autosave_startup: Option<Arc<Mutex<AutosaveStartupConfig>>>,
     link_set_installers: Vec<LinkSetInstaller>,
@@ -1726,20 +1858,162 @@ impl BuildSequence {
         self.links = true;
     }
 
-    /// C `iocBuild_3` (`iocInit.c:201-207`): the states left through
-    /// `initHookAfterCaServerInit`, then `iocBuilt`, then
-    /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build
-    /// that fails before this leaves `iocBuilding`, as C's does.
-    pub(crate) fn finish(mut self) {
-        if self.walk.next < BUILD_HOOK_STATES.len() - 1 {
-            self.reach(InitHookState::AfterCaServerInit);
+    /// C `iocBuild` after [`ioc_build`] and `asInit` (`iocInit.c:194-207`,
+    /// `:222`): `initialProcess`, `dbInitServers` — which `iocBuildIsolated`
+    /// has none of (`:233-247`) — then `iocBuilt` and
+    /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build that
+    /// fails before `iocBuilt`, a server init among them, leaves
+    /// `iocBuilding`, as C's does.
+    pub(crate) async fn finish(
+        mut self,
+        db: &Arc<PvDatabase>,
+        server_inits: Vec<(&'static str, BoundServerInit)>,
+    ) -> CaResult<InitializedServers> {
+        self.reach(InitHookState::AfterScanInit);
+        initial_process(db);
+        self.reach(InitHookState::AfterInitialProcess);
+        let mut servers = InitializedServers::default();
+        if self.mode == BuildMode::Servers {
+            for (name, init) in server_inits {
+                servers.push(name, init().await?);
+            }
         }
+        self.reach(InitHookState::AfterCaServerInit);
         set_ioc_state(IocState::Built);
         self.reach(InitHookState::AfterIocBuilt);
         // Last, as C sets it after `iocBuild_3` returns (`iocInit.c:229`,
         // `:246`).
         lifecycle().mode = self.mode;
+        Ok(servers)
     }
+}
+
+/// What [`ioc_build`] reaches its init hook states through: one walk for
+/// every build, announcing for an IOC's `iocBuild` ([`BuildSequence`]) and
+/// not for an [`IocBuilder::build`](crate::server::ioc_builder::IocBuilder::build),
+/// which is none ([`BuildWalk`]).
+pub(crate) trait BuildSteps {
+    fn reach(&mut self, state: InitHookState);
+    fn ca_link_init(
+        &mut self,
+        db: &Arc<PvDatabase>,
+        installers: Vec<LinkSetInstaller>,
+    ) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl BuildSteps for BuildWalk {
+    fn reach(&mut self, state: InitHookState) {
+        self.until(state).for_each(drop);
+    }
+    async fn ca_link_init(&mut self, db: &Arc<PvDatabase>, installers: Vec<LinkSetInstaller>) {
+        db.ca_link_init();
+        install_link_sets(db, installers).await;
+    }
+}
+
+impl BuildSteps for BuildSequence {
+    fn reach(&mut self, state: InitHookState) {
+        BuildSequence::reach(self, state);
+    }
+    async fn ca_link_init(&mut self, db: &Arc<PvDatabase>, installers: Vec<LinkSetInstaller>) {
+        BuildSequence::ca_link_init(self, db, installers).await;
+    }
+}
+
+/// One step of a build's own, run after its init hook state is announced,
+/// as C's `initHookRegister` functions run inside `initHookAnnounce`. C's
+/// are `void` (`initHooks.h:162`), so a step reports its own failure and
+/// the build goes on.
+pub(crate) type BuildHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+/// Pass 1 of a builder's own save set, as C autosave's `reboot_restore`
+/// runs at `initHookAfterInitDatabase` (`initHooks.c:73-81`).
+pub(crate) async fn restore_save_set(db: &PvDatabase, path: &std::path::Path) {
+    if let Err(e) = autosave::restore_from_file(db, path, autosave::RestorePass::One).await {
+        crate::runtime::log::errlog_vprintf(format_args!(
+            "autosave restore warning: {} - {e}\n",
+            path.display()
+        ));
+    }
+}
+
+/// A build's own steps at the two states C autosave restores at:
+/// `initHookAfterInitDevSup` (pass 0) and `initHookAfterInitDatabase`
+/// (pass 1) (`iocInit.c:174`, `:181`), each run in its order.
+#[derive(Default)]
+pub(crate) struct BuildHooks {
+    pub(crate) after_init_dev_sup: Vec<BuildHook>,
+    pub(crate) after_init_database: Vec<BuildHook>,
+}
+
+/// C `iocBuild` from `dbCaLinkInit` through `scanInit`
+/// (`iocInit.c:153-186`, `:217`), the one sequence every build runs: an
+/// [`IocApplication`]'s, an
+/// [`IocBuilder`](crate::server::ioc_builder::IocBuilder)'s and the bare
+/// shell's. An IOC's build goes on to [`build_as_init`] and
+/// [`BuildSequence::finish`].
+///
+/// `open_links` runs `initDatabase`'s link passes; `err` is the building
+/// thread's stderr.
+pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
+    steps: &mut S,
+    db: &Arc<PvDatabase>,
+    installers: Vec<LinkSetInstaller>,
+    open_links: bool,
+    err: &E,
+    hooks: BuildHooks,
+) {
+    steps.reach(InitHookState::AfterCallbackInit);
+    // Every external link set is registered here, before any record
+    // initialises and before `setup_cp_links` opens a Passive CP holder's
+    // monitor, whose `resolve_external_pv` is a no-op for a link set not yet
+    // installed.
+    steps.ca_link_init(db, installers).await;
+    steps.reach(InitHookState::AfterInitDevSup);
+    for hook in hooks.after_init_dev_sup {
+        hook().await;
+    }
+    // A record's dset binds here, not at `dbLoadRecords`: a startup command
+    // after the load can configure the port it names (ADCore's
+    // `NDTimeSeriesConfigure` builds the `*_TS` port).
+    init_database(db, open_links, err).await;
+    steps.reach(InitHookState::AfterInitDatabase);
+    for hook in hooks.after_init_database {
+        hook().await;
+    }
+    db.scan_control().finish_dev_sup();
+    steps.reach(InitHookState::AfterFinishDevSup);
+    // Leaves scanning paused (`dbScan.c:199`) until `iocRun`'s `scanRun`.
+    scan_init(db).await;
+}
+
+/// C `iocBuild_2`'s `asInit()` (`iocInit.c:187-191`), after [`ioc_build`]'s
+/// `scanInit`, on `db`'s policy cell, which the IOC's servers enforce. `out` and `err`
+/// are the building thread's stdout and stderr. False when it failed, with
+/// C's two lines already on the errlog: the build ends there, in
+/// `iocBuilding`. Nothing here re-words the REASON: C `asInitFile` reports
+/// an unreadable or unparseable ACF itself and hands back only a status
+/// (`asLibRoutines.c:174-190`).
+#[must_use]
+pub(crate) fn build_as_init(db: &PvDatabase, out: &dyn Fn(&str), err: &dyn Fn(&str)) -> bool {
+    let as_init = crate::server::iocsh::as_init(db.acf(), err);
+    if let Some(message) = as_init.message() {
+        out(message);
+    }
+    if as_init.failed() {
+        crate::runtime::log::errlog_printf(&as_init_failed_message(
+            crate::runtime::log::errlog_console_paints(),
+        ));
+        return false;
+    }
+    true
+}
+
+/// What a build that stopped at [`build_as_init`] returns as an error, its
+/// lines already printed.
+pub(crate) fn as_init_failed() -> CaError {
+    CaError::InvalidValue("iocBuild: asInit Failed.".into())
 }
 
 /// The link-set half of C `dbCaLinkInit`: every external link set is
@@ -1885,24 +2159,24 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
 
 /// C `iocBuild` for the bare shell's `iocBuild`/`iocInit`: the record-load
 /// close, then [`initial_process`], inside [`BuildSequence`]. False when
-/// `iocBuild_1` refused. `out` is the building thread's stdout.
+/// `iocBuild_1` refused or `asInit` failed. `out` is the building thread's
+/// stdout.
 pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn(&str)) -> bool {
-    let Some(mut build) = BuildSequence::begin(out) else {
+    let Some(mut build) = BuildSequence::begin(&out) else {
         return false;
     };
-    build.reach(InitHookState::AfterCallbackInit);
-    build.ca_link_init(db, Vec::new()).await;
-    build.reach(InitHookState::AfterInitDevSup);
-    init_database(db, true, &|line| crate::stderr_println!("{line}")).await;
-    build.reach(InitHookState::AfterInitDatabase);
-    db.scan_control().finish_dev_sup();
-    build.reach(InitHookState::AfterFinishDevSup);
-    scan_init(db).await;
-    build.reach(InitHookState::AfterScanInit);
-    initial_process(db);
-    build.reach(InitHookState::AfterInitialProcess);
-    build.finish();
-    true
+    let err = |line: &str| crate::stderr_println!("{line}");
+    ioc_build(
+        &mut build,
+        db,
+        Vec::new(),
+        true,
+        &err,
+        BuildHooks::default(),
+    )
+    .await;
+    // With no hook and no server init, only `asInit` can stop the build.
+    build_as_init(db, &out, &err) && build.finish(db, Vec::new()).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -1924,7 +2198,7 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
     if ioc_run() != 0 {
         return false;
     }
-    run_after_ioc_running(ctx.db(), ctx.bridge(), ctx.acf(), Some(ctx));
+    run_after_ioc_running(ctx.db(), ctx.bridge(), Some(ctx));
     true
 }
 
@@ -1941,9 +2215,8 @@ fn run_and_drain(
     caller: Option<&crate::server::iocsh::registry::CommandContext>,
 ) {
     let db = built.db.clone();
-    let acf = built.protocol.acf.clone();
     put_lifecycle(IocLifecycle::Running(bridge.block_on(built.run())));
-    run_after_ioc_running(&db, bridge, &acf, caller);
+    run_after_ioc_running(&db, bridge, caller);
 }
 
 /// C `afterIocRunningHook` (`afterIocRunning.c:43-55`): each queued line
@@ -1957,7 +2230,6 @@ fn run_and_drain(
 fn run_after_ioc_running(
     db: &Arc<PvDatabase>,
     bridge: &crate::runtime::task::BlockingBridge,
-    acf: &access_security::AcfCell,
     caller: Option<&crate::server::iocsh::registry::CommandContext>,
 ) {
     use crate::runtime::log::{ANSI_ESC_GREEN, ANSI_ESC_RESET, ERL_ERROR};
@@ -1967,9 +2239,7 @@ fn run_after_ioc_running(
     };
     let mut shell = None;
     db.drain_after_ioc_running(|line| {
-        let shell = shell.get_or_insert_with(|| {
-            iocsh::IocShell::new_with_acf(db.clone(), bridge.clone(), acf.clone())
-        });
+        let shell = shell.get_or_insert_with(|| iocsh::IocShell::new(db.clone(), bridge.clone()));
         out(&[
             format!("{ANSI_ESC_GREEN}afterIocRunning:{ANSI_ESC_RESET} ").as_bytes(),
             &line,
@@ -2014,7 +2284,6 @@ impl IocBuild {
     async fn perform_build(self, out: impl Fn(&str), err: impl Fn(&str)) -> CaResult<BuildOutcome> {
         let Self {
             db,
-            acf,
             autosave_config,
             autosave_startup,
             link_set_installers,
@@ -2032,85 +2301,46 @@ impl IocBuild {
             (Vec::new(), Vec::new())
         };
 
-        // initHooks subsystem (C `iocInit.c` / `initHooks.c` parity).
-        //
-        // Autosave pass-0 / pass-1 restore are no longer hard-coded
-        // into the build flow: they are registered here as ordinary
-        // init hooks (C autosave registers `initHookAfterInitDevSup`
-        // for pass 0 and `initHookAfterInitDatabase` for pass 1).
-        // Any third-party `init_hook_register` callback also fires at
-        // the matching `init_hook_announce` point below. Because the
-        // restore work is async and the C-parity `InitHookFunction`
-        // is sync, autosave restores live in this local async-hook
-        // table; `announce` below fires *both* tables.
-        type AsyncHook = Box<
-            dyn FnOnce()
-                    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
-                + Send
-                + 'static,
-        >;
-        let mut lifecycle_hooks: Vec<(InitHookState, AsyncHook)> = Vec::new();
-
-        // Register pass-0 restore as an `AfterInitDevSup` hook.
+        // C autosave registers pass 0 for `initHookAfterInitDevSup` and
+        // pass 1 for `initHookAfterInitDatabase`; the restores are async, so
+        // they are this build's own steps at those states rather than
+        // `init_hook_register` callbacks.
+        let mut hooks = BuildHooks::default();
         {
             let db_p0 = db.clone();
             let files = pass0_files.clone();
-            lifecycle_hooks.push((
-                InitHookState::AfterInitDevSup,
-                Box::new(move || {
-                    Box::pin(async move {
-                        // `reboot_restore` logs its own failure, as C's.
-                        for item in &files {
-                            let _ =
-                                autosave::reboot_restore(&db_p0, item, autosave::RestorePass::Zero)
-                                    .await;
-                        }
-                    })
-                }),
-            ));
+            hooks.after_init_dev_sup.push(Box::new(move || {
+                Box::pin(async move {
+                    // `reboot_restore` logs its own failure, as C's.
+                    for item in &files {
+                        let _ = autosave::reboot_restore(&db_p0, item, autosave::RestorePass::Zero)
+                            .await;
+                    }
+                })
+            }));
         }
-        // Register pass-1 restore + SaveSetConfig restore as an
-        // `AfterInitDatabase` hook.
         {
             let db_p1 = db.clone();
             let files = pass1_files.clone();
             let cfg_path = autosave_config.as_ref().map(|(c, _)| c.save_path.clone());
-            lifecycle_hooks.push((
-                InitHookState::AfterInitDatabase,
-                Box::new(move || {
-                    Box::pin(async move {
-                        // `reboot_restore` logs its own failure, as C's.
-                        for item in &files {
-                            let _ =
-                                autosave::reboot_restore(&db_p1, item, autosave::RestorePass::One)
-                                    .await;
-                        }
-                        if let Some(path) = cfg_path {
-                            if let Err(e) = autosave::restore_from_file(
-                                &db_p1,
-                                &path,
-                                autosave::RestorePass::One,
-                            )
-                            .await
-                            {
-                                crate::runtime::log::errlog_vprintf(format_args!(
-                                    "autosave restore warning: {} - {e}\n",
-                                    path.display()
-                                ));
-                            }
-                        }
-                    })
-                }),
-            ));
+            hooks.after_init_database.push(Box::new(move || {
+                Box::pin(async move {
+                    // `reboot_restore` logs its own failure, as C's.
+                    for item in &files {
+                        let _ = autosave::reboot_restore(&db_p1, item, autosave::RestorePass::One)
+                            .await;
+                    }
+                    if let Some(path) = cfg_path {
+                        restore_save_set(&db_p1, &path).await;
+                    }
+                })
+            }));
         }
 
         // C registers these with `initHookRegister`, after autosave's.
         for hook in after_init_database_hooks {
-            let (db, acf) = (db.clone(), acf.clone());
-            lifecycle_hooks.push((
-                InitHookState::AfterInitDatabase,
-                Box::new(move || hook(db, acf)),
-            ));
+            let db = db.clone();
+            hooks.after_init_database.push(Box::new(move || hook(db)));
         }
 
         // C `iocBuild_1`. `IocLifecycle::Armed` is only ever the IOC's first
@@ -2119,116 +2349,15 @@ impl IocBuild {
             return Err(CaError::InvalidValue(build_refusal()));
         };
 
-        // Fire an init-hook state: the C-parity sync `init_hook_*`
-        // callbacks first, then the local async lifecycle hooks
-        // (autosave restore). Drains every lifecycle hook matching
-        // `state` out of the table so each fires exactly once.
-        macro_rules! announce {
-            ($state:expr) => {{
-                for state in build.until($state) {
-                    let mut i = 0;
-                    while i < lifecycle_hooks.len() {
-                        if lifecycle_hooks[i].0 == state {
-                            let (_, hook) = lifecycle_hooks.remove(i);
-                            hook().await;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-            }};
-        }
-        // C `scanInit` leaves the facility at `ctlPause` (`dbScan.c:199`)
-        // and `iocRun`'s `scanRun` is what starts it, so nothing an
-        // in-flight build wires up — an I/O Intr callback, a posted event
-        // — can process a record before `initHookAfterInterruptAccept`.
-        // A database's scan control is created paused, so the build has
-        // nothing to close.
         // Both of this IOC's access-security watchers spawn on the pool
         // `BuildSequence::begin`'s `callbackInit` just built (C `asCaStart`,
         // reached from `asInitCommon`, `asDbLib.c:147`). They are the reason
         // moving `background_init` alone changed nothing: the cell used to be
         // created watching, and that spawn built the pool before the script
         // ran.
-        access_security::start_acf_watchers(&db, &acf);
-        announce!(InitHookState::AfterCallbackInit);
-
-        // External link-set installers run at C `dbCaLinkInit`, before
-        // `initHookAfterCaLinkInit` is announced — so every external link set is
-        // registered on the database BEFORE `setup_cp_links` (Phase 2b,
-        // below) warms Passive CP/CPP holders. A link set registered later
-        // (e.g. inside the Phase-3 protocol runner) is too late: the warm's
-        // `resolve_external_pv` open path no-ops when no matching link set
-        // is installed, so a Passive holder of an external CP link never
-        // opens its monitor and never processes on a remote change. Each
-        // installer also yields its iocsh commands (`dbcaxr`, …),
-        // registered on the process's command table the moment they exist —
-        // C `iocshRegister` from a registrar reached by `initHookAfterCaLinkInit`.
-        // This is the point that made the table have to be one: the startup
-        // shell was constructed before this line, so a per-shell table could
-        // never carry these names into the script, however they were handed
-        // around afterwards.
-        build.ca_link_init(&db, link_set_installers).await;
-        announce!(InitHookState::AfterCaLinkInit);
-
-        announce!(InitHookState::AfterInitDrvSup);
-        announce!(InitHookState::AfterInitRecSup);
-
-        // Phase 2b: iocInit. C order is initDevSup() → initHookAfterInitDevSup
-        // (autosave pass 0) → initDatabase() (per-record init_record, where
-        // devMotorAsyn's init_controller runs).
-        //
-        // C's `initDatabase` runs HERE, as a whole-database pass that binds each
-        // record's dset and only then runs its `init_record`
-        // (`drain_deferred_record_inits` → per record `attach_device_support`
-        // ahead of `run_init_pass0`). The record was published at
-        // `dbLoadRecords` but its init deferred to this point, because a
-        // record's device-support PORT can be configured by a startup command
-        // AFTER the `dbLoadRecords` that created it (ADCore's
-        // `NDTimeSeriesConfigure` builds the `*_TS` port), so binding the dset
-        // at load would bind it against a port that does not exist yet. The
-        // pass runs before `setup_io_intr` (C's `scanInit`) so a dset is bound
-        // before I/O Intr wiring reads it. A pass0-restored field still lands as
-        // a plain pre-init field write (C dbPut before init_record): this hook
-        // fires before the startup script's `iocInit` line, and the records it
-        // restores were loaded before that.
-        announce!(InitHookState::AfterInitDevSup);
-
-        // C: initDatabase() then initHookAfterInitDatabase (autosave
-        // pass 1). The registered hook performs pass-1 + SaveSetConfig
-        // restore.
-        //
-        // The `iocInit` barrier runs as part of initDatabase: every record the
-        // startup script loaded now exists, so the link-status classifications
-        // queued during the load run here, against the complete database. A
-        // no-op when the script already spelled `iocInit` out.
-        init_database(&db, true, &err).await;
-        announce!(InitHookState::AfterInitDatabase);
-        db.scan_control().finish_dev_sup();
-        announce!(InitHookState::AfterFinishDevSup);
-        scan_init(&db).await;
-
-        // C `iocBuild_2` (`iocInit.c:186-191`): `scanInit()`, then `asInit()`,
-        // then `initHookAfterScanInit`. THIS is the second caller of
-        // `asInitCommon`, and the port had only the iocsh command — so
-        // `softioc-rs` queued a literal `asInit` line to stand in for it,
-        // which ran before the startup script rather than after it and left
-        // an `st.cmd` that names its own ACF with access security off.
-        //
-        // A non-zero `asInit` fails the build in C, and the two lines it then
-        // writes are [`as_init_failed_message`]. Nothing here re-words the
-        // REASON: C `asInitFile` reports an unreadable or unparseable ACF
-        // itself, on stderr, and hands `asInitCommon` only a status
-        // (`asLibRoutines.c:174-190`), which is why `as_init` returns an
-        // outcome and not a message.
-        let as_init = crate::server::iocsh::as_init(&acf, &err);
-        if let Some(message) = as_init.message() {
-            out(message);
-        }
-        if as_init.failed() {
-            crate::runtime::log::errlog_printf(&as_init_failed_message(
-                crate::runtime::log::errlog_console_paints(),
-            ));
+        access_security::start_acf_watchers(&db);
+        ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
+        if !build_as_init(&db, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
             // does — and a non-zero `iocInit()` is REPORTED, not fatal:
             // C `softMain.cpp:239-243` prints one line and falls through to
@@ -2246,39 +2375,26 @@ impl IocBuild {
             return Ok(BuildOutcome::AsInitFailed);
         }
 
-        announce!(InitHookState::AfterScanInit);
-
-        // Phase 2b.6: process PINI=YES records BEFORE the protocol
-        // runner can accept client connections (H2 — match C's
-        // iocBuild ordering: initialProcess() runs inside iocBuild,
-        // before iocRun starts the CA server). Without this, a CA
-        // client connecting in the first moments after IOC start
-        // could `caget` a PINI record's UDF/default value instead of
-        // its processed value. C guarantees this cannot happen.
-        initial_process(&db);
-        announce!(InitHookState::AfterInitialProcess);
+        // C `dbInitServers()` (`iocInit.c:222`): each server binds there, so
+        // a port it cannot have fails this build and no later `st.cmd` line
+        // runs. Started by the runner at `iocRun`.
+        let args = ServerInitArgs {
+            port: protocol.port,
+            tcp_port: protocol.tcp_port,
+        };
+        let server_inits = server_inits
+            .into_iter()
+            .map(|(name, init)| (name, Box::new(move || init(args)) as BoundServerInit))
+            .collect();
+        // PINI=YES runs in here, before the runner can accept a client, so
+        // no `caget` in the IOC's first moments reads a PINI record's UDF.
+        let servers = build.finish(&db, server_inits).await?;
 
         // The manager the script's first `create_*_set` started, if one ran
         // before `iocInit`; C has no save task until then.
         let autosave_manager = autosave_startup
             .as_ref()
             .and_then(|config| config.lock().unwrap().manager.clone());
-
-        // C `dbInitServers()` (`iocInit.c:222`): each server binds here, so a
-        // port it cannot have fails this build and no later `st.cmd` line
-        // runs. Started by the runner at `iocRun`.
-        let mut servers = InitializedServers::default();
-        let args = ServerInitArgs {
-            port: protocol.port,
-            tcp_port: protocol.tcp_port,
-        };
-        for (name, init) in server_inits {
-            servers.push(name, init(args).await?);
-        }
-        announce!(InitHookState::AfterCaServerInit);
-        // C `iocBuild` ends here, and the IOC is quiescent — `iocBuilt` is
-        // the state `iocRun` below is legal from.
-        build.finish();
 
         Ok(BuildOutcome::Built(Box::new(BuiltIoc {
             db,
@@ -2344,7 +2460,6 @@ impl BuiltIoc {
             bridge,
             port,
             tcp_port,
-            acf,
             autosave_config,
             runner,
         } = protocol;
@@ -2352,7 +2467,6 @@ impl BuiltIoc {
             db,
             port,
             tcp_port,
-            acf,
             autosave_config,
             autosave_manager,
             // Retained for the runners that build an `IocRunConfig` by hand
@@ -2410,10 +2524,7 @@ pub struct IocApplication {
     /// discovery port". Set via [`Self::tcp_port`] or the
     /// `EPICS_CAS_SERVER_PORT` env var (resolved at run time).
     tcp_port: Option<u16>,
-    device_factories: HashMap<String, DeviceSupportFactory>,
-    dynamic_device_factory: Option<DynamicDeviceSupportFactory>,
-    record_factories: HashMap<String, super::RecordFactory>,
-    subroutine_registry: HashMap<String, Arc<Subroutine>>,
+    registrations: Registrations,
     acf: Option<access_security::AccessSecurityConfig>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     autosave_startup: Option<Arc<Mutex<AutosaveStartupConfig>>>,
@@ -2436,14 +2547,6 @@ pub struct IocApplication {
     inline_records: Vec<(String, Box<dyn Record>)>,
     /// Callbacks invoked after iocInit completes (e.g., start pollers).
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// Async external link-set installers (CA links via `epics-ca-rs`'s
-    /// `calink`, PVA links via the bridge's `pvalink`). Fired at C
-    /// `dbCaLinkInit` in [`Self::run`] — before `setup_cp_links`
-    /// — so a Passive holder of an external CP link warms at iocInit.
-    link_set_installers: Vec<LinkSetInstaller>,
-    /// The link types those installers serve ([`Self::register_link_type`]),
-    /// declared on the database the moment it exists.
-    json_link_types: Vec<String>,
     /// Async `initHookAfterInitDatabase` consumers
     /// ([`Self::register_after_init_database`]).
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
@@ -2457,29 +2560,12 @@ pub struct IocApplication {
 
 impl IocApplication {
     pub fn new() -> Self {
-        // No context-free built-in device support: every base builtin
-        // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the record's
-        // INST_IO `INP`/`OUT`, which only the dynamic factory's
-        // `DeviceSupportContext` carries — so all base builtins are dispatched
-        // below, and this static map starts empty (users register their own
-        // context-free device support into it via `register_device_support`).
-        let device_factories: HashMap<String, DeviceSupportFactory> = HashMap::new();
         Self {
             // SERVER-side port: caservertask.c:492-499 honours
             // EPICS_CAS_SERVER_PORT > EPICS_CA_SERVER_PORT > 5064.
             port: cas_server_port(),
             tcp_port: None,
-            device_factories,
-            // The base built-in device support — all needing the runtime
-            // context (INP/OUT). Pre-registered as the base of the
-            // dynamic-factory chain so a user's
-            // `register_dynamic_device_support` factory takes priority and
-            // falls through to here.
-            dynamic_device_factory: Some(Box::new(
-                crate::server::builtin_devices::builtin_dynamic_factory,
-            )),
-            record_factories: HashMap::new(),
-            subroutine_registry: HashMap::new(),
+            registrations: Registrations::default(),
             acf: None,
             autosave_config: None,
             autosave_startup: None,
@@ -2489,8 +2575,6 @@ impl IocApplication {
             inline_pvs: Vec::new(),
             inline_records: Vec::new(),
             after_init_hooks: Vec::new(),
-            link_set_installers: Vec::new(),
-            json_link_types: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
             server_inits: Vec::new(),
@@ -2525,9 +2609,8 @@ impl IocApplication {
     where
         F: Fn() -> Box<dyn DeviceSupport> + Send + Sync + 'static,
     {
-        crate::server::record::register_device_object_row(record_type, devsup);
-        self.device_factories
-            .insert(devsup.choice.to_string(), Box::new(factory));
+        self.registrations
+            .device_support(record_type, devsup, factory);
         self
     }
 
@@ -2549,16 +2632,7 @@ impl IocApplication {
     where
         F: Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static,
     {
-        for (record_type, rows) in devices {
-            crate::server::record::register_device_menu(record_type, rows);
-        }
-        if let Some(existing) = self.dynamic_device_factory.take() {
-            self.dynamic_device_factory = Some(Box::new(move |ctx: &DeviceSupportContext| {
-                factory(ctx).or_else(|| existing(ctx))
-            }));
-        } else {
-            self.dynamic_device_factory = Some(Box::new(factory));
-        }
+        self.registrations.dynamic_device_support(devices, factory);
         self
     }
 
@@ -2640,13 +2714,7 @@ impl IocApplication {
         F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Vec<CommandDef>> + Send + 'static,
     {
-        assert!(
-            !self.json_link_types.iter().any(|k| k == key),
-            "link type '{key}' already has its link set installer"
-        );
-        self.json_link_types.push(key.to_string());
-        self.link_set_installers
-            .push(Box::new(move |db| Box::pin(installer(db))));
+        self.registrations.link_type(key, installer);
         self
     }
 
@@ -2686,11 +2754,11 @@ impl IocApplication {
     /// aborts before any scan or PINI.
     pub fn register_after_init_database<F, Fut>(mut self, hook: F) -> Self
     where
-        F: FnOnce(Arc<PvDatabase>, access_security::AcfCell) -> Fut + Send + 'static,
+        F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         self.after_init_database_hooks
-            .push(Box::new(move |db, acf| Box::pin(hook(db, acf))));
+            .push(Box::new(move |db| Box::pin(hook(db))));
         self
     }
 
@@ -2742,9 +2810,7 @@ impl IocApplication {
     where
         F: Fn() -> Box<dyn Record> + Send + Sync + 'static,
     {
-        let factory: super::RecordFactory = Box::new(factory);
-        super::db_loader::snapshot_declared_fields(type_name, &factory);
-        self.record_factories.insert(type_name.to_string(), factory);
+        self.registrations.record_type(type_name, factory);
         self
     }
 
@@ -2755,18 +2821,16 @@ impl IocApplication {
     where
         F: Fn(&mut dyn Record) -> CaResult<i64> + Send + Sync + 'static,
     {
-        self.subroutine_registry.insert(
-            name.to_string(),
-            Arc::new(Subroutine::Plain(Box::new(func))),
-        );
+        self.registrations
+            .subroutine(name, Subroutine::Plain(Box::new(func)));
         self
     }
 
     /// [`Self::register_subroutine`] for a routine that also needs its
     /// record's name, `dpvt` or database ([`Subroutine::Context`]).
     pub fn register_context_subroutine(mut self, name: &str, func: ContextSubroutineFn) -> Self {
-        self.subroutine_registry
-            .insert(name.to_string(), Arc::new(Subroutine::Context(func)));
+        self.registrations
+            .subroutine(name, Subroutine::Context(func));
         self
     }
 
@@ -2939,10 +3003,7 @@ impl IocApplication {
         let Self {
             port,
             tcp_port,
-            device_factories,
-            dynamic_device_factory,
-            record_factories,
-            mut subroutine_registry,
+            mut registrations,
             acf,
             autosave_config,
             autosave_startup,
@@ -2952,35 +3013,23 @@ impl IocApplication {
             inline_pvs,
             inline_records,
             after_init_hooks,
-            link_set_installers,
-            json_link_types,
             after_init_database_hooks,
             ioc_init_gate,
             server_inits,
         } = self;
-        for key in &json_link_types {
-            db.declare_link_type(key);
-        }
 
-        // The IOC's single live policy cell, created BEFORE the startup
-        // script runs so the script's `asInit` and the servers built
-        // afterwards observe the same store (upstream issue #667
-        // adjacent: a config that only lands in a shell-local copy is
-        // access security silently OFF).
-        // The cell only. Its two watcher tasks — the ASG `INP*` monitor and
-        // the HAG DNS refresher — run on the callback pool, so starting them
-        // here would build that pool before the script's first line and take
-        // `callbackSetQueueSize` away from it; `perform_build` starts them at
-        // C's `callbackInit` point instead. Nothing serves this database
-        // until Phase 3, so the unwatched window is not one in which a
-        // client can hold a stale grant.
-        let acf = access_security::new_acf_cell(acf);
-
-        // Register record type factories with global registry so dbLoadRecords
-        // (called from st.cmd) can find them. This bridges the injected factories
-        // to the global registry that the iocsh dbLoadRecords command uses.
-        for (name, factory) in record_factories {
-            super::db_loader::register_record_type(&name, factory);
+        // The configured ACF goes into the IOC's own cell BEFORE the startup
+        // script runs, as C's `asActive` set before `iocInit`: the build's
+        // `asInit` finds it active, and the script's `asInit` and the servers
+        // reach the same cell through the database. Its two watcher tasks run
+        // on the callback pool, so `perform_build` starts them at C's
+        // `callbackInit` point and not here, where they would build that pool
+        // before the script's first line and take `callbackSetQueueSize` away
+        // from it. Nothing serves this database until Phase 3, so the
+        // unwatched window is not one in which a client can hold a stale
+        // grant.
+        if let Some(config) = acf {
+            db.acf().store(Some(Arc::new(config)));
         }
 
         // Register autosave startup commands if configured
@@ -2989,20 +3038,8 @@ impl IocApplication {
             commands.extend(cmds);
             // C asSupport.dbd's `configMenuRegistrar`.
             for (name, func) in crate::server::autosave::config_menu::subroutines(config.clone()) {
-                subroutine_registry
-                    .entry(name.to_string())
-                    .or_insert_with(|| Arc::new(Subroutine::Context(func)));
+                registrations.default_subroutine(name, Subroutine::Context(func));
             }
-        }
-
-        // C has every command registered before it reads a script: the
-        // registrars run from `registerRecordDeviceDriver` and `dbLoadDatabase`,
-        // which softMain calls before `iocsh(st.cmd)` (`softMain.cpp:181-232`).
-        // One registration onto the one table, so each of the shells below —
-        // the script's, the `afterIocRunning` queue's, the interactive tail's,
-        // the protocol runner's — has the name without being handed it.
-        for cmd in commands {
-            iocsh::register_command(cmd);
         }
 
         // C's device support table and its function registry are
@@ -3015,11 +3052,27 @@ impl IocApplication {
         // afterwards, in a second whole-database pass, is exactly what let
         // every record type's `init_record` run the tail C's early returns
         // skip.
-        db.install_device_support_resolver(device_support_resolver(
-            device_factories,
-            dynamic_device_factory,
-        ));
-        db.install_subroutine_registry(subroutine_registry).await;
+        let Installed {
+            record_factories,
+            link_set_installers,
+        } = registrations.install(&db).await;
+
+        // Register record type factories with global registry so dbLoadRecords
+        // (called from st.cmd) can find them. This bridges the injected factories
+        // to the global registry that the iocsh dbLoadRecords command uses.
+        for (name, factory) in record_factories {
+            super::db_loader::register_record_type(&name, factory);
+        }
+
+        // C has every command registered before it reads a script: the
+        // registrars run from `registerRecordDeviceDriver` and `dbLoadDatabase`,
+        // which softMain calls before `iocsh(st.cmd)` (`softMain.cpp:181-232`).
+        // One registration onto the one table, so each of the shells below —
+        // the script's, the `afterIocRunning` queue's, the interactive tail's,
+        // the protocol runner's — has the name without being handed it.
+        for cmd in commands {
+            iocsh::register_command(cmd);
+        }
 
         // Add inline PVs then inline records — `IocBuilder::build`'s order
         // for the same two sources, and before the script for C's reason:
@@ -3041,7 +3094,6 @@ impl IocApplication {
         arm_build(
             IocBuild {
                 db: db.clone(),
-                acf: acf.clone(),
                 autosave_config: autosave_config.clone(),
                 autosave_startup,
                 link_set_installers,
@@ -3060,7 +3112,6 @@ impl IocApplication {
                     bridge: bridge.clone(),
                     port,
                     tcp_port,
-                    acf: acf.clone(),
                     autosave_config,
                     runner: Box::new(move |config| Box::pin(protocol_runner(config))),
                 },
@@ -3085,12 +3136,11 @@ impl IocApplication {
         // `iocInit` runs have all returned. On a thread, not this task,
         // because iocsh commands `block_on`, which panics inside the runtime.
         let soft_main = {
-            let (db, bridge, acf) = (db.clone(), bridge.clone(), acf.clone());
+            let (db, bridge) = (db.clone(), bridge.clone());
             crate::runtime::task::run_on_main_thread(move || {
                 soft_main_to_ioc_init(
                     db,
                     bridge,
-                    acf,
                     &startup_lines,
                     startup_script.as_deref(),
                     ioc_init_gate,
@@ -3116,7 +3166,7 @@ impl IocApplication {
             SoftMainEnd::Running(running) => running.server,
             SoftMainEnd::NotRunning { interactive } => {
                 let ended =
-                    run_uninitialized_tail(db, bridge, acf, interactive, cannot_proceed_rx).await;
+                    run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx).await;
                 // An `iocInit` typed at the prompt started a runner, which
                 // queues a prompt of its own; stopped and joined here, it can
                 // queue none after `_prompt` closes.
@@ -5166,8 +5216,7 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        initial_process(&db);
-        build.finish();
+        build.finish(&db, Vec::new()).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
         drop(db);
@@ -5191,24 +5240,28 @@ mod lifecycle_tests {
 
     /// A bare build in `mode`, run, then shut down.
     async fn build_run_and_shut_down(mode: BuildMode) {
+        build_run_and_shut_down_on(&Arc::new(PvDatabase::new()), mode).await;
+    }
+
+    /// [`build_run_and_shut_down`] of the IOC whose database is `db`.
+    async fn build_run_and_shut_down_on(db: &Arc<PvDatabase>, mode: BuildMode) {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
-        let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
-        build.ca_link_init(&db, Vec::new()).await;
-        initial_process(&db);
-        build.finish();
+        build.ca_link_init(db, Vec::new()).await;
+        build.finish(db, Vec::new()).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }
 
-    /// `asInit`'s `firstTime` across a shutdown, for `mode`.
+    /// `asInit`'s `firstTime` on an IOC's cell across that IOC's shutdown, for
+    /// `mode`.
     async fn as_init_after_a_shutdown(mode: BuildMode) -> crate::server::iocsh::AsInitOutcome {
         use crate::server::iocsh::{AsInitOutcome, as_init};
-        let acf = crate::server::access_security::new_acf_cell(None);
-        assert_eq!(as_init(&acf, &|_| {}), AsInitOutcome::NeverEnabled);
-        assert_eq!(as_init(&acf, &|_| {}), AsInitOutcome::NotActive);
-        build_run_and_shut_down(mode).await;
-        as_init(&acf, &|_| {})
+        let db = Arc::new(PvDatabase::new());
+        assert_eq!(as_init(db.acf(), &|_| {}), AsInitOutcome::NeverEnabled);
+        assert_eq!(as_init(db.acf(), &|_| {}), AsInitOutcome::NotActive);
+        build_run_and_shut_down_on(&db, mode).await;
+        as_init(db.acf(), &|_| {})
     }
 
     /// C `asShutdown` (`iocInit.c:754`, `asDbLib.c:157-164`): an isolated

@@ -3992,7 +3992,7 @@ impl PvDatabase {
         let gate = super::FrameGate::of_instance(self, &rec);
         let frame = gate.frame(&rec);
         if field_put {
-            super::field_io::check_put_disabled(&frame.read(), &field)
+            self.check_put_field_entry(&rec, at.field(), &frame.read(), &field)
                 .map_err(|e| DbStatus::of_error(&e))?;
         }
         let to = super::field_io::PutTarget {

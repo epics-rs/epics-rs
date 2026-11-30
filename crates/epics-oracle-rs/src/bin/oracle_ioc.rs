@@ -220,16 +220,11 @@ async fn serve_ca(
     port: u16,
     servers: &mut InitializedServers,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = CaServerBuilder::serving(
-        db,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    )
-    .port(port)
-    .bound_at_init(servers)
-    .build()
-    .await?;
+    let server = CaServerBuilder::serving(db, None, None)
+        .port(port)
+        .bound_at_init(servers)
+        .build()
+        .await?;
     announce("ORACLE_IOC_PORT", server.udp_port())?;
     server.run().await?;
     Ok(())
@@ -250,12 +245,7 @@ async fn serve_ca(
     let sockets = servers
         .take::<RsrvSockets>(RSRV_SERVER)
         .ok_or_else(|| format!("rsrv_init bound no CA sockets on port {port}"))?;
-    let serving = BlockingCaServing::serve(
-        sockets,
-        db,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        Arc::new(ServerStats::default()),
-    )?;
+    let serving = BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default()))?;
     epics_base_rs::server::db_server::announce_serving(RSRV_SERVER);
     announce("ORACLE_IOC_PORT", serving.udp_port())?;
     epics_base_rs::runtime::task::spawn_blocking(move || serving.join()).await??;
@@ -277,13 +267,7 @@ async fn serve_ca(
 /// would here produce a silently misattributed reading, which is the one
 /// outcome this harness exists to never produce.
 async fn serve_pva(db: Arc<PvDatabase>, port: u16) -> Result<(), Box<dyn std::error::Error>> {
-    let server = PvaServer::from_parts(
-        db,
-        Some(port),
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, Some(port), None, None);
 
     // Announce from a side task rather than by racing the server future: a
     // healthy `run_reporting` never returns, and selecting on it would drop

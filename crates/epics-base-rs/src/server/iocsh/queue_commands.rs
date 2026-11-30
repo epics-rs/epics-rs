@@ -97,24 +97,6 @@ fn queue_stats_table(count_column: &str, rows: &[(&str, CallbackQueueStats)]) ->
     out
 }
 
-/// The first positional argument as C's `args[0].ival`: an omitted
-/// `iocshArgInt` reaches the handler as 0.
-fn ival(args: &[ArgValue], index: usize) -> i64 {
-    match args.get(index) {
-        Some(ArgValue::Int(n)) => *n,
-        _ => 0,
-    }
-}
-
-/// The same for an `iocshArgString`: C's `args[n].sval` is NULL when the
-/// argument was omitted, and `scanRateThreads` prints `''` for it.
-fn sval(args: &[ArgValue], index: usize) -> std::borrow::Cow<'_, str> {
-    match args.get(index) {
-        Some(ArgValue::String(s)) => s.to_str_lossy(),
-        _ => "".into(),
-    }
-}
-
 /// C `callbackParallelThreads`'s count arithmetic (`callback.c:167-171`):
 /// a negative count is relative to the CPU count, zero means
 /// `callbackParallelThreadsDefault`, and the result floors at 1.
@@ -290,7 +272,8 @@ fn cmd_scan_rate_threads() -> CommandDef {
                 ctx.eprintln(SCAN_RATE_ALREADY_INIT);
                 return Ok(CommandOutcome::Failed);
             }
-            let rate = sval(args, 0);
+            // C prints `''` for an omitted (NULL) rate.
+            let rate = sval(args, 0).map_or("".into(), |s| s.to_str_lossy());
             let Some(ind) = pending_index_of(&rate)
                 .filter(|index| *index >= SCAN_1ST_PERIODIC)
                 .map(|index| (index - SCAN_1ST_PERIODIC) as usize)

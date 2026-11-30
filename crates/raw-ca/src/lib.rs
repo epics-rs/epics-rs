@@ -84,14 +84,8 @@ const FRAME_BUDGET: usize = 64;
 pub fn start_server(
     db: Arc<PvDatabase>,
 ) -> (Arc<BlockingCaServer>, SocketAddr, thread::JoinHandle<()>) {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db,
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral loopback port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).expect("bind ephemeral loopback port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));

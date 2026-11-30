@@ -119,13 +119,7 @@ async fn the_search_answers_the_record_and_field_prefix_as_softiocpvx() {
     db.add_record("SI", Box::new(StringinRecord::new("s")))
         .await
         .unwrap();
-    let server = PvaServer::from_parts(
-        db,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, None, None, None);
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
     // The kernel picks the port and the server reports it: no number is

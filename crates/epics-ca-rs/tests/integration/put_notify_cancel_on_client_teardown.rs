@@ -226,14 +226,8 @@ fn on_blocking_server(case: fn(SocketAddr, &PvDatabase)) {
     epics_base_rs::runtime::task::block_on_sync(db.add_record(PV, Box::new(BusyRecord::default())))
         .expect("no async runtime on this thread")
         .expect("add_record");
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            db.clone(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", db.clone()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

@@ -100,14 +100,8 @@ fn seed_db() -> Arc<PvDatabase> {
 
 /// The blocking driver — the one RTEMS runs.
 fn against_blocking(script: &[Vec<u8>]) -> Outcome {
-    let server = Arc::new(
-        BlockingCaServer::bind(
-            "127.0.0.1:0",
-            seed_db(),
-            epics_base_rs::server::access_security::new_acf_cell(None),
-        )
-        .expect("bind ephemeral port"),
-    );
+    let server =
+        Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db()).expect("bind ephemeral port"));
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());

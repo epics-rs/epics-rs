@@ -32,13 +32,7 @@ async fn an_aborted_run_task_releases_both_ports() {
     }
     let db = Arc::new(PvDatabase::new());
     db.add_pv("LIFE:X", EpicsValue::Double(1.0)).await.unwrap();
-    let server = PvaServer::from_parts(
-        db,
-        None,
-        epics_base_rs::server::access_security::new_acf_cell(None),
-        None,
-        None,
-    );
+    let server = PvaServer::from_parts(db, None, None, None);
     let (tx, mut rx) = watch::channel(None);
     let run = tokio::spawn(async move { server.run_reporting(Some(tx)).await });
     let report = loop {

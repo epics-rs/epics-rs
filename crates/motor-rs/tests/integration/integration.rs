@@ -117,7 +117,10 @@ async fn test_full_move_via_mailbox() {
 
 #[tokio::test]
 async fn test_stop_during_move() {
-    let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(SimMotor::new()));
+    // The move ends only on a stop.
+    let (held, _) = crate::common::held_move::HeldMove::new();
+    let held = Arc::new(Mutex::new(held));
+    let motor: Arc<Mutex<dyn AsynMotor>> = held.clone();
     let mut setup = make_builder(motor).build();
 
     setup.device_support.init(&mut setup.record).unwrap();
@@ -127,7 +130,7 @@ async fn test_stop_during_move() {
     setup.record.process().unwrap();
     setup.device_support.write(&mut setup.record).unwrap();
 
-    // Start a slow move (velocity=1, target=50 → 50s)
+    // Start a move
     setup
         .record
         .put_field("VELO", EpicsValue::Double(1.0))
@@ -165,9 +168,12 @@ async fn test_stop_during_move() {
     .await;
 
     assert!(reached, "DMOV should become true after stop");
-    assert!(
-        setup.record.pos().rbv < 50.0,
-        "motor should not have reached target"
+    // The axis counts steps; RBV is steps × MRES.
+    let stopped = held.lock().unwrap().position() * 0.001;
+    assert_eq!(
+        setup.record.pos().rbv,
+        stopped,
+        "RBV reads where the stop left the axis"
     );
 
     let _ = setup.poll_cmd_tx.send(PollCommand::Shutdown).await;

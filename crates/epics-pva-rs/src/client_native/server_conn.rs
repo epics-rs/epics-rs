@@ -283,18 +283,73 @@ pub struct ServerConn {
     /// `route_frame`. Connection-level `bytes_rx`/`bytes_tx` stay the socket
     /// aggregate — the per-channel counters are a subset, exactly as pvxs
     /// keeps both `Connection::statTx` and `Channel::statTx`.
-    chan_stats: Arc<DashMap<u32, ChanStat>>,
+    chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
 }
 
-/// Per-channel byte counters tracked on a [`ServerConn`], keyed by the
-/// server-assigned SID. Mirrors pvxs `Channel::statTx` / `statRx` +
-/// `Channel::name` (the fields `Context::report` copies into each
-/// `Report::Channel`, src/client.cpp:495-496).
+/// A channel's byte counters and PV name: pvxs `Channel::statTx` /
+/// `statRx` + `Channel::name`, which `Context::report` copies into each
+/// `Report::Channel` (src/client.cpp:495-496). The [`Channel`] owns it and
+/// a [`ServerConn`] holds it only while the channel is on its SID, so the
+/// counts outlive a reconnect as pvxs's `Channel` members do.
+///
+/// [`Channel`]: super::channel::Channel
 #[derive(Debug)]
-struct ChanStat {
+pub(crate) struct ChanStat {
     name: String,
     rx: AtomicU64,
     tx: AtomicU64,
+}
+
+impl ChanStat {
+    pub(crate) fn new(name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.to_owned(),
+            rx: AtomicU64::new(0),
+            tx: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn count_tx(&self, len: u64) {
+        self.tx.fetch_add(len, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_rx(&self, len: u64) {
+        self.rx.fetch_add(len, Ordering::Relaxed);
+    }
+}
+
+/// Op frames for several channels on one circuit, sent as one write.
+/// Once the write is enqueued each frame counts against its own channel:
+/// pvxs counts every op it enqueues, however many leave in one write
+/// (`clientget.cpp:321`).
+#[must_use = "a batch sends nothing until `send`"]
+pub(crate) struct ChannelBatch {
+    server: Arc<ServerConn>,
+    frames: Vec<u8>,
+    lens: Vec<(u32, u64)>,
+}
+
+impl ChannelBatch {
+    pub(crate) fn new(server: Arc<ServerConn>) -> Self {
+        Self {
+            server,
+            frames: Vec::new(),
+            lens: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, sid: u32, frame: &[u8]) {
+        self.lens.push((sid, frame.len() as u64));
+        self.frames.extend_from_slice(frame);
+    }
+
+    pub(crate) fn send(self) -> PvaResult<()> {
+        self.server.send_sync(self.frames)?;
+        for (sid, len) in self.lens {
+            self.server.count_chan_tx(sid, len);
+        }
+        Ok(())
+    }
 }
 
 // NOTE: ServerConn intentionally does NOT have a Drop impl that fires
@@ -800,7 +855,7 @@ impl ServerConn {
         let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
         let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
             Arc::new(DashMap::new());
-        let chan_stats: Arc<DashMap<u32, ChanStat>> = Arc::new(DashMap::new());
+        let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
 
         // Writer task
         let cancel_writer = cancel.clone();
@@ -1040,9 +1095,8 @@ impl ServerConn {
             // no further DATA frames will reference it. Keeps the reader the
             // single owner of this map's lifecycle on teardown.
             op_introspection_reader.clear();
-            // pvxs drops the per-channel counters with the connection
-            // (Channel objects are torn down on disconnect); clear them so
-            // a reconnect's fresh SIDs start from zero.
+            // pvxs empties `chanBySID` with the connection; each channel
+            // keeps its own counters for the next circuit.
             chan_stats_reader.clear();
         });
 
@@ -1167,25 +1221,20 @@ impl ServerConn {
         }
     }
 
-    /// Register a channel's PV name under its server-assigned SID so this
-    /// connection can attribute per-channel byte traffic for
-    /// `PvaClient::report` (pvxs adds the channel to `conn->chanBySID`,
-    /// src/client.cpp:495). Idempotent: re-registering the same SID refreshes
-    /// the name and keeps existing counters.
-    pub fn register_channel(&self, sid: u32, name: &str) {
-        self.chan_stats.entry(sid).or_insert_with(|| ChanStat {
-            name: name.to_owned(),
-            rx: AtomicU64::new(0),
-            tx: AtomicU64::new(0),
-        });
+    /// Put a channel's counters under its server-assigned SID so this
+    /// connection attributes the channel's op traffic to it and
+    /// `PvaClient::report` lists it (pvxs `conn->chanBySID[sid]`,
+    /// clientconn.cpp:392).
+    pub(crate) fn register_channel(&self, sid: u32, stats: &Arc<ChanStat>) {
+        self.chan_stats.insert(sid, Arc::clone(stats));
     }
 
-    /// Drop a channel's per-channel counters when it leaves this
-    /// connection (reconnect to a different server, explicit close, or a
-    /// server-initiated DESTROY_CHANNEL). pvxs removes the channel from
-    /// `chanBySID` on the same transitions.
-    pub fn unregister_channel(&self, sid: u32) {
-        self.chan_stats.remove(&sid);
+    /// Take a channel's counters off `sid` when it leaves this connection.
+    /// The counters stay with the channel; an entry another channel has
+    /// since registered under a reused SID is left alone.
+    pub(crate) fn unregister_channel(&self, sid: u32, stats: &Arc<ChanStat>) {
+        self.chan_stats
+            .remove_if(&sid, |_, s| Arc::ptr_eq(s, stats));
     }
 
     /// Per-channel `(name, sid, bytes_rx, bytes_tx)` snapshot for
@@ -1259,8 +1308,8 @@ impl ServerConn {
         self.send_sync(frame)
     }
 
-    /// Like [`Self::send_sync`] but attributes the frame's wire length to
-    /// the channel `sid`'s transmit counter first. Mirrors pvxs
+    /// Like [`Self::send_sync`] but, once the frame is enqueued, attributes
+    /// its wire length to the channel `sid`'s transmit counter. Mirrors pvxs
     /// `chan->statTx += conn->enqueueTxBody(...)` at every op-body send
     /// (clientget.cpp:321/354, clientmon.cpp:143/350/451,
     /// clientintrospect.cpp:93). The connection-level `bytes_tx` is still
@@ -1268,10 +1317,27 @@ impl ServerConn {
     /// the aggregate — exactly as pvxs keeps both. A frame for an
     /// unregistered SID just bumps the connection aggregate.
     pub fn send_for_channel_sync(&self, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
+        let len = frame.len() as u64;
+        self.send_sync(frame)?;
+        self.count_chan_tx(sid, len);
+        Ok(())
+    }
+
+    fn count_chan_tx(&self, sid: u32, len: u64) {
         if let Some(s) = self.chan_stats.get(&sid) {
-            s.tx.fetch_add(frame.len() as u64, Ordering::Relaxed);
+            s.count_tx(len);
         }
-        self.send_sync(frame)
+    }
+
+    /// Adds `frame`'s wire length to channel `sid`'s receive counter. Called
+    /// only once an op has accepted the frame: pvxs counts a reply after it
+    /// decodes and fits the op's state (clientget.cpp:496,
+    /// clientmon.cpp:608, clientintrospect.cpp:151), so one that faults the
+    /// circuit never counts.
+    pub(crate) fn count_chan_rx(&self, sid: u32, frame: &Frame) {
+        if let Some(s) = self.chan_stats.get(&sid) {
+            s.count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
+        }
     }
 
     /// Async wrapper around [`Self::send_for_channel_sync`].
@@ -1781,7 +1847,7 @@ fn route_frame(
     by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     ioid_to_sid: &Arc<DashMap<u32, u32>>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
-    chan_stats: &Arc<DashMap<u32, ChanStat>>,
+    chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
     writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
     cancel: &CancellationToken,
 ) {
@@ -1817,17 +1883,10 @@ fn route_frame_checked(
     by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     ioid_to_sid: &Arc<DashMap<u32, u32>>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
-    chan_stats: &Arc<DashMap<u32, ChanStat>>,
+    chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
     writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(), FrameFault> {
     let cmd = frame.header.command;
-    // pvxs attributes the received frame's wire length to the owning
-    // channel's `statRx` at op reply decode (clientget.cpp:496,
-    // clientmon.cpp:608, clientintrospect.cpp:151). We do the same here:
-    // any frame carrying an IOID we can resolve to a SID adds its wire
-    // length (8-byte header + payload) to that channel's receive counter.
-    // The connection-level `bytes_rx` (socket aggregate) is unchanged.
-    let rx_wire_len = (PvaHeader::SIZE + frame.payload.len()) as u64;
     // Route by THIS frame's header byte order, not the startup handshake
     // order. pvxs sets `peerBE = header[2]&pva_flags::MSB` per received
     // application frame before command dispatch (conn.cpp:195-198) and
@@ -1979,15 +2038,6 @@ fn route_frame_checked(
         )));
     };
     {
-        // Attribute this reply's wire length to the owning channel's
-        // receive counter (pvxs `chan->statRx += rxlen`). The IOID→SID map
-        // resolves the channel; unmapped IOIDs (already torn down) just
-        // miss the per-channel counter, leaving the connection aggregate.
-        if let Some(sid) = ioid_to_sid.get(&ioid).map(|r| *r.value()) {
-            if let Some(s) = chan_stats.get(&sid) {
-                s.rx.fetch_add(rx_wire_len, Ordering::Relaxed);
-            }
-        }
         // verify the incoming frame's command matches the
         // command the IOID was opened with. Mirrors pvxs
         // `clientget.cpp:463-470` / `clientmon.cpp:570-579` per-op
@@ -2580,88 +2630,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// pvxs `chan->statRx += rxlen` (clientmon.cpp:608, clientget.cpp:496):
-    /// a reply frame routed by IOID must add its full wire length
-    /// (8-byte header + payload) to the owning channel's receive counter,
-    /// resolved via the IOID→SID map. A frame whose IOID has no SID mapping
-    /// leaves the per-channel counters untouched.
-    #[test]
-    fn route_frame_attributes_rx_bytes_to_channel_by_ioid() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
-        let chan_stats: Arc<DashMap<u32, ChanStat>> = Arc::new(DashMap::new());
-        let sid = 5u32;
-        let ioid = 77u32;
-        chan_stats.insert(
-            sid,
-            ChanStat {
-                name: "X:PV".into(),
-                rx: AtomicU64::new(0),
-                tx: AtomicU64::new(0),
-            },
-        );
-        ioid_to_sid.insert(ioid, sid);
-        ioid_to_cmd.insert(ioid, Command::Monitor.code());
-        let (tx, _rx) = mpsc::unbounded_channel::<Reply>();
-        by_ioid.insert(ioid, IoidSlot::Stream(tx));
-
-        let order = ByteOrder::Little;
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        payload.extend_from_slice(&[0u8; 10]); // body
-        let wire_len = (PvaHeader::SIZE + payload.len()) as u64;
-        let header =
-            PvaHeader::application(true, order, Command::Monitor.code(), payload.len() as u32);
-        route_frame(
-            Frame { header, payload },
-            ROUTER_PEER,
-            &by_ioid,
-            &DeliveryFence::new(),
-            &by_cid,
-            &by_sid_close,
-            &ioid_to_sid,
-            &ioid_to_cmd,
-            &chan_stats,
-            &writer_tx,
-            &cancel,
-        );
-        assert_eq!(
-            chan_stats.get(&sid).unwrap().rx.load(Ordering::Relaxed),
-            wire_len
-        );
-
-        // A frame on an unmapped IOID must not touch any channel counter.
-        let unmapped_ioid = 999u32;
-        let (tx2, _rx2) = mpsc::unbounded_channel::<Reply>();
-        by_ioid.insert(unmapped_ioid, IoidSlot::Stream(tx2));
-        ioid_to_cmd.insert(unmapped_ioid, Command::Monitor.code());
-        let mut payload2 = Vec::new();
-        payload2.put_u32(unmapped_ioid, order);
-        let header2 =
-            PvaHeader::application(true, order, Command::Monitor.code(), payload2.len() as u32);
-        route_frame(
-            Frame {
-                header: header2,
-                payload: payload2,
-            },
-            ROUTER_PEER,
-            &by_ioid,
-            &DeliveryFence::new(),
-            &by_cid,
-            &by_sid_close,
-            &ioid_to_sid,
-            &ioid_to_cmd,
-            &chan_stats,
-            &writer_tx,
-            &cancel,
-        );
-        assert_eq!(
-            chan_stats.get(&sid).unwrap().rx.load(Ordering::Relaxed),
-            wire_len,
-            "unmapped IOID must not change the channel counter"
-        );
-    }
-
     #[test]
     fn destroy_channel_fires_registered_close_signal() {
         use std::sync::atomic::Ordering as AtoOrd;
@@ -2713,17 +2681,13 @@ pub(crate) mod tests {
     fn destroy_channel_removes_chan_stats_report_entry() {
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
             fresh_router();
-        let chan_stats: Arc<DashMap<u32, ChanStat>> = Arc::new(DashMap::new());
+        let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let sid = 9u32;
         // A live channel with accumulated report counters.
-        chan_stats.insert(
-            sid,
-            ChanStat {
-                name: "OLD:PV".into(),
-                rx: AtomicU64::new(123),
-                tx: AtomicU64::new(456),
-            },
-        );
+        let old = ChanStat::new("OLD:PV");
+        old.count_rx(123);
+        old.count_tx(456);
+        chan_stats.insert(sid, old);
         let flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(tokio::sync::Notify::new());
         by_sid_close.insert(sid, (flag.clone(), notify.clone()));
@@ -2757,14 +2721,12 @@ pub(crate) mod tests {
             "server DESTROY_CHANNEL must drop the channel's report entry"
         );
 
-        // Same-connection SID reuse: `register_channel`'s `or_insert_with`
-        // now creates a fresh entry (new name, zeroed counters) instead of
-        // keeping the destroyed channel's stale name/counters.
-        chan_stats.entry(sid).or_insert_with(|| ChanStat {
-            name: "NEW:PV".into(),
-            rx: AtomicU64::new(0),
-            tx: AtomicU64::new(0),
-        });
+        // Same-connection SID reuse: with the destroyed channel's entry
+        // gone, `or_insert_with` creates a fresh one (new name, zeroed
+        // counters) instead of finding the stale one.
+        chan_stats
+            .entry(sid)
+            .or_insert_with(|| ChanStat::new("NEW:PV"));
         let reused = chan_stats.get(&sid).unwrap();
         assert_eq!(reused.name, "NEW:PV", "reused SID must take the new name");
         assert_eq!(reused.rx.load(Ordering::Relaxed), 0, "reused SID rx zeroed");
@@ -4467,6 +4429,38 @@ pub(crate) mod tests {
             .await
             .expect("a malformed validation frame left the circuit up");
         }
+    }
+
+    /// A channel frame a dead circuit refuses never left, so it is not in
+    /// the channel's tx: pvxs counts what `enqueueTxBody` queued, and a
+    /// connection without a bev queues nothing.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_frame_a_dead_circuit_refuses_is_not_counted() {
+        let (conn, _sock) = validated_circuit().await;
+        conn.close();
+        // The reader empties the SID map as it exits; register after that
+        // so the map still holds the channel when the sends are refused.
+        conn.register_channel(1, &ChanStat::new("PROBE"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !conn.channel_reports(false).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reader did not exit after close");
+        let stats = ChanStat::new("DEAD:PV");
+        conn.register_channel(7, &stats);
+
+        assert!(matches!(
+            conn.send_for_channel_sync(7, vec![0; 16]),
+            Err(PvaError::Disconnected)
+        ));
+        let mut batch = ChannelBatch::new(conn.clone());
+        batch.push(7, &[0; 16]);
+        assert!(batch.send().is_err());
+        assert_eq!(stats.tx.load(Ordering::Relaxed), 0);
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two

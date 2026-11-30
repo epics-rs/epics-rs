@@ -36,7 +36,7 @@ use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
 use super::search_engine::SearchEngine;
-use super::server_conn::{ConnConfig, ServerConn};
+use super::server_conn::{ChanStat, ConnConfig, ServerConn};
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
 // 3b641bed) so a misused id fails loudly instead of aliasing a live one.
@@ -153,6 +153,10 @@ pub struct Channel {
     /// returns a different (server, sid) — no need to hook the state
     /// transition path. See `op_get_inner`.
     pub(crate) cached_get: parking_lot::Mutex<Option<CachedGet>>,
+    /// This channel's report counters (pvxs `Channel::statTx` / `statRx`,
+    /// clientimpl.h:213): every request sent and reply received for it,
+    /// across every circuit it has been on.
+    stats: Arc<ChanStat>,
 }
 
 /// Server-side state cached after the first successful default GET
@@ -632,7 +636,6 @@ impl Channel {
     ) -> Self {
         Self {
             reactor,
-            pv_name,
             cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
             state: RwLock::new(ChannelState::Idle),
             transition_lock: Mutex::new(()),
@@ -650,6 +653,8 @@ impl Channel {
             last_close_registration: parking_lot::Mutex::new(None),
             has_been_active: std::sync::atomic::AtomicBool::new(false),
             cached_get: parking_lot::Mutex::new(None),
+            stats: ChanStat::new(&pv_name),
+            pv_name,
         }
     }
 
@@ -667,7 +672,6 @@ impl Channel {
     ) -> Self {
         Self {
             reactor,
-            pv_name,
             cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
             state: RwLock::new(ChannelState::Idle),
             transition_lock: Mutex::new(()),
@@ -685,6 +689,8 @@ impl Channel {
             last_close_registration: parking_lot::Mutex::new(None),
             has_been_active: std::sync::atomic::AtomicBool::new(false),
             cached_get: parking_lot::Mutex::new(None),
+            stats: ChanStat::new(&pv_name),
+            pv_name,
         }
     }
 
@@ -1078,9 +1084,9 @@ impl Channel {
         let prev_reg = self.last_close_registration.lock().take();
         if let Some((old_sid, old_server)) = prev_reg {
             old_server.unregister_sid_close(old_sid);
-            // Drop the old SID's per-channel report counters too — the
-            // channel is leaving that (server, sid) binding.
-            old_server.unregister_channel(old_sid);
+            // The channel is leaving that (server, sid) binding; its
+            // counters stay with it.
+            old_server.unregister_channel(old_sid, &self.stats);
         }
 
         // Entering Active: clear the destroyed flag for the fresh SID and
@@ -1100,10 +1106,10 @@ impl Channel {
                 Arc::clone(&self.server_destroyed),
                 Arc::clone(&self.server_destroyed_notify),
             );
-            // Register the PV name under this SID so the connection can
-            // attribute per-channel byte traffic for `PvaClient::report`
+            // Put the channel's counters under this SID so the connection
+            // attributes its op traffic and `PvaClient::report` lists it
             // (pvxs `conn->chanBySID`, src/client.cpp:495).
-            server.register_channel(sid, &self.pv_name);
+            server.register_channel(sid, &self.stats);
             *self.last_close_registration.lock() = Some((sid, server.clone()));
             self.has_been_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1123,7 +1129,11 @@ impl Channel {
 
         // Register a one-shot waiter for the CREATE_CHANNEL response.
         let waiter = server.register_cid_waiter(self.cid);
+        // pvxs counts the request and its reply against the channel before
+        // it has a SID (clientconn.cpp:113, :366).
+        let req_len = req.len() as u64;
         server.send(req).await?;
+        self.stats.count_tx(req_len);
 
         let frame = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
             .await
@@ -1131,6 +1141,8 @@ impl Channel {
             .map_err(|_| PvaError::Protocol("create_channel response cancelled".into()))?;
 
         let resp = decode_create_channel_response(&frame)?;
+        self.stats
+            .count_rx((crate::proto::PvaHeader::SIZE + frame.payload.len()) as u64);
         if !resp.status.is_success() {
             return Err(PvaError::Protocol(format!(
                 "create_channel({}) failed: {:?}",

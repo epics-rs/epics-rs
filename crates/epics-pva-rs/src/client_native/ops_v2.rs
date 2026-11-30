@@ -711,10 +711,11 @@ impl<'a> OneShotOp for OneShotGet<'a> {
 
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &Arc<FieldDesc>,
     ) -> PvaResult<PvaResult<MarkedRead>> {
-        Ok(get_exec_reply(server, frame, intro)?.map(|d| marked_read(intro, d)))
+        Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d)))
     }
 
     /// Cache (sid, ioid, intro) so the next default GET on this channel can
@@ -777,7 +778,7 @@ async fn try_warm_get(
     let rx = warm.slot.arm()?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
     let frame = await_oneshot_frame(rx, op_timeout).await?;
-    Ok(get_exec_reply(server, &frame, &warm.intro)?.ok())
+    Ok(get_exec_reply(server, warm.sid, &frame, &warm.intro)?.ok())
 }
 
 /// The one check of a GET exec reply, cold or warm: pvxs takes only a data
@@ -787,20 +788,41 @@ async fn try_warm_get(
 /// echoed, no bitset or value), which decodes to `OpResponse::Status`.
 pub(super) fn get_exec_reply(
     server: &ServerConn,
+    sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
 ) -> PvaResult<PvaResult<OpDataResponse>> {
-    Ok(match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Data(d) if d.status.is_success() => Ok(d),
-        OpResponse::Data(d) => Err(PvaError::RemoteError(d.status)),
-        OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-        other => {
-            return Err(fault_circuit(
-                server,
-                format_args!("expected GET data, got {other:?}"),
-            ));
-        }
+    accept_op_reply(server, sid, frame, Some(intro), "GET data", |r| match r {
+        OpResponse::Data(d) if d.status.is_success() => Ok(Ok(d)),
+        OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
+        OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+        other => Err(Box::new(other)),
     })
+}
+
+/// The one point where a GET/PUT/RPC op takes its reply: the frame decodes
+/// ([`decode_op_or_reset`]) and `take` finds it the kind the op's state
+/// expects, else the circuit faults (`clientget.cpp:456-494`). Only a reply
+/// past both checks counts in the channel's receive bytes, where pvxs adds
+/// it to `statRx` (`:496`).
+fn accept_op_reply<T>(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+    intro: Option<&FieldDesc>,
+    expected: impl std::fmt::Display,
+    take: impl FnOnce(OpResponse) -> Result<T, Box<OpResponse>>,
+) -> PvaResult<T> {
+    match take(decode_op_or_reset(server, frame, intro)?) {
+        Ok(t) => {
+            server.count_chan_rx(sid, frame);
+            Ok(t)
+        }
+        Err(other) => Err(fault_circuit(
+            server,
+            format_args!("expected {expected}, got {other:?}"),
+        )),
+    }
 }
 
 fn marked_read(intro: &FieldDesc, d: OpDataResponse) -> MarkedRead {
@@ -853,6 +875,8 @@ async fn op_get_field_attempt(
     let frame = await_frame(&mut stream, op_timeout).await?;
     ioid_guard.replied();
     let resp = decode_get_field_or_reset(&server, &frame)?;
+    // pvxs counts the reply once it decodes (`clientintrospect.cpp:151`).
+    server.count_chan_rx(sid, &frame);
     if !resp.status.is_success() {
         return Err(PvaError::RemoteError(resp.status));
     }
@@ -1052,10 +1076,11 @@ where
 
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &FieldDesc,
     ) -> PvaResult<PvaResult<()>> {
-        put_done_reply(server, frame, intro)
+        put_done_reply(server, sid, frame, intro)
     }
 }
 
@@ -1105,6 +1130,7 @@ trait OneShotOp: Copy {
     /// ([`fault_circuit`]); the inner result is the op's own outcome.
     fn exec_reply(
         server: &ServerConn,
+        sid: u32,
         frame: &Frame,
         intro: &Self::Intro,
     ) -> PvaResult<PvaResult<Self::Out>>;
@@ -1167,7 +1193,7 @@ async fn one_shot_attempt<O: OneShotOp>(
         O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
     )?;
     let init_frame = await_oneshot_frame(init_rx, op_timeout).await?;
-    let init = op_init_reply(&server, &init_frame, O::NAME)?;
+    let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
     let desc = ioid_guard.done_on_err(init)?;
 
@@ -1178,7 +1204,7 @@ async fn one_shot_attempt<O: OneShotOp>(
         let readback_rx = std::mem::replace(&mut reply_rx, server.queue_ioid_reply(ioid));
         server.send_for_channel_sync(sid, codec.build_put_get(sid, ioid))?;
         let snap_frame = await_oneshot_frame(readback_rx, op_timeout).await?;
-        let readback = put_readback_reply(&server, &snap_frame, &desc)?;
+        let readback = put_readback_reply(&server, sid, &snap_frame, &desc)?;
         Some(ioid_guard.done_on_err(readback)?.value)
     } else {
         None
@@ -1190,7 +1216,7 @@ async fn one_shot_attempt<O: OneShotOp>(
 
     let reply_frame = await_oneshot_frame(reply_rx, op_timeout).await?;
     let intro = O::intro(desc);
-    let result = O::exec_reply(&server, &reply_frame, &intro)?;
+    let result = O::exec_reply(&server, sid, &reply_frame, &intro)?;
 
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
@@ -1206,16 +1232,23 @@ async fn one_shot_attempt<O: OneShotOp>(
 /// An op's INIT reply. The outer error is a reply that faulted the circuit
 /// ([`fault_circuit`]); the inner result is the prototype or the server's
 /// refusal.
-fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaResult<FieldDesc>> {
-    let init = match decode_op_or_reset(server, frame, None)? {
-        OpResponse::Init(i) => i,
-        other => {
-            return Err(fault_circuit(
-                server,
-                format_args!("expected {op} INIT, got {other:?}"),
-            ));
-        }
-    };
+fn op_init_reply(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+    op: &str,
+) -> PvaResult<PvaResult<FieldDesc>> {
+    let init = accept_op_reply(
+        server,
+        sid,
+        frame,
+        None,
+        format_args!("{op} INIT"),
+        |r| match r {
+            OpResponse::Init(i) => Ok(i),
+            other => Err(Box::new(other)),
+        },
+    )?;
     if !init.status.is_success() {
         return Ok(Err(PvaError::RemoteError(init.status)));
     }
@@ -1231,17 +1264,24 @@ fn op_init_reply(server: &ServerConn, frame: &Frame, op: &str) -> PvaResult<PvaR
 /// (`:520-529`).
 fn put_readback_reply(
     server: &ServerConn,
+    sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
 ) -> PvaResult<PvaResult<OpDataResponse>> {
-    match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Data(d) => Ok(Ok(d)),
-        OpResponse::Status(s) if s.subcmd & 0x40 != 0 => Ok(Err(PvaError::RemoteError(s.status))),
-        other => Err(fault_circuit(
-            server,
-            format_args!("expected PUT readback, got {other:?}"),
-        )),
-    }
+    accept_op_reply(
+        server,
+        sid,
+        frame,
+        Some(intro),
+        "PUT readback",
+        |r| match r {
+            OpResponse::Data(d) => Ok(Ok(d)),
+            OpResponse::Status(s) if s.subcmd & 0x40 != 0 => {
+                Ok(Err(PvaError::RemoteError(s.status)))
+            }
+            other => Err(Box::new(other)),
+        },
+    )
 }
 
 /// A PUT's DATA frame: `value` as the delta `changed` selects against `intro`.
@@ -1274,23 +1314,14 @@ fn put_data_frame(
 /// after which the op is destroyed.
 fn put_done_reply(
     server: &ServerConn,
+    sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
 ) -> PvaResult<PvaResult<()>> {
-    Ok(match decode_op_or_reset(server, frame, Some(intro))? {
-        OpResponse::Status(s) => {
-            if s.status.is_success() {
-                Ok(())
-            } else {
-                Err(PvaError::RemoteError(s.status))
-            }
-        }
-        other => {
-            return Err(fault_circuit(
-                server,
-                format_args!("expected PUT done, got {other:?}"),
-            ));
-        }
+    accept_op_reply(server, sid, frame, Some(intro), "PUT done", |r| match r {
+        OpResponse::Status(s) if s.status.is_success() => Ok(Ok(())),
+        OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+        other => Err(Box::new(other)),
     })
 }
 
@@ -1816,7 +1847,7 @@ async fn op_put_begin_attempt(
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
     let init_frame = await_frame_within(&mut stream, op_timeout).await?;
-    let init = op_init_reply(&server, &init_frame, "PUT")?;
+    let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
     ioid_guard.answered();
     let intro = Arc::new(ioid_guard.done_on_err(init)?);
 
@@ -1824,7 +1855,7 @@ async fn op_put_begin_attempt(
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
         let snap_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let readback = put_readback_reply(&server, &snap_frame, &intro)?;
+        let readback = put_readback_reply(&server, sid, &snap_frame, &intro)?;
         let d = ioid_guard.done_on_err(readback)?;
         Some((d.value, d.changed))
     } else {
@@ -1955,6 +1986,7 @@ impl PutSent {
     pub async fn wait(self) -> PvaResult<()> {
         let PutSent {
             server,
+            sid,
             mut stream,
             held,
             intro,
@@ -1963,7 +1995,7 @@ impl PutSent {
         } = self;
 
         let done_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let result = put_done_reply(&server, &done_frame, &intro)?;
+        let result = put_done_reply(&server, sid, &done_frame, &intro)?;
         drop(held);
         result
     }
@@ -3200,7 +3232,8 @@ enum FrameStep {
 }
 
 /// The per-frame classify-and-deliver step: the only part of a MONITOR cycle
-/// the typed and raw paths do not share.
+/// the typed and raw paths do not share. `Err` is a frame invalid for this
+/// subscription, which [`run_monitor_engine`] faults the circuit on.
 trait FrameSink {
     fn on_frame(
         &mut self,
@@ -3208,7 +3241,7 @@ trait FrameSink {
         intro: &FieldDesc,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep;
+    ) -> Result<FrameStep, PvaError>;
 }
 
 /// Relays each update's `changed | value | overrun` body undecoded.
@@ -3227,7 +3260,7 @@ where
         intro: &FieldDesc,
         order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep {
+    ) -> Result<FrameStep, PvaError> {
         // classify the frame through the single control-frame
         // owner. A too-short frame and a FINISH with a missing/malformed
         // Status are INVALID — never silently skipped (`continue`) nor
@@ -3249,12 +3282,12 @@ where
             // has already finalised. pvxs `clientmon.cpp:720-729` treats
             // FINISH as the operation-owner cleanup path: state→Done, IOID
             // maps erased, no DESTROY sent.
-            RawMonitorFrameKind::FinishOk => return FrameStep::End(td.finished()),
+            RawMonitorFrameKind::FinishOk => return Ok(FrameStep::End(td.finished())),
             // Remote error status on a well-formed FINISH — op-local, the
             // circuit keeps serving its other channels.
-            RawMonitorFrameKind::FinishError(e) => return FrameStep::End(Err(td.remote(e))),
+            RawMonitorFrameKind::FinishError(e) => return Ok(FrameStep::End(Err(td.remote(e)))),
             // Invalid MONITOR frame — pvxs `bev.reset()` (clientmon.cpp:601-605).
-            RawMonitorFrameKind::Invalid(e) => return FrameStep::End(Err(td.invalid(e))),
+            RawMonitorFrameKind::Invalid(e) => return Err(e),
         };
         // Body = changed | value | overrun (raw). Wrap in `Bytes` so the
         // broadcast fan-out shares this allocation refcount-style.
@@ -3268,10 +3301,10 @@ where
         // downstream consumer; the typed `run_monitor_loop` path
         // populates `n_srv_squash`. Adding a full value decode purely
         // to read the overrun would defeat this path's purpose.
-        FrameStep::Delivered {
+        Ok(FrameStep::Delivered {
             srv_squash: false,
             last,
-        }
+        })
     }
 }
 
@@ -3298,7 +3331,7 @@ where
         intro: &FieldDesc,
         _order: ByteOrder,
         td: &MonitorTeardown<'_>,
-    ) -> FrameStep {
+    ) -> Result<FrameStep, PvaError> {
         // Decode DATA with no shared cache. The reader side
         // (`flatten_type_cache_markers`) has already flattened every
         // `0xFD`/`0xFE` type-cache marker — both the INIT descriptor and
@@ -3342,16 +3375,18 @@ where
                 };
                 self.prior = Some(value.clone());
                 (self.callback)(intro, &value, marked.as_ref());
-                FrameStep::Delivered { srv_squash, last }
+                Ok(FrameStep::Delivered { srv_squash, last })
             }
             Ok(OpResponse::Status(s)) => {
                 if s.status.is_success() {
-                    return FrameStep::End(td.finished());
+                    return Ok(FrameStep::End(td.finished()));
                 }
                 // A non-success Status on a well-formed frame is data, not a
                 // wire fault: pvxs delivers it as a per-subscription
                 // `RemoteError` and keeps the circuit (clientmon.cpp:612-614).
-                FrameStep::End(Err(td.remote(PvaError::RemoteError(s.status))))
+                Ok(FrameStep::End(Err(
+                    td.remote(PvaError::RemoteError(s.status))
+                )))
             }
             Ok(OpResponse::Init(_)) => {
                 // A second INIT while the monitor is already Running is a
@@ -3361,9 +3396,9 @@ where
                 // through the same `invalid` owner the raw path's
                 // `RawMonitorFrameKind::Invalid` uses, instead of being
                 // treated as harmless.
-                FrameStep::End(Err(td.invalid(PvaError::Protocol(
+                Err(PvaError::Protocol(
                     "MONITOR: unexpected second INIT on a running subscription".into(),
-                ))))
+                ))
             }
             Err(e) => {
                 // A decode fault on a post-INIT MONITOR frame (truncated DATA
@@ -3379,9 +3414,7 @@ where
                 // (Ending only the subscription also desyncs pipeline ACK
                 // accounting — the skipped frame's credit is never returned,
                 // stalling a window-limited server.)
-                FrameStep::End(Err(
-                    td.invalid(PvaError::Protocol(format!("MONITOR decode error: {e}")))
-                ))
+                Err(PvaError::Protocol(format!("MONITOR decode error: {e}")))
             }
         }
     }
@@ -3446,7 +3479,12 @@ where
         MonitorInit::Lost => return Err(td.lost()),
     };
     let init = match decode_op_response(&init_frame, None) {
-        Ok(OpResponse::Init(i)) => i,
+        Ok(OpResponse::Init(i)) => {
+            // pvxs counts a MONITOR frame once it fits the op's state
+            // (`clientmon.cpp:608`), the refusing INIT included.
+            server.count_chan_rx(sid, &init_frame);
+            i
+        }
         // A reply that is not the INIT this Creating monitor expects is a
         // state-machine violation: pvxs faults the buffer and resets the
         // circuit (clientmon.cpp:581-605).
@@ -3527,7 +3565,12 @@ where
                 None => return Err(td.lost()),
             },
         };
-        let (srv_squash, last) = match sink.on_frame(&frame, &intro, order, &td) {
+        let step = match sink.on_frame(&frame, &intro, order, &td) {
+            Ok(step) => step,
+            Err(e) => return Err(td.invalid(e)),
+        };
+        server.count_chan_rx(sid, &frame);
+        let (srv_squash, last) = match step {
             FrameStep::Delivered { srv_squash, last } => (srv_squash, last),
             FrameStep::End(end) => return end,
         };
@@ -4041,30 +4084,25 @@ impl OneShotOp for OneShotRpc<'_> {
 
     fn intro(_: FieldDesc) {}
 
-    fn exec_reply(server: &ServerConn, frame: &Frame, _: &()) -> PvaResult<PvaResult<RpcReply>> {
-        Ok(match decode_op_or_reset(server, frame, None)? {
-            OpResponse::Data(d) => {
-                if d.status.is_success() {
-                    // An RPC DATA response carries its own type descriptor, so
-                    // `response_desc == None` here means the server sent the NULL
-                    // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
-                    // which its client decodes to an empty `Value`
-                    // (`clientget.cpp:415-421`).
-                    Ok(match d.response_desc {
-                        Some(desc) => RpcReply::Value(desc, d.value),
-                        None => RpcReply::Empty,
-                    })
-                } else {
-                    Err(PvaError::RemoteError(d.status))
-                }
-            }
-            OpResponse::Status(s) => Err(PvaError::RemoteError(s.status)),
-            other => {
-                return Err(fault_circuit(
-                    server,
-                    format_args!("expected RPC data, got {other:?}"),
-                ));
-            }
+    fn exec_reply(
+        server: &ServerConn,
+        sid: u32,
+        frame: &Frame,
+        _: &(),
+    ) -> PvaResult<PvaResult<RpcReply>> {
+        accept_op_reply(server, sid, frame, None, "RPC data", |r| match r {
+            // An RPC DATA response carries its own type descriptor, so
+            // `response_desc == None` here means the server sent the NULL
+            // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
+            // which its client decodes to an empty `Value`
+            // (`clientget.cpp:415-421`).
+            OpResponse::Data(d) if d.status.is_success() => Ok(Ok(match d.response_desc {
+                Some(desc) => RpcReply::Value(desc, d.value),
+                None => RpcReply::Empty,
+            })),
+            OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
+            OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+            other => Err(Box::new(other)),
         })
     }
 }

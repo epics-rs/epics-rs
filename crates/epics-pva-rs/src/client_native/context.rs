@@ -2202,9 +2202,7 @@ impl PvaClient {
         }
         let mut warm_reqs: Vec<WarmReq> = Vec::with_capacity(n);
         let mut by_server: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
-        let mut combined_frames: HashMap<SocketAddr, Vec<u8>> = HashMap::new();
-        let mut server_handles: HashMap<SocketAddr, Arc<super::server_conn::ServerConn>> =
-            HashMap::new();
+        let mut batches: HashMap<SocketAddr, super::server_conn::ChannelBatch> = HashMap::new();
 
         for (idx, name) in pv_names.iter().enumerate() {
             // Resolve channel.
@@ -2263,13 +2261,10 @@ impl PvaClient {
                 .entry(server.addr)
                 .or_default()
                 .push(warm_reqs.len());
-            combined_frames
+            batches
                 .entry(server.addr)
-                .or_default()
-                .extend_from_slice(&frame);
-            server_handles
-                .entry(server.addr)
-                .or_insert_with(|| server.clone());
+                .or_insert_with(|| super::server_conn::ChannelBatch::new(server.clone()))
+                .push(warm.sid, &frame);
             warm_reqs.push(WarmReq {
                 idx,
                 channel,
@@ -2286,12 +2281,10 @@ impl PvaClient {
         // reader task routes to each ioid's Reusable slot.
         // A failed send drops its warm GETs' reply senders, so Phase 3 sees
         // their circuit as gone.
-        for (addr, frame) in combined_frames {
-            if let Some(server) = server_handles.get(&addr) {
-                if server.send_sync(frame).is_err() {
-                    for &wi in by_server.get(&addr).into_iter().flatten() {
-                        warm_reqs[wi].warm.slot.disarm();
-                    }
+        for (addr, batch) in batches {
+            if batch.send().is_err() {
+                for &wi in by_server.get(&addr).into_iter().flatten() {
+                    warm_reqs[wi].warm.slot.disarm();
                 }
             }
         }
@@ -2319,7 +2312,7 @@ impl PvaClient {
             })
             .await;
             let reply = match frame {
-                Ok(Ok(frame)) => get_exec_reply(&server, &frame, &warm.intro),
+                Ok(Ok(frame)) => get_exec_reply(&server, warm.sid, &frame, &warm.intro),
                 Ok(Err(_)) => Err(PvaError::Disconnected),
                 Err(_) => Err(PvaError::Timeout),
             };

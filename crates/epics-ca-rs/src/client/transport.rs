@@ -469,14 +469,17 @@ pub(super) enum SendEnd {
     Abandoned,
 }
 
-/// What a caller wants done when the send watchdog expires.
+/// What a caller wants done when the send watchdog expires: the two answers
+/// of C's `tcpSendWatchdog::expire` (`tcpSendWatchdog.cpp:43-64`), and a stop.
+/// Either keeps the socket and resumes the same batch from where it stopped;
+/// the send side never tears a circuit down, the RECEIVE watchdog does.
 pub(super) enum OnStall {
-    /// Keep the socket and resume the same batch from where it stopped. This
-    /// is C: `tcpSendWatchdog::expire` → `sendTimeoutNotify` →
-    /// `unresponsiveCircuitNotify` (`tcpSendWatchdog.cpp:43-64`,
-    /// `tcpiiu.cpp:879-940`) marks the circuit and KEEPS the socket. The send
-    /// side never tears a circuit down; the RECEIVE watchdog does.
+    /// Nothing reported: the watchdog runs another `EPICS_CA_CONN_TMO`. C's
+    /// `restart`, taken while the receive thread is busy.
     Resume,
+    /// The stall is reported (`sendTimeoutNotify`, `tcpiiu.cpp:879-940`):
+    /// the watchdog is spent until the peer takes a byte. C's `noRestart`.
+    Wait,
     /// Stop trying: whatever owns the death verdict on this circuit has
     /// already reached it, or there is no such owner yet.
     Stop,
@@ -509,7 +512,7 @@ pub(super) enum OnStall {
 /// the data circuit marks [`UnresponsiveGate`] and emits
 /// `CircuitUnresponsive`, while a name-service circuit — whose
 /// `connectedList` is empty, so C falls through that block — has nothing to
-/// mark and simply keeps going until its reader retires it. What no caller
+/// mark and only tells its reader. What no caller
 /// may do is abandon a partially accepted batch: a cancelled `write` was
 /// `Pending`, which wrote 0 bytes per the `AsyncWrite` contract, so `written`
 /// is exact and the retry resumes from it. No byte is re-sent, so the
@@ -525,24 +528,37 @@ where
 {
     let send_timeout = connection_timeout();
     let mut written = 0usize;
+    // C starts the watchdog afresh for each `::send` (`tcpiiu.cpp:238`); here
+    // that is each byte the peer takes.
+    let mut watched = true;
     loop {
-        let step = if written < bytes.len() {
-            epics_base_rs::runtime::task::timeout(send_timeout, writer.write(&bytes[written..]))
-                .await
-                .map(|r| r.map(SendStep::Accepted))
+        let poll = async {
+            if written < bytes.len() {
+                writer
+                    .write(&bytes[written..])
+                    .await
+                    .map(SendStep::Accepted)
+            } else {
+                writer.flush().await.map(|()| SendStep::Flushed)
+            }
+        };
+        let step = if watched {
+            epics_base_rs::runtime::task::timeout(send_timeout, poll).await
         } else {
-            epics_base_rs::runtime::task::timeout(send_timeout, writer.flush())
-                .await
-                .map(|r| r.map(|()| SendStep::Flushed))
+            Ok(poll.await)
         };
         match step {
             // A peer that will take no more bytes, or a real socket error:
             // a dead socket, not a slow one.
             Ok(Ok(SendStep::Accepted(0))) | Ok(Err(_)) => return SendEnd::Dead,
-            Ok(Ok(SendStep::Accepted(n))) => written += n,
+            Ok(Ok(SendStep::Accepted(n))) => {
+                written += n;
+                watched = true;
+            }
             Ok(Ok(SendStep::Flushed)) => return SendEnd::OnWire,
             Err(_) => match on_stall() {
                 OnStall::Resume => {}
+                OnStall::Wait => watched = false,
                 OnStall::Stop => return SendEnd::Abandoned,
             },
         }
@@ -2789,14 +2805,15 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             // (`tcpSendWatchdog.cpp:48-50`). The read echo watchdog remains
             // the sole owner of declaring a circuit dead, so nothing is lost
             // by deferring here.
-            if !unresponsive.recv_busy() {
-                unresponsive.send_timeout(&event_tx, server_addr, priority, &watchdog_tx);
+            if unresponsive.recv_busy() {
+                return OnStall::Resume;
             }
+            unresponsive.send_timeout(&event_tx, server_addr, priority, &watchdog_tx);
             // Never give up on the socket. Recovery (`CircuitResponsive`) and
             // the dead-circuit close both belong to `read_loop`, and on
             // teardown `ServerConnection::drop` aborts this task, so a
             // forever-stalled write cannot leak.
-            OnStall::Resume
+            OnStall::Wait
         })
         .await;
         match end {
@@ -6275,6 +6292,51 @@ mod write_loop_timeout_tests {
         task.abort();
     }
 
+    /// A stalled send reports the circuit once. C's `tcpSendWatchdog::expire`
+    /// returns `noRestart` after `sendTimeoutNotify` (`tcpSendWatchdog.cpp:
+    /// 59-63`), so once data has ended the episode, the same blocked send
+    /// cannot open another and take the channels down a second time.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_send_reports_the_circuit_unresponsive_once() {
+        let server_addr = test_addr();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
+        let writer = PartialThenStallWriter {
+            first_write: Arc::new(AtomicUsize::new(1)),
+        };
+
+        let task = tokio::spawn(write_loop(
+            writer,
+            write_rx,
+            (server_addr, 0),
+            event_tx.clone(),
+            Arc::new(AtomicUsize::new(1)),
+            unresponsive.clone(),
+            mpsc::unbounded_channel::<WatchdogNotice>().0,
+        ));
+        write_tx.send(vec![0xAAu8; 32]).unwrap();
+
+        tokio::time::sleep(connection_timeout() + Duration::from_millis(1)).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TransportEvent::CircuitUnresponsive { .. })
+        ));
+        // The server talks while still not reading.
+        unresponsive.mark_responsive(&event_tx, server_addr, 0);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(TransportEvent::CircuitResponsive { .. })
+        ));
+
+        tokio::time::sleep(connection_timeout() * 3).await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the same stalled send reported the circuit again"
+        );
+        task.abort();
+    }
+
     /// After a mid-batch stall, the resume must send each byte exactly
     /// once from the tracked offset — a re-send from offset 0 would
     /// duplicate the accepted prefix and desync the server parser.
@@ -6406,12 +6468,9 @@ mod write_loop_timeout_tests {
 
     /// A peer that never drains must not park the sender forever.
     ///
-    /// This is the name-service pump's hang reduced to its cause. While
-    /// `send_on_circuit` was a bare `write_all` + `flush`, a peer that had
-    /// stopped reading left its caller inside one await with no deadline, so
-    /// the caller could not look at whatever else had already decided the
-    /// circuit was over — for the pump, its reader's echo watchdog. With the
-    /// send watchdog the caller is asked, and control comes back.
+    /// While `send_on_circuit` was a bare `write_all` + `flush`, a peer that
+    /// had stopped reading left its caller inside one await with no deadline.
+    /// With the send watchdog the caller is asked, and control comes back.
     #[tokio::test(start_paused = true)]
     async fn a_send_to_a_peer_that_never_drains_hands_control_back() {
         let mut writer = PartialThenStallWriter {
@@ -6435,9 +6494,7 @@ mod write_loop_timeout_tests {
     }
 
     /// `OnStall::Resume` keeps the socket and asks again one `connTMO`
-    /// later. That periodic hand-back is the whole mechanism: a pump with no
-    /// timer of its own can only notice that its reader has retired the
-    /// circuit at the moments it is asked.
+    /// later, as C's send watchdog restarts while the receive thread is busy.
     #[tokio::test(start_paused = true)]
     async fn a_resuming_policy_is_asked_again_every_conn_tmo() {
         let mut writer = PartialThenStallWriter {
@@ -6466,6 +6523,77 @@ mod write_loop_timeout_tests {
             connection_timeout() * 3,
             "each resume re-arms the same watchdog rather than shortening it"
         );
+    }
+
+    /// A writer that takes only the bytes a test grants it.
+    #[derive(Clone, Default)]
+    struct GrantedWriter(Arc<std::sync::Mutex<(usize, Option<std::task::Waker>)>>);
+
+    impl GrantedWriter {
+        fn grant(&self, n: usize) {
+            let mut g = self.0.lock().unwrap();
+            g.0 += n;
+            if let Some(w) = g.1.take() {
+                w.wake();
+            }
+        }
+    }
+
+    impl AsyncWrite for GrantedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut g = self.0.lock().unwrap();
+            if g.0 == 0 {
+                g.1 = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = g.0.min(buf.len());
+            g.0 -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `OnStall::Wait` spends the watchdog until the peer takes a byte, as
+    /// C's `noRestart` does until the next `::send` (`tcpiiu.cpp:232-298`).
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_policy_is_asked_again_only_after_progress() {
+        let peer = GrantedWriter::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let send = tokio::spawn({
+            let (mut writer, asked) = (peer.clone(), asked.clone());
+            async move {
+                send_on_circuit(&mut writer, &[0xAAu8; 32], || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    OnStall::Wait
+                })
+                .await
+            }
+        });
+
+        tokio::time::sleep(connection_timeout() * 3).await;
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "no progress, no second ask"
+        );
+
+        peer.grant(4);
+        tokio::time::sleep(connection_timeout() * 3).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "progress re-arms it once");
+
+        peer.grant(28);
+        assert!(matches!(send.await.unwrap(), SendEnd::OnWire));
     }
 }
 

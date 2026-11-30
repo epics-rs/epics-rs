@@ -1382,7 +1382,10 @@ async fn serve_nameserver_circuit(
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<()>();
     // And the other way: the pump's send watchdog tells the reader's.
     let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<()>();
+    // Dropped with the reader, however it ends; see `pump_send`.
+    let (reader_alive, mut reader_gone) = tokio::sync::oneshot::channel::<()>();
     let read_task = reactor.spawn(async move {
+        let _reader_alive = reader_alive;
         let mut buf = vec![0u8; 8192];
         let mut accumulated: Vec<u8> = Vec::new();
         // The client's one receive-side body limit
@@ -1580,16 +1583,9 @@ async fn serve_nameserver_circuit(
     // has no `connectedList` to move, so C falls through the marking block in
     // `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing
     // to mark here: the stall goes to the reader's watchdog and one warning to
-    // the log. What the policy is really for is
-    // regaining control: before it, a send to a peer that had stopped reading
-    // parked inside `write_all` with no deadline, so the pump never came back
-    // to look at `read_task`, and the reader's echo-watchdog verdict — the
-    // one thing entitled to retire this circuit — could not end the pump.
+    // the log.
     let mut stall_warned = false;
     let mut on_stall = || {
-        if read_task.is_finished() {
-            return super::transport::OnStall::Stop;
-        }
         let _ = stall_tx.send(());
         if !stall_warned {
             stall_warned = true;
@@ -1600,7 +1596,7 @@ async fn serve_nameserver_circuit(
                  watchdog decides"
             );
         }
-        super::transport::OnStall::Resume
+        super::transport::OnStall::Wait
     };
     'pump: loop {
         tokio::select! {
@@ -1609,10 +1605,7 @@ async fn serve_nameserver_circuit(
                     shutdown = true;
                     break 'pump;
                 };
-                if !matches!(
-                    super::transport::send_on_circuit(&mut writer, &bytes, &mut on_stall).await,
-                    super::transport::SendEnd::OnWire
-                ) {
+                if !pump_send(&mut writer, &bytes, &mut on_stall, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1626,16 +1619,8 @@ async fn serve_nameserver_circuit(
                     // below ends the pump.
                     break 'pump;
                 }
-                let echo = CaHeader::new(CA_PROTO_ECHO);
-                if !matches!(
-                    super::transport::send_on_circuit(
-                        &mut writer,
-                        &echo.to_bytes(),
-                        &mut on_stall
-                    )
-                    .await,
-                    super::transport::SendEnd::OnWire
-                ) {
+                let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+                if !pump_send(&mut writer, &echo, &mut on_stall, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1650,6 +1635,24 @@ async fn serve_nameserver_circuit(
         NameserverCircuitEnd::Shutdown
     } else {
         NameserverCircuitEnd::Retired
+    }
+}
+
+/// One pump send, ended early by the reader's exit: its echo watchdog is the
+/// one thing entitled to retire the circuit, and a send to a peer that has
+/// stopped reading must not hold the pump past that verdict. `true` once the
+/// bytes are on the wire.
+async fn pump_send<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    on_stall: impl FnMut() -> super::transport::OnStall,
+    reader_gone: &mut tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    tokio::select! {
+        end = super::transport::send_on_circuit(writer, bytes, on_stall) => {
+            matches!(end, super::transport::SendEnd::OnWire)
+        }
+        _ = reader_gone => false,
     }
 }
 
@@ -3898,6 +3901,51 @@ mod tests {
              about {conn_tmo:?} after accept should have requested it",
             probed - idle_deadline
         );
+        drop(outgoing_tx);
+    }
+
+    /// A name server that stops reading is retired while the pump is parked
+    /// in a send that can never finish. That send's watchdog reports once and
+    /// then waits, so it is the reader's exit that must end the pump.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_name_server_that_stops_reading_is_retired_mid_send() {
+        use tokio::net::TcpListener;
+
+        let conn_tmo = shrink_circuit_timers(1);
+        let ns_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // More than loopback's send and receive buffers hold.
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..32 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let circuit = tokio::spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+        });
+        // Accepted and never read.
+        let (_stream, _peer) = ns_listener.accept().await.expect("accept");
+
+        let budget = conn_tmo
+            + crate::client::transport::CircuitWatchdog::retire_bound()
+            + Duration::from_secs(2);
+        let end = tokio::time::timeout(budget, circuit)
+            .await
+            .expect("the pump outlived its reader's verdict")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
         drop(outgoing_tx);
     }
 

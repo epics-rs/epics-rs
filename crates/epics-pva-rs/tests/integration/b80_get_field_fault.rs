@@ -13,8 +13,8 @@
 //! `FieldDesc` has no empty form, so here the op fails alone, and an op the
 //! server accepted is destroyed.
 
-// RTEMS-EXEC-MODEL-ALLOW(1): checked - runs under
-// EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
+// RTEMS-EXEC-MODEL-ALLOW(7): checked - all seven run and pass under
+// EPICS_RS_BUILD_EXEC_BACKEND=thread (7/7), as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
 

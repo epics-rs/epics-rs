@@ -1,6 +1,8 @@
 //! An axis whose move lands on its target only when the test lands it, so
 //! what a test does or reads during the move is in it whatever the
-//! scheduling; each poll before then steps on, a moving post.
+//! scheduling; each poll before then steps on, a moving post. A stop ends
+//! the move one step on, as the axis decelerates, so only the done post
+//! reads where it stopped.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +28,11 @@ impl HeldMove {
             land: land.clone(),
         };
         (axis, land)
+    }
+
+    /// Where the axis is.
+    pub fn position(&self) -> f64 {
+        self.position
     }
 }
 
@@ -69,6 +76,9 @@ impl AsynMotor for HeldMove {
         Ok(())
     }
     fn stop(&mut self, _user: &AsynUser, _accel: f64) -> AsynResult<()> {
+        if self.target.take().is_some() {
+            self.position += 1.0;
+        }
         Ok(())
     }
     fn home(

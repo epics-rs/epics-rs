@@ -5152,7 +5152,11 @@ async fn test_ao_asyn_readback_clears_udf_via_framework() {
     // framework to skip the forward VAL->RVAL convert.
     {
         let mut g = rec.write();
-        assert!(g.record.apply_raw_readback(150), "ao claims the readback");
+        assert_eq!(
+            g.record.apply_raw_readback(150),
+            RawReadback::Applied,
+            "ao claims the readback"
+        );
         g.record.set_device_did_compute(true);
     }
 

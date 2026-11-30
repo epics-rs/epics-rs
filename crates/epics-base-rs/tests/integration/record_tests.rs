@@ -118,8 +118,9 @@ fn test_ao_readback_inverts_full_conversion_chain() {
     rec.linr = 2; // LINEAR
     rec.eslo = 5.0;
     rec.eoff = 7.0;
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(10),
+        RawReadback::Applied,
         "ao owns the raw->eng readback convert"
     );
     assert_eq!(rec.rval, 10, "raw value stored to RVAL");
@@ -134,7 +135,7 @@ fn test_ao_readback_no_conversion_passthrough() {
     // LINR=NO_CONVERSION, default ASLO=1/AOFF=0/ROFF=0 → VAL == raw.
     let mut rec = AoRecord::new(0.0);
     rec.linr = 0;
-    assert!(rec.apply_raw_readback(42));
+    assert_eq!(rec.apply_raw_readback(42), RawReadback::Applied);
     assert_eq!(rec.rval, 42);
     match rec.get_field("VAL") {
         Some(EpicsValue::Double(v)) => assert!((v - 42.0).abs() < 1e-9, "got {v}"),
@@ -154,7 +155,7 @@ fn test_ao_readback_skip_convert_bypasses_forward_convert() {
     rec.eoff = 0.0;
     rec.drvl = 0.0;
     rec.drvh = 100.0; // a forward convert would clamp VAL to this
-    assert!(rec.apply_raw_readback(150)); // eng VAL = 150 (eslo=1, eoff=0)
+    assert_eq!(rec.apply_raw_readback(150), RawReadback::Applied); // eng VAL = 150 (eslo=1, eoff=0)
     assert_eq!(rec.rval, 150);
     assert!((rec.val - 150.0).abs() < 1e-9);
 
@@ -209,14 +210,15 @@ fn test_mbbo_declines_float64_readback() {
     );
 }
 
-// The default apply_raw_readback returns false: an input record (ai) whose own
+// The default apply_raw_readback declines: an input record (ai) whose own
 // convert() is already raw->eng must NOT claim to handle the readback, or the
 // asyn store would skip the framework's RVAL->VAL convert that ai relies on.
 #[test]
 fn test_ai_does_not_claim_raw_readback() {
     let mut rec = AiRecord::new(0.0);
-    assert!(
-        !rec.apply_raw_readback(5),
+    assert_eq!(
+        rec.apply_raw_readback(5),
+        RawReadback::Declined,
         "ai keeps the legacy raw->RVAL + framework-convert path"
     );
 }
@@ -236,8 +238,9 @@ fn test_mbbo_readback_maps_raw_to_state_index() {
     rec.mask = 0x0C; // bits 2-3
     rec.shft = 2;
     // raw 0x08 → masked 0x08 → shifted (>>2) = 2 → TWVL=2 → state index 2.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x08),
+        RawReadback::Applied,
         "mbbo owns the readback state map"
     );
     assert_eq!(rec.rval, 0x08, "RVAL keeps the masked (unshifted) raw");
@@ -255,7 +258,7 @@ fn test_mbbo_readback_unknown_state_is_65535() {
     rec.mask = 0x0C;
     rec.shft = 2;
     // raw 0x0C → masked 0x0C → shifted 3; no state has raw value 3.
-    assert!(rec.apply_raw_readback(0x0C));
+    assert_eq!(rec.apply_raw_readback(0x0C), RawReadback::Applied);
     assert_eq!(rec.rval, 0x0C);
     assert_eq!(rec.val, 65535, "no matching state → unknown sentinel");
 }
@@ -271,15 +274,15 @@ fn test_bo_readback_maps_raw_to_binary_both_mask_modes() {
     // C Int32 `initBo` stores the read raw whatever MASK holds.
     let mut rec = BoRecord::new(0);
     rec.mask = 0x04;
-    assert!(rec.apply_raw_readback(0x02));
+    assert_eq!(rec.apply_raw_readback(0x02), RawReadback::Applied);
     assert_eq!(rec.rval, 0x02);
     assert_eq!(rec.val, 1);
-    assert!(rec.apply_raw_readback(0));
+    assert_eq!(rec.apply_raw_readback(0), RawReadback::Applied);
     assert_eq!(rec.val, 0);
     // mask == 0 (asynInt32 bo): rval = raw (unmasked), val = (raw != 0).
     let mut rec2 = BoRecord::new(0);
     rec2.mask = 0;
-    assert!(rec2.apply_raw_readback(0x02));
+    assert_eq!(rec2.apply_raw_readback(0x02), RawReadback::Applied);
     assert_eq!(
         rec2.rval, 0x02,
         "asynInt32 bo keeps the unmasked raw in RVAL"
@@ -295,7 +298,7 @@ fn test_bo_readback_skip_convert_preserves_rval() {
     use epics_base_rs::server::records::bo::BoRecord;
     let mut rec = BoRecord::new(0);
     rec.mask = 0; // asynInt32 bo: RVAL holds the raw, not just 0/1
-    assert!(rec.apply_raw_readback(0x2A)); // rval=0x2A, val=1
+    assert_eq!(rec.apply_raw_readback(0x2A), RawReadback::Applied); // rval=0x2A, val=1
     assert_eq!(rec.rval, 0x2A);
     assert_eq!(rec.val, 1);
     rec.set_device_did_compute(true);
@@ -321,7 +324,7 @@ fn test_mbbo_direct_readback_maps_raw_and_skip_convert_preserves_low_bits() {
     rec.mask = 0x0F;
     rec.shft = 2;
     // raw 0x0F → masked 0x0F → val = 0x0F >> 2 = 3; bits 0,1 set.
-    assert!(rec.apply_raw_readback(0x0F));
+    assert_eq!(rec.apply_raw_readback(0x0F), RawReadback::Applied);
     assert_eq!(rec.rval, 0x0F, "RVAL keeps the masked (unshifted) raw");
     assert_eq!(rec.val, 3, "VAL = masked raw >> SHFT");
     rec.set_device_did_compute(true);
@@ -351,15 +354,19 @@ fn test_bi_readback_maps_raw_to_binary_both_mask_modes() {
     // resolves to 1, it is NOT stored verbatim.
     let mut rec = BiRecord::new(0);
     rec.mask = 0;
-    assert!(rec.apply_raw_readback(5), "bi claims the device readback");
+    assert_eq!(
+        rec.apply_raw_readback(5),
+        RawReadback::Applied,
+        "bi claims the device readback"
+    );
     assert_eq!(rec.rval, 5, "asynInt32 bi keeps the unmasked raw in RVAL");
     assert_eq!(rec.val, 1, "VAL is 0/1, not the raw count");
-    assert!(rec.apply_raw_readback(0));
+    assert_eq!(rec.apply_raw_readback(0), RawReadback::Applied);
     assert_eq!(rec.val, 0);
     // The MASK is the dset's to apply (asyn `processBi`), not the record's.
     let mut rec2 = BiRecord::new(0);
     rec2.mask = 0x80;
-    assert!(rec2.apply_raw_readback(0x81));
+    assert_eq!(rec2.apply_raw_readback(0x81), RawReadback::Applied);
     assert_eq!(rec2.rval, 0x81);
     assert_eq!(rec2.val, 1, "a set RVAL is 1 (C gives 1, not 129)");
 }
@@ -376,8 +383,9 @@ fn test_mbbi_direct_readback_maps_raw_mask_shift_bits() {
     rec.mask = 0x3C; // bits 2-5
     rec.shft = 2;
     // raw 0x3C → masked 0x3C → val = 0x3C >> 2 = 0x0F; bits 0-3 set.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x3C),
+        RawReadback::Applied,
         "mbbiDirect claims the readback"
     );
     assert_eq!(rec.rval, 0x3C, "RVAL keeps the masked (unshifted) raw");
@@ -393,12 +401,13 @@ fn test_mbbi_direct_readback_maps_raw_mask_shift_bits() {
 
 // Family boundary: longin's VAL *is* the raw (C processLi sets pr->val, no
 // RVAL->VAL convert), so it declines apply_raw_readback and the asyn store
-// keeps routing it through set_val (the default hook returns false).
+// keeps routing it through set_val (the default hook declines).
 #[test]
 fn test_longin_declines_raw_readback() {
     use epics_base_rs::server::records::longin::LonginRecord;
-    assert!(
-        !LonginRecord::new(0).apply_raw_readback(3),
+    assert_eq!(
+        LonginRecord::new(0).apply_raw_readback(3),
+        RawReadback::Declined,
         "longin VAL is the raw — no convert to claim"
     );
 }
@@ -418,8 +427,9 @@ fn test_mbbi_readback_masks_shifts_and_maps_state() {
     rec.mask = 0x0C; // bits 2-3
     rec.shft = 2;
     // raw 0x08 -> masked 0x08 -> shifted (>>2) = 2 -> TWVL=2 -> state index 2.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x08),
+        RawReadback::Applied,
         "mbbi claims the device readback"
     );
     assert_eq!(rec.rval, 0x08, "RVAL is the dset's (C processMbbi masks)");

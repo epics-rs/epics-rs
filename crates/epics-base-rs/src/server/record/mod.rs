@@ -94,12 +94,12 @@ pub use record_trait::{
     FieldDeclaration, FieldDesc, FieldMetadataOverride, FieldSlot, InputFetchPolicy,
     InputLinkRequest, LinkRead, LinkReadAs, OutTarget, OutView, OwnFrame, OwnRecord, Pact,
     PostName, PostStage, PostTable, PostedValue, ProcessAction, ProcessActions, ProcessContext,
-    ProcessOutcome, ProcessSnapshot, ProcessStatusRule, RawSoftEntry, Record, RecordProcessResult,
-    ResolvedInputLinks, ReturnPact, SeedGuard, SharedAfterWork, SimmCells, SlotMut, SlotRef,
-    SoftStatus, Special, StampPoint, Subroutine, SubroutineFn, ValueView, arg_letter_offset,
-    arg_link_field, calc_class_link_backed_metadata_field, coerce_put_value, covers_every_slot,
-    dbput_coerce_value, declared_field_ix, declared_post_table, declared_set, field_at,
-    input_link_slots_of, link_value_in_field_shape, put_field_internal_default,
+    ProcessOutcome, ProcessSnapshot, ProcessStatusRule, RawReadback, RawSoftEntry, Record,
+    RecordProcessResult, ResolvedInputLinks, ReturnPact, SeedGuard, SharedAfterWork, SimmCells,
+    SlotMut, SlotRef, SoftStatus, Special, StampPoint, Subroutine, SubroutineFn, ValueView,
+    arg_letter_offset, arg_link_field, calc_class_link_backed_metadata_field, coerce_put_value,
+    covers_every_slot, dbput_coerce_value, declared_field_ix, declared_post_table, declared_set,
+    field_at, input_link_slots_of, link_value_in_field_shape, put_field_internal_default,
     put_value_in_field_shape, seed_input_links, uniform_post_table,
 };
 pub(crate) use record_trait::{InitGetFailure, InitRead};

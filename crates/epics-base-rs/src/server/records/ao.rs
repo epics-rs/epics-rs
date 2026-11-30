@@ -86,14 +86,6 @@ pub struct AoRecord {
     /// raises it, so the alarm belongs to the cycle whose convert failed.
     #[state]
     bpt_error: bool,
-    /// Set by `convert_readback()` when the asyn `raw → eng` readback's
-    /// `LINR >= 3` breakpoint conversion fails (out of range or unresolvable
-    /// table). C `processAo` raises `WRITE_ALARM/INVALID_ALARM` and returns,
-    /// leaving `VAL` unchanged (devAsynInt32.c:988-990) — a different alarm
-    /// from the forward `convert()`'s `SOFT/MAJOR`, so it has its own flag.
-    /// Only `check_alarms` (or the init-time `dset_init_convert`) clears it.
-    #[state]
-    readback_bpt_error: bool,
     /// The database breakpoint-table registry (`install_breaktable_registry`),
     /// used to resolve the `LINR >= 3` table lazily.
     #[state]
@@ -107,7 +99,7 @@ pub struct AoRecord {
     lbrk: usize,
     /// Set by [`Record::set_device_did_compute`] when asyn device support has
     /// already produced the final `VAL`/`RVAL` from a raw device readback (the
-    /// `raw → eng` inverse convert, [`AoRecord::convert_readback`]). When set,
+    /// `raw → eng` inverse convert, [`Record::apply_raw_readback`]). When set,
     /// `process()` skips its forward `VAL → RVAL` `convert()` so the readback is
     /// not overwritten — the output analogue of `ai`'s `skip_convert`, and the
     /// faithful mirror of C `processAo`'s readback branch, which sets `rval`/
@@ -161,7 +153,6 @@ impl Default for AoRecord {
             mlst: 0.0,
             init: 0,
             bpt_error: false,
-            readback_bpt_error: false,
             bpt_registry: None,
             bpt_table: None,
             lbrk: 0,
@@ -356,65 +347,21 @@ impl AoRecord {
         // `note_secondary_value_posted` is the owner.
     }
 
-    /// C `processAo` readback `raw → eng` inverse convert (devAsynInt32.c:
-    /// 973-994), the exact inverse of [`AoRecord::convert`] in reverse field
-    /// order: un-ROFF, un-ASLO/AOFF, then the raw→engineering linearisation.
-    /// Used when asyn device support reads the device's current value back
-    /// into an output record (init seed + driver readback callback) — the
-    /// output analogue of `ai`'s `RVAL → VAL` `convert()`. Sets `VAL` from
-    /// `RVAL`; the caller has already stored the raw value into `RVAL`.
-    fn convert_readback(&mut self) {
-        // C: value = rval + roff; if(aslo!=0) value *= aslo; value += aoff;
-        let mut value = self.rval as f64 + self.roff as f64;
-        if self.aslo != 0.0 {
-            value *= self.aslo;
+    /// `cvtRawToEngBpt` for [`Record::apply_raw_readback`]: `None` where C's
+    /// fails, off the table or with no table for LINR. Out of line, so a
+    /// readback without a table pays none of its register saves.
+    #[inline(never)]
+    fn raw_to_eng_bpt(&mut self, value: f64) -> Option<f64> {
+        if self.bpt_table.is_none() {
+            self.bpt_table = self
+                .bpt_registry
+                .as_ref()
+                .and_then(|reg| reg.table_for_linr(self.linr));
         }
-        value += self.aoff;
-
-        // C: NO_CONVERSION → passthrough; LINEAR/SLOPE → value*eslo + eoff;
-        // LINR >= 3 → `cvtRawToEngBpt`. On a breakpoint failure (out of range
-        // OR unresolvable table) C's asyn ao readback (`processAo`,
-        // devAsynInt32.c:988-990) raises `recGblSetSevr(WRITE_ALARM,
-        // INVALID_ALARM)` and `return -1`, which SKIPS `pr->val = value`
-        // (:993) — so VAL is left unchanged and the record goes INVALID. This
-        // is a different alarm from the forward `convert()`'s SOFT/MAJOR, so
-        // it sets `readback_bpt_error` (consumed by `check_alarms`).
-        match self.linr {
-            0 => {}
-            1 | 2 => {
-                value = value * self.eslo + self.eoff;
-            }
-            _ => {
-                if self.bpt_table.is_none() {
-                    self.bpt_table = self
-                        .bpt_registry
-                        .as_ref()
-                        .and_then(|reg| reg.table_for_linr(self.linr));
-                }
-                match &self.bpt_table {
-                    Some(table) => {
-                        let (eng, status) = crate::server::cvt_bpt::cvt_raw_to_eng_bpt(
-                            value,
-                            table,
-                            &mut self.lbrk,
-                        );
-                        if status == crate::server::cvt_bpt::BptStatus::OutOfRange {
-                            // C `return -1`: VAL frozen, WRITE/INVALID alarm.
-                            self.readback_bpt_error = true;
-                            return;
-                        }
-                        value = eng;
-                    }
-                    None => {
-                        // Unresolvable table: same failure path as C
-                        // `cvtRawToEngBpt != 0`.
-                        self.readback_bpt_error = true;
-                        return;
-                    }
-                }
-            }
-        }
-        self.val = value;
+        let table = self.bpt_table.as_ref()?;
+        let (eng, status) =
+            crate::server::cvt_bpt::cvt_raw_to_eng_bpt(value, table, &mut self.lbrk);
+        (status != crate::server::cvt_bpt::BptStatus::OutOfRange).then_some(eng)
     }
 }
 
@@ -604,12 +551,8 @@ impl Record for AoRecord {
     /// then `udf = isnan(value)`. A breakpoint failure `break`s with VAL and
     /// UDF untouched and raises nothing at init.
     fn dset_init_convert(&mut self) -> Option<bool> {
-        self.convert_readback();
-        if self.readback_bpt_error {
-            self.readback_bpt_error = false;
-            return None;
-        }
-        Some(self.val.is_nan())
+        let applied = self.apply_raw_readback(self.rval);
+        (applied == crate::server::record::RawReadback::Applied).then(|| self.val.is_nan())
     }
 
     /// C `aoRecord.c:155-161`: `oval = pval = val`, the deadband trackers,
@@ -684,7 +627,7 @@ impl Record for AoRecord {
         //   so a client caput to VAL is never clobbered by the constant.
         //
         // skip_convert: asyn device support has already produced VAL/RVAL from
-        // a raw device readback via convert_readback(); running the forward
+        // a raw device readback via apply_raw_readback(); running the forward
         // convert() would recompute RVAL from VAL (and apply OROC/drive limits
         // C's readback path does not). C `processAo` returns from its readback
         // branch without calling convertAo (devAsynInt32.c:970-994) — mirror
@@ -735,16 +678,39 @@ impl Record for AoRecord {
     }
 
     /// Apply a raw device readback to this output record: store the raw value
-    /// into `RVAL` and compute the engineering `VAL` via the `raw → eng`
-    /// inverse convert (`AoRecord::convert_readback`). Returns `true` so the
-    /// asyn store path treats `VAL` as final and skips the framework's forward
-    /// convert (paired with `skip_convert` for the process-time readback). C
-    /// `processAo`/`initAo` readback: `pr->rval = value; <raw→eng>; pr->val =
-    /// value` (devAsynInt32.c:973-994, :955-957).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    /// into `RVAL` and the engineering `VAL` the `raw → eng` inverse convert
+    /// gives it. `Applied` makes the asyn store path treat `VAL` as final and
+    /// skip the framework's forward convert (paired with `skip_convert` for
+    /// the process-time readback). C `processAo`/`initAo` readback:
+    /// `pr->rval = value; <raw→eng>; pr->val = value` (devAsynInt32.c:973-994,
+    /// :955-957), the exact inverse of `convert` in reverse field order:
+    /// un-ROFF, un-ASLO/AOFF, then the raw→engineering linearisation. A value
+    /// off the breakpoint table changes neither field.
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
+        // C: value = rval + roff; if(aslo!=0) value *= aslo; value += aoff;
+        let mut value = raw as f64 + self.roff as f64;
+        if self.aslo != 0.0 {
+            value *= self.aslo;
+        }
+        value += self.aoff;
+
+        // C: NO_CONVERSION → passthrough; LINEAR/SLOPE → value*eslo + eoff;
+        // LINR >= 3 → `cvtRawToEngBpt`, whose failure (out of range OR
+        // unresolvable table) skips `pr->val = value` in every C caller
+        // (devAsynInt32.c:983-993, devOpcua.cpp:676-686, aoRecord.c:143-146).
+        match self.linr {
+            0 => {}
+            1 | 2 => {
+                value = value * self.eslo + self.eoff;
+            }
+            _ => match self.raw_to_eng_bpt(value) {
+                Some(eng) => value = eng,
+                None => return crate::server::record::RawReadback::Rejected,
+            },
+        }
         self.rval = raw;
-        self.convert_readback();
-        true
+        self.val = value;
+        crate::server::record::RawReadback::Applied
     }
 
     /// Apply an `asynFloat64` device readback: seed `VAL` with the forward
@@ -785,32 +751,21 @@ impl Record for AoRecord {
         }
     }
 
-    /// Breakpoint-table failures raise the same alarms C does. The forward
-    /// `convert()` (eng→raw) raises `SOFT_ALARM/MAJOR_ALARM` (aoRecord.c:
-    /// 494-499); the asyn `convert_readback()` (raw→eng) raises
-    /// `WRITE_ALARM/INVALID_ALARM` (devAsynInt32.c:988). Each flag is
-    /// consumed as it is raised, so a cycle that runs neither conversion (a
-    /// failed closed-loop DOL read) raises neither.
+    /// The forward `convert()`'s (eng→raw) breakpoint failure raises
+    /// `SOFT_ALARM/MAJOR_ALARM` (aoRecord.c:494-499), consumed as it is
+    /// raised, so a cycle that skips convert raises none. A readback's
+    /// failure raises what its device support raises (`RawReadback::Rejected`).
     fn check_alarms(&mut self, common: &mut crate::server::record::CommonFields) {
-        // C uses the no-message `recGblSetSevr` on BOTH ao bpt paths —
-        // forward `aoRecord.c:497` and asyn readback `devAsynInt32.c:988` —
-        // so the ao AMSG stays empty on a bpt failure. This is asymmetric
-        // with ai (`aiRecord.c:435` uses `recGblSetSevrMsg(…,"BPT Error")`):
-        // ai carries the message, ao does not. Match C — no message here.
+        // C uses the no-message `recGblSetSevr` (`aoRecord.c:497`), so the
+        // ao AMSG stays empty on a bpt failure. This is asymmetric with ai
+        // (`aiRecord.c:435` uses `recGblSetSevrMsg(…,"BPT Error")`): ai
+        // carries the message, ao does not. Match C — no message here.
         if self.bpt_error {
             self.bpt_error = false;
             crate::server::recgbl::rec_gbl_set_sevr(
                 common,
                 crate::server::recgbl::alarm_status::SOFT_ALARM,
                 crate::server::record::AlarmSeverity::Major,
-            );
-        }
-        if self.readback_bpt_error {
-            self.readback_bpt_error = false;
-            crate::server::recgbl::rec_gbl_set_sevr(
-                common,
-                crate::server::recgbl::alarm_status::WRITE_ALARM,
-                crate::server::record::AlarmSeverity::Invalid,
             );
         }
     }
@@ -962,102 +917,52 @@ mod tests {
         );
     }
 
-    /// In-range asyn readback `convert_readback()` (raw -> eng) applies the
-    /// table and raises no error.
-    #[test]
-    fn linr_breaktable_readback_converts_raw_to_eng_in_range() {
+    fn ramp_ao(linr: i16) -> AoRecord {
         let mut rec = AoRecord::default();
         rec.install_breaktable_registry(ramp_registry());
         rec.aslo = 1.0;
-        rec.aoff = 0.0;
-        rec.roff = 0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
-        )
-        .unwrap(); // "ramp" -> first user-table index (15)
-        rec.rval = 200; // raw from the device
+        rec.put_field("LINR", EpicsValue::Short(linr)).unwrap();
+        rec
+    }
 
-        rec.convert_readback();
+    /// An in-range raw readback (raw -> eng) lands in both RVAL and VAL.
+    #[test]
+    fn linr_breaktable_readback_converts_raw_to_eng_in_range() {
+        use crate::server::record::RawReadback;
+
+        let mut rec = ramp_ao(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE);
+
+        assert_eq!(rec.apply_raw_readback(200), RawReadback::Applied);
 
         // raw 200 in [100,300] -> eng = 10 + (200-100)*0.1 = 20.0.
         assert_eq!(rec.val, 20.0);
-        assert!(!rec.readback_bpt_error, "in-range readback must not error");
+        assert_eq!(rec.rval, 200);
         assert!(!rec.bpt_error);
     }
 
-    /// Out-of-range asyn readback: C `processAo` raises WRITE/INVALID and
-    /// `return -1`, leaving VAL unchanged (devAsynInt32.c:988-993).
+    /// A raw readback past the table, or with no table, changes neither RVAL
+    /// nor VAL and raises nothing of the record's own: the alarm, if any, is
+    /// the device support's (devAsynInt32.c:983-991 raises one, devOpcua.cpp
+    /// :676-681 does not).
     #[test]
-    fn linr_breaktable_readback_out_of_range_freezes_val_and_flags() {
-        let mut rec = AoRecord::default();
-        rec.install_breaktable_registry(ramp_registry());
-        rec.aslo = 1.0;
-        rec.aoff = 0.0;
-        rec.roff = 0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
-        )
-        .unwrap(); // "ramp" -> first user-table index (15)
-        rec.val = 99.0; // sentinel: must survive the readback failure
-        rec.rval = 400; // raw past the table's high end (300)
+    fn linr_breaktable_readback_rejected_changes_nothing() {
+        use crate::server::record::{AlarmSeverity, CommonFields, RawReadback};
 
-        rec.convert_readback();
+        for (linr, raw) in [
+            (crate::server::cvt_bpt::LINR_FIRST_USER_TABLE, 400),
+            (crate::server::cvt_bpt::LINR_FIRST_USER_TABLE + 1, 200),
+        ] {
+            let mut rec = ramp_ao(linr);
+            rec.val = 99.0;
+            rec.rval = 7;
 
-        assert!(
-            rec.readback_bpt_error,
-            "out-of-range readback must raise the readback BPT error"
-        );
-        assert_eq!(rec.val, 99.0, "C return -1 skips VAL update on failure");
-    }
+            assert_eq!(rec.apply_raw_readback(raw), RawReadback::Rejected);
 
-    /// Unresolvable-table asyn readback: same WRITE/INVALID + VAL-frozen path.
-    #[test]
-    fn linr_breaktable_readback_not_found_freezes_val_and_flags() {
-        let mut rec = AoRecord::default();
-        rec.install_breaktable_registry(ramp_registry());
-        rec.aslo = 1.0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE + 1),
-        )
-        .unwrap(); // user-block index with no loaded table
-        rec.val = 42.0;
-        rec.rval = 200;
-
-        rec.convert_readback();
-
-        assert!(
-            rec.readback_bpt_error,
-            "unresolved table must flag readback"
-        );
-        assert_eq!(rec.val, 42.0, "VAL frozen when the table is missing");
-    }
-
-    /// The readback failure flag maps to WRITE_ALARM/INVALID_ALARM in
-    /// check_alarms — distinct from the forward path's SOFT/MAJOR.
-    #[test]
-    fn readback_bpt_error_raises_write_invalid_alarm() {
-        use crate::server::recgbl::alarm_status;
-        use crate::server::record::{AlarmSeverity, CommonFields};
-
-        let mut rec = AoRecord::default();
-        rec.readback_bpt_error = true;
-        let mut common = CommonFields::default();
-
-        rec.check_alarms(&mut common);
-
-        // check_alarms raises the *pending* alarm (nsev/nsta); the commit to
-        // sevr/stat happens later in rec_gbl_reset_alarms.
-        assert_eq!(common.nsev, AlarmSeverity::Invalid);
-        assert_eq!(common.nsta, alarm_status::WRITE_ALARM);
-        // C uses no-message recGblSetSevr on the ao readback bpt path
-        // (devAsynInt32.c:988) — AMSG stays empty, unlike ai's "BPT Error".
-        assert!(
-            common.namsg.is_empty(),
-            "ao bpt readback AMSG must be empty"
-        );
+            assert_eq!((rec.val, rec.rval), (99.0, 7), "LINR {linr}");
+            let mut common = CommonFields::default();
+            rec.check_alarms(&mut common);
+            assert_eq!(common.nsev, AlarmSeverity::NoAlarm, "LINR {linr}");
+        }
     }
 
     /// The forward-convert failure (`bpt_error`) raises SOFT/MAJOR with an
@@ -1097,33 +1002,6 @@ mod tests {
         let mut failed = CommonFields::default();
         rec.check_alarms(&mut failed);
         assert_eq!(failed.nsev, AlarmSeverity::Major);
-
-        rec.closed_loop_dol_read_failed();
-        rec.process().unwrap();
-        let mut next = CommonFields::default();
-        rec.check_alarms(&mut next);
-        assert_eq!(next.nsev, AlarmSeverity::NoAlarm);
-    }
-
-    /// The same for an off-table readback's WRITE/INVALID.
-    #[test]
-    fn readback_bpt_error_belongs_to_the_cycle_whose_readback_failed() {
-        use crate::server::record::{AlarmSeverity, CommonFields};
-
-        let mut rec = AoRecord::default();
-        rec.install_breaktable_registry(ramp_registry());
-        rec.aslo = 1.0;
-        rec.put_field(
-            "LINR",
-            EpicsValue::Short(crate::server::cvt_bpt::LINR_FIRST_USER_TABLE),
-        )
-        .unwrap();
-        rec.apply_raw_readback(400); // past the table's high end (300)
-        rec.set_device_did_compute(true);
-        rec.process().unwrap();
-        let mut failed = CommonFields::default();
-        rec.check_alarms(&mut failed);
-        assert_eq!(failed.nsev, AlarmSeverity::Invalid);
 
         rec.closed_loop_dol_read_failed();
         rec.process().unwrap();

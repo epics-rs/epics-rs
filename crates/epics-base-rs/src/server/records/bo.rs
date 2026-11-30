@@ -487,12 +487,12 @@ impl Record for BoRecord {
     /// the raw and resolve VAL to 0/1, mirroring C `processBo`/`initBo`
     /// (devAsynInt32.c:1202-1203,1187 / devAsynUInt32Digital.c:731-732,716).
     /// RVAL is the value the dset stores (masked or not, per the dset) and VAL
-    /// is `(RVAL != 0)`. Returns `true` so the store reports `computed` and the
+    /// is `(RVAL != 0)`. Returns `Applied` so the store reports `computed` and the
     /// framework skips the forward convert (via `set_device_did_compute`).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     /// C `boRecord.c::checkAlarms` (`:366-387`) — the UDF alarm FIRST, then the

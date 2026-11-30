@@ -572,17 +572,17 @@ impl Record for MbboDirectRecord {
     /// 1058-1065). RVAL is the unshifted value the dset stores; VAL is the shifted
     /// value (no state table — Direct is the raw value). B0..B1F are derived
     /// by C's own `bitsFromVAL` sites, `init_record_tail` and
-    /// `monitor`. Returns `true` so the store reports
+    /// `monitor`. Returns `Applied` so the store reports
     /// `computed` and the framework skips the forward convert (via
     /// `set_device_did_compute`).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.shft > 0 {
             self.rval.checked_shr(self.shft as u32).unwrap_or(0)
         } else {
             self.rval
         };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` (`mbboDirectRecord.dbd.pod`): the

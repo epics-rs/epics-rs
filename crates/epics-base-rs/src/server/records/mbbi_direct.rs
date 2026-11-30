@@ -524,20 +524,20 @@ impl Record for MbbiDirectRecord {
     /// sets `pr->rval = value & mask` (devAsynUInt32Digital.c:1031) and returns 0,
     /// so mbbiDirectRecord's `rval -> (>> SHFT) -> VAL` convert resolves VAL; the
     /// bits are derived later in `process()`, C `monitor()`'s one derivation
-    /// (`mbbiDirectRecord.c:218-226`). The hook runs that convert inline and returns `true` so the framework's
+    /// (`mbbiDirectRecord.c:218-226`). The hook runs that convert inline and returns `Applied` so the framework's
     /// `set_device_did_compute(true)` makes `process()` skip the (identical) forward
     /// pass. Without it the raw word lands verbatim in VAL via the default `set_val`
     /// (no MASK, no SHFT, wrong bits). Device-distinct entry — the Soft Channel path
     /// stays on `set_val` (C `devMbbiDirectSoft` returns 2). Input twin of
     /// `mbbo_direct::apply_raw_readback`.
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.shft > 0 {
             self.rval.checked_shr(self.shft as u32).unwrap_or(0)
         } else {
             self.rval
         };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     /// `mbbiDirect` has an `RVAL → VAL` `convert()` step. A `Soft

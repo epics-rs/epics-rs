@@ -698,12 +698,12 @@ impl Record for MbbiRecord {
     /// devAsynUInt32Digital.c:903 with the `@asynMask`), and mbbiRecord's
     /// convert (mbbiRecord.c:172-190) then shifts `rval >> SHFT` and resolves
     /// the state index. The hook performs the (identical) shift + lookup
-    /// inline and returns `true` so the framework skips the forward convert.
+    /// inline and returns `Applied` so the framework skips the forward convert.
     ///
     /// This is the *device-distinct* entry, separate from the Soft Channel
     /// `set_val` pass-through above — routing the device raw here is what lets
     /// `set_val` stay single-meaning. Input twin of `mbbo::apply_raw_readback`.
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         let shifted = if self.shft > 0 {
             self.rval.checked_shr(self.shft as u32).unwrap_or(0)
@@ -711,6 +711,6 @@ impl Record for MbbiRecord {
             self.rval
         };
         self.val = self.raw_to_val(shifted);
-        true
+        crate::server::record::RawReadback::Applied
     }
 }

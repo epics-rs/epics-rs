@@ -67,6 +67,21 @@ pub enum RawSoftEntry {
     Read,
 }
 
+/// What [`Record::apply_raw_readback`] did with a device's raw readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawReadback {
+    /// The record has no raw readback; nothing changed.
+    Declined,
+    /// `RVAL` and `VAL` hold the readback.
+    Applied,
+    /// The record's inverse convert could not take the raw value (an `ao`
+    /// past its breakpoint table); `RVAL` and `VAL` are unchanged. What
+    /// follows is the device support's: devAsynInt32 keeps the raw in `RVAL`
+    /// and raises WRITE/INVALID (devAsynInt32.c:974, :983-991), devOpcua does
+    /// neither (devOpcua.cpp:676-681).
+    Rejected,
+}
+
 /// The `special(SPC_*)` dispatch code a field declares — C `special.h`.
 ///
 /// C hands this to the record's `special(DBADDR *, int after)` on every put, and
@@ -4553,17 +4568,18 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// the stale `VAL` and discard the readback (C `processAo`/`initAo` set
     /// `rval`/`val` directly, devAsynInt32.c:955-957/:973-994).
     ///
-    /// Returns `true` when the record fully produced `VAL` from the raw value
-    /// (the asyn store path then reports `computed` so the forward convert is
-    /// skipped). The default returns `false`: records whose own `convert()` is
-    /// already `raw → eng` (`ai`) or that need no conversion (`longout`,
-    /// `mbbo`, whose `set_val` re-derives from the raw value) keep the legacy
-    /// raw → `RVAL` / direct-`VAL` path.
+    /// Returns [`RawReadback::Applied`] when the record fully produced `VAL`
+    /// from the raw value (the asyn store path then reports `computed` so the
+    /// forward convert is skipped), and [`RawReadback::Rejected`], with both
+    /// fields untouched, when its inverse cannot take it. The default declines:
+    /// records whose own `convert()` is already `raw → eng` (`ai`) or that
+    /// need no conversion (`longout`, `mbbo`, whose `set_val` re-derives from
+    /// the raw value) keep the legacy raw → `RVAL` / direct-`VAL` path.
     ///
     /// `raw` is the `RVAL` the dset stores. A MASK is the dset's to apply, as
     /// asyn's `processBo`/`processMbbi` do, never the record's.
-    fn apply_raw_readback(&mut self, _raw: i32) -> bool {
-        false
+    fn apply_raw_readback(&mut self, _raw: i32) -> RawReadback {
+        RawReadback::Declined
     }
 
     /// Apply a float64 device value read *back* from an output record's asyn

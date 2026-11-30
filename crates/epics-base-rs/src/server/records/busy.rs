@@ -598,13 +598,13 @@ impl Record for BusyRecord {
     /// raw and resolve VAL to 0/1, mirroring C `processBusy`'s callback branch
     /// (devBusyAsyn.c:484-487 `pr->rval = value; pr->val = (pr->rval) ? 1 :
     /// 0`). No MASK split — busy has only the Int32 device support
-    /// (`asynBusyInt32`), whose readback is unmasked. Returns `true` so the
+    /// (`asynBusyInt32`), whose readback is unmasked. Returns `Applied` so the
     /// store reports `computed` and the framework skips the forward convert
     /// (via `set_device_did_compute`).
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     // NO `is_put_complete` override, and none is wanted: the gate above is the
@@ -701,7 +701,10 @@ mod tests {
     #[test]
     fn raw_readback_is_kept_through_process() {
         let mut rec = BusyRecord::new();
-        assert!(rec.apply_raw_readback(5));
+        assert_eq!(
+            rec.apply_raw_readback(5),
+            crate::server::record::RawReadback::Applied
+        );
         assert_eq!((rec.rval, rec.val), (5, 1));
         rec.set_device_did_compute(true);
         rec.process().unwrap();
@@ -720,7 +723,10 @@ mod tests {
         rec.put_field("VAL", EpicsValue::Enum(1)).unwrap();
         rec.process().unwrap();
         assert!(!rec.should_fire_forward_link(), "sustained busy: no FLNK");
-        assert!(rec.apply_raw_readback(0));
+        assert_eq!(
+            rec.apply_raw_readback(0),
+            crate::server::record::RawReadback::Applied
+        );
         assert_eq!((rec.rval, rec.val), (0, 0));
         rec.set_device_did_compute(true);
         rec.process().unwrap();

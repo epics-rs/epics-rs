@@ -227,7 +227,7 @@ impl Record for BiRecord {
     /// `pr->rval = value & mask`, devAsynUInt32Digital.c:689) enters RVAL, and
     /// biRecord's `rval -> 0/1` convert resolves VAL. C returns 0 from
     /// `processBi`, so the record runs that convert; the hook performs the
-    /// (identical) convert inline and returns `true` so the framework's
+    /// (identical) convert inline and returns `Applied` so the framework's
     /// `set_device_did_compute(true)` makes `process()` skip the forward pass
     /// — which would otherwise recompute VAL from the same RVAL (a no-op here,
     /// but the structural guarantee the output family relies on).
@@ -239,10 +239,10 @@ impl Record for BiRecord {
     /// through `set_val` keeps `set_val` single-meaning (a Soft Channel `bi`
     /// linked to a non-binary source still passes its value through as C does).
     /// Input twin of `bo::apply_raw_readback`.
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     fn refused_async_read_keeps_udf(&self) -> bool {

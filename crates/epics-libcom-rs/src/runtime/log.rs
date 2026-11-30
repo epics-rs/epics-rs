@@ -24,6 +24,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::runtime::background::facility::run_isolated;
 use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex};
 
 /// The one place errlog bytes become console bytes, and it adds nothing.
@@ -279,21 +280,110 @@ enum ConsoleSink {
 /// A caller's stream must not log. This lock is held across its `write`, so an
 /// `errlogPrintf` from inside one deadlocks; C's stream carries the same rule
 /// for the same reason, its `FILE` lock being held by `fprintf`.
-static CONSOLE: std::sync::Mutex<Console> = std::sync::Mutex::new(Console {
-    sink: ConsoleSink::Stderr,
-});
+static CONSOLE: ErrlogLock<std::sync::Mutex<Console>> =
+    ErrlogLock::new(std::sync::Mutex::new(Console {
+        sink: ConsoleSink::Stderr,
+    }));
 
 /// The console, through a poisoning that must not be allowed to silence it.
 ///
 /// A panic inside a caller's `write` poisons this lock. Refusing every later
 /// line over it would turn one bad stream into a mute IOC — the state
 /// [`install_console_subscriber`] exists to prevent — so the guard is taken
-/// either way and the next writer gets the same stream.
-fn console() -> std::sync::MutexGuard<'static, Console> {
-    CONSOLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// either way. The next writer gets the same stream, unless the panic was
+/// [`errlog_worker`]'s ([`worker_console`]).
+fn console() -> Held<std::sync::MutexGuard<'static, Console>> {
+    CONSOLE.lock()
 }
+
+/// errlog's two locks, [`CONSOLE`] and the queue, reachable only through a
+/// guard that counts this thread as holding one.
+///
+/// The count is for [`install_panic_hook`], which runs on the panicking thread
+/// before the unwind releases anything: a panic raised under either lock — in
+/// a caller's stream, in a message argument's `Display` — must not be posted
+/// through errlog, whose post takes both and would wait on its own thread.
+mod errlog_lock {
+    use std::cell::Cell;
+    use std::ops::{Deref, DerefMut};
+
+    use crate::runtime::sync::{PriorityInheritanceMutex, PriorityInheritanceMutexGuard};
+
+    thread_local! {
+        // `const` and without a destructor, so it is a plain thread-local
+        // static: readable in a panic hook and in the `atexit` handler alike.
+        static HELD: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Whether this thread holds an errlog lock.
+    pub(super) fn held_here() -> bool {
+        HELD.with(|n| n.get() > 0)
+    }
+
+    pub(super) struct ErrlogLock<M>(M);
+
+    impl<M> ErrlogLock<M> {
+        pub(super) const fn new(lock: M) -> Self {
+            Self(lock)
+        }
+    }
+
+    impl<T> ErrlogLock<std::sync::Mutex<T>> {
+        /// Poisoning is ignored; see [`console`](super::console).
+        pub(super) fn lock(&self) -> Held<std::sync::MutexGuard<'_, T>> {
+            Held::new(
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    impl<T> ErrlogLock<PriorityInheritanceMutex<T>> {
+        pub(super) fn lock(&self) -> Held<PriorityInheritanceMutexGuard<'_, T>> {
+            Held::new(self.0.lock())
+        }
+    }
+
+    pub(super) struct Held<G> {
+        guard: G,
+        // After `guard`, so the count falls only once the lock is released.
+        _count: Count,
+    }
+
+    impl<G> Held<G> {
+        fn new(guard: G) -> Self {
+            HELD.with(|n| n.set(n.get() + 1));
+            Held {
+                guard,
+                _count: Count,
+            }
+        }
+    }
+
+    struct Count;
+
+    impl Drop for Count {
+        fn drop(&mut self) {
+            HELD.with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    impl<G: Deref> Deref for Held<G> {
+        type Target = G::Target;
+        fn deref(&self) -> &G::Target {
+            &self.guard
+        }
+    }
+
+    impl<G: DerefMut> DerefMut for Held<G> {
+        fn deref_mut(&mut self) -> &mut G::Target {
+            &mut self.guard
+        }
+    }
+}
+
+use errlog_lock::{ErrlogLock, Held};
 
 impl Console {
     /// One already-formatted errlog line to whichever stream is installed.
@@ -548,6 +638,10 @@ fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// decision its catcher may still overrule. This hook only makes sure the
 /// operator can read it.
 ///
+/// A panic raised while its thread holds errlog's console or queue — inside a
+/// caller's stream, or a message argument's `Display` — is written to stderr
+/// instead, since posting it would wait on that thread's own lock.
+///
 /// Returns `false` when it was already installed, having changed nothing.
 pub fn install_panic_hook() -> bool {
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -568,8 +662,13 @@ pub fn install_panic_hook() -> bool {
             panic_announcement(thread.name(), &location, &panic_payload(info))
         );
         // Written by the panicking thread itself: it may be about to abort
-        // the process, and it may not wait for the worker.
-        errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
+        // the process, and it may not wait for the worker. On stderr when this
+        // thread holds an errlog lock, which the post would wait on.
+        if errlog_lock::held_here() {
+            write_console(&mut raw_stderr().lock(), format_args!("{line}"));
+        } else {
+            errlog_post(format_args!("{line}").into(), ConsoleEcho::Immediate);
+        }
     }));
     true
 }
@@ -980,6 +1079,8 @@ struct ErrlogQueue {
     log: ErrlogBuf,
     print: ErrlogBuf,
     n_lost: usize,
+    /// C `pvt.atExit`: nothing more is admitted and no flusher waits. Set by
+    /// the exit handler and, on any way out of the worker, by [`WorkerExit`].
     at_exit: bool,
     to_console: bool,
     flush_seq: u64,
@@ -1018,11 +1119,12 @@ struct Errlog {
     /// Contention allocates on a thread's first park unless the thread came
     /// through [`enter_ioc_thread`](crate::runtime::task::enter_ioc_thread),
     /// which builds that park state at entry.
-    queue: PriorityInheritanceMutex<ErrlogQueue>,
+    queue: ErrlogLock<PriorityInheritanceMutex<ErrlogQueue>>,
     /// C `pvt.waitForWork` (`errlog.c:93`) — one waiter, the worker.
     work: Event,
     /// The worker has left its loop for good — the end of C's
     /// `epicsThreadMustJoin(tid)` in `errlogExitHandler` (`errlog.c:530`).
+    /// Only [`WorkerExit`] sets it, so an unwind sets it too.
     ///
     /// Not an [`Event`]: its waiter is the process `atexit` handler, and on
     /// macOS `exit()` destroys the main thread's locals first, so
@@ -1061,7 +1163,7 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
     ERRLOG.get_or_init(|| {
         let (buf_size, max_msg_size) = errlog_clamp_sizes(bufsize, max_msg_size);
         let errlog: &'static Errlog = Box::leak(Box::new(Errlog {
-            queue: PriorityInheritanceMutex::new(
+            queue: ErrlogLock::new(PriorityInheritanceMutex::new(
                 ErrlogQueue {
                     buf_size,
                     max_msg_size,
@@ -1078,7 +1180,7 @@ fn errlog_pvt2(bufsize: usize, max_msg_size: usize) -> &'static Errlog {
                     flushers: Vec::new(),
                 },
                 CMutex::ErrlogMsgQueue,
-            ),
+            )),
             work: Event::new(),
             stopped: parking_lot::Mutex::new(false),
             exited: parking_lot::Condvar::new(),
@@ -1130,8 +1232,9 @@ static WORKER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// C `errlogExitHandler` (`errlog.c:523-531`): stop admitting, and wait for
 /// the worker to write out what was already queued.
 ///
-/// Nothing here may touch `std` thread-local state (`thread::current`,
-/// `park`, a `thread_local!`): see [`Errlog::stopped`].
+/// Nothing here may touch `std` thread-local state that is set up lazily or
+/// torn down (`thread::current`, `park`, a `thread_local!` with a destructor):
+/// see [`Errlog::stopped`]. The queue lock's holder count is neither.
 fn errlog_exit_handler() {
     let Some(errlog) = ERRLOG.get() else {
         return;
@@ -1157,6 +1260,8 @@ fn errlog_exit_handler() {
 /// with the queue UNLOCKED, then report anything the arena refused.
 fn errlog_worker(errlog: &'static Errlog) {
     let _ = WORKER.set(crate::runtime::task::os_thread_id());
+    // Before the queue guard, so it is dropped after that guard is released.
+    let _exit = WorkerExit(errlog);
     let parked = errlog.work.waiter();
     // [`ErrlogQueue::posted`] of the next message drained.
     let mut delivered: u64 = 0;
@@ -1209,11 +1314,12 @@ fn errlog_worker(errlog: &'static Errlog) {
             // the listeners always get it stripped (`:798-799`).
             let mut len = None;
             if echo && to_console {
-                let mut console = console();
-                if !console.paints() {
-                    len = Some(strip_ansi_in_place(record));
-                }
-                console.write(Message::Bytes(&[&record[..len.unwrap_or(record.len())]]));
+                worker_console(|console| {
+                    if !console.paints() {
+                        len = Some(strip_ansi_in_place(record));
+                    }
+                    console.write(Message::Bytes(&[&record[..len.unwrap_or(record.len())]]));
+                });
             }
             let len = len.unwrap_or_else(|| strip_ansi_in_place(record));
             deliver(&errlog.listeners, delivered, &record[..len]);
@@ -1227,28 +1333,88 @@ fn errlog_worker(errlog: &'static Errlog) {
             // C `fprintf(console, "errlog: lost %zu messages\n", nLost)`
             // (`errlog.c:826-827`). The stream is `pvt.console`, so this line
             // follows [`errlog_set_console`] exactly as a message does.
-            console().write(format_args!("errlog: lost {n_lost} messages\n"));
+            worker_console(|console| {
+                console.write(format_args!("errlog: lost {n_lost} messages\n"));
+            });
         }
 
         q = errlog.queue.lock();
         q.print = print;
     }
-    drop(q);
-    *errlog.stopped.lock() = true;
-    errlog.exited.notify_all();
+}
+
+/// A console write from [`errlog_worker`], one unwind boundary per write. A
+/// caller's stream that panics costs that line and is replaced by stderr, as
+/// [`deliver`] removes a listener that panics: kept, it would be handed the
+/// report of its own panic, and panic on that.
+fn worker_console(write: impl FnOnce(&mut Console)) {
+    // Held outside the boundary, so the stream replaced is the one that
+    // panicked and not one `errlog_set_console` installed after the unwind.
+    let mut console = console();
+    if !run_isolated("errlog", || write(&mut console)) {
+        let broken = std::mem::replace(&mut console.sink, ConsoleSink::Stderr);
+        drop(console);
+        // Its drop may flush into the same panic.
+        run_isolated("errlog", move || drop(broken));
+    }
+}
+
+/// Ends the worker's service on every way out of [`errlog_worker`], an unwind
+/// included: the exit handler and every blocking poster wait on it, and a
+/// panic that skipped this left them waiting for good. C joins the thread
+/// instead (`errlog.c:523-531`), which a thread that has ended satisfies.
+struct WorkerExit(&'static Errlog);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let errlog = self.0;
+        {
+            let mut q = errlog.queue.lock();
+            q.at_exit = true;
+            for f in &q.flushers {
+                f.event.signal();
+            }
+        }
+        *errlog.stopped.lock() = true;
+        errlog.exited.notify_all();
+    }
 }
 
 /// C `errlogThread`'s listener walk (`errlog.c:801-815`): the live list, under
 /// its lock, once per message. The next node is found after the call, so a
 /// listener added by a callback hears this message, and one removed by it
 /// hears nothing more.
+///
+/// A listener that panics is removed, and the rest still hear the message. C
+/// has no panic to contain; removing it keeps a broken closure from being
+/// called again, and a listener that panics on every line from panicking on
+/// the report of its own panic.
 fn deliver(listeners: &ErrlogListeners, seq: u64, record: &[u8]) {
     let list = listeners.lock();
     let mut at = 0;
+    // One unwind boundary for the walk, not one per call: the node an unwind
+    // leaves `active` is the listener that panicked.
+    while !run_isolated("errlog", || walk_listeners(&list, &mut at, seq, record)) {
+        let mut nodes = list.borrow_mut();
+        let Some(here) = nodes.iter().position(|n| n.active) else {
+            return;
+        };
+        nodes.remove(here);
+        at = here;
+    }
+}
+
+/// [`deliver`]'s walk from node `at` on, which it keeps at the next node to call.
+fn walk_listeners(
+    list: &std::cell::RefCell<Vec<ListenerNode>>,
+    at: &mut usize,
+    seq: u64,
+    record: &[u8],
+) {
     loop {
         let listener = {
             let mut nodes = list.borrow_mut();
-            let Some(node) = nodes.get_mut(at) else {
+            let Some(node) = nodes.get_mut(*at) else {
                 return;
             };
             node.active = true;
@@ -1262,10 +1428,10 @@ fn deliver(listeners: &ErrlogListeners, seq: u64, record: &[u8]) {
         };
         if nodes[here].removed {
             nodes.remove(here);
-            at = here;
+            *at = here;
         } else {
             nodes[here].active = false;
-            at = here + 1;
+            *at = here + 1;
         }
     }
 }
@@ -1497,7 +1663,8 @@ where
 ///
 /// The listener is called on the errlog worker thread with the message after
 /// ANSI stripping — never on the thread that logged it — as the bytes C hands
-/// its `const char *message`.
+/// its `const char *message`. A listener that panics is removed; the others go
+/// on hearing every message.
 pub fn errlog_add_listener_bytes<F>(listener: F) -> ErrlogListenerId
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
@@ -3321,6 +3488,349 @@ mod tests {
         assert!(unwound.is_err());
         assert!(!errlog_remove_listener(id.expect("the capture started")));
         assert_eq!(errlog_listener_count(), before);
+    }
+
+    /// Run `body` in a child process of this test binary, which must succeed
+    /// and exit within 10 s. A worker that never stops leaves the child
+    /// waiting in a flush or in its exit handler, and a parent with no
+    /// deadline would wait with it.
+    #[cfg(not(target_os = "rtems"))]
+    fn in_a_child_that_exits(test: &str, body: impl FnOnce()) {
+        const ROLE: &str = "EPICS_RS_ERRLOG_CHILD";
+        if std::env::var(ROLE).as_deref() == Ok(test) {
+            body();
+            return;
+        }
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", test, "--nocapture"])
+                .env(ROLE, test)
+                .spawn()
+                .expect("re-exec the test binary");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                assert!(status.success(), "{test} failed in its child: {status}");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{test}: the child still runs 10 s after it started");
+    }
+
+    /// Boundary: a listener that panics. The listeners on either side of it
+    /// hear that message and the next, the worker serves the flush, and the
+    /// panicking one is not called again.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_panicking_listener_is_removed_and_the_rest_hear_every_message() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_panicking_listener_is_removed_and_the_rest_hear_every_message",
+            || {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let calls = std::sync::Arc::new(AtomicUsize::new(0));
+                let hearing = |name: &'static str| {
+                    let sink = std::sync::Arc::clone(&heard);
+                    errlog_add_listener(move |m| {
+                        if m.starts_with("probe ") {
+                            sink.lock().unwrap().push(format!("{name}: {m}"));
+                        }
+                    })
+                };
+                let before = hearing("before");
+                let n = std::sync::Arc::clone(&calls);
+                let panicking = errlog_add_listener(move |m| {
+                    if m.starts_with("probe ") {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        panic!("a listener's own failure");
+                    }
+                });
+                let after = hearing("after");
+
+                errlog_printf_no_console(format_args!("probe one\n"));
+                errlog_printf_no_console(format_args!("probe two\n"));
+                errlog_flush();
+
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert!(!errlog_remove_listener(panicking), "it was removed");
+                assert_eq!(
+                    *heard.lock().unwrap(),
+                    [
+                        "before: probe one\n",
+                        "after: probe one\n",
+                        "before: probe two\n",
+                        "after: probe two\n",
+                    ]
+                );
+                assert!(errlog_remove_listener(before));
+                assert!(errlog_remove_listener(after));
+            },
+        );
+    }
+
+    /// A console stream that keeps every line it is handed and panics on one
+    /// containing `on`, once `hold` lets it.
+    #[cfg(not(target_os = "rtems"))]
+    struct UnwindingStream {
+        hold: fn() -> bool,
+        on: &'static str,
+        lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(not(target_os = "rtems"))]
+    impl UnwindingStream {
+        /// Install one as the console, and return the lines it is handed.
+        fn install(
+            hold: fn() -> bool,
+            on: &'static str,
+        ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+            let lines = std::sync::Arc::default();
+            install_console(ConsoleSink::Set {
+                stream: Box::new(UnwindingStream {
+                    hold,
+                    on,
+                    lines: std::sync::Arc::clone(&lines),
+                }),
+                paints: false,
+            });
+            lines
+        }
+    }
+
+    #[cfg(not(target_os = "rtems"))]
+    impl std::io::Write for UnwindingStream {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes).into_owned();
+            let unwinds = line.contains(self.on);
+            self.lines.lock().unwrap().push(line);
+            if unwinds {
+                while (self.hold)() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                panic!("a console stream's own failure");
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A listener that keeps every message it hears.
+    #[cfg(not(target_os = "rtems"))]
+    fn hearing() -> (
+        ErrlogListenerId,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&heard);
+        let id = errlog_add_listener(move |m| sink.lock().unwrap().push(m.to_string()));
+        (id, heard)
+    }
+
+    /// The console stream panics on a message's line. Only the console loses
+    /// it: the listeners hear it and the next, and the stream, replaced by
+    /// stderr, is handed neither the next line nor the report of its panic.
+    #[cfg(not(target_os = "rtems"))]
+    fn a_console_that_panics_loses_only_its_line() {
+        crate::runtime::task::set_thread_ok_to_block(false);
+        let written = UnwindingStream::install(|| false, "");
+        let (id, heard) = hearing();
+        errlog_printf("probe one\n");
+        errlog_printf("probe two\n");
+        errlog_flush();
+        // Waits out the pass that drains the report the panic posted.
+        errlog_flush();
+        assert_eq!(*written.lock().unwrap(), ["probe one\n"]);
+        let heard = heard.lock().unwrap();
+        let probes: Vec<_> = heard.iter().filter(|m| m.starts_with("probe ")).collect();
+        assert_eq!(probes, ["probe one\n", "probe two\n"]);
+        assert!(
+            heard
+                .iter()
+                .any(|m| m.contains("a callback panicked (a console stream's own failure)")),
+            "{heard:?}"
+        );
+        assert!(errlog_remove_listener(id));
+    }
+
+    /// Boundary: the console stream panics on a message's line.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_console_that_panics_is_replaced_and_the_worker_goes_on() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_console_that_panics_is_replaced_and_the_worker_goes_on",
+            a_console_that_panics_loses_only_its_line,
+        );
+    }
+
+    /// Boundary: as above under [`install_panic_hook`], whose line would take
+    /// the console the worker holds.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_console_that_panics_under_the_panic_hook_is_replaced_and_the_worker_goes_on() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_console_that_panics_under_the_panic_hook_is_replaced_and_the_worker_goes_on",
+            || {
+                install_panic_hook();
+                a_console_that_panics_loses_only_its_line();
+            },
+        );
+    }
+
+    /// Boundary: the console stream panics on the worker's `errlog: lost N
+    /// messages` line. The next message reaches the listeners and not the
+    /// stream.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_console_that_panics_on_the_lost_line_is_replaced_and_the_worker_goes_on() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_console_that_panics_on_the_lost_line_is_replaced_and_the_worker_goes_on",
+            || {
+                crate::runtime::task::set_thread_ok_to_block(false);
+                let written = UnwindingStream::install(|| false, "errlog: lost ");
+                // The arena overflows while the worker is held in a listener,
+                // as in `the_lost_message_line_goes_to_the_set_console`.
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+                let release_rx = std::sync::Mutex::new(release_rx);
+                let holding = std::sync::atomic::AtomicBool::new(false);
+                let gate = errlog_add_listener(move |_| {
+                    if !holding.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                });
+                errlog_printf("prime\n");
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the worker reaches the listener");
+                for i in 0..200 {
+                    errlog_printf(&format!("burst line {i}\n"));
+                }
+                assert!(errlog_messages_lost() > 0, "the arena overflowed");
+                let _ = release_tx.send(());
+                errlog_flush();
+
+                let (id, heard) = hearing();
+                errlog_printf("after the lost line\n");
+                errlog_flush();
+                let written = written.lock().unwrap();
+                assert!(
+                    written
+                        .last()
+                        .is_some_and(|l| l.starts_with("errlog: lost ")),
+                    "{written:?}"
+                );
+                assert!(
+                    heard
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m == "after the lost line\n")
+                );
+                assert!(errlog_remove_listener(id));
+                assert!(errlog_remove_listener(gate));
+            },
+        );
+    }
+
+    /// Boundary: the console stream panics while the exit handler waits for
+    /// the worker.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_console_that_panics_at_exit_releases_the_exit_handler() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_console_that_panics_at_exit_releases_the_exit_handler",
+            || {
+                crate::runtime::task::set_thread_ok_to_block(false);
+                UnwindingStream::install(|| !errlog_pvt().queue.lock().at_exit, "");
+                errlog_printf("panics at exit\n");
+                errlog_exit_handler();
+                assert!(*errlog_pvt().stopped.lock());
+            },
+        );
+    }
+
+    /// Boundary: as above under [`install_panic_hook`].
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_console_that_panics_at_exit_under_the_panic_hook_releases_the_exit_handler() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_console_that_panics_at_exit_under_the_panic_hook_releases_the_exit_handler",
+            || {
+                install_panic_hook();
+                crate::runtime::task::set_thread_ok_to_block(false);
+                UnwindingStream::install(|| !errlog_pvt().queue.lock().at_exit, "");
+                errlog_printf("panics at exit\n");
+                errlog_exit_handler();
+                assert!(*errlog_pvt().stopped.lock());
+            },
+        );
+    }
+
+    /// A message argument whose `Display` or `Debug` panics.
+    #[cfg(not(target_os = "rtems"))]
+    struct Unprintable;
+
+    #[cfg(not(target_os = "rtems"))]
+    impl std::fmt::Display for Unprintable {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("a message argument's own failure");
+        }
+    }
+
+    #[cfg(not(target_os = "rtems"))]
+    impl std::fmt::Debug for Unprintable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self, f)
+        }
+    }
+
+    /// Boundary: a poster's message panics while the queue admits it, under
+    /// [`install_panic_hook`] — the queue lock is the poster's when the hook
+    /// runs. The panic reaches its catcher and the worker serves a flush.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn a_message_that_panics_under_the_panic_hook_releases_a_later_flush() {
+        in_a_child_that_exits(
+            "runtime::log::tests::a_message_that_panics_under_the_panic_hook_releases_a_later_flush",
+            || {
+                install_panic_hook();
+                let unwound = std::panic::catch_unwind(|| {
+                    errlog_printf_no_console(format_args!("{Unprintable}\n"));
+                });
+                assert!(unwound.is_err());
+                errlog_flush();
+            },
+        );
+    }
+
+    /// Boundary: an event's field panics while the console subscriber renders
+    /// it, under [`install_panic_hook`] — the console is the emitting thread's
+    /// when the hook runs. The panic reaches its catcher and the worker, which
+    /// writes the console next, serves a flush.
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn an_event_that_panics_under_the_panic_hook_releases_a_later_flush() {
+        in_a_child_that_exits(
+            "runtime::log::tests::an_event_that_panics_under_the_panic_hook_releases_a_later_flush",
+            || {
+                install_panic_hook();
+                assert!(install_console_subscriber());
+                let unwound = std::panic::catch_unwind(|| {
+                    tracing::error!(field = ?Unprintable, "renders a panicking field");
+                });
+                assert!(unwound.is_err());
+                crate::runtime::task::set_thread_ok_to_block(false);
+                errlog_printf("the worker writes the console after the unwind\n");
+                errlog_flush();
+            },
+        );
     }
 }
 

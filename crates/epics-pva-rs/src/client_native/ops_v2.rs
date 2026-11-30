@@ -4429,19 +4429,39 @@ fn build_field_delta(
 }
 
 /// Apply `assignments` onto `value`, adding to `changed` the bit of each
-/// leaf they write.
+/// leaf they write. They go in key order whatever their call order, so a
+/// structure lands before its members, as pvxs walks its put's `std::map`
+/// (`clientget.cpp:22`, `:30-42`); a path given twice keeps call order.
 fn assign_fields(
     intro: &FieldDesc,
     mut value: PvField,
     mut changed: BitSet,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
-    for (path, leaf) in assignments {
+    let missing = |path: &str| {
+        PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
+    };
+    // (bit, call index): a field's bit precedes its members', the one
+    // order key order decides, and the index keeps call order within a bit.
+    let mut stack = [(0, 0); 4];
+    let mut heap;
+    let order: &mut [(usize, usize)] = match stack.get_mut(..assignments.len()) {
+        Some(order) => order,
+        None => {
+            heap = vec![(0, 0); assignments.len()];
+            &mut heap
+        }
+    };
+    for (slot, (i, (path, _))) in order.iter_mut().zip(assignments.iter().enumerate()) {
+        *slot = (intro.bit_for_path(path).ok_or_else(|| missing(path))?, i);
+    }
+    if order.len() > 1 {
+        order.sort_unstable();
+    }
+    for &(bit, i) in &*order {
+        let (path, leaf) = &assignments[i];
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        let missing =
-            || PvaError::InvalidValue(format!("field path '{path}' not present in introspection"));
-        let bit = intro.bit_for_path(path).ok_or_else(missing)?;
-        let desc = field_desc_at_path(intro, &parts).ok_or_else(missing)?;
+        let desc = field_desc_at_path(intro, &parts).ok_or_else(|| missing(path))?;
         let Some(pv) = leaf_into_field(desc, leaf, bit, &mut changed)? else {
             continue;
         };
@@ -6952,6 +6972,47 @@ mod tests {
             }
             assert_eq!(bits, want, "{path:?}");
         }
+    }
+
+    /// A PUT applies its assignments in key order whatever their call
+    /// order, so a structure lands before its members: pvxs keeps them in a
+    /// `std::map` (clientget.cpp:22) that `build` walks (:30-42). A path
+    /// given twice keeps call order, the later winning.
+    #[test]
+    fn assignments_apply_in_key_order_not_call_order() {
+        let intro = crate::nt::NTScalar::new(ScalarType::Double).build();
+        let int = |i| PvField::Scalar(ScalarValue::Int(i));
+        let alarm = || {
+            let mut s = PvStructure::new("alarm_t");
+            s.fields.push(("severity".into(), int(1)));
+            ("alarm".to_string(), PutLeaf::Typed(PvField::Structure(s)))
+        };
+        let severity = || ("alarm.severity".to_string(), PutLeaf::Typed(int(2)));
+        for (call_order, assignments) in [
+            ("alarm first", [alarm(), severity()]),
+            ("alarm.severity first", [severity(), alarm()]),
+        ] {
+            let (value, _) = build_field_delta(&intro, &assignments).unwrap();
+            assert_eq!(
+                value_at_path(&value, &["alarm", "severity"]),
+                Some(int(2)),
+                "{call_order}"
+            );
+        }
+        let text = |v: &str| ("value".to_string(), PutLeaf::Str(v.into()));
+        let (value, _) = build_field_delta(&intro, &[text("1"), text("2")]).unwrap();
+        assert_eq!(
+            value_at_path(&value, &["value"]),
+            Some(PvField::Scalar(ScalarValue::Double(2.0)))
+        );
+        // More assignments than the order's stack slots.
+        let many = [severity(), text("3"), text("4"), text("5"), alarm()];
+        let (value, _) = build_field_delta(&intro, &many).unwrap();
+        assert_eq!(value_at_path(&value, &["alarm", "severity"]), Some(int(2)));
+        assert_eq!(
+            value_at_path(&value, &["value"]),
+            Some(PvField::Scalar(ScalarValue::Double(5.0)))
+        );
     }
 
     /// Round-trip a built PUT value through encode/decode against its

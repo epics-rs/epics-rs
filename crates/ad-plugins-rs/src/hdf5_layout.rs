@@ -236,8 +236,15 @@ impl Hdf5Layout {
     }
 
     /// C `verifyLayoutXMLFile`'s check of an XMLFileName: libxml
-    /// well-formedness only, so a document that is no layout passes.
+    /// well-formedness only, so a document that is no layout passes. A file
+    /// must open and parse both as `xmlParseFile` and as `xmlReaderForFile`
+    /// open it (NDFileHDF5LayoutXML.cpp:186-213).
     pub fn verify(spec: &str) -> Result<(), LayoutError> {
+        if !Self::is_inline(spec) {
+            let parsed = crate::xml_file::read_external(spec)
+                .map_err(|e| LayoutError(format!("cannot read layout file: {}", e)))?;
+            xml::check(&parsed)?;
+        }
         Ok(xml::check(&Self::read_spec(spec)?)?)
     }
 
@@ -747,6 +754,22 @@ mod tests {
   </group>
 </hdf5_layout>"#;
 
+    /// C `verify_xml` needs `xmlParseFile`, which canonicalises the name,
+    /// and `xmlReaderForFile`, which does not, both to open the file.
+    #[test]
+    fn verify_needs_both_libxml_opens_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["my%20b.xml", "my aA.xml"] {
+            std::fs::write(dir.path().join(name), SAMPLE).unwrap();
+        }
+        let root = if cfg!(windows) { "/" } else { "" };
+        let d = format!("file://{root}{}/", dir.path().display()).replace('\\', "/");
+        // xmlParseFile opens only the first, xmlReaderForFile only the second.
+        for name in ["my b.xml", "my a%41.xml"] {
+            assert!(Hdf5Layout::verify(&format!("{d}{name}")).is_err(), "{name}");
+        }
+        assert!(Hdf5Layout::verify(&format!("{d}my%20b.xml")).is_ok());
+    }
     #[test]
     fn parses_full_tree() {
         let layout = Hdf5Layout::parse(SAMPLE).unwrap();

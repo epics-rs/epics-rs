@@ -920,7 +920,7 @@ impl NexusFileProcessor {
     /// NDFileNexus::loadTemplateFile); a file that cannot be read or parsed
     /// leaves the last good template in use.
     fn load_template(&self, full: &str) -> bool {
-        crate::xml_file::read(full).is_ok_and(|xml| store_template(&self.template, &xml))
+        crate::xml_file::read_external(full).is_ok_and(|xml| store_template(&self.template, &xml))
     }
 }
 
@@ -1630,6 +1630,24 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert!(loaded);
         assert!(proc.template.get(Option::is_some));
+    }
+
+    /// C loads the template with `xmlReadFile`, which canonicalises a name
+    /// that is not there before it opens it.
+    #[test]
+    fn a_template_name_opens_as_xml_read_file_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = r#"<NXroot><NXentry name="e"/></NXroot>"#;
+        for name in ["my%20b.xml", "c%zzA.xml", "my aA.xml"] {
+            std::fs::write(dir.path().join(name), xml).unwrap();
+        }
+        let root = if cfg!(windows) { "/" } else { "" };
+        let d = format!("file://{root}{}/", dir.path().display()).replace('\\', "/");
+        let proc = NexusFileProcessor::new();
+        for name in ["c%zz%41.xml", "my a%41.xml"] {
+            assert!(!proc.load_template(&format!("{d}{name}")), "{name}");
+        }
+        assert!(proc.load_template(&format!("{d}my b.xml")));
     }
 
     #[test]

@@ -200,6 +200,58 @@ fn park_on<F: Future>(fut: F) -> F::Output {
     park_on_interruptible(fut, || false).expect("uncancellable driver returned None")
 }
 
+/// Proof that the thread holding it is one [`block_on_sync`] parks: no tokio
+/// runtime is entered on it and no background facility's loop runs on it.
+///
+/// [`block_on_sync`] asks that on every call. A thread whose answer cannot
+/// change between calls, such as a blocking driver's client thread serving
+/// every request of its connection, asks once with [`here`](Self::here) and
+/// then parks through [`block_on`](Self::block_on) with no check. Neither
+/// `Send` nor `Sync`, so the proof cannot reach a thread it was not taken on.
+///
+/// ```
+/// use epics_libcom_rs::runtime::task::ParkToken;
+///
+/// let park = ParkToken::here().expect("a test thread enters no runtime");
+/// assert_eq!(park.block_on(async { 5 }), 5);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use epics_libcom_rs::runtime::task::ParkToken;
+///
+/// let park = ParkToken::here().expect("a test thread enters no runtime");
+/// std::thread::spawn(move || park.block_on(async { 5 }));
+/// ```
+pub struct ParkToken {
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ParkToken {
+    /// The proof for the calling thread, or `None` where [`block_on_sync`]
+    /// would not park: on a background-facility worker, or with a tokio
+    /// runtime entered.
+    pub fn here() -> Option<Self> {
+        parks_here().then_some(Self {
+            _thread: std::marker::PhantomData,
+        })
+    }
+
+    /// Drive `fut` to completion on this thread, parking between polls, as
+    /// [`block_on_sync`] does on the thread `self` was taken on; `fut` may
+    /// likewise only await runtime-agnostic primitives. Entering a runtime on
+    /// this thread after [`here`](Self::here) voids the proof.
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        debug_assert!(parks_here(), "a runtime was entered after ParkToken::here");
+        park_on(fut)
+    }
+}
+
+/// Whether [`block_on_sync`] takes its park arm on this thread.
+fn parks_here() -> bool {
+    !crate::runtime::background::facility::on_facility_thread()
+        && RuntimeHandle::try_current().is_err()
+}
+
 /// Block the calling thread on `fut`, picking the mechanism that is sound for
 /// the thread we are actually on.
 ///
@@ -226,6 +278,8 @@ fn park_on<F: Future>(fut: F) -> F::Output {
 /// The two refusals are reported to the caller rather than panicked on (today)
 /// or deadlocked on (the worse alternative) — an illegal blocking bridge is a
 /// value the caller must handle, not a review item.
+///
+/// [`ParkToken`] is the park arm decided once for a thread instead of per call.
 pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
     if crate::runtime::background::facility::on_facility_thread() {
         return Err(NotBlockable::BackgroundWorker);
@@ -5034,7 +5088,8 @@ mod tests {
     //
     // MUST NOT: work running on a background-facility worker thread — a
     // callback band, the delayed timer, the scanOnce worker — block that
-    // thread on async progress. The gate is `block_on_sync`; the mark is set
+    // thread on async progress. The gates are `block_on_sync` and
+    // `ParkToken::here`; the mark is set
     // by `background::facility::run_facility_loop`, the one function every
     // worker loop goes through.
     //
@@ -5133,6 +5188,76 @@ mod tests {
             Ok(5),
             "the submitting thread runs no facility loop, so it may still park"
         );
+    }
+
+    /// The token is refused on a band worker as `block_on_sync` is, or it
+    /// would be a way around this invariant.
+    #[test]
+    fn a_band_worker_is_refused_a_park_token() {
+        use crate::runtime::background::callback_executor::{CallbackPool, CallbackPriority};
+
+        let pool = CallbackPool::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.request(
+            CallbackPriority::Medium,
+            Box::new(move || tx.send(ParkToken::here().is_none()).unwrap()),
+        )
+        .expect("the band accepts the callback");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    /// A token cannot be taken inside a runtime of either flavor, whether the
+    /// thread runs it or only entered its handle, which is how a pooled
+    /// worker carries the runtime its job was submitted from.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_park_token_cannot_be_taken_inside_a_runtime() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(current.block_on(async { ParkToken::here().is_none() }));
+
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let on_worker = multi.block_on(async {
+            tokio::spawn(async { ParkToken::here().is_none() })
+                .await
+                .unwrap()
+        });
+        assert!(on_worker, "refused on a multi-thread worker");
+        let _entered = multi.enter();
+        assert!(
+            ParkToken::here().is_none(),
+            "refused under an entered handle"
+        );
+    }
+
+    /// Accepted on a plain thread, where `block_on` parks until another
+    /// thread's wake.
+    #[test]
+    fn a_park_token_parks_a_plain_thread_until_woken() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(std::sync::Mutex::new(None::<Waker>));
+        let (polled, polls) = std::sync::mpsc::channel();
+        let gate = Gate {
+            ready: ready.clone(),
+            waker: waker.clone(),
+            polled,
+        };
+        let joined = std::thread::spawn(move || {
+            let park = ParkToken::here().expect("a plain thread enters no runtime");
+            park.block_on(gate)
+        });
+        polls.recv().unwrap();
+        ready.store(true, Ordering::Release);
+        waker.lock().unwrap().take().unwrap().wake();
+        joined
+            .join()
+            .expect("the parked thread completes once woken");
     }
 
     #[epics_macros_rs::epics_test]

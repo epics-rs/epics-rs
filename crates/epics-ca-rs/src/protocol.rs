@@ -1138,44 +1138,36 @@ mod tests {
     /// to the compiled default when the env var is absent, and clamps
     /// to the default on garbage input — matching libca
     /// `envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT, …)` shape.
-    ///
-    /// Sequential because all three branches mutate process env. Use
-    /// `serial_test::serial` to keep them out of each other's way.
-    #[test]
-    #[serial_test::serial]
-    fn repeater_port_honours_env_with_default_fallback() {
-        // Save & clear to make the test idempotent.
-        let saved = std::env::var("EPICS_CA_REPEATER_PORT").ok();
-        // SAFETY: serial_test::serial; mutations are confined to this
-        // test and the saved value is restored in a finally block at
-        // the end.
-        unsafe { std::env::remove_var("EPICS_CA_REPEATER_PORT") };
-
-        assert_eq!(
-            repeater_port(),
-            CA_REPEATER_PORT,
-            "no env → compiled default"
-        );
-
-        // SAFETY: see comment above.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", "5165") };
-        assert_eq!(repeater_port(), 5165, "valid u16 env override");
-
-        // SAFETY: see comment above.
-        unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", "not-a-port") };
-        assert_eq!(
-            repeater_port(),
-            CA_REPEATER_PORT,
-            "garbage env → compiled default"
-        );
-
-        // SAFETY: see comment above. Restore for subsequent serial tests.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CA_REPEATER_PORT", v),
-                None => std::env::remove_var("EPICS_CA_REPEATER_PORT"),
-            }
+    /// One test per value, each reading `raw` in a process of its own.
+    fn repeater_port_is(raw: Option<&str>, want: u16) {
+        if own_process::rerun_with_env(&[("EPICS_CA_REPEATER_PORT", raw)]) {
+            return;
         }
+        assert_eq!(repeater_port(), want, "EPICS_CA_REPEATER_PORT={raw:?}");
+    }
+
+    #[test]
+    fn repeater_port_unset_is_the_compiled_default() {
+        repeater_port_is(None, CA_REPEATER_PORT);
+    }
+
+    #[test]
+    fn repeater_port_honours_a_valid_port() {
+        repeater_port_is(Some("5165"), 5165);
+    }
+
+    #[test]
+    fn repeater_port_garbage_is_the_compiled_default() {
+        repeater_port_is(Some("not-a-port"), CA_REPEATER_PORT);
+    }
+
+    /// [`own_process::rerun_with_env`] with `EPICS_CA_AUTO_ARRAY_BYTES` and
+    /// `EPICS_CA_MAX_ARRAY_BYTES`; `None` leaves one unset.
+    fn rerun_with_array_bytes(auto: Option<&str>, max: Option<&str>) -> bool {
+        own_process::rerun_with_env(&[
+            ("EPICS_CA_AUTO_ARRAY_BYTES", auto),
+            ("EPICS_CA_MAX_ARRAY_BYTES", max),
+        ])
     }
 
     /// The receive path's bound is `EPICS_CA_AUTO_ARRAY_BYTES`, not
@@ -1184,73 +1176,77 @@ mod tests {
     /// (`cac.cpp:227-232`) ⇒ `processIncoming` grows the body cache to fit
     /// whatever arrives (`tcpiiu.cpp:1214-1220`). So a C client reads a 33 MB
     /// waveform with `EPICS_CA_MAX_ARRAY_BYTES` unset — and with it SET, too.
-    ///
-    /// `envGetBoolConfigParam` is `epicsStrCaseCmp(text, "yes") == 0`
-    /// (`envSubr.c:331`), so anything that is not the word "yes" turns the
-    /// auto sizing OFF — including "1" and "true". Quirk replicated.
     #[test]
-    #[serial_test::serial]
-    fn receive_body_limit_is_absent_unless_auto_array_bytes_is_disabled() {
-        let saved_auto = std::env::var("EPICS_CA_AUTO_ARRAY_BYTES").ok();
-        let saved_max = std::env::var("EPICS_CA_MAX_ARRAY_BYTES").ok();
-        // SAFETY: serial_test::serial; both vars are restored below.
-        unsafe {
-            std::env::remove_var("EPICS_CA_AUTO_ARRAY_BYTES");
-            std::env::remove_var("EPICS_CA_MAX_ARRAY_BYTES");
+    fn the_default_receive_path_has_no_body_limit() {
+        if rerun_with_array_bytes(None, None) {
+            return;
         }
-
         assert!(auto_array_bytes(), "unset ⇒ compiled default YES");
         assert_eq!(
             max_recv_body_bytes(),
             None,
             "C's default receive path has no cap at all"
         );
+    }
 
-        // Setting the array-bytes cap must NOT introduce a receive bound:
-        // under AUTO=YES C ignores it on receive entirely.
-        unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "16384") };
+    /// Under AUTO=YES C ignores the array-bytes cap on receive entirely.
+    #[test]
+    fn max_array_bytes_alone_does_not_bound_the_receive_path() {
+        if rerun_with_array_bytes(None, Some("16384")) {
+            return;
+        }
         assert_eq!(
             max_recv_body_bytes(),
             None,
             "EPICS_CA_MAX_ARRAY_BYTES alone must not bound the receive path"
         );
+    }
 
-        // Only "yes" (any case) keeps auto sizing on.
-        unsafe { std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "YeS") };
+    /// `envGetBoolConfigParam` is `epicsStrCaseCmp(text, "yes") == 0`
+    /// (`envSubr.c:331`): only "yes", in any case, keeps auto sizing on.
+    #[test]
+    fn auto_array_bytes_yes_in_any_case_keeps_the_receive_path_unbounded() {
+        if rerun_with_array_bytes(Some("YeS"), Some("16384")) {
+            return;
+        }
         assert!(auto_array_bytes());
         assert_eq!(max_recv_body_bytes(), None);
+    }
 
-        // Anything else — including "1" — turns it off, and only then does
-        // the cap apply: `maxRecvBytesTCP` = 16384 + 24 (`cac.cpp:204`).
-        unsafe { std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "1") };
+    /// Anything else — including "1" and "true" — turns it off, and only
+    /// then does the cap apply: `maxRecvBytesTCP` = 16384 + 24
+    /// (`cac.cpp:204`). Quirk replicated.
+    #[test]
+    fn auto_array_bytes_one_is_off_and_the_cap_applies() {
+        if rerun_with_array_bytes(Some("1"), Some("16384")) {
+            return;
+        }
         assert!(!auto_array_bytes(), "C: only the word \"yes\" is true");
         assert_eq!(max_recv_body_bytes(), Some(16384 + 24));
+    }
 
-        unsafe { std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO") };
-        assert_eq!(max_recv_body_bytes(), Some(16384 + 24));
-
-        // A cap below MAX_TCP is rounded up to MAX_TCP (`cac.cpp:206-214`).
-        unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "8") };
-        assert_eq!(max_recv_body_bytes(), Some(MAX_TCP));
-
-        // SAFETY: see above. Restore for subsequent serial tests.
-        unsafe {
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", v),
-                None => std::env::remove_var("EPICS_CA_AUTO_ARRAY_BYTES"),
-            }
-            match saved_max {
-                Some(v) => std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", v),
-                None => std::env::remove_var("EPICS_CA_MAX_ARRAY_BYTES"),
-            }
+    #[test]
+    fn auto_array_bytes_no_applies_the_cap() {
+        if rerun_with_array_bytes(Some("NO"), Some("16384")) {
+            return;
         }
+        assert_eq!(max_recv_body_bytes(), Some(16384 + 24));
+    }
+
+    /// A cap below MAX_TCP is rounded up to MAX_TCP (`cac.cpp:206-214`).
+    #[test]
+    fn a_receive_cap_below_max_tcp_is_raised_to_it() {
+        if rerun_with_array_bytes(Some("NO"), Some("8")) {
+            return;
+        }
+        assert_eq!(max_recv_body_bytes(), Some(MAX_TCP));
     }
 
     /// `EPICS_CA_MAX_ARRAY_BYTES` means ONE thing: the operator's declared
     /// largest array, C's meaning, with C's default of 16384. It is NOT the
     /// allocation ceiling, and it never carries a second, 1024x larger default.
     ///
-    /// The boundaries, one case each:
+    /// The boundaries, one test each:
     ///   * AUTO on  (C's default)  ⇒ ceiling is the compile-time constant, and
     ///     `EPICS_CA_MAX_ARRAY_BYTES` does not move it. (C is unbounded here;
     ///     the constant is the Tier 2 refusal to size an allocation from a
@@ -1259,24 +1255,22 @@ mod tests {
     ///   * unset, either way       ⇒ the table default, 16384, floored at
     ///     MAX_TCP — never 16 MiB.
     #[test]
-    #[serial_test::serial]
-    fn max_array_bytes_has_exactly_one_meaning() {
-        let saved_auto = std::env::var("EPICS_CA_AUTO_ARRAY_BYTES").ok();
-        let saved_max = std::env::var("EPICS_CA_MAX_ARRAY_BYTES").ok();
-        // SAFETY: serial_test::serial; both vars are restored below.
-        unsafe {
-            std::env::remove_var("EPICS_CA_AUTO_ARRAY_BYTES");
-            std::env::remove_var("EPICS_CA_MAX_ARRAY_BYTES");
+    fn unset_max_array_bytes_is_the_table_default() {
+        if rerun_with_array_bytes(None, None) {
+            return;
         }
-
-        // Unset: the table's 16384, + the 24-byte extended header (`cac.cpp:204`
+        // The table's 16384, + the 24-byte extended header (`cac.cpp:204`
         // "allow room for the protocol header so that they get the array size
         // they requested"). C's number, not 16 MiB.
         assert_eq!(max_array_bytes_buffer(), 16384 + 24);
-
-        // AUTO on (default) — the declared array size does not move the ceiling.
         assert_eq!(max_frame_body_bytes(), MAX_FRAME_BODY_BYTES);
-        unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "65536") };
+    }
+
+    #[test]
+    fn under_auto_array_bytes_max_array_bytes_moves_only_the_buffer() {
+        if rerun_with_array_bytes(None, Some("65536")) {
+            return;
+        }
         assert_eq!(
             max_frame_body_bytes(),
             MAX_FRAME_BODY_BYTES,
@@ -1287,26 +1281,23 @@ mod tests {
             65536 + 24,
             "the declared array buffer still tracks the variable"
         );
+    }
 
-        // AUTO off — now the ceiling IS the declared array buffer.
-        unsafe { std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO") };
-        assert_eq!(max_frame_body_bytes(), 65536 + 24);
-
-        // A negative value is a failed fetch (`caservertask.c:511`).
-        unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "-1") };
-        assert_eq!(max_array_bytes_buffer(), MAX_TCP);
-
-        // SAFETY: see above. Restore for subsequent serial tests.
-        unsafe {
-            match saved_auto {
-                Some(v) => std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", v),
-                None => std::env::remove_var("EPICS_CA_AUTO_ARRAY_BYTES"),
-            }
-            match saved_max {
-                Some(v) => std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", v),
-                None => std::env::remove_var("EPICS_CA_MAX_ARRAY_BYTES"),
-            }
+    #[test]
+    fn with_auto_array_bytes_off_the_ceiling_is_the_declared_buffer() {
+        if rerun_with_array_bytes(Some("NO"), Some("65536")) {
+            return;
         }
+        assert_eq!(max_frame_body_bytes(), 65536 + 24);
+    }
+
+    /// A negative value is a failed fetch (`caservertask.c:511`).
+    #[test]
+    fn a_negative_max_array_bytes_is_a_failed_fetch() {
+        if rerun_with_array_bytes(Some("NO"), Some("-1")) {
+            return;
+        }
+        assert_eq!(max_array_bytes_buffer(), MAX_TCP);
     }
 
     /// The header codec carries no size policy: an extended header announcing

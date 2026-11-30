@@ -155,5 +155,8 @@ fn a_network_monitor_callback_may_wait_for_room() {
 
     drop(waiting);
     server.shutdown();
-    accept.join().expect("the accept thread exits on shutdown");
+    accept
+        .join()
+        .expect("the accept thread exits on shutdown")
+        .expect("the accept loop serves");
 }

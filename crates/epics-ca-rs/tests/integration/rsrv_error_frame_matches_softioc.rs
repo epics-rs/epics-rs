@@ -431,8 +431,9 @@ async fn a_pre_v49_client_draws_no_0xffff_echo() {
 async fn a_pre_v49_0xffff_echo_is_dropped_and_its_cancel_closes() {
     const WC_DB: &str = "record(waveform,\"WC\"){ field(FTVL,\"CHAR\") field(NELM,\"70000\") }\n";
     const DBR_CHAR: u16 = 4;
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = serve_db(CaServer::builder(), WC_DB).await;
     let (echo, cancel) = blocking(move || {
         let mut c = Client::connect(port, 8);
@@ -619,8 +620,9 @@ async fn each_cancel_of_a_duplicate_sub_id_takes_one_install() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_16k_refusal_names_the_pv_and_the_sizes() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 3] = [
@@ -665,8 +667,9 @@ async fn a_16k_refusal_names_the_pv_and_the_sizes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_zero_count_subscription_is_refused_for_the_whole_array() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 2] = [
@@ -710,8 +713,9 @@ async fn a_zero_count_subscription_is_refused_for_the_whole_array() {
 async fn a_16k_refusal_precedes_the_access_check() {
     const ACF: &str =
         "UAG(nobody) { nosuchuser }\nASG(DEFAULT) {\n RULE(1, READ) { UAG(nobody) }\n}\n";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let acf = epics_base_rs::server::access_security::parse_acf(ACF).expect("acf");
     let port = serve(CaServer::builder().acf(acf)).await;
     let got = blocking(move || {
@@ -758,8 +762,9 @@ async fn a_16k_refusal_precedes_the_access_check() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_16k_refusal_carries_the_client_cid() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let requests: [fn(u32) -> Vec<u8>; 4] = [
@@ -809,10 +814,11 @@ async fn a_16k_refusal_carries_the_client_cid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_gate_refusal_carries_the_client_cid() {
-    // SAFETY: before the server reads them, in a test of its own.
-    unsafe {
-        std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000");
-        std::env::set_var("EPICS_CA_AUTO_ARRAY_BYTES", "NO");
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_MAX_ARRAY_BYTES", "1000000"),
+        ("EPICS_CA_AUTO_ARRAY_BYTES", "NO"),
+    ]) {
+        return;
     }
     let port = server().await;
     let commands = [
@@ -876,8 +882,9 @@ async fn a_gate_refusal_carries_the_client_cid() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_channel_limit_names_the_record() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_CHANNELS", "1") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_CHANNELS", "1")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -898,8 +905,9 @@ async fn the_channel_limit_names_the_record() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_per_channel_subscription_cap_names_the_record() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_SUBS_PER_CHAN", "1") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBS_PER_CHAN", "1")]) {
+        return;
+    }
     let port = server().await;
     let (sid, got) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -925,8 +933,9 @@ async fn the_per_channel_subscription_cap_names_the_record() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_per_pv_subscriber_cap_names_the_failed_install() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8") };
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8")]) {
+        return;
+    }
     let port = server().await;
     let got = blocking(move || {
         ["LO.DESC", "SP"].map(|pv| {
@@ -1036,8 +1045,9 @@ async fn an_unframeable_put_notify_error_reply_is_logged_not_sent() {
     const ACF: &str =
         "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\nASG(RO) {\n RULE(1, READ)\n}\n";
     const LOST: &str = "../rsrv/camessage.c at 1528: should always get sufficient space for put notify error reply\n";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let acf = epics_base_rs::server::access_security::parse_acf(ACF).expect("acf");
     let port = serve_db(CaServer::builder().acf(acf), WN_DB).await;
     let (denied, denied_lines) = blocking(move || {
@@ -1407,8 +1417,9 @@ async fn a_read_denied_monitor_gets_nordaccess_not_the_value() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_subscription_update_is_framed_at_the_minor_of_its_post() {
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = server().await;
     let (initial, add, refused) = blocking(move || {
         let mut c = Client::connect(port, 13);
@@ -1444,8 +1455,9 @@ async fn a_put_callback_completion_is_framed_at_the_minor_of_its_completion() {
         "record(waveform,\"WC\"){ field(FTVL,\"CHAR\") field(NELM,\"70000\") field(FLNK,\"CO\") }
 record(calcout,\"CO\"){ field(CALC,\"1\") field(ODLY,\"0.5\") }
 ";
-    // SAFETY: before the server reads it, in a test of its own.
-    unsafe { std::env::set_var("EPICS_CA_MAX_ARRAY_BYTES", "1000000") };
+    if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
+        return;
+    }
     let port = serve_db(CaServer::builder(), WN_DB).await;
     let (after, lines) = blocking(move || {
         let mut c = Client::connect(port, 13);

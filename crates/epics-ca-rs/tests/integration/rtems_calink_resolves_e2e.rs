@@ -196,5 +196,8 @@ fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
     }
 
     server.shutdown();
-    accept.join().expect("the accept thread exits on shutdown");
+    accept
+        .join()
+        .expect("the accept thread exits on shutdown")
+        .expect("the accept loop serves");
 }

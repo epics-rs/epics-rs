@@ -1249,6 +1249,9 @@ pub struct EventUser {
     /// (`dbEvent.c:450-469`). This — not the client — is the sharing granularity
     /// of `nDuplicates`.
     ques: Mutex<QueChain>,
+    /// The per-PV subscriber cap a subscription on this user is refused at,
+    /// fixed when the user is made.
+    subscriber_cap: usize,
 }
 
 /// The queue chain and where the circuit consumer's drain pass stands on it.
@@ -1303,8 +1306,15 @@ impl Default for EventUser {
 }
 
 impl EventUser {
-    /// C `db_init_events`.
+    /// C `db_init_events`, with the subscriber cap
+    /// [`max_subscribers_per_pv`](crate::server::pv::max_subscribers_per_pv)
+    /// reads now.
     pub fn new() -> Self {
+        Self::with_subscriber_cap(crate::server::pv::max_subscribers_per_pv())
+    }
+
+    /// C `db_init_events` with the subscriber cap its server read when built.
+    pub fn with_subscriber_cap(subscriber_cap: usize) -> Self {
         let flow = FlowCtrl::new();
         Self {
             ques: Mutex::new(
@@ -1317,7 +1327,13 @@ impl EventUser {
                 CMutex::EvUserLock,
             ),
             flow,
+            subscriber_cap,
         }
+    }
+
+    /// The per-PV subscriber cap a subscription on this user is refused at.
+    pub fn subscriber_cap(&self) -> usize {
+        self.subscriber_cap
     }
 
     /// C `db_add_event`'s queue-selection loop (`dbEvent.c:450-469`): walk the

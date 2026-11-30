@@ -94,7 +94,7 @@ pub fn start_server(
     );
     let addr = server.local_addr().expect("local_addr");
     let srv = server.clone();
-    let accept = thread::spawn(move || srv.serve());
+    let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
     (server, addr, accept)
 }
 

@@ -1,0 +1,52 @@
+# own-process
+
+Test-only. `rerun_with_env`, the way a test whose subject reads the process
+environment gets that environment: at the spawn of a process of its own, never
+from `std::env::set_var`. It ports no C module.
+
+Never published (`publish = false`). `epics-ca-rs` takes it as a `path`-only
+dev-dependency, which `cargo package` drops from the uploaded manifest. No
+feature flags, no dependencies.
+
+## Why
+
+C reads `EPICS_CAS_*` once per IOC process (`rsrv/caservertask.c:491-535`). A
+test that sets one with `set_var` changes it for every later test in its
+process, and `cargo test` runs a whole binary in one process: a subscription
+cap one test set was still in force for the next test in name order. A restore
+guard does not close it, since parallel tests read the one environment while
+it is set.
+
+## Use
+
+```rust
+#[test]
+fn the_channel_limit_names_the_record() {
+    if own_process::rerun_with_env(&[("EPICS_CAS_MAX_CHANNELS", "1")]) {
+        return;
+    }
+    // runs in a child of the test binary started for this one test,
+    // with EPICS_CAS_MAX_CHANNELS=1 in its environment
+}
+```
+
+The call goes first, on the test's own thread (an async test's first line):
+libtest names that thread after the test, and the child is filtered by that
+name with `--exact`. A value of `None` removes the variable from the child. The
+parent panics with the child's output when the child fails or runs no test.
+
+A value only the child can know, such as the address of a socket it bound at
+port 0, the child sets with `unsafe { set_in_own_process(key, value) }` before
+its subject starts. It panics in any process that is not the child started for
+the calling test, so the variable cannot outlive that test.
+
+## Testing
+
+```bash
+cargo nextest run -p own-process
+cargo test -p own-process
+```
+
+## License
+
+[EPICS Open License](LICENSE)

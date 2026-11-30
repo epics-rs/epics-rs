@@ -27,21 +27,22 @@ use tokio::net::UdpSocket;
 /// so the pre-fix server answers this churn with a beacon per socket event.
 #[tokio::test]
 async fn r6_30_tcp_connect_disconnect_does_not_restart_the_beacon_ramp() {
+    // Max ramp period. Large enough that the ramp is still doubling (never
+    // clamped) for the whole test.
+    if own_process::rerun_with_env(&[("EPICS_CA_BEACON_PERIOD", "10")]) {
+        return;
+    }
     let sink = UdpSocket::bind("127.0.0.1:0").await.expect("beacon sink");
     let sink_port = sink.local_addr().unwrap().port();
 
-    // SAFETY: nextest runs each test in its own process, so no other test
-    // mutates the environment concurrently; both vars are read when the
+    // SAFETY: the current-thread runtime has no other thread, and the
     // server's UDP/beacon config is built inside `run()` below.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CAS_BEACON_ADDR_LIST",
             format!("127.0.0.1:{sink_port}"),
-        );
-        // Max ramp period. Large enough that the ramp is still doubling
-        // (never clamped) for the whole test.
-        std::env::set_var("EPICS_CA_BEACON_PERIOD", "10");
-    }
+        )
+    };
 
     // The server TAKES its port by binding it (`.port(0)` → read back the
     // bound TCP port); nothing probes a port and hands the number on. The

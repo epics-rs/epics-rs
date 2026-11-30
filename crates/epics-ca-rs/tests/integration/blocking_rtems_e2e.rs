@@ -18,7 +18,8 @@
 //!
 //! None of these threads enters a tokio runtime, so every shared handler
 //! (`dispatch_message`, `register_subscription`, `serve_write_head`,
-//! `run_event_task`) is driven by `block_on_sync` → `park_on`: the thread
+//! `run_event_task`) is driven by `park_on`, through `ParkToken::block_on` on
+//! the client thread and `block_on_sync` on the others: the thread
 //! polls the handler future and parks between polls, waking on the
 //! runtime-agnostic `tokio::sync` locks another thread releases. The driver
 //! issues **zero `runtime::task::spawn`** (a static guard test in
@@ -212,7 +213,10 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
     // short-capped recv_from calls), and join both server threads.
     client.shutdown().await;
     server.shutdown();
-    tcp_thread.join().expect("accept thread joins");
+    tcp_thread
+        .join()
+        .expect("accept thread joins")
+        .expect("the accept loop serves");
     udp_thread
         .join()
         .expect("udp thread joins")

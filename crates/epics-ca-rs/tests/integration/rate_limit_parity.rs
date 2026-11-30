@@ -10,8 +10,8 @@
 //!
 //! The policy is read from the process environment per connection, so a test
 //! that sets a server-wide rate cap must not share a process with another
-//! test's servers; under nextest, the repo's runner, each test runs in its
-//! own process.
+//! test's servers; each test runs in a process of its own, started with its
+//! policy.
 //!
 //! Ports are always ephemeral (`:0`) — never the real 5064, per the
 //! `build() ⟹ listening` port-ownership rule.
@@ -153,19 +153,14 @@ fn against_async(script: &[Vec<u8>]) -> Outcome {
     outcome
 }
 
-/// SAFETY: under nextest, the repo's runner, each test runs in its own
-/// process, so nothing reads these three variables concurrently. The policy
-/// is read per connection, so setting them before the client connects is
-/// what takes effect.
-fn set_policy(msgs_per_sec: Option<&str>, burst: &str, strikes: &str) {
-    unsafe {
-        match msgs_per_sec {
-            Some(v) => std::env::set_var("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", v),
-            None => std::env::remove_var("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC"),
-        }
-        std::env::set_var("EPICS_CAS_RATE_LIMIT_BURST", burst);
-        std::env::set_var("EPICS_CAS_RATE_LIMIT_STRIKES", strikes);
-    }
+/// Runs the calling test in a process of its own started with this policy;
+/// `true` in the parent, which returns. `None` leaves the rate unset.
+fn rerun_with_policy(msgs_per_sec: Option<&str>, burst: &str, strikes: &str) -> bool {
+    own_process::rerun_with_env(&[
+        ("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", msgs_per_sec),
+        ("EPICS_CAS_RATE_LIMIT_BURST", Some(burst)),
+        ("EPICS_CAS_RATE_LIMIT_STRIKES", Some(strikes)),
+    ])
 }
 
 /// One token, then two strikes: the third message ends the circuit. The peer
@@ -174,7 +169,9 @@ fn set_policy(msgs_per_sec: Option<&str>, burst: &str, strikes: &str) {
 #[test]
 #[serial]
 fn a_peer_over_its_rate_is_disconnected_by_both_loops() {
-    set_policy(Some("1"), "1", "2");
+    if rerun_with_policy(Some("1"), "1", "2") {
+        return;
+    }
     let script = vec![version_frame(), version_frame(), version_frame()];
 
     for (which, got) in [
@@ -198,7 +195,9 @@ fn a_peer_over_its_rate_is_disconnected_by_both_loops() {
 #[test]
 #[serial]
 fn the_same_script_keeps_the_circuit_when_the_policy_is_off() {
-    set_policy(None, "0", "2");
+    if rerun_with_policy(None, "0", "2") {
+        return;
+    }
     let script = vec![version_frame(), version_frame(), version_frame()];
 
     for (which, got) in [

@@ -133,9 +133,9 @@
 //! [`BlockingPvaServer::serve_udp_search`] is the second loop, on its own
 //! thread at `PVA_UDP_PRIORITY`: one `std::net::UdpSocket`, a 200 ms read
 //! timeout as the stop seam, and [`super::search_engine`]'s decode driven
-//! through `block_on_sync`. It sends what the decode returns and decides
-//! nothing about the protocol itself, so its replies are byte-identical to the
-//! hosted responder's.
+//! through a `ParkToken` taken when it starts. It sends what the decode
+//! returns and decides nothing about the protocol itself, so its replies are
+//! byte-identical to the hosted responder's.
 //!
 //! # Not here
 //!
@@ -172,7 +172,7 @@ use epics_base_rs::runtime::blocking_io::{
     DEFAULT_READ_CHUNK, is_socket_timeout, spawn_reader_pump, spawn_writer_pump,
 };
 use epics_base_rs::runtime::task::{
-    StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
+    ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
@@ -1473,6 +1473,11 @@ pub(super) fn handle_udp_search_blocking<'r>(
     replier: impl Fn() -> Option<&'r SearchReplier>,
     shutdown: &AtomicBool,
 ) -> PvaResult<()> {
+    // Every datagram parks this thread on the decode, and nothing here enters
+    // a runtime, so whether it may park is asked once, here.
+    let park = ParkToken::here().ok_or_else(|| {
+        PvaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
+    })?;
     let want_pktinfo = socket.pktinfo();
     #[cfg(not(epics_embedded_target))]
     let SearchSocket { socket, role } = socket;
@@ -1527,10 +1532,8 @@ pub(super) fn handle_udp_search_blocking<'r>(
             continue;
         };
 
-        // The decode's only suspension point is the source name lookup. On
-        // RTEMS `block_on_sync` parks this thread; on a host test it does the
-        // same, since this loop owns its thread outright.
-        let outputs = match block_on_sync(process_search_datagram(
+        // The decode's only suspension point is the source name lookup.
+        let outputs = park.block_on(process_search_datagram(
             replier(),
             forward,
             udp_port,
@@ -1538,15 +1541,7 @@ pub(super) fn handle_udp_search_blocking<'r>(
             src,
             reply_iface_ip,
             origin,
-        )) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(PvaError::Protocol(
-                    "blocking UDP responder: decode future not blockable in this thread context"
-                        .into(),
-                ));
-            }
-        };
+        ));
 
         for out in outputs {
             match out {
@@ -4172,6 +4167,24 @@ pub(super) mod tests {
         let (n, from) = client.recv_from(&mut buf).expect("unpinned reply");
         assert_eq!(&buf[..n], b"routed");
         assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+    }
+
+    /// No `ParkToken` is taken under a runtime, so a responder started inside
+    /// one returns before it reads a datagram.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_responder_inside_a_runtime_returns_before_its_first_datagram() {
+        let config = isolated_config();
+        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
+            .expect("bind the blocking search socket");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let stop = AtomicBool::new(false);
+        let res = handle_udp_search_blocking(socket, &[], 0, || None, &stop);
+        assert!(matches!(res, Err(PvaError::Protocol(_))), "{res:?}");
     }
 
     /// A socket bound to one address cannot receive the group, so it does not

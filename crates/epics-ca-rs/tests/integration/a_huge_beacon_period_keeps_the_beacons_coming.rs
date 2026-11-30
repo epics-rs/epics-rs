@@ -13,21 +13,28 @@ use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
 use fact_budget::FACT_BUDGET;
 
-/// The process's only beacon destination, with `period` as the ramp's limit.
-fn beacon_sink(period: &str) -> UdpSocket {
+/// Runs the calling test in a process of its own with `period` as the ramp's
+/// limit; `true` in the parent, which returns.
+fn rerun_with_period(period: &str) -> bool {
+    own_process::rerun_with_env(&[
+        ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+        ("EPICS_CAS_BEACON_PERIOD", period),
+    ])
+}
+
+/// The process's only beacon destination.
+fn beacon_sink() -> UdpSocket {
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     sink.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-    // SAFETY: nextest runs each test alone in its process, before the
-    // memoized `addr_list::from_env` first reads these.
+    // SAFETY: before the memoized `addr_list::from_env` first reads it, and
+    // before the server starts a thread.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CAS_BEACON_ADDR_LIST",
             sink.local_addr().unwrap().to_string(),
-        );
-        std::env::set_var("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
-        std::env::set_var("EPICS_CAS_BEACON_PERIOD", period);
-    }
+        )
+    };
     sink
 }
 
@@ -44,8 +51,8 @@ fn two_beacons_arrive(sink: &UdpSocket, tcp_port: u16) {
     }
 }
 
-fn blocking_server_beacons_with_period(period: &str) {
-    let sink = beacon_sink(period);
+fn blocking_server_beacons() {
+    let sink = beacon_sink();
     let serving = BlockingCaServing::start(
         0,
         0,
@@ -63,18 +70,27 @@ fn blocking_server_beacons_with_period(period: &str) {
 
 #[test]
 fn a_period_no_duration_holds_keeps_the_beacons_coming() {
-    blocking_server_beacons_with_period("1e300");
+    if rerun_with_period("1e300") {
+        return;
+    }
+    blocking_server_beacons();
 }
 
 #[test]
 fn a_period_a_duration_holds_but_cannot_double_keeps_the_beacons_coming() {
-    blocking_server_beacons_with_period("1e19");
+    if rerun_with_period("1e19") {
+        return;
+    }
+    blocking_server_beacons();
 }
 
 #[cfg(tokio_backend)]
 #[tokio::test]
 async fn the_async_server_keeps_beaconing_with_a_period_no_duration_holds() {
-    let sink = beacon_sink("1e300");
+    if rerun_with_period("1e300") {
+        return;
+    }
+    let sink = beacon_sink();
     let server = epics_ca_rs::server::CaServer::builder()
         .port(0)
         .pv("BEACON:PV", epics_base_rs::types::EpicsValue::Long(0))

@@ -3,8 +3,8 @@
 //!
 //! `BlockingCaServer` runs one plain `std::thread` per client with NO async
 //! runtime entered, and its WRITE / WRITE_NOTIFY branch (`blocking.rs`) drives
-//! `serve_write_head` through `block_on_sync`, which with no runtime visible
-//! selects `park_on` (`epics-libcom-rs/src/runtime/task.rs`). The record
+//! `serve_write_head` through `ParkToken::block_on`, which is `park_on`
+//! (`epics-libcom-rs/src/runtime/task.rs`). The record
 //! processing reached from that head is synchronous all the way down into
 //! `PvDatabase`, which defers tails: `ProcessAction::ReprocessAfter` through
 //! `schedule_delayed_reprocess`, an `OEVT` post from the OUT stage of
@@ -19,12 +19,8 @@
 //! `a_deferred_record_tail_never_uses_the_ambient_seam` census keeps every site
 //! on the owner; the cases here are the runtime half of that pair.
 //!
-//! `command_drives_without_spawn` (`blocking.rs`) is the fail-closed allowlist
-//! that answers "may this command run on a runtime-less thread", but WRITE /
-//! WRITE_NOTIFY are routed by a dedicated branch ahead of it, so nothing
-//! consults it for them — and it could not be the owner anyway: whether a tail
-//! is deferred is a property of the record's process cycle, not of the CA
-//! command.
+//! No per-command classification can own this: whether a tail is deferred is
+//! a property of the record's process cycle, not of the CA command.
 //!
 //! `ReprocessAfter` is what ODLY (calcout), swait's delay and the sequence
 //! record's `DLYn` reduce to, so the record below is the narrowest faithful

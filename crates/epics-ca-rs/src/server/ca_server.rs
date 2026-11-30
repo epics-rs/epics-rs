@@ -1925,12 +1925,10 @@ mod bind_sockets_tests {
     /// listener too, as `rsrv_init`'s `cleanup:` does.
     #[tokio::test]
     async fn an_interface_whose_udp_bind_failed_loses_its_tcp_listener() {
-        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
-        // SAFETY: nextest runs this test alone in its process; the list is
-        // read once, memoized.
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 127.0.0.2")]) {
+            return;
         }
+        let lo2 = std::net::Ipv4Addr::new(127, 0, 0, 2);
         // A stranger may hold the picked number on 127.0.0.1 as well, which
         // fails the start for a reason that says nothing about the rule.
         let (_held, tcp, udp) = {
@@ -1953,8 +1951,8 @@ mod bind_sockets_tests {
     /// and never reaches the UDP bind, so the start serves on the rest.
     #[tokio::test]
     async fn an_address_that_is_no_interface_is_dropped_before_the_udp_bind() {
-        unsafe {
-            std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1");
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1 192.0.2.1")]) {
+            return;
         }
         let (tcp, udp) = bind_sockets(0, 0).await.expect("127.0.0.1 serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
@@ -1968,23 +1966,18 @@ mod tls_paths_tests {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_non_utf8_tls_path_keeps_its_bytes() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_TLS_CLIENT_CA_FILE", None)]) {
+            return;
+        }
         let cert = std::ffi::OsStr::from_bytes(b"/c\xff.pem");
         let key = std::ffi::OsStr::from_bytes(b"/k\xff.pem");
-        // SAFETY: single-threaded under the `epics_env` serial group.
+        // SAFETY: no other thread of the child reads the environment.
         unsafe {
-            std::env::set_var("EPICS_CAS_TLS_CERT_FILE", cert);
-            std::env::set_var("EPICS_CAS_TLS_KEY_FILE", key);
-            std::env::remove_var("EPICS_CAS_TLS_CLIENT_CA_FILE");
+            own_process::set_in_own_process("EPICS_CAS_TLS_CERT_FILE", cert);
+            own_process::set_in_own_process("EPICS_CAS_TLS_KEY_FILE", key);
         }
-        let paths = tls_paths_from_env();
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_CAS_TLS_CERT_FILE");
-            std::env::remove_var("EPICS_CAS_TLS_KEY_FILE");
-        }
-        let paths = paths.expect("cert and key are set");
+        let paths = tls_paths_from_env().expect("cert and key are set");
         assert_eq!(paths.cert.as_os_str(), cert);
         assert_eq!(paths.key.as_os_str(), key);
         assert_eq!(paths.client_ca, None);

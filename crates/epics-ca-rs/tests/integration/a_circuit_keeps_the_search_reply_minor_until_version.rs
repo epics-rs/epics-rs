@@ -107,7 +107,9 @@ impl Served {
         let search = server_udp.local_addr().unwrap();
         let mut threads = Vec::new();
         let s = server.clone();
-        threads.push(thread::spawn(move || s.serve()));
+        threads.push(thread::spawn(move || {
+            s.serve().expect("the accept loop starts")
+        }));
         let s = server.clone();
         threads.push(thread::spawn(move || {
             s.serve_udp_search(server_udp)

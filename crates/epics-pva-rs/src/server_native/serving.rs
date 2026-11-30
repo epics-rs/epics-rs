@@ -855,12 +855,34 @@ mod tests {
     /// The two listed interfaces, on one port.
     const TWO_INTERFACES: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
 
-    /// Each of `interfaces` on `port` refuses a connection.
-    fn assert_nothing_listens(interfaces: &[&str], port: u16) {
-        for &ip in interfaces {
-            let refused = std::net::TcpStream::connect((ip, port))
-                .expect_err("a server that did not start holds no listener");
-            assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused, "{ip}");
+    /// A client waiting in the backlog of each of `interfaces`' listeners on
+    /// `port`, made while they are open: a number probed after they close may
+    /// already be another process's.
+    fn park(interfaces: &[&str], port: u16) -> Vec<std::net::TcpStream> {
+        interfaces
+            .iter()
+            .map(|&ip| {
+                let c = std::net::TcpStream::connect((ip, port)).expect("a queued connect");
+                c.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
+                c
+            })
+            .collect()
+    }
+
+    /// Each client of `parked` finds its listener closed: closing it resets
+    /// the clients it holds, where accepting and closing one ends its stream,
+    /// and a read that times out found it still open. A client must have sent
+    /// nothing, as a close with bytes unread resets too.
+    fn assert_listeners_closed(parked: Vec<std::net::TcpStream>, what: &str) {
+        use std::io::Read;
+        for mut c in parked {
+            let read = c.read(&mut [0u8; 1]);
+            assert!(
+                matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset)
+                    // Not measured on Windows, so an end of stream still counts there.
+                    || (cfg!(windows) && matches!(&read, Ok(0))),
+                "{what}: no reset from a closed listener: {read:?}"
+            );
         }
     }
 
@@ -874,7 +896,7 @@ mod tests {
         for (interfaces, refused) in [(&TWO_INTERFACES[..], 0), (&three[..], 1)] {
             let mut sockets = PvaSockets::bind(on_interfaces(interfaces)).expect("bind");
             sockets.listeners.refuse_thread = Some(refused);
-            let port = sockets.bound_tcp_port();
+            let parked = park(interfaces, sockets.bound_tcp_port());
             let started = BoundPva::attach(sockets, test_source())
                 .expect("attach")
                 .serve(&harness_reactor());
@@ -883,7 +905,7 @@ mod tests {
                 "{interfaces:?}: {:?}",
                 started.err()
             );
-            assert_nothing_listens(interfaces, port);
+            assert_listeners_closed(parked, &format!("{interfaces:?}"));
         }
     }
 
@@ -902,14 +924,14 @@ mod tests {
     #[test]
     fn a_beacon_thread_not_started_fails_serve_and_closes_every_listener() {
         let bound = BoundPva::bind(test_source(), on_interfaces(&TWO_INTERFACES)).expect("bind");
-        let port = bound.server().tcp_port();
+        let parked = park(&TWO_INTERFACES, bound.server().tcp_port());
         let started = bound.serve_with(&harness_reactor(), &mut refuse("PVAS-beacon"));
         assert!(
             matches!(started, Err(ServeError::Thread("PVAS-beacon", _))),
             "{:?}",
             started.err()
         );
-        assert_nothing_listens(&TWO_INTERFACES, port);
+        assert_listeners_closed(parked, "beacon refused");
     }
 
     /// More connects to `port` than std's listen backlog of 128 holds.
@@ -1069,13 +1091,13 @@ mod tests {
     }
 
     /// A stop made with no descriptor left wakes the parked accept on
-    /// either driver, so the port is free to bind again once the process
-    /// has descriptors back; nothing dials after the stop.
+    /// either driver, and the listener closes once the server goes; nothing
+    /// dials until the accept loop has returned.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_with_no_descriptor_left_frees_the_port_on_either_driver() {
         use fact_budget::FACT_BUDGET;
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpStream;
         const TEST: &str = "server_native::serving::tests::\
                             a_stop_with_no_descriptor_left_frees_the_port_on_either_driver";
         const CHILD: &str = "EPICS_PVA_RS_TEST_CHILD";
@@ -1127,12 +1149,13 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
 
+            // A limit of 0, not one filled with hogs: the server's threads
+            // open and close files of their own (a passwd lookup per
+            // connection), so a filled limit can free a slot before the dial.
             set_limit(&libc::rlimit {
-                rlim_cur: 64,
+                rlim_cur: 0,
                 ..limit
             });
-            let hogs: Vec<_> =
-                std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
             let dial = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map(drop);
             assert_eq!(
                 dial.map_err(|e| e.raw_os_error()),
@@ -1140,19 +1163,21 @@ mod tests {
                 "{kind:?}: descriptors exhausted"
             );
             server.shutdown();
-            drop(hogs);
             set_limit(&limit);
-            drop(server);
 
             let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-            while let Err(e) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            while !serving.is_finished() {
                 assert!(
                     Instant::now() < deadline,
-                    "{kind:?}: port {port} still held {FACT_BUDGET:?} after shutdown: {e}"
+                    "{kind:?}: the accept loop stayed parked after the stop"
                 );
                 thread::sleep(Duration::from_millis(10));
             }
             serving.join().unwrap().expect("serve");
+            // `server` still holds the listener, which no loop accepts on.
+            let parked = park(&["127.0.0.1"], port);
+            drop(server);
+            assert_listeners_closed(parked, &format!("{kind:?} after shutdown"));
         }
     }
 
@@ -1242,13 +1267,7 @@ mod tests {
                     tcp.read_exact(&mut header).expect(ip);
                     assert_eq!(header[0], MAGIC, "{ip}");
                 } else {
-                    // Closed with not a byte sent: reset from the backlog, or ended.
-                    let read = tcp.read(&mut header);
-                    assert!(
-                        matches!(&read, Ok(0))
-                            || matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
-                        "{ip}: {read:?}"
-                    );
+                    assert_listeners_closed(vec![tcp], ip);
                 }
             }
             if succeeds {

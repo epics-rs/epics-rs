@@ -950,8 +950,15 @@ impl DriverAttributes {
         {
             file_param
         } else {
-            match std::fs::read(os_path(&file_param)) {
-                Ok(s) => s,
+            // C opens an ifstream and streams its rdbuf (:333-341): only a
+            // failed open is NDAttributesFileNotFound. A directory opens and
+            // reads nothing; a read error keeps the bytes before it.
+            match std::fs::File::open(os_path(&file_param)) {
+                Ok(mut file) => {
+                    let mut bytes = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut file, &mut bytes);
+                    bytes
+                }
                 Err(_) => {
                     port_base.set_int32_param(
                         params.attributes_status,

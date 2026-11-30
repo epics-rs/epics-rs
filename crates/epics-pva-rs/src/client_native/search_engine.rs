@@ -3365,6 +3365,23 @@ mod tests {
             .port()
     }
 
+    /// Step tokio's paused clock 1 ms at a time for the rest of the test.
+    ///
+    /// Under `start_paused` the engine's ticks land on exact virtual instants
+    /// however late the thread runs them, which is what a schedule test
+    /// needs. But auto-advance jumps to the next timer even while a datagram
+    /// waits in the sniffer's socket, so the arrival would be stamped at that
+    /// timer, not at its send; a 1 ms timer caps the jump at 1 ms.
+    #[cfg(tokio_backend)]
+    fn step_the_paused_clock() {
+        tokio::spawn(async {
+            let mut step = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                step.tick().await;
+            }
+        });
+    }
+
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             // SAFETY: same serialization guarantee as `set`.
@@ -4807,13 +4824,14 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial(epics_env)]
     async fn reconnect_search_broadcasts_within_one_tick() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
+        step_the_paused_clock();
         // Suppress real broadcast targets so the only destination
         // is our sniffer below.
         let _env = EnvVarGuard::set(&[
@@ -4847,7 +4865,7 @@ mod tests {
         // extra ~2 s is jitter slack so the test isn't flaky on a
         // loaded CI runner.
         let pv = "TEST:RECONNECT:PV";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -4993,13 +5011,14 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial(epics_env)]
     async fn hurry_up_kicks_pending_searches_at_fast_tick_cadence() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
+        step_the_paused_clock();
         let beacon_port = quiet_beacon_port().to_string();
         let _env = EnvVarGuard::set(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
@@ -5053,7 +5072,7 @@ mod tests {
         // resets attempt — the kicked retry should fire on the
         // FAST tick, not the slow 1 s tick.
         engine.hurry_up().await;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
 
         // Look for the SECOND SEARCH packet for the same PV.
         // Bound at 1 s — much shorter than the slow 1 s tick that
@@ -5102,13 +5121,14 @@ mod tests {
     // leaves the exec-backend suite and the file's census marker does not
     // vouch for it.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial(epics_env)]
     async fn retry_escalation_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
+        step_the_paused_clock();
         let beacon_port = quiet_beacon_port().to_string();
         let _env = EnvVarGuard::set(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
@@ -5134,7 +5154,7 @@ mod tests {
             .expect("spawn");
 
         let pv = "ESCALATION:PVA";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let _find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -5185,13 +5205,14 @@ mod tests {
     /// apart.
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial(epics_env)]
     async fn initial_search_retries_pvxs_pattern() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
+        step_the_paused_clock();
         let beacon_port = quiet_beacon_port().to_string();
         let _env = EnvVarGuard::set(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
@@ -5215,7 +5236,7 @@ mod tests {
             .expect("spawn");
 
         let pv = "INITIAL:ESCALATION:PVA";
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let _find_handle = tokio::spawn({
             let engine = engine.clone();
             let pv = pv.to_string();
@@ -5266,13 +5287,14 @@ mod tests {
     /// 30 × 200 ms = 6 s after the poke.
     // `tokio_backend` for the `AsyncUdpV4` sniffer, as above.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial(epics_env)]
     async fn poked_search_comes_round_one_revolution_after_the_poke() {
         #[cfg(tokio_backend)]
         use epics_base_rs::net::AsyncUdpV4;
         use std::net::Ipv4Addr;
 
+        step_the_paused_clock();
         let beacon_port = quiet_beacon_port().to_string();
         let _env = EnvVarGuard::set(&[
             ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
@@ -5308,7 +5330,7 @@ mod tests {
                 loop {
                     let (n, _) = sniffer.recv_from(&mut buf).await.expect("recv");
                     if buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes()) {
-                        return std::time::Instant::now();
+                        return tokio::time::Instant::now();
                     }
                 }
             })
@@ -5321,7 +5343,7 @@ mod tests {
         // The initial flush left the search in the current bucket, which the
         // granted poke's immediate tick sends and requeues in place.
         engine.hurry_up().await;
-        let poked_at = std::time::Instant::now();
+        let poked_at = tokio::time::Instant::now();
         let second = next_search(Duration::from_secs(1))
             .await
             .expect("the poked tick must send the search");

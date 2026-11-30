@@ -718,7 +718,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         if !self.is_default() || result.is_err() {
             return false;
         }
-        let slot = server.register_ioid_reusable(sid, ioid, Command::Get.code());
+        let slot = server.register_ioid_reusable(ioid);
         *channel.cached_get.lock() = Some(super::channel::CachedGet {
             server: Arc::downgrade(server),
             sid,

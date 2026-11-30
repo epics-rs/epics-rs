@@ -1383,16 +1383,18 @@ impl ServerConn {
         backlog
     }
 
-    /// Register a reusable single-frame slot for warm-GET reuse,
-    /// replacing the op's `TwoShot` entry for the same ioid. Each warm
-    /// GET arms the returned [`WarmArm`]. The slot stays in `by_ioid`
-    /// until the op ends or the server's op goes with its channel or
-    /// circuit.
-    pub fn register_ioid_reusable(&self, sid: u32, ioid: u32, expected_cmd: u8) -> WarmArm {
+    /// Turn the op's [`Self::register_ioid_twoshot`] entry into a reusable
+    /// single-frame slot for warm-GET reuse; each warm GET arms the
+    /// returned [`WarmArm`]. The slot stays in `by_ioid` until the op ends
+    /// or the server's op goes with its channel or circuit. An op that is
+    /// already gone that way gets an arm that refuses every GET.
+    pub fn register_ioid_reusable(&self, ioid: u32) -> WarmArm {
         let (route, arm) = warm_slot();
-        self.by_ioid.insert(ioid, IoidSlot::Reusable(route));
-        self.ioid_to_sid.insert(ioid, sid);
-        self.ioid_to_cmd.insert(ioid, expected_cmd);
+        // In place only: inserting would bring back an op the reader has
+        // already removed, and `route`'s drop leaves `arm` gone instead.
+        if let dashmap::Entry::Occupied(mut entry) = self.by_ioid.entry(ioid) {
+            entry.insert(IoidSlot::Reusable(route));
+        }
         arm
     }
 
@@ -2896,7 +2898,7 @@ pub(crate) mod tests {
 
         // Register ops on the destroyed sid + one on another sid, each
         // with a command expectation in `ioid_to_cmd` exactly as
-        // `register_ioid_twoshot` / `register_ioid_reusable` do.
+        // `register_ioid_twoshot` does.
         let (tx_a, _rx_a) = mpsc::unbounded_channel::<Reply>();
         let (tx_b, _rx_b) = mpsc::unbounded_channel::<Reply>();
         let (tx_c, _rx_c) = mpsc::unbounded_channel::<Reply>();
@@ -4506,5 +4508,83 @@ pub(crate) mod tests {
 
         conn.unregister_ioid(ioid);
         assert!(within(conn.queue_ioid_reply(ioid)).await.unwrap().is_err());
+    }
+
+    /// An op the server's DESTROY_CHANNEL took stays gone when its task
+    /// caches it for the warm path afterwards: the warm GET refuses to arm,
+    /// and ending the op sends no DESTROY_REQUEST. pvxs's destroy takes the
+    /// channel's ops (`clientget.cpp:380-404`) and nothing brings one back.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_op_cached_after_its_channel_was_destroyed_stays_gone() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (conn, mut sock) = validated_circuit().await;
+        let (sid, ioid) = (42u32, 9u32);
+        let destroyed = Arc::new(AtomicBool::new(false));
+        conn.register_sid_close(sid, destroyed.clone(), Arc::new(tokio::sync::Notify::new()));
+        let _replies = conn.register_ioid_twoshot(sid, ioid, Command::Get.code());
+
+        let mut payload = Vec::new();
+        payload.put_u32(sid, ByteOrder::Little);
+        payload.put_u32(1, ByteOrder::Little);
+        let mut frame = Vec::new();
+        PvaHeader::application(
+            true,
+            ByteOrder::Little,
+            Command::DestroyChannel.code(),
+            payload.len() as u32,
+        )
+        .write_into(&mut frame);
+        frame.extend_from_slice(&payload);
+        sock.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !destroyed.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the client did not handle the DESTROY_CHANNEL");
+
+        let arm = conn.register_ioid_reusable(ioid);
+        assert!(
+            matches!(arm.arm(), Err(PvaError::Disconnected)),
+            "a warm GET armed an op whose channel the server destroyed"
+        );
+        conn.cancel_op(ioid);
+
+        // A DESTROY_REQUEST no op uses marks where the op's would have been.
+        conn.send_sync(conn.destroy_request(u32::MAX, u32::MAX))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sent = Vec::new();
+            loop {
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    if !frame.header.flags.is_control()
+                        && frame.header.command == Command::DestroyRequest.code()
+                    {
+                        let at = |i: usize| {
+                            u32::from_le_bytes(frame.payload[i..i + 4].try_into().unwrap())
+                        };
+                        if at(0) == u32::MAX {
+                            return sent;
+                        }
+                        sent.push((at(0), at(4)));
+                    }
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the circuit closed before the marker");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("the marker DESTROY_REQUEST never came");
+        assert!(
+            sent.is_empty(),
+            "the client destroyed an op the server had already taken: {sent:?}"
+        );
     }
 }

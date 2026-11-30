@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 // The reactor-driven transport only: `tokio::net` does not compile for
 // `armv7-rtems-eabihf`, and the blocking transport reaches `std::net` through
 // `runtime::blocking_io` instead. Every use of this name is inside a
@@ -485,6 +485,30 @@ pub(super) enum OnStall {
     Stop,
 }
 
+/// What [`send_on_circuit`] tells its caller about a send in progress. A
+/// closure answers only the stall.
+pub(super) trait SendWatch {
+    /// The send watchdog expired.
+    fn stalled(&mut self) -> OnStall;
+
+    /// The peer took bytes the writer had been blocked on: C
+    /// `sendBacklogProgressNotify` (`tcpiiu.cpp:1694-1698`).
+    fn backlog_moved(&mut self) {}
+}
+
+impl<F: FnMut() -> OnStall> SendWatch for F {
+    fn stalled(&mut self) -> OnStall {
+        self()
+    }
+}
+
+/// The most [`send_on_circuit`] offers its writer in one poll: libca's
+/// `comBufSize` (`comBuf.h:37`), which `flushToWire` sends one buffer at a
+/// time (`tcpiiu.cpp:1670-1698`). The thread backend's writer queues whatever
+/// it is offered whole, so one large put offered at once would never be seen
+/// to back up and would report no backlog progress.
+const SEND_CHUNK_BYTES: usize = 0x4000;
+
 /// Hand `bytes` to a circuit's write half and return only once they have
 /// actually left this process.
 ///
@@ -507,8 +531,8 @@ pub(super) enum OnStall {
 /// watchdog's own write happened to drain the buffer.
 ///
 /// *A slow peer is not a dead one.* Every poll carries the
-/// `EPICS_CA_CONN_TMO` send watchdog, and an expiry is handed to `on_stall`
-/// rather than decided here, because the two circuits recover differently:
+/// `EPICS_CA_CONN_TMO` send watchdog, and an expiry is handed to the caller's
+/// [`SendWatch`] rather than decided here, because the two circuits recover differently:
 /// the data circuit marks [`UnresponsiveGate`] and emits
 /// `CircuitUnresponsive`, while a name-service circuit — whose
 /// `connectedList` is empty, so C falls through that block — has nothing to
@@ -521,27 +545,35 @@ pub(super) enum OnStall {
 /// The `runtime::task` seam, not `tokio::time::timeout`: on the RTEMS target
 /// this runs with no tokio reactor anywhere in the process, where a tokio
 /// timer panics the task rather than firing.
-pub(super) async fn send_on_circuit<W, F>(writer: &mut W, bytes: &[u8], mut on_stall: F) -> SendEnd
+pub(super) async fn send_on_circuit<W, S>(writer: &mut W, bytes: &[u8], watch: &mut S) -> SendEnd
 where
     W: AsyncWrite + Unpin,
-    F: FnMut() -> OnStall,
+    S: SendWatch,
 {
     let send_timeout = connection_timeout();
     let mut written = 0usize;
     // C starts the watchdog afresh for each `::send` (`tcpiiu.cpp:238`); here
     // that is each byte the peer takes.
     let mut watched = true;
+    // The writer has refused bytes since the peer last took some. C infers
+    // the same backlog from `unacknowledgedSendBytes` passing `SO_SNDBUF`
+    // (`tcpiiu.cpp:1694-1695`); a `Pending` poll observes it.
+    let mut blocked = false;
     loop {
-        let poll = async {
-            if written < bytes.len() {
-                writer
-                    .write(&bytes[written..])
-                    .await
-                    .map(SendStep::Accepted)
+        let poll = std::future::poll_fn(|cx| {
+            let ready = if written < bytes.len() {
+                let end = bytes.len().min(written + SEND_CHUNK_BYTES);
+                std::pin::Pin::new(&mut *writer)
+                    .poll_write(cx, &bytes[written..end])
+                    .map_ok(SendStep::Accepted)
             } else {
-                writer.flush().await.map(|()| SendStep::Flushed)
-            }
-        };
+                std::pin::Pin::new(&mut *writer)
+                    .poll_flush(cx)
+                    .map_ok(|()| SendStep::Flushed)
+            };
+            blocked |= ready.is_pending();
+            ready
+        });
         let step = if watched {
             epics_base_rs::runtime::task::timeout(send_timeout, poll).await
         } else {
@@ -551,12 +583,19 @@ where
             // A peer that will take no more bytes, or a real socket error:
             // a dead socket, not a slow one.
             Ok(Ok(SendStep::Accepted(0))) | Ok(Err(_)) => return SendEnd::Dead,
-            Ok(Ok(SendStep::Accepted(n))) => {
-                written += n;
-                watched = true;
+            Ok(Ok(step)) => {
+                if std::mem::take(&mut blocked) {
+                    watch.backlog_moved();
+                }
+                match step {
+                    SendStep::Accepted(n) => {
+                        written += n;
+                        watched = true;
+                    }
+                    SendStep::Flushed => return SendEnd::OnWire,
+                }
             }
-            Ok(Ok(SendStep::Flushed)) => return SendEnd::OnWire,
-            Err(_) => match on_stall() {
+            Err(_) => match watch.stalled() {
                 OnStall::Resume => {}
                 OnStall::Wait => watched = false,
                 OnStall::Stop => return SendEnd::Abandoned,
@@ -756,6 +795,17 @@ impl CircuitWatchdog {
         self.armed = true;
         self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.echo);
         true
+    }
+
+    /// The peer took bytes the send side had been blocked on — C
+    /// `tcpRecvWatchdog::sendBacklogProgressNotify` (`tcpRecvWatchdog.cpp:
+    /// 174-188`). A probe still queued behind that backlog has not been sent,
+    /// so its window restarts; a dead peer is the send watchdog's to find.
+    pub(super) fn send_backlog_progress(&mut self) {
+        if self.echo_pending {
+            self.armed = true;
+            self.deadline = epics_base_rs::runtime::task::deadline_from_now(self.echo);
+        }
     }
 
     /// The deadline fired. Advances the state machine and says what the peer's
@@ -2768,6 +2818,42 @@ pub(super) enum WatchdogNotice {
     /// `write_loop`'s send watchdog expired and marked the circuit; the mark
     /// waits in [`Liveness::send_timeout`].
     SendTimeout,
+    /// [`SendWatch::backlog_moved`] on `write_loop`'s send.
+    SendBacklogProgress,
+}
+
+/// `write_loop`'s answers to [`send_on_circuit`].
+struct CircuitSendWatch<'a> {
+    circuit: CircuitKey,
+    event_tx: &'a mpsc::UnboundedSender<TransportEvent>,
+    unresponsive: &'a UnresponsiveGate,
+    watchdog_tx: &'a mpsc::UnboundedSender<WatchdogNotice>,
+}
+
+impl SendWatch for CircuitSendWatch<'_> {
+    fn stalled(&mut self) -> OnStall {
+        // C `tcpSendWatchdog::expire` first asks whether the recv thread
+        // is mid-message: if it is, the circuit is demonstrably alive, so
+        // the watchdog restarts rather than marking
+        // (`tcpSendWatchdog.cpp:48-50`). The read echo watchdog remains
+        // the sole owner of declaring a circuit dead, so nothing is lost
+        // by deferring here.
+        if self.unresponsive.recv_busy() {
+            return OnStall::Resume;
+        }
+        let (server_addr, priority) = self.circuit;
+        self.unresponsive
+            .send_timeout(self.event_tx, server_addr, priority, self.watchdog_tx);
+        // Never give up on the socket. Recovery (`CircuitResponsive`) and
+        // the dead-circuit close both belong to `read_loop`, and on
+        // teardown `ServerConnection::drop` aborts this task, so a
+        // forever-stalled write cannot leak.
+        OnStall::Wait
+    }
+
+    fn backlog_moved(&mut self) {
+        let _ = self.watchdog_tx.send(WatchdogNotice::SendBacklogProgress);
+    }
 }
 
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
@@ -2779,7 +2865,6 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     unresponsive: std::sync::Arc<UnresponsiveGate>,
     watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
 ) {
-    let (server_addr, priority) = circuit;
     // The send rule itself lives in `send_on_circuit`; what belongs here is
     // only this circuit's recovery from a stall. C `tcpSendWatchdog`
     // (`libca/tcpSendWatchdog.cpp:43-64`) fires after `connTMO` and calls
@@ -2788,6 +2873,12 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // socket. The send side never tears a circuit down — a
     // permanently dead one is closed by the RECEIVE watchdog (echo timeout in
     // `read_loop`).
+    let mut watch = CircuitSendWatch {
+        circuit,
+        event_tx: &event_tx,
+        unresponsive: &unresponsive,
+        watchdog_tx: &watchdog_tx,
+    };
     let mut batch = Vec::with_capacity(4096);
     while let Some(frame) = rx.recv().await {
         let mut drained: usize = 1;
@@ -2798,24 +2889,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
             batch.extend_from_slice(&frame);
             drained += 1;
         }
-        let end = send_on_circuit(&mut writer, &batch, || {
-            // C `tcpSendWatchdog::expire` first asks whether the recv thread
-            // is mid-message: if it is, the circuit is demonstrably alive, so
-            // the watchdog restarts rather than marking
-            // (`tcpSendWatchdog.cpp:48-50`). The read echo watchdog remains
-            // the sole owner of declaring a circuit dead, so nothing is lost
-            // by deferring here.
-            if unresponsive.recv_busy() {
-                return OnStall::Resume;
-            }
-            unresponsive.send_timeout(&event_tx, server_addr, priority, &watchdog_tx);
-            // Never give up on the socket. Recovery (`CircuitResponsive`) and
-            // the dead-circuit close both belong to `read_loop`, and on
-            // teardown `ServerConnection::drop` aborts this task, so a
-            // forever-stalled write cannot leak.
-            OnStall::Wait
-        })
-        .await;
+        let end = send_on_circuit(&mut writer, &batch, &mut watch).await;
         match end {
             SendEnd::OnWire => {}
             // Both end the circuit. This policy never returns `Stop`, so in
@@ -3010,6 +3084,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             return;
                         }
                     }
+                    Some(WatchdogNotice::SendBacklogProgress) => watchdog.send_backlog_progress(),
                     None => {
                         // Every sender is gone — shutdown in progress.
                         // Stop polling this branch so we don't busy-loop
@@ -4409,6 +4484,7 @@ async fn drain_or_event(
     body: &[u8],
     event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
 ) -> Option<Seen> {
+    use tokio::io::AsyncWriteExt;
     tokio::time::timeout(remaining, async {
         tokio::select! {
             biased;
@@ -6032,7 +6108,7 @@ mod circuit_send_tests {
 
         assert!(
             matches!(
-                send_on_circuit(&mut writer, &frame, || OnStall::Stop).await,
+                send_on_circuit(&mut writer, &frame, &mut || OnStall::Stop).await,
                 SendEnd::OnWire
             ),
             "a writer that is always ready never reaches the stall policy"
@@ -6480,7 +6556,7 @@ mod write_loop_timeout_tests {
         };
 
         let started = tokio::time::Instant::now();
-        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], || OnStall::Stop).await;
+        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || OnStall::Stop).await;
 
         assert!(
             matches!(end, SendEnd::Abandoned),
@@ -6503,7 +6579,7 @@ mod write_loop_timeout_tests {
         let mut asked = 0usize;
 
         let started = tokio::time::Instant::now();
-        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], || {
+        let end = send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || {
             asked += 1;
             if asked < 3 {
                 OnStall::Resume
@@ -6573,7 +6649,7 @@ mod write_loop_timeout_tests {
         let send = tokio::spawn({
             let (mut writer, asked) = (peer.clone(), asked.clone());
             async move {
-                send_on_circuit(&mut writer, &[0xAAu8; 32], || {
+                send_on_circuit(&mut writer, &[0xAAu8; 32], &mut || {
                     asked.fetch_add(1, Ordering::SeqCst);
                     OnStall::Wait
                 })
@@ -8792,7 +8868,9 @@ mod send_timeout_watchdog_tests {
     //! (`unresponsiveCircuitNotify`, `:906-918`), then
     //! `tcpRecvWatchdog::sendTimeoutNotify` restarts it on the echo window
     //! unless a probe is already out (`tcpRecvWatchdog.cpp:200-214`). Each
-    //! test drives `write_loop`'s stall arm through the call it makes.
+    //! test drives `write_loop`'s stall arm through the call it makes. The
+    //! last test is the send side's other notice, `sendBacklogProgressNotify`
+    //! (`tcpRecvWatchdog.cpp:174-188`), on a real `write_loop`.
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
@@ -9006,5 +9084,184 @@ mod send_timeout_watchdog_tests {
             "the next episode's send timeout puts it on the echo window: {left:?}"
         );
         assert_eq!(c.probes(), 1, "and requests its probe");
+    }
+
+    /// A put still draining into a server that reads it but says nothing keeps
+    /// the circuit responsive: the echo waits behind the put, and C restarts
+    /// the echo window each time sent bytes leave a full send queue
+    /// (`tcpiiu.cpp:1694-1698`, `tcpRecvWatchdog.cpp:174-188`).
+    #[epics_macros_rs::epics_test]
+    async fn a_put_draining_into_a_reading_server_keeps_the_circuit_responsive() {
+        use tokio::io::AsyncReadExt;
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
+        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client_io, mut server_io) = tokio::io::duplex(8192);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let writer = reactor.spawn(write_loop(
+            client_w,
+            write_rx,
+            (server_addr, 0),
+            event_tx.clone(),
+            pending_frames.clone(),
+            unresponsive.clone(),
+            notice_tx,
+        ));
+        let idle = Duration::from_millis(300);
+        let echo = Duration::from_millis(500);
+        let reader = reactor.spawn(read_loop(
+            client_r,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter {
+                write_tx: write_tx.clone(),
+                pending_frames,
+                io: crate::client::types::CircuitIo::new(),
+            },
+            notice_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            unresponsive,
+            drained_socket_probe(),
+            CircuitWatchdog {
+                idle,
+                echo,
+                deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
+                ..CircuitWatchdog::new()
+            },
+        ));
+        // 8 KiB every 100 ms, never a byte back: the put takes two and a half
+        // seconds, far past `idle + echo`.
+        const PUT: usize = 200 << 10;
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let drain = reactor.spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut taken = 0;
+            let mut drained_tx = Some(drained_tx);
+            while let Ok(n @ 1..) = server_io.read(&mut buf).await {
+                taken += n;
+                if taken >= PUT
+                    && let Some(tx) = drained_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        write_tx.send(vec![0u8; PUT]).unwrap();
+
+        drained_rx.await.expect("the server reads the whole put");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "a circuit whose put was still draining was reported"
+        );
+        // The probe has left behind the put, and it goes unanswered.
+        let reported =
+            epics_base_rs::runtime::task::timeout(echo + Duration::from_secs(1), event_rx.recv())
+                .await;
+        assert!(
+            matches!(
+                reported,
+                Ok(Some(TransportEvent::CircuitUnresponsive { .. }))
+            ),
+            "an echo left unanswered after the put drained was not reported"
+        );
+        writer.abort();
+        reader.abort();
+        drain.abort();
+    }
+
+    /// The same over a real socket and both backends' writers: one 16 MiB put
+    /// to a peer that reads it in about seven seconds and never answers. The
+    /// kernel buffers hold at most a few MiB of it, so the 2.5 s echo window
+    /// holds only if the put's own progress restarts it.
+    #[cfg(not(target_os = "rtems"))]
+    #[epics_macros_rs::epics_test]
+    async fn one_large_put_over_a_real_circuit_keeps_it_responsive() {
+        use std::io::Read;
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.set_recv_buffer_size(64 << 10).unwrap();
+        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        sock.listen(1).unwrap();
+        let listener: std::net::TcpListener = sock.into();
+        let server_addr = listener.local_addr().unwrap();
+        const PUT: usize = 16 << 20;
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<std::time::Instant>();
+        let _server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 64 << 10];
+            let mut taken = 0;
+            let mut drained_tx = Some(drained_tx);
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                taken += n;
+                if taken >= PUT
+                    && let Some(tx) = drained_tx.take()
+                {
+                    let _ = tx.send(std::time::Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (stream, probe) = dial_ca(server_addr).await.expect("dialled");
+        let (client_r, client_w, _) = split_circuit(stream);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
+        let pending_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = reactor.spawn(write_loop(
+            client_w,
+            write_rx,
+            (server_addr, 0),
+            event_tx.clone(),
+            pending_frames.clone(),
+            unresponsive.clone(),
+            notice_tx,
+        ));
+        let idle = Duration::from_millis(300);
+        let echo = Duration::from_millis(2500);
+        let reader = reactor.spawn(read_loop(
+            client_r,
+            server_addr,
+            0,
+            event_tx,
+            DirectServerWriter {
+                write_tx: write_tx.clone(),
+                pending_frames,
+                io: crate::client::types::CircuitIo::new(),
+            },
+            notice_rx,
+            super::super::types::InFlightOps::new(),
+            crate::client::types::CaExceptionSlot::default(),
+            unresponsive,
+            probe,
+            CircuitWatchdog {
+                idle,
+                echo,
+                deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
+                ..CircuitWatchdog::new()
+            },
+        ));
+        let t0 = std::time::Instant::now();
+        write_tx.send(vec![0u8; PUT]).unwrap();
+        let drained_at = drained_rx.await.expect("the server reads the whole put");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "a circuit whose put was still draining was reported (drain at {:?})",
+            drained_at - t0
+        );
+        writer.abort();
+        reader.abort();
+        drop(write_tx);
     }
 }

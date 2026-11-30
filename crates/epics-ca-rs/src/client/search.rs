@@ -1364,7 +1364,7 @@ async fn serve_nameserver_circuit(
     // verdict that C's send watchdog defers to. A peer that will not take the
     // handshake inside `EPICS_CA_CONN_TMO` is retired, and the caller redials.
     if !matches!(
-        super::transport::send_on_circuit(&mut writer, &handshake, || {
+        super::transport::send_on_circuit(&mut writer, &handshake, &mut || {
             super::transport::OnStall::Stop
         })
         .await,
@@ -1380,8 +1380,8 @@ async fn serve_nameserver_circuit(
     // bytes out through `write_tx` — and it is why the reader can own the
     // liveness rule without owning the socket's send half.
     let (echo_tx, mut echo_rx) = mpsc::unbounded_channel::<()>();
-    // And the other way: the pump's send watchdog tells the reader's.
-    let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<()>();
+    // And the other way: the pump's send tells the reader's watchdog.
+    let (stall_tx, mut stall_rx) = mpsc::unbounded_channel::<PumpNotice>();
     // Dropped with the reader, however it ends; see `pump_send`.
     let (reader_alive, mut reader_gone) = tokio::sync::oneshot::channel::<()>();
     let read_task = reactor.spawn(async move {
@@ -1411,9 +1411,14 @@ async fn serve_nameserver_circuit(
                 // transition's cancel: this circuit is retired on the
                 // watchdog's verdict rather than held unresponsive, so a
                 // cancelled watchdog would hold a dead name server forever.
-                Some(()) = stall_rx.recv() => {
-                    if watchdog.send_timeout() && echo_tx.send(()).is_err() {
-                        break;
+                Some(notice) = stall_rx.recv() => {
+                    match notice {
+                        PumpNotice::Stalled => {
+                            if watchdog.send_timeout() && echo_tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        PumpNotice::BacklogMoved => watchdog.send_backlog_progress(),
                     }
                     continue;
                 }
@@ -1579,24 +1584,11 @@ async fn serve_nameserver_circuit(
     // skipped the cleanup and leaked the read task per
     // nameserver on every shutdown.
     let mut shutdown = false;
-    // The pump's stall policy, shared by both send sites below. A name server
-    // has no `connectedList` to move, so C falls through the marking block in
-    // `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing
-    // to mark here: the stall goes to the reader's watchdog and one warning to
-    // the log.
-    let mut stall_warned = false;
-    let mut on_stall = || {
-        let _ = stall_tx.send(());
-        if !stall_warned {
-            stall_warned = true;
-            tracing::warn!(
-                nameserver = %addr,
-                "EPICS_CA_NAME_SERVERS peer did not drain our send within \
-                 EPICS_CA_CONN_TMO; keeping the circuit while the receive \
-                 watchdog decides"
-            );
-        }
-        super::transport::OnStall::Wait
+    // The pump's send policy, shared by both send sites below.
+    let mut watch = PumpWatch {
+        addr,
+        notices: &stall_tx,
+        stall_warned: false,
     };
     'pump: loop {
         tokio::select! {
@@ -1605,7 +1597,7 @@ async fn serve_nameserver_circuit(
                     shutdown = true;
                     break 'pump;
                 };
-                if !pump_send(&mut writer, &bytes, &mut on_stall, &mut reader_gone).await {
+                if !pump_send(&mut writer, &bytes, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1620,7 +1612,7 @@ async fn serve_nameserver_circuit(
                     break 'pump;
                 }
                 let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
-                if !pump_send(&mut writer, &echo, &mut on_stall, &mut reader_gone).await {
+                if !pump_send(&mut writer, &echo, &mut watch, &mut reader_gone).await {
                     break 'pump;
                 }
             }
@@ -1645,14 +1637,51 @@ async fn serve_nameserver_circuit(
 async fn pump_send<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
-    on_stall: impl FnMut() -> super::transport::OnStall,
+    watch: &mut PumpWatch<'_>,
     reader_gone: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> bool {
     tokio::select! {
-        end = super::transport::send_on_circuit(writer, bytes, on_stall) => {
+        end = super::transport::send_on_circuit(writer, bytes, watch) => {
             matches!(end, super::transport::SendEnd::OnWire)
         }
         _ = reader_gone => false,
+    }
+}
+
+/// What the name-service pump's send tells its reader's watchdog.
+enum PumpNotice {
+    Stalled,
+    BacklogMoved,
+}
+
+/// The name-service pump's answers to `send_on_circuit`. A name server has
+/// no `connectedList` to move, so C falls through the marking block in
+/// `unresponsiveCircuitNotify` (`tcpiiu.cpp:922-940`) and there is nothing to
+/// mark here: the stall goes to the reader's watchdog and one warning to the
+/// log.
+struct PumpWatch<'a> {
+    addr: SocketAddr,
+    notices: &'a mpsc::UnboundedSender<PumpNotice>,
+    stall_warned: bool,
+}
+
+impl super::transport::SendWatch for PumpWatch<'_> {
+    fn stalled(&mut self) -> super::transport::OnStall {
+        let _ = self.notices.send(PumpNotice::Stalled);
+        if !self.stall_warned {
+            self.stall_warned = true;
+            tracing::warn!(
+                nameserver = %self.addr,
+                "EPICS_CA_NAME_SERVERS peer did not drain our send within \
+                 EPICS_CA_CONN_TMO; keeping the circuit while the receive \
+                 watchdog decides"
+            );
+        }
+        super::transport::OnStall::Wait
+    }
+
+    fn backlog_moved(&mut self) {
+        let _ = self.notices.send(PumpNotice::BacklogMoved);
     }
 }
 
@@ -3609,11 +3638,6 @@ mod tests {
     ///
     /// SAFETY: `std::env::set_var` in a multi-threaded process; every caller
     /// is `#[serial_test::serial]`, the same key `conn_tmo_env_tests` uses.
-    ///
-    /// Carries the callers' own gate: both tests that shrink the timers dial
-    /// a TCP circuit, so they are compiled out under `exec_backend` and this
-    /// helper would be dead code there.
-    #[cfg(tokio_backend)]
     fn shrink_circuit_timers(secs: u64) -> Duration {
         // SAFETY: as above — every caller is `#[serial_test::serial]`.
         unsafe { std::env::set_var("EPICS_CA_CONN_TMO", secs.to_string()) };
@@ -3946,6 +3970,103 @@ mod tests {
             .expect("the pump outlived its reader's verdict")
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
+        drop(outgoing_tx);
+    }
+
+    /// A name server that keeps taking a long backlog of searches but answers
+    /// nothing keeps its circuit while the backlog moves, since the probe is
+    /// queued behind it, and is retired one echo window after it stops: C's
+    /// `sendBacklogProgressNotify` holds for a name-service `tcpiiu` too.
+    #[epics_macros_rs::epics_test]
+    #[serial_test::serial]
+    async fn a_name_server_taking_a_search_backlog_is_kept_until_it_drains() {
+        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        shrink_circuit_timers(1);
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // Three times what loopback's send and receive buffers can hold.
+        const BACKLOG: usize = 32 << 20;
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
+        for _ in 0..BACKLOG >> 20 {
+            outgoing_tx
+                .try_send(vec![0xFF; 1 << 20])
+                .expect("preload fits the channel");
+        }
+        let reactor = Reactor::current().expect("the test driver enters an executor");
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let circuit_reactor = reactor.clone();
+        let circuit = reactor.spawn(async move {
+            let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
+                .await
+                .expect("dial the mock name server");
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
+        });
+        // At most 3.2 MiB/s, so the backlog takes ten seconds or more.
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let halt = stop.clone();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut buf = vec![0u8; 64 << 10];
+            let mut taken = 0;
+            let mut drained_tx = Some(drained_tx);
+            while !halt.load(Ordering::SeqCst) {
+                match stream.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => taken += n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+                if taken >= BACKLOG
+                    && let Some(tx) = drained_tx.take()
+                {
+                    let _ = tx.send(Instant::now());
+                }
+                if drained_tx.is_some() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let bound = crate::client::transport::CircuitWatchdog::retire_bound();
+        sleep_until(start + bound + Duration::from_secs(2)).await;
+        assert!(
+            !circuit.is_finished(),
+            "the circuit was retired while its name server was still taking the backlog"
+        );
+        let drained_at = drained_rx
+            .await
+            .expect("the name server takes the whole backlog");
+        let end = timeout_at(drained_at + bound + Duration::from_secs(1), circuit)
+            .await
+            .expect("the circuit outlived its unanswered probe")
+            .expect("the circuit task panicked");
+        assert!(matches!(end, NameserverCircuitEnd::Retired));
+        stop.store(true, Ordering::SeqCst);
+        peer.join().expect("the mock name server panicked");
         drop(outgoing_tx);
     }
 

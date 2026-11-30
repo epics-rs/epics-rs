@@ -405,13 +405,7 @@ impl MotorFixture {
     /// wakes.
     async fn expire_delay(&mut self) {
         let fired = || self.state.lock().unwrap().expired_delay_id.is_some();
-        for _ in 0..500 {
-            if fired() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(fired(), "no delay armed");
+        assert!(crate::common::wait_until(fired).await, "no delay armed");
         self.db
             .process_record_readback("M1", &mut ProcStack::new())
             .await

@@ -278,3 +278,27 @@ pub fn drain(rx: &mut EventReader) -> Vec<EpicsValue> {
     }
     out
 }
+
+/// Whether `fact` holds within `FACT_BUDGET`, so only a hang fails the wait.
+pub async fn wait_until(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(1)).await;
+    }
+    true
+}
+
+/// [`wait_until`] for a thread that may block.
+pub fn wait_until_blocking(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}

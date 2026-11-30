@@ -156,10 +156,23 @@ record(motor, "S:bare") { field(DTYP, "TestStrings") field(OUT, "#C46 S0 @") }
     );
 }
 
-/// Wait for the commands a put queued; none arrive later than this.
-async fn settle(rx: &mut mpsc::UnboundedReceiver<ToAxis>) -> Vec<MotorCommand> {
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    sent(rx)
+/// The commands queued up to the batch that carries one `pick` names, and
+/// any queued behind it. A put's pass queues its batch, so a later pass is
+/// the only source of more.
+async fn sent_until(
+    rx: &mut mpsc::UnboundedReceiver<ToAxis>,
+    pick: fn(&MotorCommand) -> bool,
+) -> Vec<MotorCommand> {
+    let mut out = Vec::new();
+    while !out.iter().any(pick) {
+        match tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv()).await {
+            Ok(Some(ToAxis::Batch(batch))) => out.extend(batch.commands),
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => panic!("the command never came: {out:?}"),
+        }
+    }
+    out.extend(sent(rx));
+    out
 }
 
 /// Each command `pick` names, with the one before it.
@@ -209,7 +222,7 @@ record(motor, "S:post") { field(DTYP, "TestStrings") field(OUT, "#C47 S0 @") fie
     )
     .await;
     db.scan_control().run();
-    settle(&mut rx).await;
+    sent(&mut rx);
     let put = |field: &'static str, value: EpicsValue| {
         let db = db.clone();
         async move {
@@ -220,7 +233,8 @@ record(motor, "S:post") { field(DTYP, "TestStrings") field(OUT, "#C47 S0 @") fie
     };
 
     put("VAL", EpicsValue::Double(5.0)).await;
-    let post = armed_post(&settle(&mut rx).await).expect("POST arms the move");
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveStrings { .. })).await;
+    let post = armed_post(&commands).expect("POST arms the move");
     put("POST", EpicsValue::String(" XY".into())).await;
     assert_eq!(post.get(), b" XY", "the field, not the text at the build");
     put("POST", EpicsValue::String("".into())).await;
@@ -234,9 +248,14 @@ record(motor, "S:post") { field(DTYP, "TestStrings") field(OUT, "#C47 S0 @") fie
     }) {
         pulse.try_send(()).unwrap();
     }
-    settle(&mut rx).await;
+    assert!(
+        crate::common::wait_until(|| db.get_pv("S:post.DMOV").unwrap() == EpicsValue::Short(1))
+            .await,
+        "the done pass never ran"
+    );
+    sent(&mut rx);
     put("VAL", EpicsValue::Double(6.0)).await;
-    let commands = settle(&mut rx).await;
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveAbsolute { .. })).await;
     assert!(
         commands
             .iter()
@@ -261,7 +280,7 @@ record(motor, "S:pp") { field(DTYP, "TestStrings") field(OUT, "#C42 S0 @") field
     )
     .await;
     db.scan_control().run();
-    let at_init = settle(&mut rx).await;
+    let at_init = sent(&mut rx);
     assert!(
         !at_init
             .iter()
@@ -271,7 +290,7 @@ record(motor, "S:pp") { field(DTYP, "TestStrings") field(OUT, "#C42 S0 @") field
     db.put_record_field_from_ca("S:pp", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
-    let commands = settle(&mut rx).await;
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveAbsolute { .. })).await;
     let moves = with_previous(&commands, |c| {
         matches!(c, MotorCommand::MoveAbsolute { .. })
     });
@@ -299,11 +318,11 @@ record(motor, "S:jog") { field(DTYP, "TestStrings") field(OUT, "#C43 S0 @") fiel
     )
     .await;
     db.scan_control().run();
-    settle(&mut rx).await;
+    sent(&mut rx);
     db.put_record_field_from_ca("S:jog", "JOGF", EpicsValue::Short(1))
         .await
         .unwrap();
-    let commands = settle(&mut rx).await;
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveVelocity { .. })).await;
     let jogs = with_previous(&commands, |c| {
         matches!(c, MotorCommand::MoveVelocity { .. })
     });
@@ -313,7 +332,7 @@ record(motor, "S:jog") { field(DTYP, "TestStrings") field(OUT, "#C43 S0 @") fiel
     db.put_record_field_from_ca("S:jog", "JVEL", EpicsValue::Double(2.0))
         .await
         .unwrap();
-    let commands = settle(&mut rx).await;
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::JogVelocity { .. })).await;
     let sent: Vec<_> = commands
         .iter()
         .filter(|c| {
@@ -347,11 +366,11 @@ record(motor, "S:none") { field(DTYP, "TestStrings") field(OUT, "#C44 S0 @") fie
     )
     .await;
     db.scan_control().run();
-    settle(&mut rx).await;
+    sent(&mut rx);
     db.put_record_field_from_ca("S:none", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
-    let commands = settle(&mut rx).await;
+    let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveAbsolute { .. })).await;
     assert!(
         commands
             .iter()

@@ -288,14 +288,14 @@ fn pi_axis(rt: &tokio::runtime::Runtime, port: &str, addr: i32, motor: Pi) {
             port: port.into(),
             addr,
         })
-        .poll_interval(Duration::from_secs(60))
+        .poll_interval(Duration::from_secs(3600))
         .build_axis();
     register_axis(setup.axis).unwrap();
     rt.spawn(setup.poll_loop.start());
 }
 
 fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let until = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let until = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while Instant::now() < until {
         if f() {
             return true;
@@ -374,7 +374,7 @@ fn a_pass_blocked_on_a_deferred_move_release_polls_after_its_done_0() {
         register_axis(axis).unwrap();
         wake = Some(poll_cmd_tx);
     }
-    let period = Duration::from_secs(60);
+    let period = Duration::from_secs(3600);
     rt.spawn(controller.build(period, period, 0).start());
     let done = |addr| {
         port.read_int32_blocking(index::STATUS, addr)
@@ -385,21 +385,53 @@ fn a_pass_blocked_on_a_deferred_move_release_polls_after_its_done_0() {
             .unwrap();
     }
     assert!(eventually(|| done(2) && done(3)));
+    // Every STATUS post at address 3, in order; a read could still find the
+    // done=1 from before the release.
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let _posts = port
+        .interrupts()
+        .register_sync_callback(
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(index::STATUS),
+                addr: Some(3),
+                ..Default::default()
+            },
+            {
+                let posts = posts.clone();
+                move |iv| {
+                    if let ParamValue::Int32(word) = iv.value {
+                        posts.lock().unwrap().push(word & 0x2 != 0);
+                    }
+                }
+            },
+        )
+        .unwrap();
     let writer = {
         let port = port.clone();
         std::thread::spawn(move || port.write_int32_blocking(index::DEFER_MOVES, 1, 0))
     };
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    wake.unwrap()
-        .try_send(PollCommand::ForcePoll(None))
-        .unwrap();
-    // The pass is now waiting on the release's lock.
-    std::thread::sleep(Duration::from_millis(200));
+    entered_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    let wake = wake.unwrap();
+    wake.try_send(PollCommand::ForcePoll(None)).unwrap();
+    // The poller goes from taking the command to the controller lock with
+    // no await between, so a free slot means the pass is bound for the lock
+    // the release holds.
+    assert!(
+        eventually(|| wake.capacity() == wake.max_capacity()),
+        "the poller never took the forced poll"
+    );
     release_tx.send(()).unwrap();
     writer.join().unwrap().unwrap();
     assert!(
-        eventually(|| done(3)),
-        "DONE=0 after the forced poll's done=1"
+        eventually(|| {
+            let posts = posts.lock().unwrap();
+            posts
+                .iter()
+                .position(|&done| !done)
+                .is_some_and(|zero| posts[zero..].contains(&true))
+        }),
+        "no done=1 after the release's DONE=0: {:?}",
+        posts.lock().unwrap()
     );
 }
 

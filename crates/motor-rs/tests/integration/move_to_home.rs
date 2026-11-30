@@ -115,7 +115,7 @@ fn homing_axis(port: &str, thread: bool) -> Seen {
 }
 
 fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let until = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let until = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while Instant::now() < until {
         if f() {
             return true;
@@ -145,6 +145,8 @@ fn without_the_thread_a_move_home_write_runs_nothing() {
     let seen = homing_axis("MTHNONE", false);
     port.write_int32_blocking(index::MOVE_TO_HOME, 1, 1)
         .unwrap();
+    // absence-window: with the thread the task runs within 200 ms of the
+    // write; without it nothing is left to wait on.
     std::thread::sleep(Duration::from_millis(200));
     assert!(seen.lock().unwrap().is_none());
     assert!(port.read_int32_blocking(own(), 0).is_err());

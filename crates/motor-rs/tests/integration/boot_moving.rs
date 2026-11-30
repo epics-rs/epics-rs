@@ -45,6 +45,8 @@ impl AsynMotor for Stuck {
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         self.polls += 1;
         if self.polls > 1 {
+            // not-a-wait: a requested poll's duration, which puts its post
+            // past iocInit.
             std::thread::sleep(Duration::from_millis(300));
         }
         *status = MotorStatus {
@@ -70,7 +72,7 @@ async fn a_moving_axis_boots_with_dmov_set() {
     let hour = Duration::from_secs(3600);
     let first = controller.axes();
     let poller = controller.build(hour, hour, 0).start();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while first.first_polls_pending() > 0 {
         assert!(Instant::now() < deadline, "the startup pass never ended");
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -88,7 +90,8 @@ async fn a_moving_axis_boots_with_dmov_set() {
         .build()
         .await
         .unwrap();
-    // Time for a requested poll's post to process the record.
+    // absence-window: a GET_INFO init should not queue would poll for 300 ms
+    // and its post process the record within these 800 ms.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(db.get_pv("BM:m.DRBV").unwrap(), EpicsValue::Double(7.0));
     assert_eq!(db.get_pv("BM:m.DMOV").unwrap(), EpicsValue::Short(1));

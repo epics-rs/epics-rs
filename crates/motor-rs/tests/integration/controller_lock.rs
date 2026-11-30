@@ -97,7 +97,7 @@ async fn a_port_write_waits_out_the_poller_s_pass() {
     let period = Duration::from_millis(5);
     let _poller = tokio::spawn(controller.build(period, period, 0).start());
     armed.store(true, Ordering::SeqCst);
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(fact_budget::FACT_BUDGET))
         .await
         .unwrap()
         .unwrap();
@@ -106,10 +106,12 @@ async fn a_port_write_waits_out_the_poller_s_pass() {
         let r = port.write_float64_blocking(index::MOVE_ABS, 0, 7.0);
         done_tx.send(r.is_ok()).unwrap();
     });
+    // absence-window: 60 poll periods of 5 ms in which a write that does
+    // not wait for the pass's lock would return.
     let during = done_rx.recv_timeout(Duration::from_millis(300)).ok();
     seen.lock().unwrap().clear();
     release_tx.send(()).unwrap();
-    let until = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let until = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while seen.lock().unwrap().is_empty() && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }

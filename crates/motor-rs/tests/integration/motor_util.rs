@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use asyn_rs::registry::open_owner;
 use epics_base_rs::runtime::log::ErrlogCapture;
-use epics_base_rs::runtime::task::{BlockingBridge, set_thread_ok_to_block, sleep};
+use epics_base_rs::runtime::task::{BlockingBridge, set_thread_ok_to_block};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
@@ -62,13 +62,9 @@ fn iocsh(db: &Arc<PvDatabase>, line: &str) {
 
 /// Wait for `pv` to read `want`.
 async fn until(db: &PvDatabase, pv: &str, want: EpicsValue) {
-    for _ in 0..1000 {
-        if db.get_pv(pv).unwrap() == want {
-            return;
-        }
-        sleep(Duration::from_millis(10)).await;
+    if !crate::common::wait_until(|| db.get_pv(pv).unwrap() == want).await {
+        panic!("{pv} is {:?}, not {want:?}", db.get_pv(pv).unwrap());
     }
-    panic!("{pv} is {:?}, not {want:?}", db.get_pv(pv).unwrap());
 }
 
 fn diff(s: &str) -> EpicsValue {

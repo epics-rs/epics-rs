@@ -428,7 +428,7 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     rig.post(at(10000.0));
     rig.axis.move_done(rig.record, &mv);
     assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420));
-    tokio::time::timeout(Duration::from_secs(5), rig.delay_pulse.recv())
+    tokio::time::timeout(fact_budget::FACT_BUDGET, rig.delay_pulse.recv())
         .await
         .unwrap()
         .unwrap();

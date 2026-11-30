@@ -25,9 +25,9 @@ impl Reads {
         std::mem::take(&mut self.0.lock().unwrap())
     }
 
-    /// The processes so far, waiting up to `within` for one.
-    pub async fn wait(&self, within: std::time::Duration) -> Vec<Option<MotorStatus>> {
-        let until = epics_libcom_rs::runtime::time::deadline_from_now(within);
+    /// The processes so far, waiting up to `FACT_BUDGET` for one.
+    pub async fn wait(&self) -> Vec<Option<MotorStatus>> {
+        let until = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         loop {
             let read = self.take();
             if !read.is_empty() || std::time::Instant::now() >= until {

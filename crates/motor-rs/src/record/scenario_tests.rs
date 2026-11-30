@@ -17,6 +17,18 @@ fn polled(motor: &mut (impl AsynMotor + ?Sized), user: &AsynUser) -> MotorStatus
     status
 }
 
+/// Whether `fact` holds within `FACT_BUDGET`, so only a hang fails the wait.
+fn wait_until(mut fact: impl FnMut() -> bool) -> bool {
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !fact() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
 /// `make_record`'s motor resolution, EGU per step.
 const MRES: f64 = 0.001;
 
@@ -1330,15 +1342,11 @@ fn sim_motor_end_to_end() {
     }
 
     // Wait for completion: the ACCL ramp bounds the time, not VELO.
-    let mut status = polled(&mut motor, &user);
-    for _ in 0..150 {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut status = MotorStatus::default();
+    assert!(wait_until(|| {
         status = polled(&mut motor, &user);
-        if status.done {
-            break;
-        }
-    }
-    assert!(status.done);
+        status.done
+    }));
     assert_eq!(status.position(), 10_000.0);
 
     rec.process_motor_info(&status);
@@ -1594,17 +1602,15 @@ fn sim_motor_sequential_moves() {
         }
 
         // Wait for SimMotor to reach target
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(20));
-            let status = polled(&mut motor, &user);
-            rec.process_motor_info(&status);
-            let _effects = rec.check_completion();
-            if rec.stat.dmov != 0 {
-                break;
-            }
-        }
-
-        assert!(rec.stat.dmov != 0, "Motor should reach target {target}");
+        assert!(
+            wait_until(|| {
+                let status = polled(&mut motor, &user);
+                rec.process_motor_info(&status);
+                let _effects = rec.check_completion();
+                rec.stat.dmov != 0
+            }),
+            "Motor should reach target {target}"
+        );
         assert!(
             (rec.pos.rbv - target).abs() < 0.01,
             "RBV should be ~{target}, got {}",
@@ -1700,16 +1706,15 @@ fn sim_motor_homing() {
         }
     }
     // Wait for move to complete (distance=5, velocity=10 → 0.5s)
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
-        rec.process_motor_info(&status);
-        let _ = rec.check_completion();
-        if rec.stat.dmov != 0 {
-            break;
-        }
-    }
-    assert!(rec.stat.dmov != 0, "First move to 5.0 should complete");
+    assert!(
+        wait_until(|| {
+            let status = polled(&mut motor, &user);
+            rec.process_motor_info(&status);
+            let _ = rec.check_completion();
+            rec.stat.dmov != 0
+        }),
+        "First move to 5.0 should complete"
+    );
 
     // Home toward the switch at 0: motorSim overshoots it and routes back.
     // Away from it the sim runs into the hard limit first, which completes
@@ -1740,17 +1745,15 @@ fn sim_motor_homing() {
     }
 
     // Wait for homing to complete
-    for _ in 0..300 {
-        std::thread::sleep(Duration::from_millis(20));
-        let status = polled(&mut motor, &user);
-        rec.process_motor_info(&status);
-        let _ = rec.check_completion();
-        if rec.stat.dmov != 0 {
-            break;
-        }
-    }
-
-    assert!(rec.stat.dmov != 0, "Homing should complete");
+    assert!(
+        wait_until(|| {
+            let status = polled(&mut motor, &user);
+            rec.process_motor_info(&status);
+            let _ = rec.check_completion();
+            rec.stat.dmov != 0
+        }),
+        "Homing should complete"
+    );
     assert!(
         (rec.pos.drbv - 0.0).abs() < 0.01,
         "After homing, DRBV should be near 0, got {}",

@@ -12,6 +12,7 @@ use motor_rs::flags::*;
 use motor_rs::poll_loop::PollCommand;
 use motor_rs::sim_motor::SimMotor;
 
+use crate::common::wait_until;
 use crate::passes;
 
 /// The status `motor` writes polled from the default.
@@ -22,18 +23,6 @@ fn polled(
     let mut status = asyn_rs::interfaces::motor::MotorStatus::default();
     motor.poll(user, &mut status).unwrap();
     status
-}
-
-/// Eventual assertion — polls condition with timeout.
-async fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(timeout);
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    false
 }
 
 fn make_builder(motor: Arc<Mutex<dyn AsynMotor>>) -> MotorBuilder {
@@ -99,7 +88,7 @@ async fn test_full_move_via_mailbox() {
     // Wait for DMOV=true with polling
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
-    let reached = wait_until(Duration::from_secs(2), || {
+    let reached = wait_until(|| {
         // Process record to pick up device updates
         record_ref.process().unwrap();
         ds_ref.write(record_ref).unwrap();
@@ -145,7 +134,10 @@ async fn test_stop_during_move() {
     assert!(setup.record.stat().dmov == 0);
 
     // Let it move a bit
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        wait_until(|| held.lock().unwrap().position() > 0.0).await,
+        "the move never stepped"
+    );
     setup.record.process().unwrap();
     setup.device_support.write(&mut setup.record).unwrap();
 
@@ -160,7 +152,7 @@ async fn test_stop_during_move() {
     // Wait for DMOV
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
-    let reached = wait_until(Duration::from_secs(2), || {
+    let reached = wait_until(|| {
         record_ref.process().unwrap();
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
@@ -220,7 +212,7 @@ async fn test_delay_via_poll_loop() {
     let start = Instant::now();
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
-    let reached = wait_until(Duration::from_secs(2), || {
+    let reached = wait_until(|| {
         record_ref.process().unwrap();
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
@@ -284,7 +276,7 @@ async fn test_backlash_via_mailbox() {
     // Wait for DMOV
     let record_ref = &mut setup.record;
     let ds_ref = &mut setup.device_support;
-    let reached = wait_until(Duration::from_secs(2), || {
+    let reached = wait_until(|| {
         record_ref.process().unwrap();
         ds_ref.write(record_ref).unwrap();
         record_ref.stat().dmov != 0
@@ -337,13 +329,13 @@ async fn test_poll_loop_lifecycle() {
         .unwrap();
 
     // Wait for the poll loop's first process of the record.
-    let read = reads.wait(Duration::from_millis(500)).await;
+    let read = reads.wait().await;
     assert!(!read.is_empty(), "the poll loop should process the record");
     assert!(read[0].is_some(), "status should be populated");
 
     // Shutdown
     poll_cmd_tx.send(PollCommand::Shutdown).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(1), poll_handle).await;
+    let result = tokio::time::timeout(fact_budget::FACT_BUDGET, poll_handle).await;
     assert!(result.is_ok(), "poll loop should terminate after Shutdown");
 }
 
@@ -403,8 +395,9 @@ async fn test_zero_idle_interval_is_event_only_not_busy_spin() {
             .map(|s| s.seq)
             .unwrap_or(0)
     };
-    assert!(wait_until(Duration::from_secs(10), || seq() >= 3).await);
-    // Give any erroneous busy-spin a 100ms window to accumulate polls.
+    assert!(wait_until(|| seq() >= 3).await);
+    // absence-window: a busy-spin would post hundreds of polls in 100 ms;
+    // an event-only loop posts none, so no later event bounds it.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let seq = seq();
     assert_eq!(
@@ -469,7 +462,9 @@ async fn test_idle_poll_change_detection_suppresses_unchanged_reposts() {
         .send(PollCommand::ForcePoll(None))
         .await
         .unwrap();
-    assert!(wait_until(Duration::from_secs(10), || seq(&device_state) >= 3).await);
+    assert!(wait_until(|| seq(&device_state) >= 3).await);
+    // absence-window: 16 idle poll periods of 5 ms, each of which would
+    // re-post an unchanged status.
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         seq(&device_state),
@@ -483,7 +478,8 @@ async fn test_idle_poll_change_detection_suppresses_unchanged_reposts() {
         .send(PollCommand::ForcePoll(None))
         .await
         .unwrap();
-    assert!(wait_until(Duration::from_secs(10), || seq(&device_state) >= 4).await);
+    assert!(wait_until(|| seq(&device_state) >= 4).await);
+    // absence-window: as above, after the forced poll.
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         seq(&device_state),
@@ -551,30 +547,31 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
     // is never armed — exactly the case C strands.
     put("JOGF", EpicsValue::Short(1)).await;
     let pressed_at = motor_record(&db, |r| r.pos().rrbv);
-    let moved_on = wait_until(Duration::from_secs(10), || {
-        motor_record(&db, |r| r.pos().rrbv > pressed_at)
-    })
-    .await;
+    let moved_on = wait_until(|| motor_record(&db, |r| r.pos().rrbv > pressed_at)).await;
     assert!(moved_on, "a moving pass reads the held move");
     assert!(motor_record(&db, |r| r.stat().mip == MipFlags::MOVE));
     land.store(true, Ordering::SeqCst);
 
     // Phase 1: the move completes (finalize runs; the jog is NOT fired in
     // the completion pass).
-    let completed = wait_until(Duration::from_secs(10), || {
-        motor_record(&db, |r| r.stat().dmov != 0)
-    })
-    .await;
+    let completed = wait_until(|| motor_record(&db, |r| r.stat().dmov != 0)).await;
     assert!(completed, "the positional move must complete close-enough");
 
     // Phase 2: every pass the poller's callbacks still run leaves the axis
     // idle.
-    let jogged = wait_until(Duration::from_millis(300), || {
+    let jogging = || {
         motor_record(&db, |r| {
             r.stat().mip.intersects(MipFlags::JOGF | MipFlags::JOGR)
         })
-    })
-    .await;
+    };
+    // absence-window: 60 poll periods of 5 ms, each a callback pass that
+    // would start the jog.
+    let window = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_millis(300));
+    let mut jogged = jogging();
+    while !jogged && Instant::now() < window {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        jogged = jogging();
+    }
     assert!(!jogged, "a callback pass started the stranded jog");
     assert!(
         motor_record(&db, |r| r.ctrl().jogf != 0),
@@ -787,7 +784,7 @@ async fn failed_poll_posts_comms_error_status() {
         .await
         .unwrap();
     assert!(
-        !reads.wait(Duration::from_millis(500)).await.is_empty(),
+        !reads.wait().await.is_empty(),
         "the healthy poll must notify"
     );
     let (healthy_seq, healthy) = {
@@ -801,10 +798,8 @@ async fn failed_poll_posts_comms_error_status() {
     // Cut the link. The very next poll fails.
     offline.store(true, Ordering::SeqCst);
 
-    let posted = wait_until(Duration::from_secs(2), || {
-        (reads.take().into_iter().flatten()).any(|status| status.comms_error)
-    })
-    .await;
+    let posted =
+        wait_until(|| (reads.take().into_iter().flatten()).any(|status| status.comms_error)).await;
     assert!(
         posted,
         "a failed poll must still post a status — otherwise MSTA never raises COMM_ERR"
@@ -973,7 +968,7 @@ fn failing_poll_loop(
 async fn a_problem_only_failure_from_boot_raises_problem_on_a_zeroed_status() {
     use asyn_rs::interfaces::motor::PollFailure;
     let mut axis = failing_poll_loop(PollFailure::PROBLEM, true);
-    assert!(wait_until(Duration::from_secs(2), || axis.startup_posted()).await);
+    assert!(wait_until(|| axis.startup_posted()).await);
     let status = axis.latest().unwrap().status;
     assert!(status.problem);
     assert!(
@@ -990,15 +985,10 @@ async fn a_problem_only_failure_from_boot_raises_problem_on_a_zeroed_status() {
 async fn a_problem_only_failure_keeps_the_last_status() {
     use asyn_rs::interfaces::motor::PollFailure;
     let mut axis = failing_poll_loop(PollFailure::PROBLEM, false);
-    assert!(wait_until(Duration::from_secs(2), || axis.startup_posted()).await);
+    assert!(wait_until(|| axis.startup_posted()).await);
     axis.offline
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            axis.latest().is_some_and(|s| s.status.problem)
-        })
-        .await
-    );
+    assert!(wait_until(|| { axis.latest().is_some_and(|s| s.status.problem) }).await);
     let status = axis.latest().unwrap().status;
     assert!(!status.comms_error);
     assert_eq!(status.position(), 3.5);
@@ -1012,11 +1002,12 @@ async fn a_problem_only_failure_keeps_the_last_status() {
 async fn a_failure_raising_no_bit_posts_only_when_forced() {
     use asyn_rs::interfaces::motor::PollFailure;
     let mut axis = failing_poll_loop(PollFailure::NONE, false);
-    assert!(wait_until(Duration::from_secs(2), || axis.latest().is_some()).await);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(wait_until(|| axis.startup_posted()).await);
     let healthy = axis.latest().unwrap();
     axis.offline
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // absence-window: 20 background poll periods of 5 ms, each of which
+    // would post a failure that raised a bit.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         axis.latest().unwrap().seq,
@@ -1024,12 +1015,7 @@ async fn a_failure_raising_no_bit_posts_only_when_forced() {
         "background polls post nothing"
     );
     axis.poll.send(PollCommand::ForcePoll(None)).await.unwrap();
-    assert!(
-        wait_until(Duration::from_secs(2), || {
-            axis.latest().is_some_and(|s| s.seq > healthy.seq)
-        })
-        .await
-    );
+    assert!(wait_until(|| { axis.latest().is_some_and(|s| s.seq > healthy.seq) }).await);
     assert_eq!(axis.latest().unwrap().status, healthy.status);
     axis.shutdown().await;
 }
@@ -1177,6 +1163,7 @@ async fn blocked_driver_does_not_stall_the_ioc_runtime() {
     impl DeadLine {
         fn wire(&self) {
             if self.dead.load(Ordering::SeqCst) {
+                // not-a-wait: the read timeout the dead line sits out.
                 std::thread::sleep(TIMEOUT);
             }
         }
@@ -1252,6 +1239,7 @@ async fn blocked_driver_does_not_stall_the_ioc_runtime() {
         .await
         .unwrap();
     let start = Instant::now();
+    // not-a-wait: the probe; a runtime the dead read blocks wakes it late.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
         start.elapsed() < TIMEOUT / 2,
@@ -1267,6 +1255,7 @@ async fn blocked_driver_does_not_stall_the_ioc_runtime() {
     setup.record.process().unwrap();
     let start = Instant::now();
     setup.device_support.write(&mut setup.record).unwrap();
+    // not-a-wait: the probe, as above.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
         start.elapsed() < TIMEOUT / 2,
@@ -1372,7 +1361,7 @@ async fn a_poller_started_from_the_shell_runs_while_the_runtime_blocks() {
         .await
         .unwrap();
 
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while (!seen.moved.load(Ordering::SeqCst) || seen.polls.load(Ordering::SeqCst) < 5)
         && Instant::now() < deadline
     {
@@ -1410,7 +1399,7 @@ async fn sim_motor_msta_at_rest_matches_motor_sim_driver() {
         };
         let record_ref = &mut setup.record;
         let ds_ref = &mut setup.device_support;
-        wait_until(Duration::from_secs(2), || {
+        wait_until(|| {
             record_ref.process().unwrap();
             ds_ref.write(record_ref).unwrap();
             msta(record_ref) == c_msta
@@ -1475,17 +1464,14 @@ async fn the_axis_polls_with_no_record_request() {
         0,
     );
     let poll_handle = tokio::spawn(poll_loop.start());
-    assert!(
-        !reads.wait(Duration::from_secs(10)).await.is_empty(),
-        "the startup pass's post"
-    );
+    assert!(!reads.wait().await.is_empty(), "the startup pass's post");
 
     motor
         .lock()
         .unwrap()
         .move_absolute(&asyn_rs::user::AsynUser::new(0), 0.2, 0.0, 100.0, 100.0)
         .unwrap();
-    let posted = reads.wait(Duration::from_secs(10)).await;
+    let posted = reads.wait().await;
     assert!(!posted.is_empty(), "a timed poll saw the move");
     let _ = poll_cmd_tx.send(PollCommand::Shutdown).await;
     let _ = poll_handle.await;
@@ -1575,7 +1561,7 @@ async fn force_poll_does_not_reload_the_forced_fast_polls() {
             subscribers
         },
         Duration::from_millis(10),
-        Duration::from_secs(60),
+        Duration::from_secs(3600),
         5,
     );
     let poll_handle = tokio::spawn(poll_loop.start());
@@ -1583,8 +1569,9 @@ async fn force_poll_does_not_reload_the_forced_fast_polls() {
         let polls = polls.clone();
         async move {
             let seen = || polls.load(Ordering::SeqCst);
-            assert!(wait_until(Duration::from_secs(10), || seen() >= n).await);
-            // Past any forced fast poll still to come, 10 ms apart.
+            assert!(wait_until(|| seen() >= n).await);
+            // absence-window: 40 forced fast-poll periods of 10 ms, past
+            // any forced poll still to come.
             tokio::time::sleep(Duration::from_millis(400)).await;
             assert_eq!(seen(), n, "polls so far");
         }

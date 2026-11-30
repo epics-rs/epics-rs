@@ -8232,6 +8232,9 @@ mod delivery_reads_options {
 
     #[epics_macros_rs::epics_test]
     async fn a_time_update_reads_nothing_from_the_record() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = ai_db().await;
         let m = monitor(&db, field(&db), DBR_TIME_DOUBLE);
         let before = LIVE_OPTION_READS.load(Ordering::Relaxed);

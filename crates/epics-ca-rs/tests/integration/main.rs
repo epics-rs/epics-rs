@@ -36,6 +36,7 @@ mod asg_inp_change_reevaluates_access;
 mod async_write_notify_rtems_exec;
 mod b114_pre_v43_probe;
 mod b89_pre_v48_reply_cid;
+mod b90_pre_v45_reply_port;
 mod beacon_ramp_connect;
 mod blocking_policy_lines_obey_eltc;
 mod blocking_raw_client_e2e;

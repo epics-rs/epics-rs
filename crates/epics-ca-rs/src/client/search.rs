@@ -459,6 +459,9 @@ struct SearchEngineState {
     /// `Cancel`-only clears. Bounded at
     /// `MULTIPLY_DEFINED_RESOLVED_CAP` to cap memory.
     resolved: HashMap<u32, (PvString, SocketAddr)>,
+    /// EPICS_CA_SERVER_PORT at engine start (C `udpiiu::serverPort`): the
+    /// port a reply older than CA 4.5 is dialled at.
+    server_port: u16,
 }
 
 const MULTIPLY_DEFINED_RESOLVED_CAP: usize = 1024;
@@ -481,6 +484,7 @@ impl SearchEngineState {
             dgram_seq: 0,
             ignored_servers: super::epics_rs_client_ignore().into_iter().collect(),
             resolved: HashMap::new(),
+            server_port: epics_base_rs::runtime::net::ca_server_port(),
         }
     }
 
@@ -1982,28 +1986,35 @@ impl ReplyMinor {
 
 /// What a SEARCH reply's fields mean, chosen by its minor:
 /// `udpiiu::searchRespAction` reads `m_cid` as the server address only from
-/// CA 4.8 on and dials the reply's UDP source below that (`udpiiu.cpp:713-728`).
+/// CA 4.8 on and `m_dataType` as its port only from CA 4.5 on, and otherwise
+/// dials the reply's UDP source at EPICS_CA_SERVER_PORT (`udpiiu.cpp:713-728`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReplyLayout {
     V48,
-    Pre48,
+    V45,
+    Pre45,
 }
 
 impl ReplyLayout {
     fn for_minor(minor: u16) -> Self {
-        if minor >= 8 { Self::V48 } else { Self::Pre48 }
+        match minor {
+            8.. => Self::V48,
+            5.. => Self::V45,
+            _ => Self::Pre45,
+        }
     }
 
-    fn server(self, hdr: &CaHeader, src: SocketAddr) -> SocketAddr {
-        let ip = match self {
+    fn server(self, hdr: &CaHeader, src: SocketAddr, server_port: u16) -> SocketAddr {
+        match self {
             // 0 (INADDR_ANY) and ~0 (libca's "address unknown") both mean
             // the reply's source.
-            Self::V48 if hdr.cid != 0 && hdr.cid != u32::MAX => {
-                std::net::IpAddr::V4(Ipv4Addr::from(hdr.cid.to_be_bytes()))
-            }
-            Self::V48 | Self::Pre48 => src.ip(),
-        };
-        SocketAddr::new(ip, hdr.data_type)
+            Self::V48 if hdr.cid != 0 && hdr.cid != u32::MAX => SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::from(hdr.cid.to_be_bytes())),
+                hdr.data_type,
+            ),
+            Self::V48 | Self::V45 => SocketAddr::new(src.ip(), hdr.data_type),
+            Self::Pre45 => SocketAddr::new(src.ip(), server_port),
+        }
     }
 }
 
@@ -2064,7 +2075,7 @@ fn handle_search_response(
             CA_PROTO_SEARCH => {
                 let (minor, layout) = reply_minor.read(&hdr, &data[offset + CaHeader::SIZE..]);
                 metrics::counter!("ca_client_search_responses_total").increment(1);
-                let server_addr = layout.server(&hdr, src);
+                let server_addr = layout.server(&hdr, src, state.server_port);
                 let server_ip = server_addr.ip();
                 let cid = hdr.available;
 

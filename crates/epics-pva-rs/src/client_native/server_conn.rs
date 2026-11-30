@@ -873,6 +873,12 @@ impl ServerConn {
                             while let Ok(next) = writer_rx.try_recv() {
                                 batch.extend_from_slice(&next);
                             }
+                            // `close` and each task's exit clear `alive` before
+                            // they return, so a frame queued after that is
+                            // received after it: none reaches a closed circuit.
+                            if !alive_writer.load(Ordering::SeqCst) {
+                                break;
+                            }
                             if writer_owned.write_all(&batch).await.is_err() {
                                 break;
                             }
@@ -2210,8 +2216,8 @@ fn maybe_destroy_stale_create_channel(
 /// sends no DESTROY_REQUEST (`take_binding` finds nothing). `destroy_channel`
 /// goes out through the caller's `send` behind the SID's last op frame, as
 /// pvxs sends it for every end of an `Active` channel on a live circuit
-/// (`client.cpp:176-186`): a release after `close` must queue nothing.
-/// Once queued it counts in the channel's tx (`client.cpp:185`).
+/// (`client.cpp:176-186`), and counts in the channel's tx once queued
+/// (`client.cpp:185`); the writer drops it if the circuit is closed by then.
 /// Returns how many ops it unbound.
 fn end_sid(
     (sid, (destroyed, notify)): (u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)),
@@ -4760,6 +4766,30 @@ pub(crate) mod tests {
             conn.send_for_channel_sync(sid, get(2)),
             Err(PvaError::Disconnected)
         ));
+    }
+
+    /// No frame queued after `close` reaches the socket, whoever queued it:
+    /// the reader's raw replies and `end_sid` included, or a send that passed
+    /// its liveness check just before. Repeated because the writer picked
+    /// between the two at random.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_closed_circuit_writes_no_frame_queued_after_close() {
+        use tokio::io::AsyncReadExt;
+        for _ in 0..20 {
+            let (conn, mut sock) = validated_circuit().await;
+            conn.close();
+            let _ = conn
+                .writer_tx
+                .send(crate::codec::PvaCodec { big_endian: false }.build_destroy_channel(1, 2));
+            let mut written = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut written))
+                .await
+                .expect("a closed circuit ends its stream")
+                .unwrap();
+            assert!(written.is_empty(), "{} bytes after close", written.len());
+        }
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two

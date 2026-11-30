@@ -35,7 +35,7 @@ record(ao, "p") { field(DTYP, "stream") field(OUT, "@redirect.proto put_double R
         set_stream_debug_file(Some(Box::new(Sink(out.clone()))));
         set_stream_debug_colored(false);
         set_stream_debug(1);
-        process(&db, "p", 1).await;
+        process(&db, "p").await;
         set_stream_debug(0);
         set_stream_debug_file(None);
 

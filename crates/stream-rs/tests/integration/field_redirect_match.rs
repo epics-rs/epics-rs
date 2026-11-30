@@ -49,29 +49,29 @@ record(ao, "h") { field(DTYP, "stream") field(OUT, "@redirect.proto get_time R")
         assert_eq!(f(get(&db, "t2.STAT")), 0.0);
 
         // run time: dbPutField processes the other record
-        process(&db, "a", 1).await;
+        process(&db, "a").await;
         assert_eq!(f(get(&db, "t")), 42.0);
         assert_eq!(f(get(&db, "cnt")), 1.0);
 
         // this record's own field
-        process(&db, "b", 1).await;
+        process(&db, "b").await;
         assert_eq!(get(&db, "b.EGU").text_g(), "degC");
 
         // a string into a CHAR array
-        process(&db, "c", 1).await;
+        process(&db, "c").await;
         match get(&db, "w2") {
             EpicsValue::CharArray(a) => assert_eq!(&a[..], b"hello\0"),
             other => panic!("w2 = {other:?}"),
         }
 
         // no value scanned: the other record in CALC/INVALID, processed
-        process(&db, "d", 1).await;
+        process(&db, "d").await;
         assert_eq!(f(get(&db, "t.SEVR")), 3.0);
         assert_eq!(f(get(&db, "t.STAT")), 12.0);
         assert_eq!(f(get(&db, "cnt")), 2.0);
 
         // TIME written as unix seconds, read back the same
-        process(&db, "g", 1).await;
-        assert_eq!(process(&db, "h", 1).await, ["1000000000.5"]);
+        process(&db, "g").await;
+        assert_eq!(process(&db, "h").await, ["1000000000.5"]);
     });
 }

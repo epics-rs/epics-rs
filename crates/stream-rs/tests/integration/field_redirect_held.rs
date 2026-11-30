@@ -7,7 +7,7 @@
 
 use crate::redirect;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
@@ -35,7 +35,7 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_then_pr
 "#
     ))
     .await;
-    assert_eq!(process(&db, "a", 2).await, ["H1", "1"]);
+    assert_eq!(process(&db, "a").await, ["H1", "1"]);
     assert_eq!(f(&db, "t"), 42.0);
     assert_eq!(f(&db, "a.SEVR"), 0.0);
 }
@@ -59,7 +59,7 @@ record(ao, "dd") { field(DISP, "1") }
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_refused R") }
 "#)
         .await;
-        process(&db, "a", 1).await;
+        process(&db, "a").await;
         assert_eq!(f(&db, "dd"), 0.0, "dbPutField refuses DISP");
         assert_eq!(f(&db, "a.SEVR"), 3.0);
         assert_eq!(f(&db, "a.STAT"), 12.0, "CALC: the input did not match");
@@ -74,7 +74,7 @@ fn the_record_s_own_dbcommon_field() {
 record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_own_desc R") }
 "#)
         .await;
-        process(&db, "a", 1).await;
+        process(&db, "a").await;
         assert_eq!(s(&db, "a.DESC"), "own");
         assert_eq!(f(&db, "a.SEVR"), 0.0);
     });
@@ -94,8 +94,12 @@ record(ao, "tl") { field(FLNK, "sl") }
 record(ai, "sl") { field(DTYP, "stream") field(INP, "@redirect.proto put_loop R") }
 "#)
         .await;
-        process(&db, "sl", 1).await;
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(1000)).await;
+        process(&db, "sl").await;
+        // the rerun's end: its reply timeout
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while f(&db, "sl.STAT") != 10.0 && Instant::now() < deadline {
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(f(&db, "tl"), 9.0);
         let runs = WRITES.lock().iter().filter(|w| *w == "H4").count();
         assert_eq!(runs, 2, "the RPRO rerun, then none");

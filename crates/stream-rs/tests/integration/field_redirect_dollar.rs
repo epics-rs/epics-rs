@@ -18,8 +18,8 @@ record(ao, "a") { field(DTYP, "stream") field(OUT, "@redirect.proto dollar_out R
 record(ao, "b") { field(DTYP, "stream") field(OUT, "@redirect.proto dollar_in R") }
 "#)
         .await;
-        assert_eq!(process(&db, "a", 1).await, ["hello"]);
-        process(&db, "b", 1).await;
+        assert_eq!(process(&db, "a").await, ["hello"]);
+        process(&db, "b").await;
         assert_eq!(get(&db, "sd2.DESC"), EpicsValue::String("bye".into()));
     });
 }

@@ -235,3 +235,30 @@ pub fn compiled(core: &Core) -> Vec<(String, Vec<u8>)> {
     .map(|(h, l)| (h.to_string(), l.borrow().bytes().to_vec()))
     .collect()
 }
+
+/// The cycle a `dbpf` put started on `record` has ended: PACT is clear and
+/// `fact`, about a field the cycle sets, holds, both read under the
+/// record's lock, which the completion made its posts under. The put
+/// starts the cycle before it returns, so a clear PACT after it is that
+/// cycle's end.
+pub async fn cycle_ended(
+    db: &epics_base_rs::server::database::PvDatabase,
+    record: &str,
+    fact: impl Fn(&epics_base_rs::server::record::RecordInstance) -> bool,
+) {
+    let rec = db.get_record(record).unwrap();
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    loop {
+        {
+            let r = rec.read();
+            if !r.is_processing() && fact(&r) {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{record}'s cycle never ended"
+        );
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}

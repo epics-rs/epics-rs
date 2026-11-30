@@ -155,7 +155,7 @@ record(ai, "la") {{ field(DTYP, "stream") field(INP, "@{} p R") }}
         reload();
         assert!(same_set(&db, "la", "lt1"));
         assert!(same_set(&db, "la", "lt2"));
-        assert_eq!(process(&db, "la", 1).await, ["L1"]);
+        assert_eq!(process(&db, "la").await, ["L1"]);
         assert_eq!(f(&db, "lt1"), 4.0);
         assert_eq!(f(&db, "lt2"), 5.0);
         assert_eq!(f(&db, "la.SEVR"), 0.0);

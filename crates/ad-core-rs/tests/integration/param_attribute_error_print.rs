@@ -96,3 +96,19 @@ fn two_loads_in_one_driver_call_print_each_list_refused_names_once() {
     };
     assert_eq!((count("NOSUCH_A"), count("NOSUCH_B")), (1, 1), "{text:?}");
 }
+
+/// C constructs each paramAttribute, its lookup included, before reading the
+/// next attribute and returns asynError at the first bad one
+/// (asynNDArrayDriver.cpp:401-473), so a refused source before it prints.
+#[test]
+fn a_refused_param_attribute_before_a_bad_one_prints() {
+    const XML: &str = r#"<Attributes>
+        <Attribute name="Gone" type="PARAM" source="NOSUCH_EARLY" datatype="INT"/>
+        <Attribute type="CONST" source="y"/>
+    </Attributes>"#;
+    let text = errors_after("ParamAttrBeforeBad", &[XML]);
+    assert!(
+        text.contains("paramAttribute:paramAttribute: ERROR, cannot find parameter NOSUCH_EARLY\n"),
+        "{text:?}"
+    );
+}

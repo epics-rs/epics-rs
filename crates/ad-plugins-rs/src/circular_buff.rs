@@ -678,10 +678,12 @@ impl NDPluginProcess for CircularBuffProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        raw: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let text = String::from_utf8_lossy(raw);
+        let value: &str = &text;
         use ad_core_rs::plugin::runtime::WriteVerdict;
         if Some(reason) != self.params.trigger_calc {
             return match verdict {
@@ -696,12 +698,12 @@ impl NDPluginProcess for CircularBuffProcessor {
             .into();
         }
         if value.is_empty() {
-            return WriteVerdict::Accept("0".to_string()).into();
+            return WriteVerdict::Accept(b"0".to_vec()).into();
         }
         match calc::compile(value) {
             Ok(_) => verdict.into(),
             Err(e) => ad_core_rs::plugin::runtime::WriteOutcome::from(WriteVerdict::Refuse {
-                keep: value.to_string(),
+                keep: raw.to_vec(),
                 message: format!(
                     "NDPluginCircularBuff:writeOctet: status=-1, function={reason}, value={value}"
                 ),
@@ -1626,7 +1628,7 @@ mod tests {
     fn side_status(out: &ad_core_rs::plugin::runtime::WriteOutcome<i32>) -> Option<&str> {
         use ad_core_rs::plugin::runtime::SideParam;
         out.side.iter().find_map(|p| match p {
-            SideParam::Octet { value, .. } => Some(value.as_str()),
+            SideParam::Octet { value, .. } => std::str::from_utf8(value).ok(),
             _ => None,
         })
     }
@@ -1664,20 +1666,18 @@ mod tests {
         use ad_core_rs::plugin::runtime::WriteVerdict;
         let (proc, base) = cb_port();
         let calc = base.find_param("CIRC_BUFF_TRIGGER_CALC").unwrap();
-        let write =
-            |v: &str| proc.validate_octet(calc, 0, v, WriteVerdict::Accept(v.to_string()), &base);
+        let write = |v: &str| {
+            proc.validate_octet(calc, 0, v.as_bytes(), WriteVerdict::Accept(v.into()), &base)
+        };
         // :340-341 `setStringParam(NDCircBuffTriggerCalc, DEFAULT_TRIGGER_CALC);`
-        assert_eq!(write("").verdict, WriteVerdict::Accept("0".to_string()));
-        assert_eq!(
-            write("A>1").verdict,
-            WriteVerdict::Accept("A>1".to_string())
-        );
+        assert_eq!(write("").verdict, WriteVerdict::Accept("0".into()));
+        assert_eq!(write("A>1").verdict, WriteVerdict::Accept("A>1".into()));
         // :345-349 and :362: postfix's -1 is the write's status.
         let out = write("A>");
         assert_eq!(
             out.verdict,
             WriteVerdict::Refuse {
-                keep: "A>".to_string(),
+                keep: "A>".into(),
                 message: format!(
                     "NDPluginCircularBuff:writeOctet: status=-1, function={calc}, value=A>"
                 ),

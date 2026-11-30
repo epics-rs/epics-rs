@@ -72,16 +72,16 @@ pub(crate) fn auto_save_to(
 ) {
     let port = handle.port_runtime().port_handle();
     let params = &handle.ndarray_params;
-    let dir = format!("{}/", file.parent().unwrap().display());
-    let name = file.file_name().unwrap().to_str().unwrap();
+    let dir = [file.parent().unwrap().as_os_str().as_encoded_bytes(), b"/"].concat();
+    let name = file.file_name().unwrap().as_encoded_bytes();
     for (reason, value) in [
-        (params.file_path, dir.as_str()),
+        (params.file_path, &dir[..]),
         (params.file_name, name),
-        (params.file_template, "%s%s"),
+        (params.file_template, b"%s%s"),
     ] {
         port.submit_blocking(
             asyn_rs::request::RequestOp::OctetWrite {
-                data: value.as_bytes().to_vec(),
+                data: value.to_vec(),
             },
             asyn_rs::user::AsynUser::new(reason),
         )
@@ -422,8 +422,8 @@ pub(crate) fn read_file<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
         processor.validate_octet(
             reason,
             0,
-            &value,
-            WriteVerdict::Accept(value.clone()),
+            value.as_bytes(),
+            WriteVerdict::Accept(value.clone().into_bytes()),
             &base,
         );
     }

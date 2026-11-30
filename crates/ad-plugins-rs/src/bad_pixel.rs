@@ -289,10 +289,12 @@ impl NDPluginProcess for BadPixelProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: ad_core_rs::plugin::runtime::WriteVerdict<String>,
+        raw: &[u8],
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> ad_core_rs::plugin::runtime::WriteOutcome<String> {
+    ) -> ad_core_rs::plugin::runtime::WriteOutcome<Vec<u8>> {
+        let text = String::from_utf8_lossy(raw);
+        let value: &str = &text;
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
         let verdict = match verdict {
             WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
@@ -315,7 +317,7 @@ impl NDPluginProcess for BadPixelProcessor {
                 WriteOutcome::from(verdict)
             }
             Err(e) => WriteOutcome::from(WriteVerdict::Refuse {
-                keep: value.to_string(),
+                keep: raw.to_vec(),
                 message: format!(
                     "NDPluginBadPixel:writeOctet: status=3, function={reason}, value={value}"
                 ),
@@ -430,8 +432,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.json");
         std::fs::write(&good, r#"{"Bad pixels": [{"Pixel": [1, 2]}]}"#).unwrap();
-        let write =
-            |v: &str| proc.validate_octet(file, 0, v, WriteVerdict::Accept(v.to_string()), &base);
+        let write = |v: &str| {
+            proc.validate_octet(file, 0, v.as_bytes(), WriteVerdict::Accept(v.into()), &base)
+        };
 
         let out = write(good.to_str().unwrap());
         assert!(matches!(out.verdict, WriteVerdict::Accept(_)) && out.settled);
@@ -444,7 +447,7 @@ mod tests {
         assert_eq!(
             out.verdict,
             WriteVerdict::Refuse {
-                keep: bad.to_string(),
+                keep: bad.into(),
                 message: format!(
                     "NDPluginBadPixel:writeOctet: status=3, function={file}, value={bad}"
                 ),

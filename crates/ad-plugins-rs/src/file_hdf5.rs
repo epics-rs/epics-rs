@@ -5320,10 +5320,12 @@ impl Hdf5FileProcessor {
         &self,
         reason: usize,
         _addr: i32,
-        value: &str,
-        verdict: WriteVerdict<String>,
+        raw: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         _params: &asyn_rs::port::PortDriverBase,
-    ) -> WriteOutcome<String> {
+    ) -> WriteOutcome<Vec<u8>> {
+        let text = String::from_utf8_lossy(raw);
+        let value: &str = &text;
         let refused =
             || format!("NDFileHDF5:writeOctet: status=3, function={reason}, value={value}");
         if Some(reason) != self.hdf5_params.layout_filename {
@@ -5338,7 +5340,7 @@ impl Hdf5FileProcessor {
             .into();
         }
         let p = &self.hdf5_params;
-        let verified = |out: WriteOutcome<String>, valid: bool, msg: &str| {
+        let verified = |out: WriteOutcome<Vec<u8>>, valid: bool, msg: &str| {
             let out = match p.layout_valid {
                 Some(i) => out.set_int32(i, 0, valid as i32),
                 None => out,
@@ -5354,7 +5356,7 @@ impl Hdf5FileProcessor {
         };
         verified(
             WriteOutcome::from(WriteVerdict::Refuse {
-                keep: value.to_owned(),
+                keep: raw.to_vec(),
                 message: refused(),
             }),
             false,
@@ -5991,15 +5993,16 @@ impl NDPluginProcess for Hdf5FileProcessor {
         &self,
         reason: usize,
         addr: i32,
-        value: &str,
-        verdict: WriteVerdict<String>,
+        value: &[u8],
+        verdict: WriteVerdict<Vec<u8>>,
         params: &PortDriverBase,
-    ) -> WriteOutcome<String> {
+    ) -> WriteOutcome<Vec<u8>> {
         let out = self.check_octet(reason, addr, value, verdict, params);
         if !out.settled {
             let kept = out.verdict.kept();
             self.ctrl.lock().store_octet(reason, &kept);
-            self.store(reason, &ParamChangeValue::Octet(kept), params);
+            let text = String::from_utf8_lossy(&kept).into_owned();
+            self.store(reason, &ParamChangeValue::Octet(text), params);
         }
         out
     }
@@ -6373,8 +6376,8 @@ mod tests {
         {
             let mut c = proc.ctrl.lock();
             let c = &mut *c;
-            c.file_base.file_path = format!("{}/", path.parent().unwrap().display());
-            c.file_base.file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+            c.file_base.file_path = format!("{}/", path.parent().unwrap().display()).into();
+            c.file_base.file_name = path.file_name().unwrap().as_encoded_bytes().to_vec();
             c.file_base.file_template = "%s%s".into();
             c.file_base.set_mode(NDFileMode::Stream);
             let arr = NDArray::new(
@@ -6417,8 +6420,8 @@ mod tests {
             proc.validate_octet(
                 idx(&base, name),
                 0,
-                v,
-                WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.into()),
                 &base,
             )
         };
@@ -6514,8 +6517,8 @@ mod tests {
             proc.validate_octet(
                 idx(&base, name),
                 0,
-                &v,
-                WriteVerdict::Accept(v.clone()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.clone().into_bytes()),
                 &base,
             );
         }
@@ -6567,8 +6570,8 @@ mod tests {
             proc.validate_octet(
                 idx(&base, name),
                 0,
-                &v,
-                WriteVerdict::Accept(v.clone()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.clone().into_bytes()),
                 &base,
             );
         }
@@ -6620,7 +6623,9 @@ mod tests {
                 _ => None,
             });
             let m = side.iter().rev().find_map(|s| match s {
-                SideParam::Octet { reason, value, .. } if *reason == msg => Some(value.clone()),
+                SideParam::Octet { reason, value, .. } if *reason == msg => {
+                    Some(String::from_utf8(value.clone()).unwrap())
+                }
                 _ => None,
             });
             (v, m)
@@ -6631,7 +6636,9 @@ mod tests {
                 _ => None,
             });
             let m = u.iter().rev().find_map(|p| match p {
-                ParamUpdate::Octet { reason, value, .. } if *reason == msg => Some(value.clone()),
+                ParamUpdate::Octet { reason, value, .. } if *reason == msg => {
+                    Some(String::from_utf8(value.clone()).unwrap())
+                }
                 _ => None,
             });
             (v, m)
@@ -6640,8 +6647,8 @@ mod tests {
             proc.validate_octet(
                 idx(base, name),
                 0,
-                v,
-                WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.into()),
                 base,
             )
         };
@@ -7142,9 +7149,16 @@ mod tests {
         let (proc, base) = hdf5_port();
         let layout = idx(&base, "HDF5_layoutFilename");
         let valid = idx(&base, "HDF5_layoutValid");
-        let write =
-            |v: &str| proc.validate_octet(layout, 0, v, WriteVerdict::Accept(v.to_owned()), &base);
-        let side_valid = |out: &WriteOutcome<String>| {
+        let write = |v: &str| {
+            proc.validate_octet(
+                layout,
+                0,
+                v.as_bytes(),
+                WriteVerdict::Accept(v.into()),
+                &base,
+            )
+        };
+        let side_valid = |out: &WriteOutcome<Vec<u8>>| {
             out.side.iter().rev().find_map(|p| match p {
                 ad_core_rs::plugin::runtime::SideParam::Int32 { reason, value, .. }
                     if *reason == valid =>
@@ -7157,7 +7171,7 @@ mod tests {
         let xml = r#"<?xml version="1.0"?><hdf5_layout><group name="inline"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
 
         let out = write(xml);
-        assert_eq!(out.verdict, WriteVerdict::Accept(xml.to_owned()));
+        assert_eq!(out.verdict, WriteVerdict::Accept(xml.into()));
         assert_eq!(side_valid(&out), Some(1));
         {
             let c = proc.ctrl.lock();
@@ -7206,8 +7220,8 @@ mod tests {
             proc.validate_octet(
                 idx(&base, name),
                 0,
-                v,
-                WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.into()),
                 &base,
             )
         };
@@ -7280,15 +7294,21 @@ mod tests {
         let junk = dir.path().join("junk.xml");
         std::fs::write(&junk, "<hdf5_layout><group").unwrap();
         let v = |value: &str| {
-            proc.validate_octet(xml, 0, value, WriteVerdict::Accept(value.into()), &base)
-                .verdict
+            proc.validate_octet(
+                xml,
+                0,
+                value.as_bytes(),
+                WriteVerdict::Accept(value.into()),
+                &base,
+            )
+            .verdict
         };
         let refused = |value: &str| WriteVerdict::Refuse {
-            keep: value.to_owned(),
+            keep: value.as_bytes().to_vec(),
             message: format!("NDFileHDF5:writeOctet: status=3, function={xml}, value={value}"),
         };
 
-        assert_eq!(v(""), WriteVerdict::Accept(String::new()));
+        assert_eq!(v(""), WriteVerdict::Accept(Vec::new()));
         assert_eq!(v("/nonexistent.xml"), refused("/nonexistent.xml"));
         let junk = junk.to_str().unwrap();
         assert_eq!(v(junk), refused(junk));
@@ -7299,8 +7319,14 @@ mod tests {
 
         // verifyLayoutXMLFile (:2145-2174) sets both params inside the write.
         let side = |value: &str| {
-            proc.validate_octet(xml, 0, value, WriteVerdict::Accept(value.into()), &base)
-                .side
+            proc.validate_octet(
+                xml,
+                0,
+                value.as_bytes(),
+                WriteVerdict::Accept(value.into()),
+                &base,
+            )
+            .side
         };
         let set = |valid, msg: &str| {
             vec![
@@ -7312,7 +7338,7 @@ mod tests {
                 ad_core_rs::plugin::runtime::SideParam::Octet {
                     reason: idx(&base, "HDF5_layoutErrorMsg"),
                     addr: 0,
-                    value: msg.to_owned(),
+                    value: msg.into(),
                 },
             ]
         };
@@ -9511,8 +9537,8 @@ mod tests {
             proc.validate_octet(
                 idx(&base, name),
                 0,
-                v,
-                WriteVerdict::Accept(v.to_owned()),
+                v.as_bytes(),
+                WriteVerdict::Accept(v.into()),
                 &base,
             );
         }

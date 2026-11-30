@@ -221,7 +221,7 @@ mod tests {
     /// prefix stays on one line, the 62-byte one wraps.
     #[test]
     fn a_prefix_over_60_bytes_puts_the_message_on_the_next_line() {
-        let lines = logged(|| {
+        let mut lines = logged(|| {
             log(
                 TCP_SETUP,
                 Level::Warn,
@@ -232,6 +232,11 @@ mod tests {
                 Level::Err,
                 format_args!("Client context created"),
             );
+        });
+        // Errlog is the process's: keep this test's two lines.
+        lines.retain(|l| {
+            l.ends_with(" Server unable to bind port 5075\n")
+                || l.ends_with(" Client context created\n")
         });
         assert_eq!(
             lines,
@@ -244,6 +249,10 @@ mod tests {
 
     #[test]
     fn pvxs_log_sets_levels_and_reports_bad_entries() {
+        // The levels are the process's, and this test sets and clears them.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let lines = logged(|| {
             logger_config_str("pvxs.tcp.*=CRIT,,noequals,=WARN,pvxs.client.*=LOUD");
             log(TCP_SETUP, Level::Err, format_args!("hidden"));

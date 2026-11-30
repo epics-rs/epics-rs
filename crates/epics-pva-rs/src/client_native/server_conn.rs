@@ -3209,6 +3209,11 @@ pub(crate) mod tests {
     #[test]
     fn unhandled_server_commands_log_as_pvxs_and_keep_the_circuit() {
         let order = ByteOrder::Little;
+        // Errlog is the process's: no other test routes from this peer.
+        const PEER: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 63),
+            5075,
+        ));
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         crate::pvxs_log::logger_level_set(crate::pvxs_log::TCP_IO, crate::pvxs_log::Level::Debug);
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
@@ -3245,7 +3250,7 @@ pub(crate) mod tests {
                     header,
                     payload: payload.clone(),
                 },
-                ROUTER_PEER,
+                PEER,
                 &by_ioid,
                 &DeliveryFence::new(),
                 &by_cid,
@@ -3262,11 +3267,11 @@ pub(crate) mod tests {
         let heard: Vec<String> = heard
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line.trim_end()))
-            .filter(|l| l.contains(&format!("Server {ROUTER_PEER} ")))
+            .filter(|l| l.contains(&format!("Server {PEER} ")))
             .map(str::to_string)
             .collect();
         let line = |cmd: u8| {
-            format!("DEBUG pvxs.tcp.io Server {ROUTER_PEER} Ignore unexpected command 0x{cmd:02x}")
+            format!("DEBUG pvxs.tcp.io Server {PEER} Ignore unexpected command 0x{cmd:02x}")
         };
         assert_eq!(
             heard,
@@ -4565,6 +4570,11 @@ pub(crate) mod tests {
         /// the same worker goes on to serve the next dial.
         #[test]
         fn dropped_dial_future_leaks_no_socket_and_returns_its_worker() {
+            // The dial pool is the process's; it starts empty only in one of
+            // this test's own.
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
             let (addr, listener, fillers) = syn_blackhole();
             let mut fut = Box::pin(dial_pva(
                 addr,

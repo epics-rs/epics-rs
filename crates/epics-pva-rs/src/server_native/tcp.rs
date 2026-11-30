@@ -20824,12 +20824,10 @@ mod tests {
     /// pvxs logs nothing when a connection's outbound queue is deep; neither
     /// does this server. A STARTed monitor whose peer reads nothing fills the
     /// writer queue, and the subscriber says nothing about it.
-    ///
-    /// The subscriber runs on a reactor thread, so the capture is the
-    /// process's global dispatcher: nextest gives this test its own process.
     #[epics_macros_rs::epics_test]
     async fn a_deep_outbound_queue_logs_nothing() {
         use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::{Context, Layer};
         use tracing_subscriber::prelude::*;
 
@@ -20846,10 +20844,6 @@ mod tests {
             }
         }
         let logged = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(Capture(logged.clone())),
-        )
-        .expect("nextest runs each test in a process of its own");
 
         let intro = three_field_intro();
         let (keep_tx, keep_rx) = mpsc::channel::<crate::server_native::MonitorUpdate>(16);
@@ -20866,31 +20860,31 @@ mod tests {
         const WIRE_DEPTH: usize = 4;
         let (wire_tx, wire_rx) = test_srv_tx(WIRE_DEPTH);
         let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
-        let (join, start_ctl) = spawn_monitor_subscriber(
-            &crate::test_reactor(),
-            MonitorSubscriberArgs {
-                sid: 1,
-                ioid: 2,
-                pv_name: "dut".into(),
-                intro: std::sync::Arc::new(intro.clone()),
-                mask,
-                tx: ChannelTx::new(
-                    wire_tx,
-                    crate::server_native::peers::ChannelStat::new("dut".into()),
-                ),
-                src: src.clone(),
-                queue_depth: 4,
-                mon_ctx: bfr12_anon_ctx(),
-                window: None,
-                window_notify: None,
-                filters: Arc::new(Default::default()),
-                monitor_options: Default::default(),
-                wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                monitor_op_id: 7,
-                wm_levels: None,
-                mon_fin_tx,
-                out_order: fixed_out_order(ByteOrder::Little),
-            },
+        let (task, start_ctl) = monitor_subscriber(MonitorSubscriberArgs {
+            sid: 1,
+            ioid: 2,
+            pv_name: "dut".into(),
+            intro: std::sync::Arc::new(intro.clone()),
+            mask,
+            tx: ChannelTx::new(
+                wire_tx,
+                crate::server_native::peers::ChannelStat::new("dut".into()),
+            ),
+            src: src.clone(),
+            queue_depth: 4,
+            mon_ctx: bfr12_anon_ctx(),
+            window: None,
+            window_notify: None,
+            filters: Arc::new(Default::default()),
+            monitor_options: Default::default(),
+            wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            monitor_op_id: 7,
+            wm_levels: None,
+            mon_fin_tx,
+            out_order: fixed_out_order(ByteOrder::Little),
+        });
+        let join = crate::test_reactor().spawn(
+            task.with_subscriber(tracing_subscriber::registry().with(Capture(logged.clone()))),
         );
         start_ctl.set(true);
         for n in 0..2 * WIRE_DEPTH as i32 {

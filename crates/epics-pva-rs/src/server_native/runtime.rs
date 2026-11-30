@@ -893,7 +893,7 @@ mod tcp_fallback_tests {
             beacon_destinations: Vec::new(),
             ..Default::default()
         };
-        let (server, logged) = pvxs_logged(|| {
+        let (server, logged) = pvxs_logged_naming(blocked_port, || {
             PvaServer::start(Arc::new(SharedSource::new()), config).expect("fallback")
         });
         let bound = server.report().tcp_port;
@@ -934,7 +934,9 @@ mod tcp_fallback_tests {
                 beacon_destinations: Vec::new(),
                 ..Default::default()
             };
-            pvxs_logged(|| PvaServer::start(Arc::new(SharedSource::new()), config).err())
+            pvxs_logged_naming(port, || {
+                PvaServer::start(Arc::new(SharedSource::new()), config).err()
+            })
         };
 
         let (err, logged) = start(Vec::new());
@@ -1108,6 +1110,21 @@ mod tcp_fallback_tests {
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .collect();
+        (out, logged)
+    }
+
+    /// The pvxs log lines `f` prints that name `port`, each without its
+    /// timestamp. Errlog is the process's, so `port` is one this test holds.
+    fn pvxs_logged_naming<T>(port: u16, f: impl FnOnce() -> T) -> (T, String) {
+        let port = port.to_string();
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let out = f();
+        let logged = errlog
+            .finish()
+            .iter()
+            .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.split(|c: char| !c.is_ascii_digit()).any(|n| n == port))
             .collect();
         (out, logged)
     }

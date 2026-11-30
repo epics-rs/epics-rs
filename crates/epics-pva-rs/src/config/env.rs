@@ -1908,6 +1908,7 @@ mod tests {
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.contains(" Ignoring 10.0.0.2:x "))
             .collect();
         assert_eq!(eps.len(), 1);
         assert!(

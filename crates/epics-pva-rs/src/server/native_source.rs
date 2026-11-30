@@ -6948,6 +6948,7 @@ ASG(PLAIN) {
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.contains(" Monitor \"AI:CAP\" "))
             .collect();
         assert_eq!(
             heard,

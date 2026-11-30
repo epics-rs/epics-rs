@@ -4144,6 +4144,8 @@ mod tests {
         const G_B: [u8; 12] = [0xB2u8; 12];
         let peer_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5076);
         let peer_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 5076);
+        // Errlog is the process's: the name picks this test's line out.
+        const PV: &str = "dup_guid_diagnostic";
 
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         {
@@ -4159,7 +4161,7 @@ mod tests {
             pending.insert(
                 1,
                 Pending {
-                    pv_name: "dut".into(),
+                    pv_name: PV.into(),
                     responder: Responder::Multi {
                         responder: tx,
                         accumulated: vec![seed],
@@ -4169,8 +4171,7 @@ mod tests {
                     bucket: Some(0),
                 },
             );
-            let mut by_name: HashMap<String, u32> =
-                std::iter::once(("dut".to_string(), 1)).collect();
+            let mut by_name: HashMap<String, u32> = std::iter::once((PV.to_string(), 1)).collect();
             let beacons = BeaconTracker::new();
             let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
@@ -4199,10 +4200,13 @@ mod tests {
             .finish()
             .iter()
             .filter_map(|m| m.split_once(' ').map(|(_time, line)| line))
+            .filter(|line| line.contains(&format!(" Duplicate PV name {PV} ")))
             .collect();
         assert_eq!(
             heard,
-            "ERR pvxs.client.dup Duplicate PV name dut from 10.0.0.1:5075 and 10.0.0.2:5075\n"
+            format!(
+                "ERR pvxs.client.dup Duplicate PV name {PV} from 10.0.0.1:5075 and 10.0.0.2:5075\n"
+            )
         );
     }
 
@@ -7425,6 +7429,10 @@ mod tests {
     /// background timer counts the arms.
     #[test]
     fn a_pass_that_moves_no_deadline_arms_no_timer() {
+        // The arm count is the process's background timer's.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (cmd_tx, engine) = idle_engine(|| {});
         let round_trip = || {
             let (responder, rx) = oneshot::channel();

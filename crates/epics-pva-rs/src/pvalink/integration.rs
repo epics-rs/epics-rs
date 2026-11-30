@@ -4892,20 +4892,23 @@ mod tests {
         );
     }
 
-    /// The errlog messages `f` posted, as a listener (the iocLog client
-    /// among them) receives them.
-    fn errlog_of(f: impl FnOnce()) -> Vec<String> {
+    /// The errlog messages naming `name` that `f` posted, as a listener (the
+    /// iocLog client among them) receives them. Errlog is the process's, so
+    /// `name` is one only the calling test uses.
+    fn errlog_of(name: &str, f: impl FnOnce()) -> Vec<String> {
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         f();
-        errlog.finish()
+        let mut lines = errlog.finish();
+        lines.retain(|m| m.contains(name));
+        lines
     }
 
     /// pvxs `pvaOpenLink`'s failure line is errlog's (`pvalink_lset.cpp:47-48`).
     #[test]
     fn a_link_not_opened_is_reported_through_errlog() {
-        let lines = errlog_of(|| {
+        let lines = errlog_of("NOT_OPENED", || {
             report_open_failure(
-                b"R",
+                b"NOT_OPENED",
                 "INP",
                 "X",
                 Err(PvaLinkError::Config(PvaLinkParseError::BadOption(
@@ -4916,7 +4919,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "R.INP Error: pvalink to 'X' not opened: link config parse error: \
+                "NOT_OPENED.INP Error: pvalink to 'X' not opened: link config parse error: \
                  invalid option: \"q\"\n"
             ]
         );
@@ -4927,8 +4930,13 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn a_forward_link_not_opened_is_reported_through_errlog() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
-        let lines = errlog_of(|| drop(resolver.forward_handle(lref(b"A\xff"))));
-        assert_eq!(lines, ["pvalink: link name is not UTF-8: A\u{fffd}\n"]);
+        let lines = errlog_of("NOT_UTF8", || {
+            drop(resolver.forward_handle(lref(b"NOT_UTF8\xff")))
+        });
+        assert_eq!(
+            lines,
+            ["pvalink: link name is not UTF-8: NOT_UTF8\u{fffd}\n"]
+        );
     }
 }
 

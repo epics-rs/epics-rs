@@ -3090,6 +3090,11 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_first_callers_spawn_one_engine() {
+        // Any client with nowhere to search logs the same line to the
+        // process's errlog.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let client = PvaClient::builder()
             .auto_addr_list(false)
             .addr_list(Vec::new())

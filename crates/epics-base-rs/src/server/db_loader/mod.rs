@@ -555,9 +555,15 @@ pub(crate) fn menu_value_refusal(
     record_type: &str,
     record_name: &str,
     field: &str,
-    value: &str,
+    value: impl AsRef<[u8]>,
 ) -> Option<MenuRefusal> {
     use crate::server::record::declared_field;
+
+    // The bytes C copies, which the strLen test measures; the other tests
+    // read ASCII, which a lossy decode keeps.
+    let bytes = value.as_ref();
+    let text = String::from_utf8_lossy(bytes);
+    let value = &*text;
 
     // `None` for a field the generated table leaves out, which is how most
     // `DBF_NOACCESS` declarations (`ai.PBRK`) are carried.
@@ -614,7 +620,7 @@ pub(crate) fn menu_value_refusal(
     // `postfix()` (`dbStaticLib.c:2589`): the field keeps what it held.
     if desc.declared_dbf == DbfCode::String
         && desc.size > 0
-        && value.len() >= usize::from(desc.size)
+        && bytes.len() >= usize::from(desc.size)
     {
         return Some(MenuRefusal {
             notice: None,
@@ -3894,7 +3900,7 @@ pub(crate) fn apply_fields_one_at_a_time<T: LoadTarget + ?Sized>(
             &record_type,
             record_name,
             &f.name.to_uppercase(),
-            &f.value.as_str_lossy(),
+            f.value.as_bytes(),
         ) {
             refused(
                 f,

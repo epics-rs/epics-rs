@@ -955,7 +955,17 @@ impl ClientChannel for LocalClientChannel {
         {
             return Some(Connection::Connected);
         }
-        std::future::pending().await
+        // `dbChannelIO` never disconnects. The wait keeps its waker, so the
+        // exec backend, which drops a task no waker reaches, keeps the task
+        // and what it holds until it is aborted.
+        let mut held: Option<std::task::Waker> = None;
+        std::future::poll_fn(|cx| {
+            if !held.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                held = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     async fn get(&self, dbr_type: u16, count: u32) -> Result<Snapshot, String> {

@@ -122,8 +122,9 @@ pub struct Channel {
     /// (clientconn.cpp:379-385). No Rust-only exponential counter is carried
     /// across these pvxs-distinct transitions.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
-    /// Set to true by `ServerConn::route_frame` when a server-initiated
-    /// `CMD_DESTROY_CHANNEL` arrives for this channel's current SID.
+    /// Set when this channel's SID ends on its circuit — a server-initiated
+    /// `CMD_DESTROY_CHANNEL` or the channel's own release — before any op
+    /// of the SID is woken (`server_conn::end_sid`).
     /// `is_active` consults the flag so the next `ensure_active` falls
     /// through to a fresh search even though the cached
     /// `ChannelState::Active` says otherwise. Reset on every successful

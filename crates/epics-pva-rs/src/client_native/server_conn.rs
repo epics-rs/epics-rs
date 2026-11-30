@@ -251,7 +251,8 @@ pub struct ServerConn {
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
     by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>>,
-    /// Per-SID server-initiated CMD_DESTROY_CHANNEL signals.
+    /// Each live SID's close registration: the channel's destroyed flag and
+    /// its notify, which [`end_sid`] fires for whoever takes the entry.
     by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     /// Each op's channel, both ways, for a channel's end.
     ioid_to_sid: Arc<IoidBindings>,
@@ -1306,12 +1307,19 @@ impl ServerConn {
     /// (clientget.cpp:321/354, clientmon.cpp:143/350/451,
     /// clientintrospect.cpp:93). The connection-level `bytes_tx` is still
     /// bumped by the writer task, so the per-channel counter is a subset of
-    /// the aggregate — exactly as pvxs keeps both. A frame for an
-    /// unregistered SID just bumps the connection aggregate.
+    /// the aggregate — exactly as pvxs keeps both. A SID that is not live
+    /// is [`PvaError::Disconnected`]: its channel ended, and the op runs
+    /// again on the channel's next binding.
     pub fn send_for_channel_sync(&self, sid: u32, frame: Vec<u8>) -> PvaResult<()> {
+        // Held across the send: `end_sid` removes the entry before it wakes
+        // the SID's ops, so a frame is queued while the SID is live or not
+        // at all.
+        let Some(chan) = self.chan_stats.get(&sid) else {
+            return Err(PvaError::Disconnected);
+        };
         let len = frame.len() as u64;
         self.send_sync(frame)?;
-        self.count_chan_tx(sid, len);
+        chan.count_tx(len);
         Ok(())
     }
 
@@ -1525,16 +1533,16 @@ impl ServerConn {
     /// another channel's registration. The DESTROY_CHANNEL counts in the
     /// channel's tx (`client.cpp:185`).
     pub(crate) fn release_channel(&self, sid: u32, cid: u32, flag: &Arc<AtomicBool>) {
-        if self
+        let Some((_, close)) = self
             .by_sid_close
             .remove_if(&sid, |_, (f, _)| Arc::ptr_eq(f, flag))
-            .is_none()
-        {
+        else {
             return;
-        }
+        };
         let stats = self.chan_stats.get(&sid).map(|s| Arc::clone(s.value()));
-        detach_sid(
+        end_sid(
             sid,
+            close,
             &self.by_ioid,
             &self.ioid_to_sid,
             &self.ioid_to_cmd,
@@ -1937,19 +1945,16 @@ fn route_frame_checked(
                 "DESTROY_CHANNEL payload too short for SID".into(),
             ));
         };
-        let dropped_ioids = detach_sid(sid, by_ioid, ioid_to_sid, ioid_to_cmd, chan_stats);
-        // Fire the close signal.
-        if let Some((_, (flag, notify))) = by_sid_close.remove(&sid) {
-            flag.store(true, Ordering::Relaxed);
-            notify.notify_waiters();
-            tracing::warn!(
-                sid,
-                dropped_ioids,
-                "server destroyed channel — triggering re-search"
-            );
-        } else {
+        let Some((_, close)) = by_sid_close.remove(&sid) else {
             tracing::debug!(sid, "server destroyed unknown channel (already torn down?)");
-        }
+            return Ok(());
+        };
+        let dropped_ioids = end_sid(sid, close, by_ioid, ioid_to_sid, ioid_to_cmd, chan_stats);
+        tracing::warn!(
+            sid,
+            dropped_ioids,
+            "server destroyed channel — triggering re-search"
+        );
         return Ok(());
     }
 
@@ -2187,19 +2192,24 @@ fn maybe_destroy_stale_create_channel(
     let _ = writer_tx.send(codec.build_destroy_channel(sid, cid));
 }
 
-/// Unbind every op of `sid` from all three IOID maps and drop the SID's
-/// report counters: the part of a channel's end that the client's release
-/// and the server's CMD_DESTROY_CHANNEL share. An op so unbound sends no
-/// DESTROY_REQUEST (`take_binding` finds nothing), as pvxs disconnects
-/// each op of the channel instead (`client.cpp:197-203`). Returns how many
+/// End `sid` for whoever took its close registration `(destroyed, notify)`
+/// from `by_sid_close`: the client's release and the server's
+/// CMD_DESTROY_CHANNEL alike. The channel reads as destroyed and the SID's
+/// sends are refused (`chan_stats` is the gate) before any op of the SID is
+/// woken, the order pvxs `Channel::disconnect` keeps (`client.cpp:188-203`),
+/// so a woken op runs again on the channel's next binding. An op so unbound
+/// sends no DESTROY_REQUEST (`take_binding` finds nothing). Returns how many
 /// ops it unbound.
-fn detach_sid(
+fn end_sid(
     sid: u32,
+    (destroyed, notify): (Arc<AtomicBool>, Arc<tokio::sync::Notify>),
     by_ioid: &DashMap<u32, IoidSlot>,
     ioid_to_sid: &IoidBindings,
     ioid_to_cmd: &DashMap<u32, u8>,
     chan_stats: &DashMap<u32, Arc<ChanStat>>,
 ) -> usize {
+    destroyed.store(true, Ordering::Relaxed);
+    chan_stats.remove(&sid);
     let detached = ioid_to_sid.detach(sid);
     for ioid in &detached {
         // A stale `ioid_to_cmd` entry would make a late frame on the IOID
@@ -2207,7 +2217,7 @@ fn detach_sid(
         by_ioid.remove(ioid);
         ioid_to_cmd.remove(ioid);
     }
-    chan_stats.remove(&sid);
+    notify.notify_waiters();
     detached.len()
 }
 
@@ -2822,6 +2832,90 @@ pub(crate) mod tests {
         );
         assert!(!by_sid_close.contains_key(&sid));
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    /// When a destroyed SID's op is woken, its channel already reads as
+    /// destroyed and the SID's sends are refused, as pvxs spoils the SID
+    /// before any op's `disconnected` (`client.cpp:188-203`). The waker
+    /// runs inside the sender's drop, so it sees the state at the wake.
+    #[test]
+    fn a_destroyed_sids_op_is_woken_after_its_channel_is_marked() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct AtWake {
+            destroyed: Arc<AtomicBool>,
+            chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+            sid: u32,
+            seen: Mutex<Option<(bool, bool)>>,
+        }
+        impl Wake for AtWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                *self.seen.lock() = Some((
+                    self.destroyed.load(Ordering::Relaxed),
+                    self.chan_stats.contains_key(&self.sid),
+                ));
+            }
+        }
+
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
+            fresh_router();
+        let (sid, ioid) = (11u32, 1100u32);
+        let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
+        chan_stats.insert(sid, ChanStat::new("B78:PV"));
+        let destroyed = Arc::new(AtomicBool::new(false));
+        by_sid_close.insert(
+            sid,
+            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
+        );
+        let (tx, mut rx) = oneshot::channel::<Reply>();
+        by_ioid.insert(ioid, IoidSlot::TwoShot(VecDeque::from([tx])));
+        ioid_to_sid.bind(ioid, sid);
+        let at_wake = Arc::new(AtWake {
+            destroyed,
+            chan_stats: chan_stats.clone(),
+            sid,
+            seen: Mutex::new(None),
+        });
+        let waker = Waker::from(at_wake.clone());
+        assert!(
+            std::pin::Pin::new(&mut rx)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let mut payload = Vec::new();
+        payload.put_u32(sid, ByteOrder::Little);
+        let header = PvaHeader::application(
+            true,
+            ByteOrder::Little,
+            Command::DestroyChannel.code(),
+            payload.len() as u32,
+        );
+        route_frame(
+            Frame { header, payload },
+            ROUTER_PEER,
+            &by_ioid,
+            &DeliveryFence::new(),
+            &by_cid,
+            &by_sid_close,
+            &ioid_to_sid,
+            &ioid_to_cmd,
+            &chan_stats,
+            &writer_tx,
+            &cancel,
+        );
+        assert_eq!(
+            *at_wake.seen.lock(),
+            Some((true, false)),
+            "(destroyed, send gate open) when the op was woken"
+        );
+        assert!(matches!(
+            std::pin::Pin::new(&mut rx).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Err(_))
+        ));
     }
 
     /// route_frame on `CMD_DESTROY_CHANNEL` must also drop every
@@ -4549,6 +4643,30 @@ pub(crate) mod tests {
             stats.tx.load(Ordering::Relaxed),
             (PvaHeader::SIZE + 8) as u64
         );
+    }
+
+    /// The client's release ends the SID as a server destroy does: the
+    /// channel reads as destroyed and a frame for the SID is refused as
+    /// [`PvaError::Disconnected`], which runs the op again.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_released_sid_refuses_frames() {
+        let (conn, _sock) = validated_circuit().await;
+        let (sid, cid) = (12u32, 3u32);
+        let destroyed = Arc::new(AtomicBool::new(false));
+        conn.register_sid_close(sid, destroyed.clone(), Arc::new(tokio::sync::Notify::new()));
+        conn.register_channel(sid, &ChanStat::new("B78:PV"));
+        let get = |ioid| crate::codec::PvaCodec { big_endian: false }.build_get(sid, ioid);
+        conn.send_for_channel_sync(sid, get(1))
+            .expect("a live SID takes frames");
+
+        conn.release_channel(sid, cid, &destroyed);
+        assert!(destroyed.load(Ordering::Relaxed));
+        assert!(matches!(
+            conn.send_for_channel_sync(sid, get(2)),
+            Err(PvaError::Disconnected)
+        ));
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two

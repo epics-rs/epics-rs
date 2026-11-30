@@ -91,11 +91,6 @@ async fn a_c_written_incomplete_file_keeps_its_count_and_names_no_pv() {
         "the declaration must not become a PV: {:?}",
         contents.entries
     );
-    assert!(
-        contents.malformed.is_empty(),
-        "nor a malformed line: {:?}",
-        contents.malformed
-    );
     // C's own marker for a PV it never connected to, which C's asVerify
     // counts and this reader used to skip as an ordinary comment.
     let gone = contents

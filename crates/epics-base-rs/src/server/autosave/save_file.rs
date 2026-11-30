@@ -25,27 +25,12 @@ pub struct SaveEntry {
     pub array_fprintfs: Vec<usize>,
 }
 
-/// A line of a `.sav` file that declares no entry this grammar
-/// understands — a truncated write, a hand edit.
-///
-/// Kept rather than dropped: a restore that silently skips such a line
-/// reports the PVs it did write and nothing else, so a partially
-/// written file looks like a clean restore.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MalformedLine {
-    /// 1-based line number within the file.
-    pub line_no: usize,
-    /// The line as it appeared, minus its terminator.
-    pub text: String,
-}
-
-/// Everything a `.sav` file body says: the entries it declares, and the
-/// lines it could not turn into one. Every reader gets both halves —
-/// there is no entries-only parse that can lose the second.
+/// Everything a `.sav` file body says. Every line that is not blank, a
+/// comment or a `!` line is an entry, as every name C's `sscanf` reads is
+/// (dbrestore.c:889-890), so no line is left over.
 #[derive(Debug, Clone, Default)]
 pub struct SaveFileContents {
     pub entries: Vec<SaveEntry>,
-    pub malformed: Vec<MalformedLine>,
     /// The file's own statement of how many PVs it could not save, from
     /// its first `!` line.
     ///
@@ -599,7 +584,7 @@ pub(super) fn has_end_marker(content: &str) -> bool {
 pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
     let mut out = SaveFileContents::default();
 
-    for (idx, raw) in content.lines().enumerate() {
+    for raw in content.lines() {
         // Leading indentation is framing; a TRAILING space is not. The
         // writer emits `PVNAME<space>VALUE`, so the value of a PV whose
         // value is the empty string is the empty tail after that space —
@@ -615,12 +600,6 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
         if framing.starts_with(END_MARKER) {
             break;
         }
-        let malformed = |out: &mut SaveFileContents| {
-            out.malformed.push(MalformedLine {
-                line_no: idx + 1,
-                text: raw.to_string(),
-            });
-        };
 
         // The file's own count of what it could not save. C emits it as
         // `! <n> channel(s) not connected - ...`, so a leading `!` never
@@ -661,20 +640,21 @@ pub(super) fn parse_save_content(content: &str) -> SaveFileContents {
         }
 
         // Normal line: C's `%s%c` (save_restore.c:3322) ends the name at
-        // its first whitespace, which is the one separator. A value that
+        // its first whitespace, which is the one separator; the line's end
+        // is that separator too, and a name with nothing after it has the
+        // value "" (dbrestore.c:890, save_restore.c:3323). A value that
         // begins with the marker is an array, as C's `strncmp` decides
         // (dbrestore.c:913), whose restore reads on to its `}` (`ArrayWalk`).
-        match first_c_space(line).map(|at| (&line[..at], &line[at + 1..])) {
-            Some((pv_name, value)) if !pv_name.is_empty() => {
-                out.entries.push(SaveEntry {
-                    pv_name: pv_name.to_string(),
-                    value: value.to_string(),
-                    connected: true,
-                    array_fprintfs: Vec::new(),
-                });
-            }
-            _ => malformed(&mut out),
-        }
+        let (pv_name, value) = match first_c_space(line) {
+            Some(at) => (&line[..at], &line[at + 1..]),
+            None => (line, ""),
+        };
+        out.entries.push(SaveEntry {
+            pv_name: pv_name.to_string(),
+            value: value.to_string(),
+            connected: true,
+            array_fprintfs: Vec::new(),
+        });
     }
 
     out
@@ -1344,7 +1324,7 @@ mod tests {
             ("X:a\u{0b}5", "5"),
         ] {
             let contents = parse_save_content(line);
-            assert!(contents.malformed.is_empty(), "{line:?}");
+            assert_eq!(contents.entries.len(), 1, "{line:?}");
             let entry = &contents.entries[0];
             assert_eq!(
                 (entry.pv_name.as_str(), entry.value.as_str()),
@@ -1421,7 +1401,24 @@ mod tests {
             .map(|e| e.pv_name.as_str())
             .collect();
         assert_eq!(names, ["X:a", "X:b", "\u{a0}"]);
-        assert!(contents.malformed.is_empty());
+    }
+
+    /// A name with nothing after it restores "": C's `sscanf` reads the
+    /// line end as the separator, or nothing at the file's end, and empties
+    /// the value when it matched fewer than three (dbrestore.c:889-890,
+    /// save_restore.c:3322-3323).
+    #[test]
+    fn a_name_without_a_value_reads_empty() {
+        for text in ["X:a\nX:b 2\n", "X:a\r\nX:b 2\n", "X:b 2\nX:a"] {
+            let contents = parse_save_content(text);
+            let mut entries: Vec<_> = contents
+                .entries
+                .iter()
+                .map(|e| (e.pv_name.as_str(), e.value.as_str()))
+                .collect();
+            entries.sort();
+            assert_eq!(entries, [("X:a", ""), ("X:b", "2")], "{text:?}");
+        }
     }
 
     /// C's `strncmp(PVname, "<END>", 5)` ends the file at a name the marker
@@ -1436,7 +1433,6 @@ mod tests {
                 .map(|e| e.pv_name.as_str())
                 .collect();
             assert_eq!(names, ["X:a"], "{end:?}");
-            assert!(contents.malformed.is_empty(), "{end:?}");
         }
     }
 

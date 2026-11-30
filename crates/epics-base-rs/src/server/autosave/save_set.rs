@@ -17,9 +17,7 @@ use super::backup::{
 use super::error::{AutosaveError, AutosaveResult};
 use super::macros::MacroContext;
 use super::request::{self, RequestEntry};
-use super::save_file::{
-    self, ArrayRestore, MalformedLine, SaveEntry, write_save_file_with_settings,
-};
+use super::save_file::{self, ArrayRestore, SaveEntry, write_save_file_with_settings};
 use super::settings::SrSettings;
 
 /// Save strategy for a save set.
@@ -188,10 +186,6 @@ pub struct RestoreResult {
     /// The restore read a `!` line. C's `reboot_restore` marks the set
     /// WARN on reading one, whatever count it states (dbrestore.c:1001).
     pub error_message_line: bool,
-    /// Lines of the save file that named no PV at all. Distinct from
-    /// `parse_failed`, which is per-PV: these lines never became an
-    /// entry, so nothing else in this result can account for them.
-    pub malformed_lines: Vec<MalformedLine>,
     /// The restore stopped at the file's `!` line because
     /// `save_restoreIncompleteSetsOk` is cleared (dbrestore.c:1003-1012,
     /// save_restore.c:3430-3442).
@@ -209,13 +203,12 @@ impl RestoreResult {
             disconnected_skipped: Vec::new(),
             not_connected_at_save: 0,
             error_message_line: false,
-            malformed_lines: Vec::new(),
             aborted: false,
         }
     }
 
-    /// Fold in the result of the file's line `index` (0-based).
-    fn absorb(&mut self, r: RestoreResult, index: usize) {
+    /// Fold in the result of one line of the file.
+    fn absorb(&mut self, r: RestoreResult) {
         self.restored += r.restored;
         self.failed_puts.extend(r.failed_puts);
         self.parse_failed.extend(r.parse_failed);
@@ -225,11 +218,6 @@ impl RestoreResult {
             .not_connected_at_save
             .wrapping_add(r.not_connected_at_save);
         self.error_message_line |= r.error_message_line;
-        self.malformed_lines
-            .extend(r.malformed_lines.into_iter().map(|m| MalformedLine {
-                line_no: m.line_no + index,
-                text: m.text,
-            }));
         self.aborted |= r.aborted;
     }
 }
@@ -1430,15 +1418,15 @@ pub async fn restore_from_entries_with_mode(
     }
     let mut result = RestoreResult::of(path);
     let mut p_data = Vec::new();
-    let mut lines = text.split_inclusive('\n').enumerate();
-    while let Some((index, line)) = lines.next() {
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
         if line
             .trim_start_matches(c_isspace)
             .starts_with(super::format::END_MARKER)
         {
             break;
         }
-        let mut read_on = || lines.next().map(|(_, line)| line.to_string());
+        let mut read_on = || lines.next().map(str::to_string);
         match by_name(line, true, settings.debug(), &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1450,7 +1438,7 @@ pub async fn restore_from_entries_with_mode(
             p_data: &mut p_data,
         };
         let r = restore_contents(db, path, &contents, mode, settings, input).await;
-        result.absorb(r, index);
+        result.absorb(r);
         if result.aborted {
             break;
         }
@@ -1533,8 +1521,8 @@ pub async fn do_manual_restore(
     // C's `p_data`, kept for its trace only (save_restore.c:3466-3470).
     let mut p_data = Vec::new();
     let mut pv_name = String::new();
-    let mut lines = text.split_inclusive('\n').enumerate();
-    while let Some((index, line)) = lines.next() {
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
         let line = macros.expand(line);
         // C's `sscanf` reads no name from a blank line and leaves `PVname`
         // the line before's (save_restore.c:3322-3326), whose value it then
@@ -1556,7 +1544,7 @@ pub async fn do_manual_restore(
             continue;
         }
         // The lines an array reads on into, unexpanded.
-        let mut read_on = || lines.next().map(|(_, line)| line.to_string());
+        let mut read_on = || lines.next().map(str::to_string);
         match by_name(&line, false, debug, &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1576,7 +1564,7 @@ pub async fn do_manual_restore(
             input,
         )
         .await;
-        r.absorb(one, index);
+        r.absorb(one);
         if r.aborted {
             break;
         }
@@ -1629,8 +1617,8 @@ pub async fn restore_boot_file(
     let mut result = RestoreResult::of(path);
     // C's `p_data`, kept for its trace only (`:1074-1078`).
     let mut p_data = Vec::new();
-    let mut lines = text.split_inclusive('\n').enumerate();
-    while let Some((index, line)) = lines.next() {
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
         let line = if !macros.has_handle() {
             line.to_string()
         } else {
@@ -1653,7 +1641,7 @@ pub async fn restore_boot_file(
             break;
         }
         // The lines an array reads on into, unexpanded.
-        let mut read_on = || lines.next().map(|(_, line)| line.to_string());
+        let mut read_on = || lines.next().map(str::to_string);
         match by_name(&line, true, debug, &mut read_on) {
             ByName::Restore => {}
             ByName::Next => continue,
@@ -1673,7 +1661,7 @@ pub async fn restore_boot_file(
             input,
         )
         .await;
-        result.absorb(r, index);
+        result.absorb(r);
         if result.aborted {
             break;
         }
@@ -1699,10 +1687,7 @@ async fn restore_contents(
     settings: &SrSettings,
     input: &mut SavInput<'_>,
 ) -> RestoreResult {
-    let mut result = RestoreResult {
-        malformed_lines: contents.malformed.clone(),
-        ..RestoreResult::of(path)
-    };
+    let mut result = RestoreResult::of(path);
     let boot = matches!(mode, RestoreMode::Boot(_));
     let debug = settings.debug();
     // C reads the `!` line in its place: it logs it, `reboot_restore` marks

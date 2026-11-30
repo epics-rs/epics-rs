@@ -234,6 +234,7 @@ mod autosave_member_counts;
 mod autosave_members_are_channels;
 mod autosave_monitor_period_is_legal;
 mod autosave_my_file_copy;
+mod autosave_name_without_value;
 mod autosave_nfs_task;
 mod autosave_noaccess_boot_restore;
 mod autosave_one_element_array;

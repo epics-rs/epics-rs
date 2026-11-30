@@ -987,20 +987,35 @@ impl<const TEXT: bool> Parser<TEXT> {
             // The mark decides the whole document's encoding and a
             // declaration naming another is not applied; libxml2 applies it
             // past the bytes it converted first (parserInternals.c:1146-1165).
-            Some(le) => decode_utf16(b.as_chunks::<2>().0, le, tree)?,
+            Some(le) => {
+                let lone = if tree { 0 } else { usize::MAX };
+                decode_utf16(b.as_chunks::<2>().0, le, tree, lone)?
+            }
             None => match encoding_8bit(b)? {
                 // xmlParseEncodingDecl switches the input to UTF-16 past the
                 // name's closing quote, where a mark of that order is skipped
                 // (parser.c:10503, :10567; parserInternals.c:1181-1190).
                 // libxml2 converts the next 180 bytes first (encoding.c:2082)
                 // and fails a big-endian pair split there (:750-754); the
-                // rest is decoded whole, so that pair loads.
+                // rest is decoded whole, so that pair loads. Past those 90
+                // units, or from the last in little-endian (:510-513), the
+                // reader's input also ends at a high surrogate without its
+                // low one: xmlParseTryOrFinish drops that conversion failure
+                // (parser.c:11428) when the switch waits for the end of input,
+                // which an undecoded "?>" ends early (:11492).
                 (Decoder::Utf16(le), at) => {
                     let (head, tail) = b.split_at(at);
                     let mark: &[u8] = if le { b"\xFF\xFE" } else { b"\xFE\xFF" };
                     let tail = tail.strip_prefix(mark).unwrap_or(tail);
+                    let lone = if tree {
+                        0
+                    } else if tail.windows(2).any(|w| w == b"?>") {
+                        usize::MAX
+                    } else {
+                        90 - usize::from(le)
+                    };
                     let mut s = decode_8bit(head, Enc8::Utf8, tree)?;
-                    s.push_str(&decode_utf16(tail.as_chunks::<2>().0, le, tree)?);
+                    s.push_str(&decode_utf16(tail.as_chunks::<2>().0, le, tree, lone)?);
                     s
                 }
                 (Decoder::Bytes(enc), _) => {
@@ -3490,9 +3505,10 @@ fn decoder(name: &str) -> Option<Decoder> {
 /// UTF-16 `units` as text. A high surrogate ending the input is left out
 /// in either byte order, as UTF16LEToUTF8 leaves it unconverted
 /// (encoding.c:510-513) where UTF16BEToUTF8 fails it (:750-754). The
-/// tree's text also ends early at a NUL or at a high surrogate without its
-/// low one, where both stop (encoding.c:511, :750).
-fn decode_utf16(units: &[[u8; 2]], le: bool, tree: bool) -> R<String> {
+/// tree's text also ends early at a NUL, and the text ends at a high
+/// surrogate without its low one from unit `lone` on, where both stop
+/// (encoding.c:511, :750).
+fn decode_utf16(units: &[[u8; 2]], le: bool, tree: bool, lone: usize) -> R<String> {
     let unit = |&p: &[u8; 2]| {
         if le {
             u16::from_le_bytes(p)
@@ -3505,12 +3521,16 @@ fn decode_utf16(units: &[[u8; 2]], le: bool, tree: bool) -> R<String> {
         _ => units,
     };
     let mut s = String::with_capacity(units.len());
+    let mut at = 0;
     for c in char::decode_utf16(units.iter().map(unit)) {
         match c {
             Ok('\0') if tree => break,
-            Ok(c) => s.push(c),
+            Ok(c) => {
+                at += c.len_utf16();
+                s.push(c);
+            }
             // A lone low surrogate converts and is not a char.
-            Err(e) if tree && e.unpaired_surrogate() < 0xDC00 => break,
+            Err(e) if at >= lone && e.unpaired_surrogate() < 0xDC00 => break,
             Err(_) => return fail("invalid UTF-16"),
         }
     }

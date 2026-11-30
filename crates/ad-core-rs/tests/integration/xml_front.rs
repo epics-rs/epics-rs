@@ -177,6 +177,55 @@ fn a_declared_utf16be_pair_split_at_byte_180_reads_whole() {
     }
 }
 
+/// (8-bit head, the rest in UTF-16 little-endian when true, the rest before
+/// the pad, unit of a lone high surrogate past the mark, after it, the
+/// reader loads): past the 90 units libxml2 converts first, or from the
+/// last in little-endian, the reader's input ends at the surrogate unless
+/// an undecoded "?>" switched the input early.
+type DeclaredLone = (&'static [u8], bool, &'static str, usize, &'static str, bool);
+
+const DECLARED_LE: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-16LE\"";
+const DECLARED_BE: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-16BE\"";
+const DECLARED_LE_MARK: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-16LE\"\xff\xfe";
+
+const DECLARED_LONE: [DeclaredLone; 14] = [
+    (DECLARED_LE, true, "?><a/>", 88, "x", false),
+    (DECLARED_LE, true, "?><a/>", 89, "x", true),
+    (DECLARED_LE, true, "?><a/>", 90, "x", true),
+    (DECLARED_LE, true, "?><a/>", 300, "x", true),
+    (DECLARED_BE, false, "?><a/>", 89, "x", false),
+    (DECLARED_BE, false, "?><a/>", 90, "x", true),
+    (DECLARED_BE, false, "?><a/>", 300, "x", true),
+    (DECLARED_LE_MARK, true, "?><a/>", 88, "x", false),
+    (DECLARED_LE_MARK, true, "?><a/>", 89, "x", true),
+    (DECLARED_LE, true, "?><a>", 100, "x</a>", false),
+    (DECLARED_LE, true, "?><a b='\u{3e3f}'/>", 120, "x", false),
+    (DECLARED_LE, true, "?><a>\u{3f00}></a>", 120, "x", false),
+    (DECLARED_LE, true, "?><a/>", 120, "x\u{3e3f}", false),
+    (DECLARED_BE, false, "?><a b='?\u{3e00}'/>", 120, "x", false),
+];
+
+#[test]
+fn a_declared_utf16_reader_document_ends_at_a_lone_high_surrogate_past_byte_180() {
+    for (head, le, rest, unit, after, loads) in DECLARED_LONE {
+        let pad = unit - rest.encode_utf16().count();
+        let mut doc = head.to_vec();
+        for u in rest
+            .encode_utf16()
+            .chain(std::iter::repeat_n(0x20, pad))
+            .chain([0xD800])
+            .chain(after.encode_utf16())
+        {
+            doc.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        assert_eq!(
+            xml::parse(&doc, Front::Reader).is_ok(),
+            loads,
+            "{head:?} {rest:?} {unit} {after:?}"
+        );
+    }
+}
+
 /// (8-bit head, the rest in UTF-16 little-endian when true, the rest,
 /// loads): xmlParseEncodingDecl switches to the UTF-16LE or UTF-16BE it
 /// names past the closing quote, skipping a mark of that order there;

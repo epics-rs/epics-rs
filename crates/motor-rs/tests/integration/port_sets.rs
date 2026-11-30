@@ -160,8 +160,10 @@ fn a_controller_poll_s_sets_before_any_axis_reach_the_port_with_the_first() {
 }
 
 /// A driver that reads its own port from inside a poll.
+#[cfg(debug_assertions)]
 struct Reentrant(asyn_rs::port_handle::PortHandle);
 
+#[cfg(debug_assertions)]
 impl AsynMotor for Reentrant {
     fn move_absolute(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
         Ok(())

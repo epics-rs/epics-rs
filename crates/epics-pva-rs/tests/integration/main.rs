@@ -14,6 +14,7 @@ mod a_typed_value_put_leaves_absent_members_alone;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod b108_value_assign_mismatch;
 mod b110_string_copy_in_lossy;
+mod b116_copy_in_compound;
 mod b76_server_destroyed_channel_is_echoed;
 mod b77_cache_disconnect_re_searches;
 mod b78_destroyed_sid_is_not_reused;

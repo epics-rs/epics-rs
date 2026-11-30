@@ -4486,6 +4486,10 @@ pub enum PutLeaf {
     /// Already-typed pvData leaf, assigned directly into the selected
     /// descriptor leaf.
     Typed(PvField),
+    /// A [`PutLeaf::Typed`] leaf of declared type, as a pvxs `Value`
+    /// carries its type: a union member or compound-array element is
+    /// copied as that type, which its value alone may not name.
+    Declared(FieldDesc, PvField),
 }
 
 /// Build a `(value, changed-bits)` delta from explicit dotted-path
@@ -4563,7 +4567,8 @@ fn leaf_into_field(
             changed.set(bit);
             Ok(Some(pv))
         }
-        PutLeaf::Typed(pv) => typed_into_field(desc, pv, bit, changed),
+        PutLeaf::Typed(pv) => typed_into_field(desc, pv, None, bit, changed),
+        PutLeaf::Declared(ty, pv) => typed_into_field(desc, pv, Some(ty), bit, changed),
     }
 }
 
@@ -4583,6 +4588,7 @@ fn members_into(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
     src: &PvStructure,
+    src_ty: Option<&FieldDesc>,
     bit: usize,
     changed: &mut BitSet,
 ) -> PvaResult<PvStructure> {
@@ -4591,6 +4597,12 @@ fn members_into(
     };
     let mut out = PvStructure::new(struct_id);
     for (name, member) in &src.fields {
+        let member_ty = match src_ty {
+            Some(FieldDesc::Structure { fields, .. }) => {
+                fields.iter().find(|(n, _)| n == name).map(|(_, d)| d)
+            }
+            _ => None,
+        };
         let mut child_bit = bit + 1;
         let child = fields.iter().find_map(|(n, d)| {
             if n == name {
@@ -4602,17 +4614,21 @@ fn members_into(
         });
         let value = match (child, member) {
             (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
-                PvField::Structure(members_into(struct_id, fields, s, child_bit, changed)?)
+                PvField::Structure(members_into(
+                    struct_id, fields, s, member_ty, child_bit, changed,
+                )?)
             }
             (_, PvField::Structure(s)) => match first_leaf(s) {
                 Some(leaf) => return Err(absent(leaf)),
                 None => continue,
             },
             (None, _) => return Err(absent(name)),
-            (Some(child), _) => match typed_into_field(child, member, child_bit, changed)? {
-                Some(v) => v,
-                None => continue,
-            },
+            (Some(child), _) => {
+                match typed_into_field(child, member, member_ty, child_bit, changed)? {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
         };
         out.fields.push((name.clone(), value));
     }
@@ -4633,16 +4649,18 @@ fn first_leaf(s: &PvStructure) -> Option<&str> {
 fn typed_into_field(
     desc: &FieldDesc,
     pv: &PvField,
+    src_ty: Option<&FieldDesc>,
     bit: usize,
     changed: &mut BitSet,
 ) -> PvaResult<Option<PvField>> {
     match (desc, pv) {
         (FieldDesc::Structure { struct_id, fields }, PvField::Structure(src)) => {
-            members_into(struct_id, fields, src, bit, changed).map(|s| Some(PvField::Structure(s)))
+            members_into(struct_id, fields, src, src_ty, bit, changed)
+                .map(|s| Some(PvField::Structure(s)))
         }
         (FieldDesc::Structure { .. }, _) => Err(struct_refuses(&pv.descriptor())),
         _ => {
-            let out = typed_leaf_into_field(desc, pv)?;
+            let out = typed_leaf_into_field(desc, pv, src_ty)?;
             if out.is_some() {
                 changed.set(bit);
             }
@@ -4651,20 +4669,24 @@ fn typed_into_field(
     }
 }
 
-/// What typed leaf `pv` assigns into a field of shape `desc`, not a
-/// structure, as `linkBuildPut` does (`pvalink_channel.cpp:147-178`): an
-/// array field takes the array, a scalar field the first element
-/// converted (`data.cpp:535-593`), and `None` for an empty array, which
-/// pvxs skips. A scalar field takes no compound (`data.cpp:518-532`);
-/// any other field takes `pv` as pvxs `copyIn` copies it
-/// ([`copy_in_field`](crate::pvdata::copy_in_field)), a scalar into an
-/// array field as a one-element array.
-fn typed_leaf_into_field(desc: &FieldDesc, pv: &PvField) -> PvaResult<Option<PvField>> {
+/// What typed leaf `pv` of type `src_ty` assigns into a field of shape
+/// `desc`, not a structure, as `linkBuildPut` does
+/// (`pvalink_channel.cpp:147-178`): an array field takes the array, a
+/// scalar field the first element converted (`data.cpp:535-593`), and
+/// `None` for an empty array, which pvxs skips. A scalar field takes no
+/// compound (`data.cpp:518-532`); any other field takes `pv` as pvxs
+/// `copyIn` copies it ([`copy_in_field`](crate::pvdata::copy_in_field)),
+/// a scalar into an array field as a one-element array.
+fn typed_leaf_into_field(
+    desc: &FieldDesc,
+    pv: &PvField,
+    src_ty: Option<&FieldDesc>,
+) -> PvaResult<Option<PvField>> {
     let FieldDesc::Scalar(t) = desc else {
         if let (FieldDesc::ScalarArray(_), PvField::Scalar(sv)) = (desc, pv) {
             return Ok(Some(PvField::ScalarArray(vec![sv.clone()])));
         }
-        return crate::pvdata::copy_in_field(desc, pv)
+        return crate::pvdata::copy_in_field(desc, src_ty, pv)
             .map(Some)
             .ok_or_else(|| refused(desc, pv));
     };
@@ -6708,6 +6730,112 @@ mod tests {
             assert!(
                 matches!(err, PvaError::InvalidValue(ref m) if m.contains("not present in introspection")),
                 "got: {err:?}"
+            );
+        }
+
+        /// A union[] read by GET puts back as is, typed or declared: an
+        /// element holding a nested union, an empty `string[]` (decoded
+        /// untyped), or the second of two members of one type. Declared,
+        /// a union holding either goes into an `any`, and the union[]
+        /// into an `any[]`.
+        #[test]
+        fn a_union_array_read_by_get_puts_back_as_is() {
+            let int = |i| PvField::Scalar(ScalarValue::Int(i));
+            let variants = vec![
+                ("a".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                ("b".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                (
+                    "u".to_string(),
+                    FieldDesc::Union {
+                        struct_id: String::new(),
+                        variants: vec![("x".into(), FieldDesc::Scalar(ScalarType::Int))],
+                    },
+                ),
+                ("s".to_string(), FieldDesc::ScalarArray(ScalarType::String)),
+            ];
+            let field = FieldDesc::UnionArray {
+                struct_id: String::new(),
+                variants: variants.clone(),
+            };
+            let one = FieldDesc::Union {
+                struct_id: String::new(),
+                variants: variants.clone(),
+            };
+            let intro = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![
+                    ("value".to_string(), field.clone()),
+                    ("any".to_string(), FieldDesc::Variant),
+                    ("anys".to_string(), FieldDesc::VariantArray),
+                ]
+                .into(),
+            };
+            let item = |selector: usize, value| {
+                Some(UnionItem {
+                    selector: selector as i32,
+                    variant_name: variants[selector].0.clone(),
+                    value,
+                })
+            };
+            let nested = PvField::Union {
+                selector: 0,
+                variant_name: "x".into(),
+                value: Box::new(int(7)),
+            };
+            let sent = PvField::UnionArray(vec![
+                item(1, int(5)),
+                item(2, nested),
+                item(3, PvField::ScalarArray(Vec::new())),
+                None,
+            ]);
+            let mut wire = Vec::new();
+            encode_pv_field(&sent, &field, ByteOrder::Little, &mut wire);
+            let got =
+                decode_pv_field(&field, &mut Cursor::new(&wire[..]), ByteOrder::Little).unwrap();
+            let put = |path: &str, leaf| {
+                let (value, _) = build_field_delta(&intro, &[(path.to_string(), leaf)]).unwrap();
+                value_at_path(&value, &[path])
+            };
+            for leaf in [
+                PutLeaf::Typed(got.clone()),
+                PutLeaf::Declared(field.clone(), got.clone()),
+            ] {
+                assert_eq!(put("value", leaf), Some(got.clone()));
+            }
+            let PvField::UnionArray(items) = &got else {
+                panic!("{got:?}")
+            };
+            for u in items[1..3].iter().flatten() {
+                let held = PvField::Union {
+                    selector: u.selector,
+                    variant_name: u.variant_name.clone(),
+                    value: Box::new(u.value.clone()),
+                };
+                let want = VariantValue {
+                    desc: Some(variants[u.selector as usize].1.clone()),
+                    value: u.value.clone(),
+                };
+                assert_eq!(
+                    put("any", PutLeaf::Declared(one.clone(), held)),
+                    Some(PvField::Variant(Box::new(want)))
+                );
+            }
+            let anys = items
+                .iter()
+                .map(|it| {
+                    it.as_ref().map(|u| VariantValue {
+                        desc: Some(one.clone()),
+                        value: PvField::Union {
+                            selector: u.selector,
+                            variant_name: u.variant_name.clone(),
+                            value: Box::new(u.value.clone()),
+                        },
+                    })
+                })
+                .collect();
+            assert_eq!(
+                put("anys", PutLeaf::Declared(field.clone(), got.clone())),
+                Some(PvField::VariantArray(anys))
             );
         }
     }

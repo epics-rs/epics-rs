@@ -814,6 +814,11 @@ impl Channel {
                             "PVA server identity changed at same address; \
                              re-searching to validate channel"
                         );
+                        // Only a replaced server drops the pool entry; a
+                        // server's DESTROY_CHANNEL leaves its circuit live for
+                        // the re-search to reuse (pvxs connByAddr,
+                        // clientconn.cpp:44-56).
+                        self.pool.invalidate(server.addr);
                         force_research = true;
                     } else {
                         return Ok((server.clone(), *sid));
@@ -832,12 +837,6 @@ impl Channel {
             }
         }
         if force_research {
-            // also drop the stale pool entry so other channels
-            // resolving to the same addr don't reuse the wrong-GUID
-            // ServerConn until they too discover the mismatch.
-            if let ChannelState::Active { server, .. } = &*self.state.read() {
-                self.pool.invalidate(server.addr);
-            }
             self.set_state(ChannelState::Idle);
             self.alternatives.lock().clear();
         }

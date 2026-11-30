@@ -191,7 +191,7 @@ pub struct ServerConn {
     /// Per-IOID routing: DashMap for lock-free access.
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
-    by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>>,
+    by_cid: Arc<DashMap<u32, CidWaiter>>,
     /// Each live SID's close registration: the channel's destroyed flag and
     /// its notify, which [`end_sid`] fires for whoever takes the entry.
     by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
@@ -756,7 +756,7 @@ impl ServerConn {
         let by_ioid: Arc<DashMap<u32, IoidSlot>> = Arc::new(DashMap::new());
         // The reader alone issues tickets and points, so only it holds this.
         let fence_reader = DeliveryFence::new();
-        let by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>> = Arc::new(DashMap::new());
+        let by_cid: Arc<DashMap<u32, CidWaiter>> = Arc::new(DashMap::new());
         let by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>> =
             Arc::new(DashMap::new());
         let ioid_to_sid: Arc<IoidBindings> = Arc::default();
@@ -1137,23 +1137,6 @@ impl ServerConn {
         }
     }
 
-    /// Register the channel on its server-assigned SID: its counters, so this
-    /// connection attributes the channel's op traffic to it and
-    /// `PvaClient::report` lists it (pvxs `conn->chanBySID[sid]`,
-    /// clientconn.cpp:392), and its close registration `(destroyed,
-    /// notify)`, which whoever ends the SID takes. The counters go in first,
-    /// so the end that takes the registration also removes them.
-    pub(crate) fn register_channel(
-        &self,
-        sid: u32,
-        stats: &Arc<ChanStat>,
-        destroyed: Arc<AtomicBool>,
-        notify: Arc<tokio::sync::Notify>,
-    ) {
-        self.chan_stats.insert(sid, Arc::clone(stats));
-        self.by_sid_close.insert(sid, (destroyed, notify));
-    }
-
     /// Per-channel `(name, sid, bytes_rx, bytes_tx)` snapshot for
     /// `PvaClient::report`. When `zero` is true each channel's counters are
     /// reset after the read, matching the connection-level
@@ -1286,10 +1269,24 @@ impl ServerConn {
         self.writer_tx.send(frame).is_ok()
     }
 
-    /// Register a one-shot waiter for a CREATE_CHANNEL response.
-    pub fn register_cid_waiter(&self, cid: u32) -> oneshot::Receiver<Frame> {
-        let (tx, rx) = oneshot::channel();
-        self.by_cid.insert(cid, tx);
+    /// Register a one-shot waiter for a CREATE_CHANNEL response, with what
+    /// the router registers on the SID a successful reply gives the channel.
+    pub(crate) fn register_cid_waiter(
+        &self,
+        cid: u32,
+        stats: &Arc<ChanStat>,
+        destroyed: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> oneshot::Receiver<CreateReply> {
+        let (reply, rx) = oneshot::channel();
+        self.by_cid.insert(
+            cid,
+            CidWaiter {
+                reply,
+                stats: Arc::clone(stats),
+                close: (destroyed, notify),
+            },
+        );
         rx
     }
 
@@ -1792,7 +1789,7 @@ struct ReaderCircuit {
     cancel: CancellationToken,
     route_gate: Arc<Mutex<()>>,
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
-    by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>>,
+    by_cid: Arc<DashMap<u32, CidWaiter>>,
     by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     ioid_to_sid: Arc<IoidBindings>,
     ioid_to_cmd: Arc<DashMap<u32, u8>>,
@@ -1841,7 +1838,7 @@ fn route_frame(
     peer: SocketAddr,
     by_ioid: &Arc<DashMap<u32, IoidSlot>>,
     fence: &Arc<DeliveryFence>,
-    by_cid: &Arc<DashMap<u32, oneshot::Sender<Frame>>>,
+    by_cid: &Arc<DashMap<u32, CidWaiter>>,
     by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     ioid_to_sid: &Arc<IoidBindings>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
@@ -1907,36 +1904,53 @@ fn route_frame(
 
     // CREATE_CHANNEL responses route by CID.
     if cmd == Command::CreateChannel.code() {
-        let Some(cid) = peek_u32(&frame.payload, 0, order) else {
-            // pvxs clientconn.cpp:334-338 — invalid CREATE_CHANNEL,
-            // "Disconnecting...".
-            return Err(FrameFault(
-                "CREATE_CHANNEL payload too short for CID".into(),
-            ));
-        };
-        {
-            if let Some((_, tx)) = by_cid.remove(&cid) {
-                // even when we have a waiter, the receiver
-                // might have already been dropped (timeout race).
-                // pvxs `clientconn.cpp:359-379` checks the same case
-                // and on Status::isSuccess sends CMD_DESTROY_CHANNEL
-                // for the stale channel. The send to the waiter is
-                // best-effort; on Err, the receiver is gone → emit
-                // the destroy.
-                if let Err(rejected_frame) = tx.send(frame) {
-                    maybe_destroy_stale_create_channel(&rejected_frame, cid, writer_tx, order);
-                }
-                return Ok(());
+        // pvxs decodes the reply before it looks for the channel, and an
+        // invalid one drops the circuit (clientconn.cpp:330-338).
+        let resp = crate::decode::decode_create_channel_response(&frame)
+            .map_err(|e| FrameFault(format!("invalid CREATE_CHANNEL: {e}")))?;
+        let big_endian = matches!(order, ByteOrder::Big);
+        let Some((cid, waiter)) = by_cid.remove(&resp.cid) else {
+            // A server channel no channel waits for, which pvxs destroys
+            // (clientconn.cpp:341-362).
+            if resp.status.is_success() {
+                let _ = writer_tx.send(
+                    crate::codec::PvaCodec { big_endian }.build_destroy_channel(resp.sid, resp.cid),
+                );
             }
-            // no waiter at all — the caller timed out,
-            // dropped its receiver, and CID was already evicted.
-            // pvxs still sends DESTROY_CHANNEL so the server's
-            // ChannelState is reaped. Pre-fix Rust silently dropped
-            // the frame and left the server-side channel open until
-            // TCP close.
-            maybe_destroy_stale_create_channel(&frame, cid, writer_tx, order);
             return Ok(());
-        }
+        };
+        waiter
+            .stats
+            .count_rx((PvaHeader::SIZE + frame.payload.len()) as u64);
+        let reply = if resp.status.is_success() {
+            // Registered before the channel wakes, as pvxs fills
+            // `chanBySID` before it notifies (clientconn.cpp:399), so a
+            // DESTROY_CHANNEL read after this reply finds the SID.
+            let flag = Arc::clone(&waiter.close.0);
+            register_channel(
+                resp.sid,
+                &waiter.stats,
+                waiter.close,
+                by_sid_close,
+                chan_stats,
+            );
+            CreateReply::Created(CreatedSid {
+                sid: resp.sid,
+                cid,
+                big_endian,
+                flag,
+                unbound: Some(SidOwner {
+                    by_sid_close: Arc::clone(by_sid_close),
+                    chan_stats: Arc::clone(chan_stats),
+                    writer_tx: writer_tx.clone(),
+                }),
+            })
+        } else {
+            CreateReply::Refused(resp.status)
+        };
+        // A waiter gone by now drops the reply here, and with it the SID.
+        let _ = waiter.reply.send(reply);
+        return Ok(());
     }
 
     // Nothing but an op reply routes by IOID. pvxs's client reaches no
@@ -2095,48 +2109,101 @@ fn peek_u32(payload: &[u8], offset: usize, order: ByteOrder) -> Option<u32> {
     })
 }
 
-/// when a CREATE_CHANNEL response arrives with no waiter
-/// (the caller timed out or dropped its receiver), check the
-/// status. If success, the server has a live channel we'll never
-/// use — send CMD_DESTROY_CHANNEL to release the server-side
-/// state. Mirrors pvxs `clientconn.cpp:359-379`.
-///
-/// Frame payload layout: `cid:u32 + sid:u32 + status`. Status
-/// success means we have a live (sid, cid) pair to destroy.
-fn maybe_destroy_stale_create_channel(
-    frame: &Frame,
+/// A channel's close registration in `by_sid_close`: its `destroyed` flag
+/// and the notify its ops wait on.
+type CloseEntry = (Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+
+/// A channel waiting for its CREATE_CHANNEL reply, with what the router
+/// registers on the SID a successful reply gives it.
+struct CidWaiter {
+    reply: oneshot::Sender<CreateReply>,
+    stats: Arc<ChanStat>,
+    close: CloseEntry,
+}
+
+/// What the router read in a channel's CREATE_CHANNEL reply.
+pub(crate) enum CreateReply {
+    Created(CreatedSid),
+    Refused(Status),
+}
+
+/// A SID the router registered for a channel that has not bound it yet.
+/// Dropped unbound, it releases the SID (DESTROY_CHANNEL) unless the server
+/// destroyed it first.
+pub(crate) struct CreatedSid {
+    sid: u32,
     cid: u32,
-    writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    order: ByteOrder,
+    big_endian: bool,
+    flag: Arc<AtomicBool>,
+    unbound: Option<SidOwner>,
+}
+
+struct SidOwner {
+    by_sid_close: Arc<DashMap<u32, CloseEntry>>,
+    chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+    writer_tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl CreatedSid {
+    pub(crate) fn sid(&self) -> u32 {
+        self.sid
+    }
+
+    /// Hands the SID to the channel, which is created only if its
+    /// registration is still there: a server DESTROY_CHANNEL routed since
+    /// the reply took it. The caller resets its `destroyed` flag first.
+    pub(crate) fn bind(mut self) -> bool {
+        self.unbound.take().is_some_and(|owner| {
+            owner
+                .by_sid_close
+                .get(&self.sid)
+                .is_some_and(|e| Arc::ptr_eq(&e.0, &self.flag))
+        })
+    }
+}
+
+impl Drop for CreatedSid {
+    fn drop(&mut self) {
+        let Some(owner) = self.unbound.take() else {
+            return;
+        };
+        // The flag and notify stay untouched: the channel shares them with
+        // whatever binding it has made since.
+        if owner
+            .by_sid_close
+            .remove_if(&self.sid, |_, e| Arc::ptr_eq(&e.0, &self.flag))
+            .is_none()
+        {
+            return;
+        }
+        let chan = owner.chan_stats.remove(&self.sid);
+        let destroy = crate::codec::PvaCodec {
+            big_endian: self.big_endian,
+        }
+        .build_destroy_channel(self.sid, self.cid);
+        let len = destroy.len() as u64;
+        if owner.writer_tx.send(destroy).is_ok()
+            && let Some((_, chan)) = chan
+        {
+            chan.count_tx(len);
+        }
+    }
+}
+
+/// Registers `sid` for its channel: the counters its sends count against
+/// (`chan_stats` is also the send gate) and its close registration, which
+/// whoever takes it ends. pvxs fills `chanBySID` the same way when it reads
+/// the CREATE_CHANNEL reply (`clientconn.cpp:399`). The counters go in
+/// first, so the end that takes the registration removes them.
+fn register_channel(
+    sid: u32,
+    stats: &Arc<ChanStat>,
+    close: CloseEntry,
+    by_sid_close: &DashMap<u32, CloseEntry>,
+    chan_stats: &DashMap<u32, Arc<ChanStat>>,
 ) {
-    let payload = &frame.payload;
-    // sid at offset 4
-    let Some(sid) = peek_u32(payload, 4, order) else {
-        return;
-    };
-    // Status starts at offset 8. Minimum status shape is one byte
-    // (Status::Ok inline form). pvxs `Status::isSuccess` returns
-    // true when the status type byte is 0xFF (OK inline) or the
-    // wire status code is 0.
-    if payload.len() < 9 {
-        return;
-    }
-    let status_byte = payload[8];
-    // Status: 0xFF = OK inline (success). Other shapes carry a code.
-    // We only act on the unambiguous OK case — for non-OK statuses
-    // there's no live channel to destroy.
-    if status_byte != 0xFF {
-        return;
-    }
-    tracing::debug!(
-        sid,
-        cid,
-        "PVA client: late CREATE_CHANNEL success after waiter gone — sending DESTROY_CHANNEL"
-    );
-    let codec = crate::codec::PvaCodec {
-        big_endian: matches!(order, ByteOrder::Big),
-    };
-    let _ = writer_tx.send(codec.build_destroy_channel(sid, cid));
+    chan_stats.insert(sid, Arc::clone(stats));
+    by_sid_close.insert(sid, close);
 }
 
 /// End `sid` for whoever took its close registration `(destroyed, notify)`
@@ -2637,8 +2704,8 @@ pub(crate) mod tests {
     /// instead of calling `fresh_router`.
     fn fresh_router() -> (
         Arc<DashMap<u32, IoidSlot>>,
-        Arc<DashMap<u32, oneshot::Sender<Frame>>>,
-        Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
+        Arc<DashMap<u32, CidWaiter>>,
+        Arc<DashMap<u32, CloseEntry>>,
         Arc<IoidBindings>,
         Arc<DashMap<u32, u8>>,
         mpsc::UnboundedSender<Vec<u8>>,
@@ -3333,8 +3400,18 @@ pub(crate) mod tests {
     fn route_frame_peeks_create_channel_cid_with_per_frame_byte_order() {
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let cid = 0x0A0B0C0Du32;
-        let (tx, mut rx) = oneshot::channel::<Frame>();
-        by_cid.insert(cid, tx);
+        let (reply, mut rx) = oneshot::channel::<CreateReply>();
+        by_cid.insert(
+            cid,
+            CidWaiter {
+                reply,
+                stats: ChanStat::new("X"),
+                close: (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(tokio::sync::Notify::new()),
+                ),
+            },
+        );
 
         let order = ByteOrder::Big;
         let mut payload = Vec::new();
@@ -3365,6 +3442,72 @@ pub(crate) mod tests {
             rx.try_recv().is_ok(),
             "a big-endian CREATE_CHANNEL response must route to the CID peeked with the frame's own order"
         );
+    }
+
+    /// A server DESTROY_CHANNEL routed after a channel's CREATE_CHANNEL reply
+    /// but before the channel resumes finds the SID the router registered on
+    /// the reply, and the channel then reads as not created.
+    #[test]
+    fn destroy_between_create_reply_and_waiter_leaves_channel_uncreated() {
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, _) = fresh_router();
+        let (writer_tx, mut wire) = mpsc::unbounded_channel();
+        let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
+        let (cid, sid) = (0x11u32, 0x22u32);
+        let flag = Arc::new(AtomicBool::new(false));
+        let (reply, mut rx) = oneshot::channel::<CreateReply>();
+        by_cid.insert(
+            cid,
+            CidWaiter {
+                reply,
+                stats: ChanStat::new("X"),
+                close: (flag.clone(), Arc::new(tokio::sync::Notify::new())),
+            },
+        );
+        let order = ByteOrder::Little;
+        let route = |cmd: Command, payload: Vec<u8>| {
+            let header = PvaHeader::application(true, order, cmd.code(), payload.len() as u32);
+            route_frame(
+                Frame { header, payload },
+                ROUTER_PEER,
+                &by_ioid,
+                &DeliveryFence::new(),
+                &by_cid,
+                &by_sid_close,
+                &ioid_to_sid,
+                &ioid_to_cmd,
+                &chan_stats,
+                &writer_tx,
+            )
+            .expect("a well-formed frame routes");
+        };
+
+        let mut created = Vec::new();
+        created.put_u32(cid, order);
+        created.put_u32(sid, order);
+        Status::ok().write_into(order, &mut created);
+        route(Command::CreateChannel, created);
+        assert!(
+            by_sid_close.contains_key(&sid) && chan_stats.contains_key(&sid),
+            "the reply registers the SID before the channel wakes"
+        );
+
+        let mut destroy = Vec::new();
+        destroy.put_u32(sid, order);
+        destroy.put_u32(cid, order);
+        route(Command::DestroyChannel, destroy);
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(!by_sid_close.contains_key(&sid) && !chan_stats.contains_key(&sid));
+        let answer = wire
+            .try_recv()
+            .expect("the server's DESTROY_CHANNEL is answered");
+        assert_eq!(answer[3], Command::DestroyChannel.code());
+
+        let Ok(CreateReply::Created(created)) = rx.try_recv() else {
+            panic!("the waiter gets the SID the reply created");
+        };
+        assert_eq!(created.sid(), sid);
+        assert!(!created.bind(), "a SID the server destroyed is not created");
+        assert!(wire.try_recv().is_err(), "the ended SID sends nothing more");
     }
 
     /// Regression (client side): a server may re-negotiate the connection
@@ -3503,15 +3646,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// Registers a channel on `sid` as `Channel::transition` does, returning
-    /// its destroyed flag.
+    /// Registers a channel on `sid` as the router does on its CREATE_CHANNEL
+    /// reply, returning its destroyed flag.
     fn register(conn: &ServerConn, sid: u32, stats: &Arc<ChanStat>) -> Arc<AtomicBool> {
         let destroyed = Arc::new(AtomicBool::new(false));
-        conn.register_channel(
+        register_channel(
             sid,
             stats,
-            destroyed.clone(),
-            Arc::new(tokio::sync::Notify::new()),
+            (destroyed.clone(), Arc::new(tokio::sync::Notify::new())),
+            &conn.by_sid_close,
+            &conn.chan_stats,
         );
         destroyed
     }

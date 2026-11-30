@@ -36,7 +36,7 @@ use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
 use super::search_engine::SearchEngine;
-use super::server_conn::{ChanStat, ConnConfig, ServerConn};
+use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 
 // pvxs seeds each ID namespace from a distinct non-zero base (commit
 // 3b641bed) so a misused id fails loudly instead of aliasing a live one.
@@ -127,16 +127,16 @@ pub struct Channel {
     /// of the SID is woken (`server_conn::end_sid`).
     /// `is_active` consults the flag so the next `ensure_active` falls
     /// through to a fresh search even though the cached
-    /// `ChannelState::Active` says otherwise. Reset on every successful
-    /// Active transition. pvxs e668038 "client track opByIOID per
+    /// `ChannelState::Active` says otherwise. Reset by `activate` before it
+    /// binds a SID. pvxs e668038 "client track opByIOID per
     /// channel" parity — without it monitor streams silently hang
     /// after a server-side SharedPV close.
     server_destroyed: Arc<std::sync::atomic::AtomicBool>,
     /// Pulsed alongside `server_destroyed` to wake `wait_until_inactive`
     /// even when no other state transition has occurred.
     server_destroyed_notify: Arc<Notify>,
-    /// `(sid, server)` we last registered with `ServerConn::register_channel`,
-    /// released (`ServerConn::release_channel`) on the way out of Active.
+    /// `(sid, server)` the channel last bound (`activate`), released
+    /// (`ServerConn::release_channel`) on the way out of Active.
     last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
     /// Latched on the first successful Active transition. Distinguishes
     /// a fresh `find()` from a reconnect re-search so the search engine
@@ -1038,46 +1038,54 @@ impl Channel {
                         saw_connect_failure = true;
                         continue;
                     }
-                    Ok(server) => match self.do_create_channel(&server).await {
-                        Ok(sid) => {
-                            // Stash remaining candidates as alternatives.
-                            let leftovers: Vec<_> =
-                                candidates.iter().skip(idx + 1).copied().collect();
-                            *self.alternatives.lock() = leftovers;
-                            self.set_state(ChannelState::Active {
-                                server: server.clone(),
-                                sid,
-                                // Capture the GUID the resolving
-                                // SEARCH_RESPONSE carried for this PV
-                                // (`cand.guid`), so the stored
-                                // `expected_guid` is the identity of the
-                                // server that actually claimed the name —
-                                // pvxs `procSearchReply` parity, where
-                                // `chan->guid` is set from the reply, not
-                                // from a beacon. For a `Direct` resolver
-                                // (no search) fall back to the beacon
-                                // tracker's last GUID for the address. If a
-                                // future reconnect observes a different
-                                // GUID, the ensure_active path detects it.
-                                expected_guid: cand
-                                    .guid
-                                    .or_else(|| self.resolver.last_guid_for(server.addr)),
-                            })?;
-                            // Successful Active — clear any pending reconnect
-                            // holdoff; the next disconnect re-derives its pacing
-                            // from its own failure class.
-                            *self.holdoff_until.lock() = None;
-                            return Ok((server, sid));
+                    Ok(server) => {
+                        let bound = match self.do_create_channel(&server).await {
+                            // A channel closed meanwhile ends the connect (`?`),
+                            // as every other refused transition here does.
+                            Ok(created) => self
+                                .activate(
+                                    created,
+                                    &server,
+                                    // Capture the GUID the resolving
+                                    // SEARCH_RESPONSE carried for this PV
+                                    // (`cand.guid`), so the stored
+                                    // `expected_guid` is the identity of the
+                                    // server that actually claimed the name —
+                                    // pvxs `procSearchReply` parity, where
+                                    // `chan->guid` is set from the reply, not
+                                    // from a beacon. For a `Direct` resolver
+                                    // (no search) fall back to the beacon
+                                    // tracker's last GUID for the address. If a
+                                    // future reconnect observes a different
+                                    // GUID, the ensure_active path detects it.
+                                    cand.guid
+                                        .or_else(|| self.resolver.last_guid_for(server.addr)),
+                                )?
+                                .ok_or(PvaError::Disconnected),
+                            Err(e) => Err(e),
+                        };
+                        match bound {
+                            Ok(sid) => {
+                                // Stash remaining candidates as alternatives.
+                                let leftovers: Vec<_> =
+                                    candidates.iter().skip(idx + 1).copied().collect();
+                                *self.alternatives.lock() = leftovers;
+                                // Successful Active — clear any pending reconnect
+                                // holdoff; the next disconnect re-derives its pacing
+                                // from its own failure class.
+                                *self.holdoff_until.lock() = None;
+                                return Ok((server, sid));
+                            }
+                            Err(e) => {
+                                last_failure = Some(match e {
+                                    PvaError::Disconnected => FailureClass::CircuitLost,
+                                    _ => FailureClass::CreateRefusal,
+                                });
+                                last_err = Some(e);
+                                continue;
+                            }
                         }
-                        Err(e) => {
-                            last_failure = Some(match e {
-                                PvaError::Disconnected => FailureClass::CircuitLost,
-                                _ => FailureClass::CreateRefusal,
-                            });
-                            last_err = Some(e);
-                            continue;
-                        }
-                    },
+                    }
                 }
             }
             // Every candidate failed. A searched CREATE_CHANNEL refusal is a
@@ -1105,37 +1113,69 @@ impl Channel {
         self.transition(self.state.write(), new_state)
     }
 
+    /// Binds the SID the router registered on this channel's CREATE_CHANNEL
+    /// reply and enters `Active`, the only way in, returning the SID. It
+    /// refuses a closed channel, and the channel is not created (`None`) if
+    /// its circuit died or the server destroyed the SID since the reply;
+    /// `created` dropped unbound ends the SID on the server if it is still
+    /// registered, as pvxs answers a reply for a channel no one holds
+    /// (`clientconn.cpp:341-362`).
+    fn activate(
+        &self,
+        created: CreatedSid,
+        server: &Arc<ServerConn>,
+        expected_guid: Option<[u8; 12]>,
+    ) -> PvaResult<Option<u32>> {
+        let state = self.state.write();
+        if matches!(*state, ChannelState::Closed) {
+            return Err(PvaError::Protocol("channel closed".into()));
+        }
+        // Ending a binding sets the flag, so the previous one ends before the
+        // reset, and the reset precedes the bind check: a server destroy of
+        // the new SID either fails the check or sets the flag after it.
+        self.release_binding();
+        self.server_destroyed.store(false, Ordering::Relaxed);
+        let sid = created.sid();
+        if !server.is_alive() || !created.bind() {
+            return Ok(None);
+        }
+        self.transition(
+            state,
+            ChannelState::Active {
+                server: server.clone(),
+                sid,
+                expected_guid,
+            },
+        )?;
+        Ok(Some(sid))
+    }
+
+    /// Ends the channel's (server, sid) binding on the server, if it has one.
+    fn release_binding(&self) {
+        let prev_reg = self.last_close_registration.lock().take();
+        if let Some((old_sid, old_server)) = prev_reg {
+            old_server.release_channel(old_sid, self.cid, &self.server_destroyed);
+        }
+    }
+
     /// `state` is held across the whole transition so no reader is handed
     /// the old binding once its release has begun.
     ///
-    /// `Closed` is terminal: leaving it is refused, and a binding refused so
-    /// (a CREATE_CHANNEL that completed after a close) is ended on the server,
-    /// as pvxs answers a reply for a channel no one holds
-    /// (`clientconn.cpp:341-362`).
+    /// `Closed` is terminal: leaving it is refused.
     fn transition(
         &self,
         mut state: parking_lot::RwLockWriteGuard<'_, ChannelState>,
         new_state: ChannelState,
     ) -> PvaResult<()> {
         if matches!(*state, ChannelState::Closed) && !matches!(new_state, ChannelState::Closed) {
-            if let ChannelState::Active { server, sid, .. } = new_state {
-                let codec = crate::codec::PvaCodec {
-                    big_endian: matches!(server.byte_order(), crate::proto::ByteOrder::Big),
-                };
-                server.try_send(codec.build_destroy_channel(sid, self.cid));
-            }
             return Err(PvaError::Protocol("channel closed".into()));
         }
 
         // Leaving a (server, sid) binding ends it on the server too.
-        let prev_reg = self.last_close_registration.lock().take();
-        if let Some((old_sid, old_server)) = prev_reg {
-            old_server.release_channel(old_sid, self.cid, &self.server_destroyed);
-        }
+        self.release_binding();
 
-        // Entering Active: clear the destroyed flag for the fresh SID and
-        // register a new (flag, notify) pair with the new server.
-        // Also latch `has_been_active = true` so subsequent re-searches
+        // Entering Active (from `activate`, which bound the SID): latch
+        // `has_been_active = true` so subsequent re-searches
         // (after a Server disconnect / DESTROY_CHANNEL) tell the search
         // engine to use `SearchReason::Reconnect` bucket spreading
         // instead of the immediate-fire `Initial` path.
@@ -1143,14 +1183,6 @@ impl Channel {
             ref server, sid, ..
         } = new_state
         {
-            self.server_destroyed
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            server.register_channel(
-                sid,
-                &self.stats,
-                Arc::clone(&self.server_destroyed),
-                Arc::clone(&self.server_destroyed_notify),
-            );
             *self.last_close_registration.lock() = Some((sid, server.clone()));
             self.has_been_active
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1162,16 +1194,20 @@ impl Channel {
         Ok(())
     }
 
-    async fn do_create_channel(&self, server: &Arc<ServerConn>) -> PvaResult<u32> {
-        use super::decode::decode_create_channel_response;
+    async fn do_create_channel(&self, server: &Arc<ServerConn>) -> PvaResult<CreatedSid> {
         use crate::codec::PvaCodec;
 
         let big_endian = matches!(server.byte_order(), crate::proto::ByteOrder::Big);
         let codec = PvaCodec { big_endian };
         let req = codec.build_create_channel(self.cid, &self.pv_name);
 
-        // Register a one-shot waiter for the CREATE_CHANNEL response.
-        let waiter = server.register_cid_waiter(self.cid);
+        // The router decodes the reply, counts it and registers its SID.
+        let waiter = server.register_cid_waiter(
+            self.cid,
+            &self.stats,
+            Arc::clone(&self.server_destroyed),
+            Arc::clone(&self.server_destroyed_notify),
+        );
         // pvxs counts the request and its reply against the channel before
         // it has a SID (clientconn.cpp:113, :366).
         let req_len = req.len() as u64;
@@ -1179,24 +1215,17 @@ impl Channel {
         self.stats.count_tx(req_len);
 
         // A dropped waiter means the circuit went down mid-create.
-        let frame = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
+        let reply = epics_base_rs::runtime::task::timeout(self.op_timeout, waiter)
             .await
             .map_err(|_| PvaError::Timeout)?
             .map_err(|_| PvaError::Disconnected)?;
-
-        // pvxs resets the circuit on a reply that does not decode
-        // (clientconn.cpp:334-338).
-        let resp = decode_create_channel_response(&frame)
-            .map_err(|e| super::ops_v2::fault_circuit(server, e))?;
-        self.stats
-            .count_rx((crate::proto::PvaHeader::SIZE + frame.payload.len()) as u64);
-        if !resp.status.is_success() {
-            return Err(PvaError::Protocol(format!(
+        match reply {
+            CreateReply::Created(created) => Ok(created),
+            CreateReply::Refused(status) => Err(PvaError::Protocol(format!(
                 "create_channel({}) failed: {:?}",
-                self.pv_name, resp.status
-            )));
+                self.pv_name, status
+            ))),
         }
-        Ok(resp.sid)
     }
 
     /// Wait until the channel transitions out of its current `Active` state

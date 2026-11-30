@@ -3865,22 +3865,68 @@ mod tests {
     /// `CONN_TMO`. The probe must arrive before that idle deadline, which is
     /// the earliest a watchdog that ignores the stall can request it.
     ///
-    /// Tokio backend only: the thread backend's writer pump ends the circuit
-    /// at its own send deadline (`PumpConfig::send_timeout`, `CONN_TMO` in
-    /// `dial_ca`), so the peer reads EOF before any probe, where C keeps the
-    /// circuit (`tcpiiu::sendTimeoutNotify`, tcpiiu.cpp:879-888).
-    #[cfg(tokio_backend)]
-    #[tokio::test]
+    /// The peer is a `std` socket on its own thread, so the test runs on both
+    /// backends and its clock is the wall clock either way.
+    #[epics_macros_rs::epics_test]
     #[serial_test::serial]
     async fn a_send_stall_requests_the_name_server_probe() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use std::io::{Read, Write};
 
         let conn_tmo = shrink_circuit_timers(3);
-        let ns_listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock name-server listener bind");
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+
+        // The peer's verdict: when the ECHO arrived, and the idle deadline the
+        // header it sent set.
+        let (verdict_tx, mut verdict_rx) = mpsc::unbounded_channel::<(Instant, Instant)>();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _peer) = ns_listener.accept().expect("accept");
+            let accepted = Instant::now();
+            std::thread::sleep(conn_tmo.mul_f64(0.9));
+            stream
+                .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
+                .expect("write a header");
+            let idle_deadline = Instant::now() + conn_tmo;
+            std::thread::sleep(
+                (accepted + conn_tmo.mul_f64(1.3)).saturating_duration_since(Instant::now()),
+            );
+
+            let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+            let give_up = Instant::now() + conn_tmo * 4;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("read timeout");
+            let mut seen: Vec<u8> = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            while Instant::now() < give_up {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) => panic!("the circuit closed before probing"),
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("read: {e}"),
+                };
+                let chunk = &buf[..n];
+                if chunk.iter().all(|&b| b == 0xFF) {
+                    seen.clear();
+                    continue;
+                }
+                seen.extend_from_slice(chunk);
+                if seen.windows(echo.len()).any(|w| w == echo) {
+                    let _ = verdict_tx.send((Instant::now(), idle_deadline));
+                    return;
+                }
+                let keep = seen.len().saturating_sub(echo.len() - 1);
+                seen.drain(..keep);
+            }
+        });
 
         // More than loopback's send and receive buffers hold, so the pump
         // stalls; 0xFF never occurs in an ECHO header.
@@ -3893,45 +3939,28 @@ mod tests {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let _circuit = tokio::spawn(async move {
+        let circuit_reactor = reactor.clone();
+        let _circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
                 .await
                 .expect("dial the mock name server");
-            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
         });
 
-        let (mut stream, _peer) = ns_listener.accept().await.expect("accept");
-        let accepted = tokio::time::Instant::now();
-        tokio::time::sleep(conn_tmo.mul_f64(0.9)).await;
-        stream
-            .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
-            .await
-            .expect("write a header");
-        let idle_deadline = tokio::time::Instant::now() + conn_tmo;
-        tokio::time::sleep_until(accepted + conn_tmo.mul_f64(1.3)).await;
-
-        let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
-        let mut seen: Vec<u8> = Vec::new();
-        let mut buf = vec![0u8; 1 << 16];
-        let probed = tokio::time::timeout(conn_tmo * 4, async {
-            loop {
-                let n = stream.read(&mut buf).await.expect("read");
-                assert_ne!(n, 0, "the circuit closed before probing");
-                let chunk = &buf[..n];
-                if chunk.iter().all(|&b| b == 0xFF) {
-                    seen.clear();
-                    continue;
-                }
-                seen.extend_from_slice(chunk);
-                if seen.windows(echo.len()).any(|w| w == echo) {
-                    return tokio::time::Instant::now();
-                }
-                let keep = seen.len().saturating_sub(echo.len() - 1);
-                seen.drain(..keep);
+        let verdict = epics_base_rs::runtime::task::timeout(conn_tmo * 6, verdict_rx.recv()).await;
+        let Ok(Some((probed, idle_deadline))) = verdict else {
+            if let Err(panic) = peer.join() {
+                std::panic::resume_unwind(panic);
             }
-        })
-        .await
-        .expect("the circuit never probed");
+            panic!("the circuit never probed");
+        };
         assert!(
             probed < idle_deadline,
             "the probe arrived {:?} after the idle deadline; a send stall at \
@@ -3944,16 +3973,14 @@ mod tests {
     /// A name server that stops reading is retired while the pump is parked
     /// in a send that can never finish. That send's watchdog reports once and
     /// then waits, so it is the reader's exit that must end the pump.
-    #[cfg(tokio_backend)]
-    #[tokio::test]
+    #[epics_macros_rs::epics_test]
     #[serial_test::serial]
     async fn a_name_server_that_stops_reading_is_retired_mid_send() {
-        use tokio::net::TcpListener;
+        use epics_base_rs::runtime::task::{Reactor, timeout};
 
         let conn_tmo = shrink_circuit_timers(1);
-        let ns_listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock name-server listener bind");
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
 
         // More than loopback's send and receive buffers hold.
@@ -3963,26 +3990,35 @@ mod tests {
                 .try_send(vec![0xFF; 1 << 20])
                 .expect("preload fits the channel");
         }
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the test driver enters an executor");
+        let reactor = Reactor::current().expect("the test driver enters an executor");
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let circuit = tokio::spawn(async move {
+        let circuit_reactor = reactor.clone();
+        let circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr)
                 .await
                 .expect("dial the mock name server");
-            serve_nameserver_circuit(&reactor, ns_addr, stream, &mut outgoing_rx, &resp_tx).await
+            serve_nameserver_circuit(
+                &circuit_reactor,
+                ns_addr,
+                stream,
+                &mut outgoing_rx,
+                &resp_tx,
+            )
+            .await
         });
-        // Accepted and never read.
-        let (_stream, _peer) = ns_listener.accept().await.expect("accept");
+        // Accepted and never read; the stream stays open in the join handle
+        // until the join below.
+        let peer = std::thread::spawn(move || ns_listener.accept().expect("accept"));
 
         let budget = conn_tmo
             + crate::client::transport::CircuitWatchdog::retire_bound()
             + Duration::from_secs(2);
-        let end = tokio::time::timeout(budget, circuit)
+        let end = timeout(budget, circuit)
             .await
             .expect("the pump outlived its reader's verdict")
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
+        drop(peer.join().expect("the mock name server panicked"));
         drop(outgoing_tx);
     }
 

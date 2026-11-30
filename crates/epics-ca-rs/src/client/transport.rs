@@ -1258,7 +1258,7 @@ pub(super) async fn dial_ca(server_addr: SocketAddr) -> Option<(CaCircuit, OsRec
 /// retrying one address.
 #[cfg(any(exec_backend, ca_blocking_client))]
 async fn dial_blocking(server_addr: SocketAddr) -> Option<(CaCircuit, OsRecvQueueProbe)> {
-    use epics_base_rs::runtime::blocking_io::{PumpConfig, drive_socket_blocking};
+    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
 
     #[cfg(feature = "bringup-probes")]
     let attempt = CA_DIAL_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1326,15 +1326,18 @@ async fn dial_blocking(server_addr: SocketAddr) -> Option<(CaCircuit, OsRecvQueu
     // finite value here is an idle-disconnect bound — and an idle CA circuit is
     // *supposed* to be silent: `read_loop` sends CA_PROTO_ECHO after
     // `EPICS_CA_CONN_TMO` of quiet and only its echo watchdog
-    // (`ECHO_TIMEOUT_SECS`) is entitled to call the circuit dead. `send_timeout`
-    // is the bound on writing one whole frame, which is the same number
-    // `write_loop` already applies to its own send.
+    // (`ECHO_TIMEOUT_SECS`) is entitled to call the circuit dead. The send
+    // side is the same: a stalled send is `send_on_circuit`'s to judge, which
+    // marks the circuit unresponsive and probes without closing it, as C's
+    // `tcpSendWatchdog::expire` does. `send_timeout` bounds only the drain
+    // after the circuit lets go of its writer.
     let (reader, writer) = match drive_socket_blocking(
         &CA_CIRCUIT_POOL,
         stream,
         &server_addr.to_string(),
         &PumpConfig {
             send_timeout: connection_timeout(),
+            stall_owner: SendStallOwner::Caller,
             ..PumpConfig::default()
         },
     ) {

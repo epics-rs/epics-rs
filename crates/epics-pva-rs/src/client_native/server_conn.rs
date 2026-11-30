@@ -253,8 +253,8 @@ pub struct ServerConn {
     by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>>,
     /// Per-SID server-initiated CMD_DESTROY_CHANNEL signals.
     by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
-    /// Reverse map ioid → sid for DESTROY_CHANNEL cleanup.
-    ioid_to_sid: Arc<DashMap<u32, u32>>,
+    /// Each op's channel, both ways, for a channel's end.
+    ioid_to_sid: Arc<IoidBindings>,
     /// command (`Command` code) the IOID was opened with.
     /// Set on every `register_ioid_*` call; consulted in
     /// `route_frame` so an inbound frame's command must match the
@@ -851,7 +851,7 @@ impl ServerConn {
         let by_cid: Arc<DashMap<u32, oneshot::Sender<Frame>>> = Arc::new(DashMap::new());
         let by_sid_close: Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>> =
             Arc::new(DashMap::new());
-        let ioid_to_sid: Arc<DashMap<u32, u32>> = Arc::new(DashMap::new());
+        let ioid_to_sid: Arc<IoidBindings> = Arc::default();
         let ioid_to_cmd: Arc<DashMap<u32, u8>> = Arc::new(DashMap::new());
         let op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>> =
             Arc::new(DashMap::new());
@@ -1229,14 +1229,6 @@ impl ServerConn {
         self.chan_stats.insert(sid, Arc::clone(stats));
     }
 
-    /// Take a channel's counters off `sid` when it leaves this connection.
-    /// The counters stay with the channel; an entry another channel has
-    /// since registered under a reused SID is left alone.
-    pub(crate) fn unregister_channel(&self, sid: u32, stats: &Arc<ChanStat>) {
-        self.chan_stats
-            .remove_if(&sid, |_, s| Arc::ptr_eq(s, stats));
-    }
-
     /// Per-channel `(name, sid, bytes_rx, bytes_tx)` snapshot for
     /// `PvaClient::report`. When `zero` is true each channel's counters are
     /// reset after the read, matching the connection-level
@@ -1381,7 +1373,7 @@ impl ServerConn {
         q.push_back(tx1);
         q.push_back(tx2);
         self.by_ioid.insert(ioid, IoidSlot::TwoShot(q));
-        self.ioid_to_sid.insert(ioid, sid);
+        self.ioid_to_sid.bind(ioid, sid);
         self.ioid_to_cmd.insert(ioid, expected_cmd);
         (rx1, rx2)
     }
@@ -1416,7 +1408,7 @@ impl ServerConn {
     ) -> mpsc::UnboundedReceiver<Reply> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.by_ioid.insert(ioid, IoidSlot::Stream(tx));
-        self.ioid_to_sid.insert(ioid, sid);
+        self.ioid_to_sid.bind(ioid, sid);
         self.ioid_to_cmd.insert(ioid, expected_cmd);
         rx
     }
@@ -1444,7 +1436,7 @@ impl ServerConn {
         let (sink, backlog) =
             crate::client_native::monitor_queue::MonitorSink::new(limit, pipeline);
         self.by_ioid.insert(ioid, IoidSlot::Monitor(sink));
-        self.ioid_to_sid.insert(ioid, sid);
+        self.ioid_to_sid.bind(ioid, sid);
         self.ioid_to_cmd.insert(ioid, expected_cmd);
         backlog
     }
@@ -1495,7 +1487,7 @@ impl ServerConn {
     /// channel's destruction took (`GPROp::disconnected`,
     /// `clientget.cpp:380-404`), and the first end takes the binding.
     fn take_binding(&self, ioid: u32) -> Option<u32> {
-        self.ioid_to_sid.remove(&ioid).map(|(_, sid)| sid)
+        self.ioid_to_sid.take(ioid)
     }
 
     fn forget_ioid(&self, ioid: u32) {
@@ -1524,8 +1516,40 @@ impl ServerConn {
         self.by_sid_close.insert(sid, (flag, notify));
     }
 
-    pub fn unregister_sid_close(&self, sid: u32) {
-        self.by_sid_close.remove(&sid);
+    /// End the channel `(sid, cid)` holds on this circuit: unbind its ops and
+    /// send CMD_DESTROY_CHANNEL, as pvxs `Channel::disconnect` does for an
+    /// `Active` channel (`client.cpp:176-203`). Whoever takes the SID's
+    /// close registration owns the end, so a channel the server destroyed,
+    /// or whose circuit died, sends nothing here. `flag` is the one the
+    /// channel registered: a SID the server destroyed may since name
+    /// another channel's registration. The DESTROY_CHANNEL counts in the
+    /// channel's tx (`client.cpp:185`).
+    pub(crate) fn release_channel(&self, sid: u32, cid: u32, flag: &Arc<AtomicBool>) {
+        if self
+            .by_sid_close
+            .remove_if(&sid, |_, (f, _)| Arc::ptr_eq(f, flag))
+            .is_none()
+        {
+            return;
+        }
+        let stats = self.chan_stats.get(&sid).map(|s| Arc::clone(s.value()));
+        detach_sid(
+            sid,
+            &self.by_ioid,
+            &self.ioid_to_sid,
+            &self.ioid_to_cmd,
+            &self.chan_stats,
+        );
+        let codec = crate::codec::PvaCodec {
+            big_endian: matches!(self.byte_order(), ByteOrder::Big),
+        };
+        let frame = codec.build_destroy_channel(sid, cid);
+        let len = frame.len() as u64;
+        if self.try_send(frame)
+            && let Some(stats) = stats
+        {
+            stats.count_tx(len);
+        }
     }
 
     /// Wait for the connection to terminate (returns when reader/writer/heartbeat
@@ -1845,7 +1869,7 @@ fn route_frame(
     fence: &Arc<DeliveryFence>,
     by_cid: &Arc<DashMap<u32, oneshot::Sender<Frame>>>,
     by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
-    ioid_to_sid: &Arc<DashMap<u32, u32>>,
+    ioid_to_sid: &Arc<IoidBindings>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
     chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
     writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
@@ -1881,7 +1905,7 @@ fn route_frame_checked(
     fence: &Arc<DeliveryFence>,
     by_cid: &Arc<DashMap<u32, oneshot::Sender<Frame>>>,
     by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
-    ioid_to_sid: &Arc<DashMap<u32, u32>>,
+    ioid_to_sid: &Arc<IoidBindings>,
     ioid_to_cmd: &Arc<DashMap<u32, u8>>,
     chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
     writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
@@ -1913,52 +1937,18 @@ fn route_frame_checked(
                 "DESTROY_CHANNEL payload too short for SID".into(),
             ));
         };
-        {
-            let mut dropped_ioids = 0usize;
-            // Collect matching ioids first, then remove.
-            let matching: Vec<u32> = ioid_to_sid
-                .iter()
-                .filter(|r| *r.value() == sid)
-                .map(|r| *r.key())
-                .collect();
-            for ioid in &matching {
-                // CMD_DESTROY_CHANNEL cleanup is the same owner
-                // boundary as `unregister_ioid` and must remove ALL three
-                // IOID maps. Leaving `ioid_to_cmd` behind leaks a stale
-                // command expectation for the connection's lifetime, and
-                // a late frame on a destroyed IOID would hit the
-                // command-mismatch gate (line ~966) and cancel the whole
-                // connection before discovering that no dispatch slot
-                // exists.
-                ioid_to_sid.remove(ioid);
-                by_ioid.remove(ioid);
-                ioid_to_cmd.remove(ioid);
-                dropped_ioids += 1;
-            }
-            // Fire the close signal.
-            if let Some((_, (flag, notify))) = by_sid_close.remove(&sid) {
-                flag.store(true, Ordering::Relaxed);
-                notify.notify_waiters();
-                tracing::warn!(
-                    sid,
-                    dropped_ioids,
-                    "server destroyed channel — triggering re-search"
-                );
-            } else {
-                tracing::debug!(sid, "server destroyed unknown channel (already torn down?)");
-            }
-            // CMD_DESTROY_CHANNEL is the single owner of per-SID client-side
-            // teardown: drop this SID's `ClientReport` counters too, matching
-            // pvxs `Channel::disconnect()` (called on disconnect OR
-            // CMD_DESTROY_CHANNEL) which does `current->chanBySID.erase(sid)`
-            // in the Active case (src/client.cpp:149,170). Without this the report
-            // still lists the destroyed channel until the next ChannelState
-            // transition, and a same-connection SID reuse keeps the stale
-            // name/counters because `register_channel` is `or_insert_with`.
-            // The other per-SID teardown owners already drop it (set_state via
-            // `unregister_channel`, connection drop via `chan_stats.clear()`);
-            // this closes the last bypass.
-            chan_stats.remove(&sid);
+        let dropped_ioids = detach_sid(sid, by_ioid, ioid_to_sid, ioid_to_cmd, chan_stats);
+        // Fire the close signal.
+        if let Some((_, (flag, notify))) = by_sid_close.remove(&sid) {
+            flag.store(true, Ordering::Relaxed);
+            notify.notify_waiters();
+            tracing::warn!(
+                sid,
+                dropped_ioids,
+                "server destroyed channel — triggering re-search"
+            );
+        } else {
+            tracing::debug!(sid, "server destroyed unknown channel (already torn down?)");
         }
         return Ok(());
     }
@@ -2191,23 +2181,91 @@ fn maybe_destroy_stale_create_channel(
         cid,
         "PVA client: late CREATE_CHANNEL success after waiter gone — sending DESTROY_CHANNEL"
     );
-    // Build CMD_DESTROY_CHANNEL frame: header + (sid + cid).
-    let mut payload_out: Vec<u8> = Vec::with_capacity(8);
-    let sid_bytes = match order {
-        ByteOrder::Big => sid.to_be_bytes(),
-        ByteOrder::Little => sid.to_le_bytes(),
+    let codec = crate::codec::PvaCodec {
+        big_endian: matches!(order, ByteOrder::Big),
     };
-    let cid_bytes = match order {
-        ByteOrder::Big => cid.to_be_bytes(),
-        ByteOrder::Little => cid.to_le_bytes(),
-    };
-    payload_out.extend_from_slice(&sid_bytes);
-    payload_out.extend_from_slice(&cid_bytes);
-    let header = PvaHeader::application(false, order, Command::DestroyChannel.code(), 8);
-    let mut frame_out: Vec<u8> = Vec::with_capacity(PvaHeader::SIZE + 8);
-    header.write_into(&mut frame_out);
-    frame_out.extend_from_slice(&payload_out);
-    let _ = writer_tx.send(frame_out);
+    let _ = writer_tx.send(codec.build_destroy_channel(sid, cid));
+}
+
+/// Unbind every op of `sid` from all three IOID maps and drop the SID's
+/// report counters: the part of a channel's end that the client's release
+/// and the server's CMD_DESTROY_CHANNEL share. An op so unbound sends no
+/// DESTROY_REQUEST (`take_binding` finds nothing), as pvxs disconnects
+/// each op of the channel instead (`client.cpp:197-203`). Returns how many
+/// ops it unbound.
+fn detach_sid(
+    sid: u32,
+    by_ioid: &DashMap<u32, IoidSlot>,
+    ioid_to_sid: &IoidBindings,
+    ioid_to_cmd: &DashMap<u32, u8>,
+    chan_stats: &DashMap<u32, Arc<ChanStat>>,
+) -> usize {
+    let detached = ioid_to_sid.detach(sid);
+    for ioid in &detached {
+        // A stale `ioid_to_cmd` entry would make a late frame on the IOID
+        // trip the command-mismatch gate and cancel the circuit.
+        by_ioid.remove(ioid);
+        ioid_to_cmd.remove(ioid);
+    }
+    chan_stats.remove(&sid);
+    detached.len()
+}
+
+/// Each op's channel, both ways: the SID an IOID is bound to, and the IOIDs
+/// bound to each SID, so a channel's end visits only its own ops. Whoever
+/// removes an IOID's binding (`take`, `detach`) owns that op's end.
+#[derive(Default)]
+struct IoidBindings {
+    sid: DashMap<u32, u32>,
+    /// A SID's entry outlives its last op, so an op per request allocates
+    /// nothing here; the channel's end removes it.
+    ioids: DashMap<u32, Vec<u32>>,
+}
+
+impl IoidBindings {
+    fn bind(&self, ioid: u32, sid: u32) {
+        let old = self.sid.insert(ioid, sid);
+        if old == Some(sid) {
+            return;
+        }
+        if let Some(old) = old {
+            self.unlist(old, ioid);
+        }
+        self.ioids.entry(sid).or_default().push(ioid);
+    }
+
+    #[cfg(test)]
+    fn sid_of(&self, ioid: u32) -> Option<u32> {
+        self.sid.get(&ioid).map(|r| *r.value())
+    }
+
+    fn take(&self, ioid: u32) -> Option<u32> {
+        let (_, sid) = self.sid.remove(&ioid)?;
+        self.unlist(sid, ioid);
+        Some(sid)
+    }
+
+    /// Unbinds every op of `sid`, returning the IOIDs it took the binding of.
+    fn detach(&self, sid: u32) -> Vec<u32> {
+        let Some((_, mut ioids)) = self.ioids.remove(&sid) else {
+            return Vec::new();
+        };
+        ioids.retain(|ioid| self.sid.remove_if(ioid, |_, s| *s == sid).is_some());
+        ioids
+    }
+
+    fn clear(&self) {
+        self.sid.clear();
+        self.ioids.clear();
+    }
+
+    fn unlist(&self, sid: u32, ioid: u32) {
+        if let Some(mut ioids) = self.ioids.get_mut(&sid)
+            && let Some(at) = ioids.iter().position(|&i| i == ioid)
+        {
+            ioids.swap_remove(at);
+        }
+    }
 }
 
 /// The POSIX groups a `ca` AuthZ carries; no account lookup for any other.
@@ -2613,7 +2671,7 @@ pub(crate) mod tests {
         Arc<DashMap<u32, IoidSlot>>,
         Arc<DashMap<u32, oneshot::Sender<Frame>>>,
         Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
-        Arc<DashMap<u32, u32>>,
+        Arc<IoidBindings>,
         Arc<DashMap<u32, u8>>,
         mpsc::UnboundedSender<Vec<u8>>,
         CancellationToken,
@@ -2623,7 +2681,7 @@ pub(crate) mod tests {
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
-            Arc::new(DashMap::new()),
+            Arc::default(),
             Arc::new(DashMap::new()),
             writer_tx,
             CancellationToken::new(),
@@ -2674,9 +2732,7 @@ pub(crate) mod tests {
     /// `Channel::disconnect()` doing `chanBySID.erase(sid)` (src/client.cpp:170).
     /// Before the fix the branch removed the IOID maps and close signal but
     /// left `chan_stats` populated, so a report taken before the next state
-    /// transition still listed the destroyed channel, and a same-connection
-    /// SID reuse kept the stale name/counters (`register_channel` is
-    /// `or_insert_with`).
+    /// transition still listed the destroyed channel.
     #[test]
     fn destroy_channel_removes_chan_stats_report_entry() {
         let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
@@ -2721,12 +2777,9 @@ pub(crate) mod tests {
             "server DESTROY_CHANNEL must drop the channel's report entry"
         );
 
-        // Same-connection SID reuse: with the destroyed channel's entry
-        // gone, `or_insert_with` creates a fresh one (new name, zeroed
-        // counters) instead of finding the stale one.
-        chan_stats
-            .entry(sid)
-            .or_insert_with(|| ChanStat::new("NEW:PV"));
+        // Same-connection SID reuse: the channel now on the SID registers
+        // its own counters (`register_channel`).
+        chan_stats.insert(sid, ChanStat::new("NEW:PV"));
         let reused = chan_stats.get(&sid).unwrap();
         assert_eq!(reused.name, "NEW:PV", "reused SID must take the new name");
         assert_eq!(reused.rx.load(Ordering::Relaxed), 0, "reused SID rx zeroed");
@@ -2786,11 +2839,11 @@ pub(crate) mod tests {
         let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Reply>();
         let (tx_c, mut rx_c) = mpsc::unbounded_channel::<Reply>();
         by_ioid.insert(1001, IoidSlot::Stream(tx_a));
-        ioid_to_sid.insert(1001, sid);
+        ioid_to_sid.bind(1001, sid);
         by_ioid.insert(1002, IoidSlot::Stream(tx_b));
-        ioid_to_sid.insert(1002, sid);
+        ioid_to_sid.bind(1002, sid);
         by_ioid.insert(1003, IoidSlot::Stream(tx_c));
-        ioid_to_sid.insert(1003, other_sid);
+        ioid_to_sid.bind(1003, other_sid);
         by_sid_close.insert(
             sid,
             (
@@ -2836,8 +2889,8 @@ pub(crate) mod tests {
         assert!(!by_ioid.contains_key(&1001));
         assert!(!by_ioid.contains_key(&1002));
         assert!(by_ioid.contains_key(&1003));
-        assert!(!ioid_to_sid.contains_key(&1001));
-        assert!(ioid_to_sid.contains_key(&1003));
+        assert!(ioid_to_sid.sid_of(1001).is_none());
+        assert!(ioid_to_sid.sid_of(1003).is_some());
     }
 
     /// Regression: `CMD_DESTROY_CHANNEL` cleanup must remove ALL
@@ -2865,13 +2918,13 @@ pub(crate) mod tests {
         let (tx_b, _rx_b) = mpsc::unbounded_channel::<Reply>();
         let (tx_c, _rx_c) = mpsc::unbounded_channel::<Reply>();
         by_ioid.insert(2001, IoidSlot::Stream(tx_a));
-        ioid_to_sid.insert(2001, sid);
+        ioid_to_sid.bind(2001, sid);
         ioid_to_cmd.insert(2001, Command::Get.code());
         by_ioid.insert(2002, IoidSlot::Stream(tx_b));
-        ioid_to_sid.insert(2002, sid);
+        ioid_to_sid.bind(2002, sid);
         ioid_to_cmd.insert(2002, Command::Monitor.code());
         by_ioid.insert(2003, IoidSlot::Stream(tx_c));
-        ioid_to_sid.insert(2003, other_sid);
+        ioid_to_sid.bind(2003, other_sid);
         ioid_to_cmd.insert(2003, Command::Get.code());
         by_sid_close.insert(
             sid,
@@ -2907,7 +2960,7 @@ pub(crate) mod tests {
         for ioid in [2001u32, 2002u32] {
             assert!(!by_ioid.contains_key(&ioid), "by_ioid leaked {ioid}");
             assert!(
-                !ioid_to_sid.contains_key(&ioid),
+                ioid_to_sid.sid_of(ioid).is_none(),
                 "ioid_to_sid leaked {ioid}"
             );
             assert!(
@@ -2917,8 +2970,25 @@ pub(crate) mod tests {
         }
         // The other sid's IOID is untouched in all three maps.
         assert!(by_ioid.contains_key(&2003));
-        assert!(ioid_to_sid.contains_key(&2003));
+        assert!(ioid_to_sid.sid_of(2003).is_some());
         assert!(ioid_to_cmd.contains_key(&2003));
+    }
+
+    /// A channel's end takes only the bindings still there: an op rebound
+    /// to its SID (a warm GET's reusable slot) once, an op that ended first
+    /// not at all.
+    #[test]
+    fn detach_takes_each_live_binding_of_its_sid_once() {
+        let b = IoidBindings::default();
+        b.bind(1, 7);
+        b.bind(1, 7);
+        b.bind(2, 7);
+        b.bind(3, 8);
+        assert_eq!(b.take(2), Some(7));
+        assert_eq!(b.detach(7), vec![1]);
+        assert_eq!(b.take(1), None);
+        assert_eq!(b.detach(7), Vec::<u32>::new());
+        assert_eq!(b.sid_of(3), Some(8));
     }
 
     /// Regression: the router must peek routing keys with THIS frame's
@@ -4461,6 +4531,24 @@ pub(crate) mod tests {
         batch.push(7, &[0; 16]);
         assert!(batch.send().is_err());
         assert_eq!(stats.tx.load(Ordering::Relaxed), 0);
+    }
+
+    /// pvxs counts the DESTROY_CHANNEL a channel's end enqueues in the
+    /// channel's `statTx` (`client.cpp:185`).
+    // RTEMS-EXEC-MODEL-ALLOW(1): unverified - written for the exec-backend
+    // suite (hand-built test runtime, mock TCP server), not yet run there.
+    #[tokio::test]
+    async fn release_channel_counts_its_destroy_channel() {
+        let (conn, _sock) = validated_circuit().await;
+        let stats = ChanStat::new("X:PV");
+        let flag = Arc::new(AtomicBool::new(false));
+        conn.register_sid_close(7, flag.clone(), Arc::new(tokio::sync::Notify::new()));
+        conn.register_channel(7, &stats);
+        conn.release_channel(7, 3, &flag);
+        assert_eq!(
+            stats.tx.load(Ordering::Relaxed),
+            (PvaHeader::SIZE + 8) as u64
+        );
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two

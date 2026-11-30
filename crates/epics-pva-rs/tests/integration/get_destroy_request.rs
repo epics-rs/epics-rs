@@ -15,13 +15,13 @@
 //!
 //! A cached op nobody will reuse is destroyed: a warm GET whose caller stops
 //! waiting is an op cancelled in `Exec`, which `_cancel` destroys
-//! (`clientget.cpp:201-203`), and a channel dropped from the cache takes its
-//! cached op with it. One test per way the cached op is abandoned.
+//! (`clientget.cpp:201-203`). A channel dropped from the cache ends its
+//! cached op with a DESTROY_CHANNEL instead (`destroy_channel.rs`).
 //!
 //! The scripted server serves one PV, answers each GET EXEC as its test's
 //! [`Exec`] rule says, and records what the client sends.
 
-// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run under
+// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run under
 // EPICS_RS_BUILD_EXEC_BACKEND=thread, as on tokio.
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -459,23 +459,4 @@ async fn a_cancelled_pvget_many_warm_get_destroys_its_op() {
     let got = tokio::time::timeout(GIVE_UP, client.pvget_many(&["B22:PV"])).await;
     assert!(got.is_err(), "the unanswered warm GET returned: {got:?}");
     assert_destroyed("cancelled pvget_many", warm, &mut seen).await;
-}
-
-/// A channel dropped from the cache with its op cached, while another
-/// channel keeps the circuit open. pvxs has no cached op, and its dropped
-/// channel sends DESTROY_CHANNEL (`client.cpp:185`), which this client never
-/// sends; the cached op's DESTROY_REQUEST is what frees the server's op.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_channel_dropped_from_the_cache_destroys_its_cached_op() {
-    let (addr, mut seen) = spawn_server(|_| Exec::Data).await;
-    let client = client(addr);
-    cache_op(&client, "B22:OTHER", &mut seen).await;
-    let warm = cache_op(&client, "B22:PV", &mut seen).await;
-    client
-        .cache_clear_action(
-            "B22:PV",
-            epics_pva_rs::client_native::context::CacheAction::Drop,
-        )
-        .await;
-    assert_destroyed("dropped channel", warm, &mut seen).await;
 }

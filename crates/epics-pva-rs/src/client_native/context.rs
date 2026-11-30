@@ -1291,13 +1291,15 @@ impl PvaClient {
             let mut map = self.inner.channels.write();
             map.drain().map(|(_, e)| e.chan).collect()
         };
+        // `pool.clear()` closes every pooled connection (waking active
+        // monitor streams via the router drain) before dropping the map and
+        // setting the shutdown gate. It goes first, as pvxs cleans up each
+        // connection before it drops the channels, so no channel sends a
+        // DESTROY_CHANNEL on a circuit about to close.
+        self.inner.pool.clear();
         for ch in channels {
             ch.close();
         }
-        // `pool.clear()` closes every pooled connection (waking active
-        // monitor streams via the router drain) before dropping the map and
-        // setting the shutdown gate.
-        self.inner.pool.clear();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {

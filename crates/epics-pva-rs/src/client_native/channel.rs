@@ -134,9 +134,8 @@ pub struct Channel {
     /// Pulsed alongside `server_destroyed` to wake `wait_until_inactive`
     /// even when no other state transition has occurred.
     server_destroyed_notify: Arc<Notify>,
-    /// `(sid, server)` we last registered with `ServerConn::register_sid_close`.
-    /// Used to unregister on transitions out of Active so the router map
-    /// doesn't accumulate stale (flag, notify) pairs.
+    /// `(sid, server)` we last registered with `ServerConn::register_sid_close`,
+    /// released (`ServerConn::release_channel`) on the way out of Active.
     last_close_registration: parking_lot::Mutex<Option<(u32, Arc<ServerConn>)>>,
     /// Latched on the first successful Active transition. Distinguishes
     /// a fresh `find()` from a reconnect re-search so the search engine
@@ -178,6 +177,16 @@ impl Drop for CachedGet {
         if let Some(server) = self.server.upgrade() {
             server.cancel_op(self.ioid);
         }
+    }
+}
+
+/// A channel nobody holds ends its binding, as pvxs `~Channel` runs
+/// `disconnect` (`client.cpp:115-118`). This runs before any field drops,
+/// so the circuit is still reachable, and the cached op found unbound
+/// sends no DESTROY_REQUEST of its own.
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -747,10 +756,7 @@ impl Channel {
     }
 
     pub fn close(&self) {
-        // Route through `set_state` so the SID-close registration in
-        // `ServerConn::router.by_sid_close` is unregistered as part
-        // of leaving Active. A direct `state.write()` bypasses that
-        // and would leak the entry until the connection itself dies.
+        // Through `set_state`, which ends the Active binding on the server.
         self.set_state(ChannelState::Closed);
     }
 
@@ -1088,16 +1094,13 @@ impl Channel {
     }
 
     fn set_state(&self, new_state: ChannelState) {
-        // Tear down any previous SID-close registration (server-side
-        // CMD_DESTROY_CHANNEL hook). Always do this on state change so a
-        // stale `(sid, server)` entry can't fire spuriously after we've
-        // moved past the old SID.
+        // Held across the whole transition so no reader is handed the old
+        // binding once its release has begun.
+        let mut state = self.state.write();
+        // Leaving a (server, sid) binding ends it on the server too.
         let prev_reg = self.last_close_registration.lock().take();
         if let Some((old_sid, old_server)) = prev_reg {
-            old_server.unregister_sid_close(old_sid);
-            // The channel is leaving that (server, sid) binding; its
-            // counters stay with it.
-            old_server.unregister_channel(old_sid, &self.stats);
+            old_server.release_channel(old_sid, self.cid, &self.server_destroyed);
         }
 
         // Entering Active: clear the destroyed flag for the fresh SID and
@@ -1126,7 +1129,8 @@ impl Channel {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
-        *self.state.write() = new_state;
+        *state = new_state;
+        drop(state);
         self.state_changed.notify_waiters();
     }
 

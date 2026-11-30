@@ -4761,14 +4761,15 @@ mod tests {
             .unwrap();
         };
         run(&mut state, version_frame());
-        run(&mut state, create_chan_frame(0x1234, "SHORT:MON")); // -> sid 1
-        while drain.try_next().is_some() {} // shed the create_chan replies
+        run(&mut state, create_chan_frame(0x1234, "SHORT:MON"));
+        let sid = created_sid(&mut drain);
+        while drain.try_next().is_some() {}
 
         // 8-byte payload: two dead-band floats, mask and pad missing.
         let mut h = CaHeader::new(CA_PROTO_EVENT_ADD);
         h.data_type = DBR_DOUBLE_MON;
         h.count = 1;
-        h.cid = 1;
+        h.cid = sid;
         h.available = 77;
         h.set_payload_size(8, 1, CA_MINOR_VERSION).unwrap();
         let mut f = h.to_bytes().to_vec();
@@ -4812,7 +4813,7 @@ mod tests {
     }
 
     /// Session helper for the #934 write tests: VERSION + CREATE_CHAN for
-    /// `pv` (-> sid 1), outbox drained of the create replies.
+    /// `pv`, outbox drained of the create replies.
     fn write_test_session(
         pv: &str,
         seed: EpicsValue,
@@ -5183,11 +5184,12 @@ mod tests {
             .unwrap();
         };
         run(&mut state, version_frame());
-        run(&mut state, create_chan_frame(0x1234, "REF:MON")); // -> sid 1
+        run(&mut state, create_chan_frame(0x1234, "REF:MON"));
+        let sid = created_sid(&mut drain);
 
         // EVENT_ADD via the shared register: the initial value is queued on
         // the circuit's queue like the update after it.
-        let add = event_add_double_frame(1, sub_id);
+        let add = event_add_double_frame(sid, sub_id);
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&add, state.client_minor_version()).unwrap();
         let payload = add[hdr_size..].to_vec();
@@ -5720,7 +5722,7 @@ mod tests {
         let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
         let peer: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         state.apply_connection_identity(peer, None, None);
-        let (outbox, _drain) = outbox::channel();
+        let (outbox, mut drain) = outbox::channel();
 
         let run = |state: &mut ClientState, frame: Vec<u8>| {
             let (hdr, hdr_size) =
@@ -5740,11 +5742,12 @@ mod tests {
             .unwrap();
         };
         run(&mut state, version_frame());
-        run(&mut state, create_chan_frame(0x1234, "REF:ASYW")); // -> sid 1
+        run(&mut state, create_chan_frame(0x1234, "REF:ASYW"));
+        let sid = created_sid(&mut drain);
 
         // The shared head must fork to AsyncPending for a WRITE_NOTIFY on the
         // async record.
-        let wn = write_notify_frame(1, ioid, DBR_DOUBLE_MON, put_val);
+        let wn = write_notify_frame(sid, ioid, DBR_DOUBLE_MON, put_val);
         let (hdr, hdr_size) =
             CaHeader::from_bytes_for_peer(&wn, state.client_minor_version()).unwrap();
         let payload = wn[hdr_size..].to_vec();

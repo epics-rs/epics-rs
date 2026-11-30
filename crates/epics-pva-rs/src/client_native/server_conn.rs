@@ -19,7 +19,7 @@
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
-// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(7): checked - these run and pass in the exec-backend
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -1036,7 +1036,11 @@ impl ServerConn {
                                         return;
                                     }
                                 }
-                                route_frame(dispatch_frame, target, &circuit.by_ioid, &fence_reader, &circuit.by_cid, &circuit.by_sid_close, &circuit.ioid_to_sid, &circuit.ioid_to_cmd, &circuit.chan_stats, &writer_tx_reader, &circuit.cancel);
+                                let cmd = dispatch_frame.header.command;
+                                if let Err(FrameFault(reason)) = route_frame(dispatch_frame, target, &circuit.by_ioid, &fence_reader, &circuit.by_cid, &circuit.by_sid_close, &circuit.ioid_to_sid, &circuit.ioid_to_cmd, &circuit.chan_stats, &writer_tx_reader) {
+                                    warn!(cmd, reason, "PVA client router: server sent an invalid frame, closing circuit");
+                                    return;
+                                }
                             }
                         }
                         Err(_) => break,
@@ -1849,52 +1853,17 @@ impl Drop for ReaderCircuit {
 #[derive(Debug)]
 struct FrameFault(String);
 
-/// Route one server frame, tearing the circuit down on a protocol fault.
+/// Route one server frame.
 ///
 /// **Invariant:** a frame whose routing key or payload cannot be decoded MUST
 /// NOT be swallowed — pvxs disconnects (`clientconn.cpp:334-338,417-421,
 /// 454-455`, `clientget.cpp:490-494`), so the port must too, or a
-/// non-conforming server keeps a half-understood circuit alive. This function
-/// is the single owner of that teardown; every handler below signals the fault
-/// by returning [`FrameFault`] and never cancels on its own.
+/// non-conforming server keeps a half-understood circuit alive. Every handler
+/// below reports the fault as [`FrameFault`] and never cancels on its own; the
+/// reader ends on it, so [`ReaderCircuit`] is the one teardown and nothing
+/// behind the bad frame is routed (`conn.cpp:277-285`).
 #[allow(clippy::too_many_arguments)]
 fn route_frame(
-    frame: Frame,
-    peer: SocketAddr,
-    by_ioid: &Arc<DashMap<u32, IoidSlot>>,
-    fence: &Arc<DeliveryFence>,
-    by_cid: &Arc<DashMap<u32, oneshot::Sender<Frame>>>,
-    by_sid_close: &Arc<DashMap<u32, (Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
-    ioid_to_sid: &Arc<IoidBindings>,
-    ioid_to_cmd: &Arc<DashMap<u32, u8>>,
-    chan_stats: &Arc<DashMap<u32, Arc<ChanStat>>>,
-    writer_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    cancel: &CancellationToken,
-) {
-    let cmd = frame.header.command;
-    if let Err(FrameFault(reason)) = route_frame_checked(
-        frame,
-        peer,
-        by_ioid,
-        fence,
-        by_cid,
-        by_sid_close,
-        ioid_to_sid,
-        ioid_to_cmd,
-        chan_stats,
-        writer_tx,
-    ) {
-        tracing::warn!(
-            cmd,
-            reason,
-            "PVA client router: server sent an invalid frame, closing circuit"
-        );
-        cancel.cancel();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn route_frame_checked(
     frame: Frame,
     peer: SocketAddr,
     by_ioid: &Arc<DashMap<u32, IoidSlot>>,
@@ -2687,7 +2656,7 @@ pub(crate) mod tests {
         5075,
     ));
 
-    /// Build a fresh set of router DashMaps + cancel token + writer_tx
+    /// Build a fresh set of router DashMaps + writer_tx
     /// for unit tests. The writer receiver is leaked (Drop'd) so any
     /// destroy frames the route emits during the test go to /dev/null
     /// — tests that want to assert on the destroy bytes can clone the
@@ -2700,7 +2669,6 @@ pub(crate) mod tests {
         Arc<IoidBindings>,
         Arc<DashMap<u32, u8>>,
         mpsc::UnboundedSender<Vec<u8>>,
-        CancellationToken,
     ) {
         let (writer_tx, _) = mpsc::unbounded_channel();
         (
@@ -2710,15 +2678,13 @@ pub(crate) mod tests {
             Arc::default(),
             Arc::new(DashMap::new()),
             writer_tx,
-            CancellationToken::new(),
         )
     }
 
     #[test]
     fn destroy_channel_fires_registered_close_signal() {
         use std::sync::atomic::Ordering as AtoOrd;
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(tokio::sync::Notify::new());
         let sid = 0xDEADBEEFu32;
@@ -2747,8 +2713,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
         assert!(flag.load(AtoOrd::Relaxed));
         assert!(!by_sid_close.contains_key(&sid));
     }
@@ -2762,8 +2728,7 @@ pub(crate) mod tests {
     /// transition still listed the destroyed channel.
     #[test]
     fn destroy_channel_removes_chan_stats_report_entry() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let sid = 9u32;
         // A live channel with accumulated report counters.
@@ -2796,8 +2761,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &chan_stats,
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
 
         // pvxs erases chanBySID[sid]: the report no longer lists the channel.
         assert!(
@@ -2821,8 +2786,7 @@ pub(crate) mod tests {
     /// before route_frame returns.
     #[test]
     fn destroy_critical_section_completes_before_route_frame_returns() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(tokio::sync::Notify::new());
         let sid = 7u32;
@@ -2847,8 +2811,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
         assert!(!by_sid_close.contains_key(&sid));
         assert!(flag.load(Ordering::Relaxed));
     }
@@ -2880,8 +2844,7 @@ pub(crate) mod tests {
             }
         }
 
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let (sid, ioid) = (11u32, 1100u32);
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         chan_stats.insert(sid, ChanStat::new("B78:PV"));
@@ -2926,8 +2889,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &chan_stats,
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
         assert_eq!(
             *at_wake.seen.lock(),
             Some((true, false)),
@@ -2946,7 +2909,7 @@ pub(crate) mod tests {
     /// (`client.cpp:185`).
     #[test]
     fn a_server_destroy_is_answered_once() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, _, cancel) = fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, _) = fresh_router();
         let (writer_tx, mut written) = mpsc::unbounded_channel();
         let (sid, cid) = (12u32, 0x1234u32);
         let stats = ChanStat::new("B76:PV");
@@ -2983,8 +2946,8 @@ pub(crate) mod tests {
                 &ioid_to_cmd,
                 &chan_stats,
                 &writer_tx,
-                &cancel,
-            );
+            )
+            .expect("a well-formed frame routes");
         }
         let codec = crate::codec::PvaCodec { big_endian: false };
         assert_eq!(
@@ -2999,7 +2962,6 @@ pub(crate) mod tests {
             stats.tx.load(Ordering::Relaxed),
             (PvaHeader::SIZE + 8) as u64
         );
-        assert!(!cancel.is_cancelled());
     }
 
     /// route_frame on `CMD_DESTROY_CHANNEL` must also drop every
@@ -3007,8 +2969,7 @@ pub(crate) mod tests {
     /// sid. Without this, blocked oneshot/stream awaits hang forever.
     #[test]
     fn destroy_channel_drops_associated_ioid_streams() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let sid = 42u32;
         let other_sid = 99u32;
 
@@ -3050,8 +3011,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
 
         assert!(
             rx_a.try_recv().is_err(),
@@ -3085,8 +3046,7 @@ pub(crate) mod tests {
     /// TCP connection if its command differed from the stale entry.
     #[test]
     fn destroy_channel_drops_ioid_to_cmd_entries() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let sid = 42u32;
         let other_sid = 99u32;
 
@@ -3133,8 +3093,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
 
         // All three maps cleared for the destroyed sid's IOIDs.
         for ioid in [2001u32, 2002u32] {
@@ -3180,8 +3140,7 @@ pub(crate) mod tests {
     /// (or trip the command-mismatch close path).
     #[test]
     fn route_frame_peeks_ioid_with_per_frame_byte_order() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let ioid = 0x01020304u32; // BE bytes != LE bytes
         let (tx, mut rx) = oneshot::channel::<Reply>();
         let mut q = std::collections::VecDeque::new();
@@ -3195,7 +3154,7 @@ pub(crate) mod tests {
         payload.put_u32(ioid, order);
         payload.put_u8(0x00); // subcmd — not used by routing
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
-        route_frame(
+        let routed = route_frame(
             Frame { header, payload },
             ROUTER_PEER,
             &by_ioid,
@@ -3206,7 +3165,6 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
         );
 
         assert!(
@@ -3214,7 +3172,7 @@ pub(crate) mod tests {
             "a big-endian response must route to the IOID peeked with the frame's own order"
         );
         assert!(
-            !cancel.is_cancelled(),
+            routed.is_ok(),
             "correct per-frame routing must not trip the command-mismatch close path"
         );
     }
@@ -3235,8 +3193,7 @@ pub(crate) mod tests {
             }
         });
         crate::pvxs_log::logger_level_set(crate::pvxs_log::TCP_IO, crate::pvxs_log::Level::Debug);
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         // An open GET at IOID 7: an unhandled command naming it must not be
         // taken for its reply.
         let (tx, mut rx) = oneshot::channel();
@@ -3245,6 +3202,7 @@ pub(crate) mod tests {
         let mut payload = Vec::new();
         payload.put_u32(7, order);
         payload.put_u8(0x08);
+        let mut kept = true;
         for cmd in [
             Command::Array.code(),
             Command::Beacon.code(),
@@ -3264,7 +3222,7 @@ pub(crate) mod tests {
             Command::CancelRequest.code(),
         ] {
             let header = PvaHeader::application(true, order, cmd, payload.len() as u32);
-            route_frame(
+            kept &= route_frame(
                 Frame {
                     header,
                     payload: payload.clone(),
@@ -3278,8 +3236,8 @@ pub(crate) mod tests {
                 &ioid_to_cmd,
                 &Arc::new(DashMap::new()),
                 &writer_tx,
-                &cancel,
-            );
+            )
+            .is_ok();
         }
         log::errlog_flush();
         log::errlog_remove_listener(id);
@@ -3299,10 +3257,7 @@ pub(crate) mod tests {
             [0x0e, 0x00, 0x06, 0x10, 0x13, 0x16, 0x30].map(line),
             "one line per command outside pvxs's dispatch list, none for the listed ones"
         );
-        assert!(
-            !cancel.is_cancelled(),
-            "an unhandled command keeps the circuit"
-        );
+        assert!(kept, "an unhandled command keeps the circuit");
         assert!(rx.try_recv().is_err(), "the open GET got no reply");
     }
 
@@ -3318,7 +3273,7 @@ pub(crate) mod tests {
     fn malformed_server_frames_are_circuit_fatal() {
         let order = ByteOrder::Little;
         let route = |cmd: u8, payload: Vec<u8>| {
-            let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
+            let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) =
                 fresh_router();
             let header = PvaHeader::application(true, order, cmd, payload.len() as u32);
             route_frame(
@@ -3332,9 +3287,8 @@ pub(crate) mod tests {
                 &ioid_to_cmd,
                 &Arc::new(DashMap::new()),
                 &writer_tx,
-                &cancel,
-            );
-            cancel.is_cancelled()
+            )
+            .is_err()
         };
 
         // CMD_MESSAGE: string length runs past the end of the payload.
@@ -3404,8 +3358,7 @@ pub(crate) mod tests {
     /// a CID peeked with the wrong order would strand a successful channel.
     #[test]
     fn route_frame_peeks_create_channel_cid_with_per_frame_byte_order() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let cid = 0x0A0B0C0Du32;
         let (tx, mut rx) = oneshot::channel::<Frame>();
         by_cid.insert(cid, tx);
@@ -3432,8 +3385,8 @@ pub(crate) mod tests {
             &ioid_to_cmd,
             &Arc::new(DashMap::new()),
             &writer_tx,
-            &cancel,
-        );
+        )
+        .expect("a well-formed frame routes");
 
         assert!(
             rx.try_recv().is_ok(),
@@ -3753,6 +3706,36 @@ pub(crate) mod tests {
             Ok(Ok(_)) => panic!("a closed circuit routed a reply it read before close"),
             Err(_) => panic!("the closed circuit kept the waiter"),
         }
+    }
+
+    /// An undecodable frame ends the reader where it stands, as pvxs's
+    /// dispatch `catch` resets the bufferevent and `bevRead` stops at
+    /// `if(!bev) break` (conn.cpp:277-285): a reply behind it in the same read
+    /// is not routed.
+    #[tokio::test]
+    async fn a_frame_fault_routes_nothing_behind_it() {
+        use tokio::io::AsyncWriteExt;
+        let order = ByteOrder::Little;
+        let mut routed = 0;
+        for _ in 0..20 {
+            let (conn, mut sock) = validated_circuit().await;
+            let (rx, _rx2) = conn.register_ioid_twoshot(1, 7, Command::Get.code());
+            let mut bytes = Vec::new();
+            // A MESSAGE too short for its IOID.
+            PvaHeader::application(true, order, Command::Message.code(), 2).write_into(&mut bytes);
+            bytes.extend_from_slice(&[0x01, 0x02]);
+            PvaHeader::application(true, order, Command::Get.code(), 5).write_into(&mut bytes);
+            bytes.put_u32(7, order);
+            bytes.put_u8(0x08);
+            sock.write_all(&bytes).await.unwrap();
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), rx).await {
+                routed += 1;
+            }
+        }
+        assert_eq!(
+            routed, 0,
+            "{routed}/20 faulted circuits routed the reply behind the fault"
+        );
     }
 
     /// Regression: `tcp_timeout` passed to `ServerConn::connect` must
@@ -4659,8 +4642,7 @@ pub(crate) mod tests {
     /// is routed to — the reply then drops silently and the GET times out.
     #[test]
     fn route_frame_leaves_a_drained_twoshot_entry_to_its_registrant() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let ioid = 7u32;
         let order = ByteOrder::Little;
         let get_frame = || {
@@ -4683,7 +4665,6 @@ pub(crate) mod tests {
                 &ioid_to_cmd,
                 &Arc::new(DashMap::new()),
                 &writer_tx,
-                &cancel,
             )
         };
 
@@ -4695,8 +4676,8 @@ pub(crate) mod tests {
         by_ioid.insert(ioid, IoidSlot::TwoShot(q));
         ioid_to_cmd.insert(ioid, Command::Get.code());
 
-        route(get_frame());
-        route(get_frame());
+        route(get_frame()).unwrap();
+        route(get_frame()).unwrap();
         assert!(
             rx_init.try_recv().is_ok(),
             "INIT reply must reach the first sender"
@@ -4713,12 +4694,11 @@ pub(crate) mod tests {
         // The op task's transition to the warm-GET slot, then one warm GET.
         let (tx_warm, mut rx_warm) = oneshot::channel::<Reply>();
         by_ioid.insert(ioid, IoidSlot::Reusable(Some(tx_warm)));
-        route(get_frame());
+        route(get_frame()).unwrap();
         assert!(
             rx_warm.try_recv().is_ok(),
             "the warm GET reply must route to the Reusable slot"
         );
-        assert!(!cancel.is_cancelled());
     }
 
     /// A reply settles once the monitor frame its connection routed before
@@ -4727,8 +4707,7 @@ pub(crate) mod tests {
     /// fence point fails it.
     #[epics_macros_rs::epics_test]
     async fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
-        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx, cancel) =
-            fresh_router();
+        let (by_ioid, by_cid, by_sid_close, ioid_to_sid, ioid_to_cmd, writer_tx) = fresh_router();
         let fence = DeliveryFence::new();
         let order = ByteOrder::Little;
         let route = |ioid: u32, cmd: Command| {
@@ -4747,8 +4726,8 @@ pub(crate) mod tests {
                 &ioid_to_cmd,
                 &Arc::new(DashMap::new()),
                 &writer_tx,
-                &cancel,
             )
+            .expect("a well-formed frame routes")
         };
         let (sink, monitor) = crate::client_native::monitor_queue::MonitorSink::new(4, false);
         by_ioid.insert(1, IoidSlot::Monitor(sink));

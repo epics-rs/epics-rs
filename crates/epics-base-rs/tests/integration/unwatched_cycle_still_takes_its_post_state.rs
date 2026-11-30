@@ -1,7 +1,5 @@
-//! `collect_subscriber_posts` returns before asking the record anything when
-//! C's `monitor_mask` is shut, nothing is subscribed or published, and the
-//! type holds no one-shot post state. These are the two boundaries where the
-//! type DOES hold such state on an unwatched cycle: the state must still be
+//! Two boundaries where a type holds one-shot post state on a cycle with
+//! nothing subscribed and C's `monitor_mask` shut: the state must still be
 //! consumed on that cycle, as C's `monitor()` consumes it with or without a
 //! subscriber.
 
@@ -103,20 +101,4 @@ async fn an_unwatched_ramping_ao_advances_oraw() {
         Some(rval),
         "omod opened the guard, so ORAW follows RVAL with nobody watching"
     );
-}
-
-/// The deadband post of an unwatched cycle publishes its classes without
-/// reading the value: there is no VAL post to deliver, and the mask a CP edge
-/// reads still carries `DBE_VALUE`.
-#[test]
-fn an_unwatched_deadband_post_publishes_its_mask_without_a_value() {
-    use epics_base_rs::server::record::RecordInstance;
-    use epics_base_rs::server::records::ai::AiRecord;
-    let mut instance = RecordInstance::new("AI", AiRecord::default());
-    instance.common.udf = 0;
-    instance.record.set_val(EpicsValue::Double(5.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _) = instance.process_local().unwrap();
-    assert!(snap.iter().all(|(f, _, _)| f != "VAL"));
-    assert!(snap.published_mask().contains(EventMask::VALUE));
 }

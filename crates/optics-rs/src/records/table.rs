@@ -5,12 +5,14 @@
 // transformation between user space (Ax,Ay,Az,X,Y,Z) and motor space
 // (M0X,M0Y,M1Y,M2X,M2Y,M2Z).
 
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::any::Any;
 use std::f64::consts::PI;
 
 use super::dbd_generated;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::AsyncDbHandle;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::{
     CycleMarks, CyclePostMask, FieldDeclaration, FieldDesc, FieldMetadataOverride,
@@ -289,6 +291,12 @@ impl Default for Trajectory {
 // ---------------------------------------------------------------------------
 
 /// EPICS 6-DOF optical table record.
+#[derive(RecordFields)]
+#[record(
+    type = "table",
+    crate_path = "epics_base_rs",
+    slots = "crate::records::dbd_generated::slots"
+)]
 pub struct TableRecord {
     // --- Version ---
     pub vers: f32,
@@ -496,6 +504,7 @@ pub struct TableRecord {
     pub zero: i16,
     pub sync: i16,
     pub read: i16,
+    #[field(hand, get = Self::get_set, put = Self::put_set)]
     pub set: SetMode,
     pub sset: i16,
     pub suse: i16,
@@ -506,47 +515,73 @@ pub struct TableRecord {
     pub aegu: PvString,
     pub prec: i16,
     pub mmap: u32,
+    #[field(hand, get = Self::get_geom, put = Self::put_geom)]
     pub geom: Geometry,
     pub torad: f64,
+    #[field(hand, get = Self::get_aunit, put = Self::put_aunit)]
     pub aunit: AngleUnit,
 
     // --- Internal: pivot points ---
+    #[field(hand, get = Self::get_pp0, put = Self::put_pp0)]
     pp0: [f64; 3],
+    #[field(hand, get = Self::get_pp1, put = Self::put_pp1)]
     pp1: [f64; 3],
+    #[field(hand, get = Self::get_pp2, put = Self::put_pp2)]
     pp2: [f64; 3],
+    #[field(hand, get = Self::get_ppo0, put = Self::put_ppo0)]
     ppo0: [f64; 3],
+    #[field(hand, get = Self::get_ppo1, put = Self::put_ppo1)]
     ppo1: [f64; 3],
+    #[field(hand, get = Self::get_ppo2, put = Self::put_ppo2)]
     ppo2: [f64; 3],
 
     // --- Internal: rotation matrix (user→motor) and inverse ---
+    #[field(hand, get = Self::get_a, put = Self::put_a)]
     a: [[f64; 3]; 3],
+    #[field(hand, get = Self::get_b, put = Self::put_b)]
     b: [[f64; 3]; 3],
 
     // --- Internal: link status ---
+    #[state]
     lnk_stat: [LinkStatus; 6],
 
     // --- Internal: resolved kind of every link in `CHECKED_LINKS` ---
     // Written only from a framework resolution (`set_resolved_out_target` per
     // cycle, `seed_link_kinds` at init); `check_links` is its only reader.
+    #[state]
     link_kinds: [[LinkKind; 6]; 7],
 
     // --- Internal: this record's name and database handle ---
+    #[state]
     async_ctx: Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>,
 
     // --- Internal: previous angle unit (for conversion) ---
+    #[state]
     curr_aunit: AngleUnit,
 
     // --- Internal: previous yaw angle (for the YANG offset rotation) ---
+    #[state]
     curr_yang: f64,
 
-    /// `special()`'s posts owed by a put, a bit per [`SPECIAL_POSTS`] row; the
-    /// put drains them.
+    /// The literal posts `special()` and `process()` made, a bit per
+    /// [`SPECIAL_POSTS`] row; the put or the `monitor()` that follows drains
+    /// them.
+    #[state]
     special_posts: u64,
 
+    /// [`TableRecord::monitored`] and LVIO as `process()` found them, C's
+    /// `SaveRecordValues` (tableRecord.c:440).
+    #[state]
+    entry: [[f64; 6]; 13],
+    #[state]
+    entry_lvio: i16,
+
     // --- Internal: where the cycle resumes after its link-stage read ---
+    #[state]
     resume: Resume,
 
     // --- Internal: where init pass 1 resumes after its read ---
+    #[state]
     init_at: InitAt,
 }
 
@@ -787,6 +822,8 @@ impl Default for TableRecord {
             curr_aunit: AngleUnit::Degrees,
             curr_yang: 0.0,
             special_posts: 0,
+            entry: [[0.0; 6]; 13],
+            entry_lvio: 0,
             resume: Resume::default(),
             init_at: InitAt::default(),
         }
@@ -895,6 +932,40 @@ impl TableRecord {
 
     fn encoder_motor(&self) -> [f64; 6] {
         [self.e0x, self.e0y, self.e1y, self.e2x, self.e2y, self.e2z]
+    }
+
+    /// C `monitor()`'s compares against the saved record, in its order.
+    fn moved_since_entry(&self, mut post: impl FnMut(epics_base_rs::server::record::FieldIx)) {
+        let now = self.monitored();
+        for i in 0..6 {
+            for (group, (entry, now)) in self.entry.iter().zip(&now).enumerate() {
+                if entry[i] != now[i] {
+                    post(MONITORED[group * 6 + i]);
+                }
+            }
+        }
+        if self.entry_lvio != self.lvio {
+            post(MONITORED[78]);
+        }
+    }
+
+    /// The arrays C `monitor()` compares, in [`MONITOR_FIELDS`] order.
+    fn monitored(&self) -> [[f64; 6]; 13] {
+        [
+            self.user_drive(),
+            self.user_readback(),
+            self.calc_hi_limit(),
+            self.calc_lo_limit(),
+            self.motor_drive(),
+            self.encoder_motor(),
+            self.encoder_user(),
+            self.user_offset(),
+            self.user_last(),
+            self.user_hi_abs(),
+            self.user_hi_rel(),
+            self.user_lo_abs(),
+            self.user_lo_rel(),
+        ]
     }
 
     fn set_encoder_motor(&mut self, e: &[f64; 6]) {
@@ -2203,6 +2274,7 @@ impl TableRecord {
         self.set_motor_drive(&m0x);
         self.set_user_last(&axl);
         self.sync = 0;
+        self.special_posts |= 1 << 1;
     }
 
     /// INIT's branch (`tableRecord.c:480-503`): offsets zeroed, the drive
@@ -2237,6 +2309,7 @@ impl TableRecord {
         self.set_motor_drive(&m0x);
         self.set_user_last(&axl);
         self.init = 0;
+        self.special_posts |= 1 << 2;
     }
 
     /// The move after `SaveMotorSpeeds` (`tableRecord.c:537-574`): speeds
@@ -2632,7 +2705,8 @@ impl TableRecord {
 // Record trait implementation
 // ===========================================================================
 
-/// `special()`'s literal-`DBE_VALUE` posts, in [`TableRecord::special_posts`] bit order.
+/// `special()`'s and `process()`'s literal-`DBE_VALUE` posts, in
+/// [`TableRecord::special_posts`] bit order.
 static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 5] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::TABLE_FIELDS,
@@ -2645,58 +2719,19 @@ static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 
         ],
     );
 
-/// Record-internal monitor posts that C `tableRecord.c` emits with a
-/// literal `DBE_VALUE` — never `DBE_LOG`. `monitor()` posts the thirteen
-/// six-element arrays plus `LVIO` with `monitor_mask = recGblResetAlarms |
-/// DBE_VALUE` (tableRecord.c:882-915), and `special()` posts
-/// `SET`/`SYNC`/`INIT`/`ZERO`/`READ`/`AEGU` with `DBE_VALUE`
-/// (tableRecord.c:659,663,667,671,675,679,690); `DBE_LOG` appears nowhere in
-/// the C record. Naming these fields makes the framework strip the LOG bit
-/// from their change-detected posts, so an archiver / `DBE_LOG` subscriber
-/// no longer sees a spurious archive event on every readback / limit /
-/// offset change — matching C. This is exactly the scaler SCAL-2 contract.
-/// Client puts are unaffected (the generic put path still posts `VALUE|LOG`,
-/// matching C's `dbPutField`); this governs only the record-internal change
-/// path. Field names follow the C arrays in `monitor()` order.
-const TABLE_VALUE_ONLY_FIELDS: &[&str] = &[
-    // ax — user drive / coordinates
-    "AX", "AY", "AZ", "X", "Y", "Z", // axrb — readback
-    "AXRB", "AYRB", "AZRB", "XRB", "YRB", "ZRB", // hlax — high limit
-    "HLAX", "HLAY", "HLAZ", "HLX", "HLY", "HLZ", // llax — low limit
-    "LLAX", "LLAY", "LLAZ", "LLX", "LLY", "LLZ", // m0x — motor drive
-    "M0X", "M0Y", "M1Y", "M2X", "M2Y", "M2Z", // e0x — encoder readback
-    "E0X", "E0Y", "E1Y", "E2X", "E2Y", "E2Z", // eax — encoder user coordinates
-    "EAX", "EAY", "EAZ", "EX", "EY", "EZ", // ax0 — user-coordinate offset
-    "AX0", "AY0", "AZ0", "X0", "Y0", "Z0", // axl — lab-frame angle/coordinate
-    "AXL", "AYL", "AZL", "XL", "YL", "ZL", // uhax — absolute high user limit
-    "UHAX", "UHAY", "UHAZ", "UHX", "UHY", "UHZ", // uhaxr — relative high user limit
-    "UHAXR", "UHAYR", "UHAZR", "UHXR", "UHYR", "UHZR",
-    // ulax — absolute low user limit
-    "ULAX", "ULAY", "ULAZ", "ULX", "ULY", "ULZ", // ulaxr — relative low user limit
-    "ULAXR", "ULAYR", "ULAZR", "ULXR", "ULYR", "ULZR",
-    // scalar limit-violation flag + special()-posted command/unit fields
-    "LVIO", "SYNC", "INIT", "ZERO", "READ", "SET", "AEGU",
+/// The fields C `monitor()` posts when they moved since `process()` saved
+/// them (tableRecord.c:882-915), the thirteen six-element arrays in their
+/// declared order, then LVIO.
+const MONITOR_FIELDS: [&str; 79] = [
+    "AX", "AY", "AZ", "X", "Y", "Z", "AXRB", "AYRB", "AZRB", "XRB", "YRB", "ZRB", "HLAX", "HLAY",
+    "HLAZ", "HLX", "HLY", "HLZ", "LLAX", "LLAY", "LLAZ", "LLX", "LLY", "LLZ", "M0X", "M0Y", "M1Y",
+    "M2X", "M2Y", "M2Z", "E0X", "E0Y", "E1Y", "E2X", "E2Y", "E2Z", "EAX", "EAY", "EAZ", "EX", "EY",
+    "EZ", "AX0", "AY0", "AZ0", "X0", "Y0", "Z0", "AXL", "AYL", "AZL", "XL", "YL", "ZL", "UHAX",
+    "UHAY", "UHAZ", "UHX", "UHY", "UHZ", "UHAXR", "UHAYR", "UHAZR", "UHXR", "UHYR", "UHZR", "ULAX",
+    "ULAY", "ULAZ", "ULX", "ULY", "ULZ", "ULAXR", "ULAYR", "ULAZR", "ULXR", "ULYR", "ULZR", "LVIO",
 ];
-
-/// What a process cycle posts: `monitor()`'s arrays and LVIO, and the SYNC,
-/// INIT, ZERO or READ `process()` clears (tableRecord.c:449-503, :882-915).
-/// SET and AEGU, last above, post only from `special()`.
-const TABLE_PROCESS_POSTED: &[&str] = TABLE_VALUE_ONLY_FIELDS
-    .split_at(TABLE_VALUE_ONLY_FIELDS.len() - 2)
-    .0;
-static TABLE_PROCESS_POSTED_SET: [epics_base_rs::server::record::FieldIx;
-    TABLE_PROCESS_POSTED.len()] = {
-    let mut set = [epics_base_rs::server::record::FieldIx::UNDECLARED; TABLE_PROCESS_POSTED.len()];
-    let mut i = 0;
-    while i < set.len() {
-        set[i] = epics_base_rs::server::record::declared_field_ix(
-            dbd_generated::TABLE_FIELDS,
-            TABLE_PROCESS_POSTED[i],
-        );
-        i += 1;
-    }
-    set
-};
+static MONITORED: [epics_base_rs::server::record::FieldIx; 79] =
+    epics_base_rs::server::record::declared_set(dbd_generated::TABLE_FIELDS, MONITOR_FIELDS);
 
 /// Angle-class fields for which C `tableRecord.c::get_units` reports the
 /// angular engineering units `aegu` (tableRecord.c:758-768); every other
@@ -2706,6 +2741,175 @@ const TABLE_ANGULAR_UNIT_FIELDS: &[&str] = &[
     "EAY", "EAZ", "HLAX", "HLAY", "HLAZ", "LLAX", "LLAY", "LLAZ", "YANG",
 ];
 
+/// The index of a menu put, as an Enum or a Short.
+fn enum_index(name: &str, value: &EpicsValue) -> CaResult<u16> {
+    match *value {
+        EpicsValue::Enum(v) => Ok(v),
+        EpicsValue::Short(v) => Ok(v as u16),
+        _ => Err(CaError::TypeMismatch(name.into())),
+    }
+}
+
+/// Copy into an `SPC_DBADDR` channel's cells, C's array-row put: from element
+/// 0, truncated to whichever runs out first (`dbAccess.c:1360`).
+fn put_dbaddr_array<'a>(
+    cells: impl Iterator<Item = &'a mut f64>,
+    value: &EpicsValue,
+    name: &str,
+) -> CaResult<()> {
+    let src: &[f64] = match value {
+        EpicsValue::DoubleArray(v) => v.as_slice(),
+        EpicsValue::Double(v) => std::slice::from_ref(v),
+        _ => return Err(CaError::TypeMismatch(name.into())),
+    };
+    for (cell, v) in cells.zip(src.iter()) {
+        *cell = *v;
+    }
+    Ok(())
+}
+
+impl TableRecord {
+    #[inline(always)]
+    fn get_set(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.set as u16))
+    }
+
+    #[inline(always)]
+    fn get_geom(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.geom as u16))
+    }
+
+    #[inline(always)]
+    fn get_aunit(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.aunit as u16))
+    }
+
+    #[inline(always)]
+    fn put_set(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.set = SetMode::from_u16(enum_index(name, &value)?);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_geom(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.geom = Geometry::from_u16(enum_index(name, &value)?);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_aunit(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.aunit = AngleUnit::from_u16(enum_index(name, &value)?);
+        Ok(())
+    }
+
+    // The eight `special(SPC_DBADDR)` fields. `tableRecord.dbd` declares each
+    // `DBF_NOACCESS` and C's `cvt_dbaddr` (`tableRecord.c:727-745`) supplies
+    // the real channel: the two matrices flatten row-major to nine
+    // `DBF_DOUBLE` elements (`paddr->pfield = ptbl->a[0]`, `no_elements = 9`)
+    // and each pivot point serves three. Serving the array here IS the
+    // redirect — an array `EpicsValue` already carries the element type
+    // `cvt_dbaddr` sets and the count it reports, so no separate
+    // `Special::DbAddr` path is needed for the value.
+    #[inline(always)]
+    fn get_a(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.a.concat().into()))
+    }
+
+    #[inline(always)]
+    fn get_b(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.b.concat().into()))
+    }
+
+    #[inline(always)]
+    fn get_pp0(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.pp0.to_vec().into()))
+    }
+
+    #[inline(always)]
+    fn get_pp1(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.pp1.to_vec().into()))
+    }
+
+    #[inline(always)]
+    fn get_pp2(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.pp2.to_vec().into()))
+    }
+
+    #[inline(always)]
+    fn get_ppo0(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.ppo0.to_vec().into()))
+    }
+
+    #[inline(always)]
+    fn get_ppo1(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.ppo1.to_vec().into()))
+    }
+
+    #[inline(always)]
+    fn get_ppo2(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.ppo2.to_vec().into()))
+    }
+
+    // The write half of the eight `special(SPC_DBADDR)` fields, the same
+    // channels their `get` hooks serve. `tableRecord.dbd:828-883` declares
+    // each of them `DBF_NOACCESS` and `cvt_dbaddr` (`tableRecord.c:727-745`)
+    // redirects the channel to the record's own storage, so the put is an
+    // ordinary array write into that memory:
+    //
+    //   - `dbAccess.c:1350` sends a put to an `SPC_DBADDR` field down the ARRAY
+    //     row whatever its element count is, so a one-element put writes
+    //     element 0 rather than taking the scalar row.
+    //   - `:1360` truncates to the channel's `no_elements` — 9 for the
+    //     matrices, 3 for a pivot point — and copies from element 0, so a
+    //     short put leaves the tail of the field standing.
+    //   - `tableRecord.c:171-172` defines neither `get_array_info` nor
+    //     `put_array_info`, so there is no offset and no stored count.
+    //   - SPC_DBADDR is 2, below `SPC_MOD` (`special.h:27,33`), and
+    //     `dbPutSpecial` (`dbAccess.c:122-135`) matches none of its three
+    //     sub-100 arms — no `special()` callback runs. The elements land and
+    //     nothing else happens, which is why these hooks recompute nothing.
+    #[inline(always)]
+    fn put_a(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.a.iter_mut().flatten(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_b(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.b.iter_mut().flatten(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_pp0(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.pp0.iter_mut(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_pp1(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.pp1.iter_mut(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_pp2(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.pp2.iter_mut(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_ppo0(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.ppo0.iter_mut(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_ppo1(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.ppo1.iter_mut(), &value, name)
+    }
+
+    #[inline(always)]
+    fn put_ppo2(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        put_dbaddr_array(self.ppo2.iter_mut(), &value, name)
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for TableRecord {
     fn record_type(&self) -> &'static str {
         "table"
@@ -2733,6 +2937,8 @@ impl Record for TableRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         let mut actions = Vec::new();
         self.check_links();
+        self.entry = self.monitored();
+        self.entry_lvio = self.lvio;
         self.lvio = 0;
         self.resume = Resume::default();
 
@@ -2755,9 +2961,11 @@ impl Record for TableRecord {
             self.set_user_hi_rel(&uhaxr);
             self.set_user_lo_rel(&ulaxr);
             self.zero = 0;
+            self.special_posts |= 1 << 3;
         } else if self.read != 0 {
             // --- Read motors (readback done below) ---
             self.read = 0;
+            self.special_posts |= 1 << 4;
         } else if self.sync != 0 {
             self.resume.stage = Stage::Branch { init: false };
         } else if self.init != 0 {
@@ -2903,482 +3111,6 @@ impl Record for TableRecord {
         self.next_write(sv0x, mask, from).into()
     }
 
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VERS" => Some(EpicsValue::Float(self.vers)),
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            "LX" => Some(EpicsValue::Double(self.lx)),
-            "LZ" => Some(EpicsValue::Double(self.lz)),
-            "SX" => Some(EpicsValue::Double(self.sx)),
-            "SY" => Some(EpicsValue::Double(self.sy)),
-            "SZ" => Some(EpicsValue::Double(self.sz)),
-            "RX" => Some(EpicsValue::Double(self.rx)),
-            "RY" => Some(EpicsValue::Double(self.ry)),
-            "RZ" => Some(EpicsValue::Double(self.rz)),
-            "YANG" => Some(EpicsValue::Double(self.yang)),
-            "AX" => Some(EpicsValue::Double(self.ax)),
-            "AY" => Some(EpicsValue::Double(self.ay)),
-            "AZ" => Some(EpicsValue::Double(self.az)),
-            "X" => Some(EpicsValue::Double(self.x)),
-            "Y" => Some(EpicsValue::Double(self.y)),
-            "Z" => Some(EpicsValue::Double(self.z)),
-            "AX0" => Some(EpicsValue::Double(self.ax0)),
-            "AY0" => Some(EpicsValue::Double(self.ay0)),
-            "AZ0" => Some(EpicsValue::Double(self.az0)),
-            "X0" => Some(EpicsValue::Double(self.x0)),
-            "Y0" => Some(EpicsValue::Double(self.y0)),
-            "Z0" => Some(EpicsValue::Double(self.z0)),
-            "AXL" => Some(EpicsValue::Double(self.axl)),
-            "AYL" => Some(EpicsValue::Double(self.ayl)),
-            "AZL" => Some(EpicsValue::Double(self.azl)),
-            "XL" => Some(EpicsValue::Double(self.xl)),
-            "YL" => Some(EpicsValue::Double(self.yl)),
-            "ZL" => Some(EpicsValue::Double(self.zl)),
-            "AXRB" => Some(EpicsValue::Double(self.axrb)),
-            "AYRB" => Some(EpicsValue::Double(self.ayrb)),
-            "AZRB" => Some(EpicsValue::Double(self.azrb)),
-            "XRB" => Some(EpicsValue::Double(self.xrb)),
-            "YRB" => Some(EpicsValue::Double(self.yrb)),
-            "ZRB" => Some(EpicsValue::Double(self.zrb)),
-            "EAX" => Some(EpicsValue::Double(self.eax)),
-            "EAY" => Some(EpicsValue::Double(self.eay)),
-            "EAZ" => Some(EpicsValue::Double(self.eaz)),
-            "EX" => Some(EpicsValue::Double(self.ex)),
-            "EY" => Some(EpicsValue::Double(self.ey)),
-            "EZ" => Some(EpicsValue::Double(self.ez)),
-            "HLAX" => Some(EpicsValue::Double(self.hlax)),
-            "HLAY" => Some(EpicsValue::Double(self.hlay)),
-            "HLAZ" => Some(EpicsValue::Double(self.hlaz)),
-            "HLX" => Some(EpicsValue::Double(self.hlx)),
-            "HLY" => Some(EpicsValue::Double(self.hly)),
-            "HLZ" => Some(EpicsValue::Double(self.hlz)),
-            "LLAX" => Some(EpicsValue::Double(self.llax)),
-            "LLAY" => Some(EpicsValue::Double(self.llay)),
-            "LLAZ" => Some(EpicsValue::Double(self.llaz)),
-            "LLX" => Some(EpicsValue::Double(self.llx)),
-            "LLY" => Some(EpicsValue::Double(self.lly)),
-            "LLZ" => Some(EpicsValue::Double(self.llz)),
-            "UHAX" => Some(EpicsValue::Double(self.uhax)),
-            "UHAY" => Some(EpicsValue::Double(self.uhay)),
-            "UHAZ" => Some(EpicsValue::Double(self.uhaz)),
-            "UHX" => Some(EpicsValue::Double(self.uhx)),
-            "UHY" => Some(EpicsValue::Double(self.uhy)),
-            "UHZ" => Some(EpicsValue::Double(self.uhz)),
-            "ULAX" => Some(EpicsValue::Double(self.ulax)),
-            "ULAY" => Some(EpicsValue::Double(self.ulay)),
-            "ULAZ" => Some(EpicsValue::Double(self.ulaz)),
-            "ULX" => Some(EpicsValue::Double(self.ulx)),
-            "ULY" => Some(EpicsValue::Double(self.uly)),
-            "ULZ" => Some(EpicsValue::Double(self.ulz)),
-            "UHAXR" => Some(EpicsValue::Double(self.uhaxr)),
-            "UHAYR" => Some(EpicsValue::Double(self.uhayr)),
-            "UHAZR" => Some(EpicsValue::Double(self.uhazr)),
-            "UHXR" => Some(EpicsValue::Double(self.uhxr)),
-            "UHYR" => Some(EpicsValue::Double(self.uhyr)),
-            "UHZR" => Some(EpicsValue::Double(self.uhzr)),
-            "ULAXR" => Some(EpicsValue::Double(self.ulaxr)),
-            "ULAYR" => Some(EpicsValue::Double(self.ulayr)),
-            "ULAZR" => Some(EpicsValue::Double(self.ulazr)),
-            "ULXR" => Some(EpicsValue::Double(self.ulxr)),
-            "ULYR" => Some(EpicsValue::Double(self.ulyr)),
-            "ULZR" => Some(EpicsValue::Double(self.ulzr)),
-            "M0XL" => Some(EpicsValue::String(self.m0xl.clone())),
-            "M0YL" => Some(EpicsValue::String(self.m0yl.clone())),
-            "M1YL" => Some(EpicsValue::String(self.m1yl.clone())),
-            "M2XL" => Some(EpicsValue::String(self.m2xl.clone())),
-            "M2YL" => Some(EpicsValue::String(self.m2yl.clone())),
-            "M2ZL" => Some(EpicsValue::String(self.m2zl.clone())),
-            "M0X" => Some(EpicsValue::Double(self.m0x)),
-            "M0Y" => Some(EpicsValue::Double(self.m0y)),
-            "M1Y" => Some(EpicsValue::Double(self.m1y)),
-            "M2X" => Some(EpicsValue::Double(self.m2x)),
-            "M2Y" => Some(EpicsValue::Double(self.m2y)),
-            "M2Z" => Some(EpicsValue::Double(self.m2z)),
-            "R0XI" => Some(EpicsValue::String(self.r0xi.clone())),
-            "R0YI" => Some(EpicsValue::String(self.r0yi.clone())),
-            "R1YI" => Some(EpicsValue::String(self.r1yi.clone())),
-            "R2XI" => Some(EpicsValue::String(self.r2xi.clone())),
-            "R2YI" => Some(EpicsValue::String(self.r2yi.clone())),
-            "R2ZI" => Some(EpicsValue::String(self.r2zi.clone())),
-            "R0X" => Some(EpicsValue::Double(self.r0x)),
-            "R0Y" => Some(EpicsValue::Double(self.r0y)),
-            "R1Y" => Some(EpicsValue::Double(self.r1y)),
-            "R2X" => Some(EpicsValue::Double(self.r2x)),
-            "R2Y" => Some(EpicsValue::Double(self.r2y)),
-            "R2Z" => Some(EpicsValue::Double(self.r2z)),
-            "E0XI" => Some(EpicsValue::String(self.e0xi.clone())),
-            "E0YI" => Some(EpicsValue::String(self.e0yi.clone())),
-            "E1YI" => Some(EpicsValue::String(self.e1yi.clone())),
-            "E2XI" => Some(EpicsValue::String(self.e2xi.clone())),
-            "E2YI" => Some(EpicsValue::String(self.e2yi.clone())),
-            "E2ZI" => Some(EpicsValue::String(self.e2zi.clone())),
-            "E0X" => Some(EpicsValue::Double(self.e0x)),
-            "E0Y" => Some(EpicsValue::Double(self.e0y)),
-            "E1Y" => Some(EpicsValue::Double(self.e1y)),
-            "E2X" => Some(EpicsValue::Double(self.e2x)),
-            "E2Y" => Some(EpicsValue::Double(self.e2y)),
-            "E2Z" => Some(EpicsValue::Double(self.e2z)),
-            "V0XL" => Some(EpicsValue::String(self.v0xl.clone())),
-            "V0YL" => Some(EpicsValue::String(self.v0yl.clone())),
-            "V1YL" => Some(EpicsValue::String(self.v1yl.clone())),
-            "V2XL" => Some(EpicsValue::String(self.v2xl.clone())),
-            "V2YL" => Some(EpicsValue::String(self.v2yl.clone())),
-            "V2ZL" => Some(EpicsValue::String(self.v2zl.clone())),
-            "V0X" => Some(EpicsValue::Double(self.v0x)),
-            "V0Y" => Some(EpicsValue::Double(self.v0y)),
-            "V1Y" => Some(EpicsValue::Double(self.v1y)),
-            "V2X" => Some(EpicsValue::Double(self.v2x)),
-            "V2Y" => Some(EpicsValue::Double(self.v2y)),
-            "V2Z" => Some(EpicsValue::Double(self.v2z)),
-            "V0XI" => Some(EpicsValue::String(self.v0xi.clone())),
-            "V0YI" => Some(EpicsValue::String(self.v0yi.clone())),
-            "V1YI" => Some(EpicsValue::String(self.v1yi.clone())),
-            "V2XI" => Some(EpicsValue::String(self.v2xi.clone())),
-            "V2YI" => Some(EpicsValue::String(self.v2yi.clone())),
-            "V2ZI" => Some(EpicsValue::String(self.v2zi.clone())),
-            "H0XL" => Some(EpicsValue::String(self.h0xl.clone())),
-            "H0YL" => Some(EpicsValue::String(self.h0yl.clone())),
-            "H1YL" => Some(EpicsValue::String(self.h1yl.clone())),
-            "H2XL" => Some(EpicsValue::String(self.h2xl.clone())),
-            "H2YL" => Some(EpicsValue::String(self.h2yl.clone())),
-            "H2ZL" => Some(EpicsValue::String(self.h2zl.clone())),
-            "H0X" => Some(EpicsValue::Double(self.h0x)),
-            "H0Y" => Some(EpicsValue::Double(self.h0y)),
-            "H1Y" => Some(EpicsValue::Double(self.h1y)),
-            "H2X" => Some(EpicsValue::Double(self.h2x)),
-            "H2Y" => Some(EpicsValue::Double(self.h2y)),
-            "H2Z" => Some(EpicsValue::Double(self.h2z)),
-            "L0XL" => Some(EpicsValue::String(self.l0xl.clone())),
-            "L0YL" => Some(EpicsValue::String(self.l0yl.clone())),
-            "L1YL" => Some(EpicsValue::String(self.l1yl.clone())),
-            "L2XL" => Some(EpicsValue::String(self.l2xl.clone())),
-            "L2YL" => Some(EpicsValue::String(self.l2yl.clone())),
-            "L2ZL" => Some(EpicsValue::String(self.l2zl.clone())),
-            "L0X" => Some(EpicsValue::Double(self.l0x)),
-            "L0Y" => Some(EpicsValue::Double(self.l0y)),
-            "L1Y" => Some(EpicsValue::Double(self.l1y)),
-            "L2X" => Some(EpicsValue::Double(self.l2x)),
-            "L2Y" => Some(EpicsValue::Double(self.l2y)),
-            "L2Z" => Some(EpicsValue::Double(self.l2z)),
-            "INIT" => Some(EpicsValue::Short(self.init)),
-            "ZERO" => Some(EpicsValue::Short(self.zero)),
-            "SYNC" => Some(EpicsValue::Short(self.sync)),
-            "READ" => Some(EpicsValue::Short(self.read)),
-            "SET" => Some(EpicsValue::Enum(self.set as u16)),
-            "SSET" => Some(EpicsValue::Short(self.sset)),
-            "SUSE" => Some(EpicsValue::Short(self.suse)),
-            "LVIO" => Some(EpicsValue::Short(self.lvio)),
-            "LEGU" => Some(EpicsValue::String(self.legu.clone())),
-            "AEGU" => Some(EpicsValue::String(self.aegu.clone())),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            "MMAP" => Some(EpicsValue::ULong(self.mmap)),
-            "GEOM" => Some(EpicsValue::Enum(self.geom as u16)),
-            "TORAD" => Some(EpicsValue::Double(self.torad)),
-            "AUNIT" => Some(EpicsValue::Enum(self.aunit as u16)),
-            // The eight `special(SPC_DBADDR)` fields. `tableRecord.dbd`
-            // declares each `DBF_NOACCESS` and C's `cvt_dbaddr`
-            // (`tableRecord.c:727-745`) supplies the real channel: the two
-            // matrices flatten row-major to nine `DBF_DOUBLE` elements
-            // (`paddr->pfield = ptbl->a[0]`, `no_elements = 9`) and each
-            // pivot point serves three. Serving the array here IS the
-            // redirect — an array `EpicsValue` already carries the element
-            // type `cvt_dbaddr` sets and the count it reports, so no
-            // separate `Special::DbAddr` path is needed for the value.
-            "A" => Some(EpicsValue::DoubleArray(self.a.concat().into())),
-            "B" => Some(EpicsValue::DoubleArray(self.b.concat().into())),
-            "PP0" => Some(EpicsValue::DoubleArray(self.pp0.to_vec().into())),
-            "PP1" => Some(EpicsValue::DoubleArray(self.pp1.to_vec().into())),
-            "PP2" => Some(EpicsValue::DoubleArray(self.pp2.to_vec().into())),
-            "PPO0" => Some(EpicsValue::DoubleArray(self.ppo0.to_vec().into())),
-            "PPO1" => Some(EpicsValue::DoubleArray(self.ppo1.to_vec().into())),
-            "PPO2" => Some(EpicsValue::DoubleArray(self.ppo2.to_vec().into())),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        macro_rules! put_double {
-            ($field:expr) => {
-                match value {
-                    EpicsValue::Double(v) => {
-                        $field = v;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                }
-            };
-        }
-        macro_rules! put_short {
-            ($field:expr) => {
-                match value {
-                    EpicsValue::Short(v) => {
-                        $field = v;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                }
-            };
-        }
-        // Byte-faithful put for the DBF_STRING display fields (LEGU/AEGU) and
-        // the motor link fields alike: C keeps both as the bytes given.
-        macro_rules! put_pvstring {
-            ($field:expr) => {
-                match value {
-                    EpicsValue::String(v) => {
-                        $field = v;
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                }
-            };
-        }
-        // Copy into an `SPC_DBADDR` channel's cells, C's array-row put: from
-        // element 0, truncated to whichever runs out first (`dbAccess.c:1360`).
-        macro_rules! put_dbaddr_array {
-            ($cells:expr) => {{
-                let src: &[f64] = match value {
-                    EpicsValue::DoubleArray(ref v) => v.as_slice(),
-                    EpicsValue::Double(ref v) => std::slice::from_ref(v),
-                    _ => return Err(CaError::TypeMismatch(name.into())),
-                };
-                for (cell, v) in $cells.zip(src.iter()) {
-                    *cell = *v;
-                }
-                Ok(())
-            }};
-        }
-        macro_rules! put_enum {
-            ($field:expr, $conv:expr) => {
-                match value {
-                    EpicsValue::Enum(v) => {
-                        $field = $conv(v);
-                        Ok(())
-                    }
-                    EpicsValue::Short(v) => {
-                        $field = $conv(v as u16);
-                        Ok(())
-                    }
-                    _ => Err(CaError::TypeMismatch(name.into())),
-                }
-            };
-        }
-
-        match name {
-            "VERS" => match value {
-                EpicsValue::Float(v) => {
-                    self.vers = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AXL" => put_double!(self.axl),
-            "AYL" => put_double!(self.ayl),
-            "AZL" => put_double!(self.azl),
-            "XL" => put_double!(self.xl),
-            "YL" => put_double!(self.yl),
-            "ZL" => put_double!(self.zl),
-            "AXRB" => put_double!(self.axrb),
-            "AYRB" => put_double!(self.ayrb),
-            "AZRB" => put_double!(self.azrb),
-            "XRB" => put_double!(self.xrb),
-            "YRB" => put_double!(self.yrb),
-            "ZRB" => put_double!(self.zrb),
-            "EAX" => put_double!(self.eax),
-            "EAY" => put_double!(self.eay),
-            "EAZ" => put_double!(self.eaz),
-            "EX" => put_double!(self.ex),
-            "EY" => put_double!(self.ey),
-            "EZ" => put_double!(self.ez),
-            "HLAX" => put_double!(self.hlax),
-            "HLAY" => put_double!(self.hlay),
-            "HLAZ" => put_double!(self.hlaz),
-            "HLX" => put_double!(self.hlx),
-            "HLY" => put_double!(self.hly),
-            "HLZ" => put_double!(self.hlz),
-            "LLAX" => put_double!(self.llax),
-            "LLAY" => put_double!(self.llay),
-            "LLAZ" => put_double!(self.llaz),
-            "LLX" => put_double!(self.llx),
-            "LLY" => put_double!(self.lly),
-            "LLZ" => put_double!(self.llz),
-            "TORAD" => put_double!(self.torad),
-            "LVIO" => put_short!(self.lvio),
-            "MMAP" => match value {
-                EpicsValue::ULong(v) => {
-                    self.mmap = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "M0X" => put_double!(self.m0x),
-            "M0Y" => put_double!(self.m0y),
-            "M1Y" => put_double!(self.m1y),
-            "M2X" => put_double!(self.m2x),
-            "M2Y" => put_double!(self.m2y),
-            "M2Z" => put_double!(self.m2z),
-            "R0X" => put_double!(self.r0x),
-            "R0Y" => put_double!(self.r0y),
-            "R1Y" => put_double!(self.r1y),
-            "R2X" => put_double!(self.r2x),
-            "R2Y" => put_double!(self.r2y),
-            "R2Z" => put_double!(self.r2z),
-            "E0X" => put_double!(self.e0x),
-            "E0Y" => put_double!(self.e0y),
-            "E1Y" => put_double!(self.e1y),
-            "E2X" => put_double!(self.e2x),
-            "E2Y" => put_double!(self.e2y),
-            "E2Z" => put_double!(self.e2z),
-            "V0X" => put_double!(self.v0x),
-            "V0Y" => put_double!(self.v0y),
-            "V1Y" => put_double!(self.v1y),
-            "V2X" => put_double!(self.v2x),
-            "V2Y" => put_double!(self.v2y),
-            "V2Z" => put_double!(self.v2z),
-            "H0X" => put_double!(self.h0x),
-            "H0Y" => put_double!(self.h0y),
-            "H1Y" => put_double!(self.h1y),
-            "H2X" => put_double!(self.h2x),
-            "H2Y" => put_double!(self.h2y),
-            "H2Z" => put_double!(self.h2z),
-            "L0X" => put_double!(self.l0x),
-            "L0Y" => put_double!(self.l0y),
-            "L1Y" => put_double!(self.l1y),
-            "L2X" => put_double!(self.l2x),
-            "L2Y" => put_double!(self.l2y),
-            "L2Z" => put_double!(self.l2z),
-
-            "VAL" => put_double!(self.val),
-            "LX" => put_double!(self.lx),
-            "LZ" => put_double!(self.lz),
-            "SX" => put_double!(self.sx),
-            "SY" => put_double!(self.sy),
-            "SZ" => put_double!(self.sz),
-            "RX" => put_double!(self.rx),
-            "RY" => put_double!(self.ry),
-            "RZ" => put_double!(self.rz),
-            "YANG" => put_double!(self.yang),
-            "AX" => put_double!(self.ax),
-            "AY" => put_double!(self.ay),
-            "AZ" => put_double!(self.az),
-            "X" => put_double!(self.x),
-            "Y" => put_double!(self.y),
-            "Z" => put_double!(self.z),
-            "AX0" => put_double!(self.ax0),
-            "AY0" => put_double!(self.ay0),
-            "AZ0" => put_double!(self.az0),
-            "X0" => put_double!(self.x0),
-            "Y0" => put_double!(self.y0),
-            "Z0" => put_double!(self.z0),
-            "UHAX" => put_double!(self.uhax),
-            "UHAY" => put_double!(self.uhay),
-            "UHAZ" => put_double!(self.uhaz),
-            "UHX" => put_double!(self.uhx),
-            "UHY" => put_double!(self.uhy),
-            "UHZ" => put_double!(self.uhz),
-            "ULAX" => put_double!(self.ulax),
-            "ULAY" => put_double!(self.ulay),
-            "ULAZ" => put_double!(self.ulaz),
-            "ULX" => put_double!(self.ulx),
-            "ULY" => put_double!(self.uly),
-            "ULZ" => put_double!(self.ulz),
-            "UHAXR" => put_double!(self.uhaxr),
-            "UHAYR" => put_double!(self.uhayr),
-            "UHAZR" => put_double!(self.uhazr),
-            "UHXR" => put_double!(self.uhxr),
-            "UHYR" => put_double!(self.uhyr),
-            "UHZR" => put_double!(self.uhzr),
-            "ULAXR" => put_double!(self.ulaxr),
-            "ULAYR" => put_double!(self.ulayr),
-            "ULAZR" => put_double!(self.ulazr),
-            "ULXR" => put_double!(self.ulxr),
-            "ULYR" => put_double!(self.ulyr),
-            "ULZR" => put_double!(self.ulzr),
-            "M0XL" => put_pvstring!(self.m0xl),
-            "M0YL" => put_pvstring!(self.m0yl),
-            "M1YL" => put_pvstring!(self.m1yl),
-            "M2XL" => put_pvstring!(self.m2xl),
-            "M2YL" => put_pvstring!(self.m2yl),
-            "M2ZL" => put_pvstring!(self.m2zl),
-            "R0XI" => put_pvstring!(self.r0xi),
-            "R0YI" => put_pvstring!(self.r0yi),
-            "R1YI" => put_pvstring!(self.r1yi),
-            "R2XI" => put_pvstring!(self.r2xi),
-            "R2YI" => put_pvstring!(self.r2yi),
-            "R2ZI" => put_pvstring!(self.r2zi),
-            "E0XI" => put_pvstring!(self.e0xi),
-            "E0YI" => put_pvstring!(self.e0yi),
-            "E1YI" => put_pvstring!(self.e1yi),
-            "E2XI" => put_pvstring!(self.e2xi),
-            "E2YI" => put_pvstring!(self.e2yi),
-            "E2ZI" => put_pvstring!(self.e2zi),
-            "V0XL" => put_pvstring!(self.v0xl),
-            "V0YL" => put_pvstring!(self.v0yl),
-            "V1YL" => put_pvstring!(self.v1yl),
-            "V2XL" => put_pvstring!(self.v2xl),
-            "V2YL" => put_pvstring!(self.v2yl),
-            "V2ZL" => put_pvstring!(self.v2zl),
-            "V0XI" => put_pvstring!(self.v0xi),
-            "V0YI" => put_pvstring!(self.v0yi),
-            "V1YI" => put_pvstring!(self.v1yi),
-            "V2XI" => put_pvstring!(self.v2xi),
-            "V2YI" => put_pvstring!(self.v2yi),
-            "V2ZI" => put_pvstring!(self.v2zi),
-            "H0XL" => put_pvstring!(self.h0xl),
-            "H0YL" => put_pvstring!(self.h0yl),
-            "H1YL" => put_pvstring!(self.h1yl),
-            "H2XL" => put_pvstring!(self.h2xl),
-            "H2YL" => put_pvstring!(self.h2yl),
-            "H2ZL" => put_pvstring!(self.h2zl),
-            "L0XL" => put_pvstring!(self.l0xl),
-            "L0YL" => put_pvstring!(self.l0yl),
-            "L1YL" => put_pvstring!(self.l1yl),
-            "L2XL" => put_pvstring!(self.l2xl),
-            "L2YL" => put_pvstring!(self.l2yl),
-            "L2ZL" => put_pvstring!(self.l2zl),
-            "INIT" => put_short!(self.init),
-            "ZERO" => put_short!(self.zero),
-            "SYNC" => put_short!(self.sync),
-            "READ" => put_short!(self.read),
-            "SET" => put_enum!(self.set, SetMode::from_u16),
-            "SSET" => put_short!(self.sset),
-            "SUSE" => put_short!(self.suse),
-            "LEGU" => put_pvstring!(self.legu),
-            "AEGU" => put_pvstring!(self.aegu),
-            "PREC" => put_short!(self.prec),
-            "GEOM" => put_enum!(self.geom, Geometry::from_u16),
-            "AUNIT" => put_enum!(self.aunit, AngleUnit::from_u16),
-            // The write half of the eight `special(SPC_DBADDR)` fields, the
-            // same channels `get_field` serves above. `tableRecord.dbd:828-883`
-            // declares each of them `DBF_NOACCESS` and `cvt_dbaddr`
-            // (`tableRecord.c:727-745`) redirects the channel to the record's
-            // own storage, so the put is an ordinary array write into that
-            // memory:
-            //
-            //   - `dbAccess.c:1350` sends a put to an `SPC_DBADDR` field down
-            //     the ARRAY row whatever its element count is, so a one-element
-            //     put writes element 0 rather than taking the scalar row.
-            //   - `:1360` truncates to the channel's `no_elements` — 9 for the
-            //     matrices, 3 for a pivot point — and copies from element 0, so
-            //     a short put leaves the tail of the field standing.
-            //   - `tableRecord.c:171-172` defines neither `get_array_info` nor
-            //     `put_array_info`, so there is no offset and no stored count.
-            //   - SPC_DBADDR is 2, below `SPC_MOD` (`special.h:27,33`), and
-            //     `dbPutSpecial` (`dbAccess.c:122-135`) matches none of its
-            //     three sub-100 arms — no `special()` callback runs. The
-            //     elements land and nothing else happens, which is why these
-            //     arms recompute nothing.
-            "A" => put_dbaddr_array!(self.a.iter_mut().flatten()),
-            "B" => put_dbaddr_array!(self.b.iter_mut().flatten()),
-            "PP0" => put_dbaddr_array!(self.pp0.iter_mut()),
-            "PP1" => put_dbaddr_array!(self.pp1.iter_mut()),
-            "PP2" => put_dbaddr_array!(self.pp2.iter_mut()),
-            "PPO0" => put_dbaddr_array!(self.ppo0.iter_mut()),
-            "PPO1" => put_dbaddr_array!(self.ppo1.iter_mut()),
-            "PPO2" => put_dbaddr_array!(self.ppo2.iter_mut()),
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
-    }
-
     fn on_put(&mut self, field: &str) {
         match field {
             // Geometry parameter changes -> re-initialize
@@ -3518,21 +3250,19 @@ impl Record for TableRecord {
         Some(dbd_generated::TABLE_DBADDR)
     }
 
-    /// C `tableRecord.c` posts every record-internal change with a literal
-    /// `DBE_VALUE` (no `DBE_LOG`); see `TABLE_VALUE_ONLY_FIELDS`.
-    fn value_only_change_fields(&self) -> &'static [&'static str] {
-        TABLE_VALUE_ONLY_FIELDS
-    }
-
-    /// C writes VAL, UDF and the motor readbacks, speeds and limits without
-    /// posting them.
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(&TABLE_PROCESS_POSTED_SET)
+    /// C `monitor()` (tableRecord.c:882-915): each field that moved since
+    /// `process()` saved it, with `recGblResetAlarms | DBE_VALUE`.
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mask = m.alarm_mask() | EventMask::VALUE;
+        self.moved_since_entry(|ix| m.post_ix(ix, mask));
+        let marks = self.take_cycle_posted_fields();
+        m.post_marks(marks, mask);
     }
 
     /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, and
     /// SYNC, INIT, ZERO or READ on its own write, each with a literal
-    /// `DBE_VALUE` (tableRecord.c:658-679).
+    /// `DBE_VALUE` (tableRecord.c:658-679); `process()` posts the one it
+    /// clears (449-503).
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(
             &SPECIAL_POSTS,
@@ -4495,33 +4225,23 @@ mod tests {
     }
 
     #[test]
-    fn test_value_only_change_fields_match_c_dbe_value_posts() {
-        let t = TableRecord::new();
-        let value_only = t.value_only_change_fields();
-
-        // C posts the 13 six-element arrays + LVIO + the six special()-posted
-        // command/unit fields with a literal DBE_VALUE (tableRecord.c:882-915,
-        // :659-690): 13*6 + 1 + 6 = 85 fields.
-        assert_eq!(value_only.len(), 85, "value-only field count");
-
-        // Representatives across every array group + the scalar/special set.
-        for f in [
-            "AX", "Z", "AXRB", "ZRB", "HLAX", "LLZ", "M1Y", "E1Y", "EAX", "EZ", "AX0", "Z0", "AXL",
-            "ZL", "UHAX", "UHZR", "ULAX", "ULZR", "LVIO", "SYNC", "INIT", "ZERO", "READ", "SET",
-            "AEGU",
-        ] {
-            assert!(value_only.contains(&f), "{f} must be value-only");
-        }
-
-        // Every named field must be a real record field — guards against a
-        // typo silently failing to strip the LOG bit.
-        let names: Vec<&str> = t.field_list().iter().map(|fd| fd.name).collect();
-        for f in value_only {
-            assert!(
-                names.contains(f),
-                "value-only field {f} absent from field_list"
-            );
-        }
+    fn test_monitor_posts_what_moved_since_process_entry() {
+        // C monitor() posts each array element and LVIO that differs from
+        // SaveRecordValues' copy, element index outermost
+        // (tableRecord.c:886-915); a NaN never equals its copy.
+        let mut t = TableRecord::new();
+        t.zl = f64::NAN;
+        t.entry = t.monitored();
+        t.entry_lvio = t.lvio;
+        t.ax = 1.0;
+        t.e2z = 2.0;
+        t.lvio = 1;
+        let mut posted = Vec::new();
+        t.moved_since_entry(|ix| {
+            let desc = epics_base_rs::server::record::field_at(dbd_generated::TABLE_FIELDS, ix);
+            posted.push(desc.expect("declared").name);
+        });
+        assert_eq!(posted, ["AX", "E2Z", "ZL", "LVIO"]);
     }
 
     #[test]

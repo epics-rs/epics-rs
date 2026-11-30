@@ -63,7 +63,7 @@
 //! (`processing.rs`, the single IVOA owner shared by every output record), so
 //! it runs AFTER `LsoRecord::process` returns rather than inside it as C's
 //! does. The post still lands on the same cycle as the write because
-//! `Record::monitor_value_changed` compares live and commits `oval`/`olen` at
+//! `LsoRecord`'s `monitor()` compares live and commits `oval`/`olen` at
 //! C's `monitor()` position; the same-cycle boundary is asserted for all five
 //! records that carry the arm in `ivoa_ivov_posts_on_its_own_cycle.rs`.
 

@@ -160,19 +160,3 @@ async fn timestamp_posts_val_and_rval_alone_as_the_oracle_does() {
     assert_eq!(got[1], ALARM, "DBE_ALARM");
     assert_eq!(got[2], LOG, "DBE_LOG");
 }
-
-/// The stream above already matches the oracle without the closed set, so it
-/// cannot see it; this holds the declaration itself.
-#[test]
-fn timestamp_closes_its_cycle_posts_to_val_and_rval() {
-    use epics_base_rs::server::record::Record;
-    assert_eq!(
-        std_rs::TimestampRecord::default().process_posted_fields(),
-        Some(
-            &epics_base_rs::server::record::declared_set(
-                std_rs::records::dbd_generated::TIMESTAMP_FIELDS,
-                ["VAL", "RVAL"],
-            )[..]
-        )
-    );
-}

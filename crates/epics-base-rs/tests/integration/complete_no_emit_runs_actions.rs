@@ -16,12 +16,15 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
 
-/// Each `process()` bumps N, writes it through COUT, marks X and changes Y
-/// without marking it. EMIT selects `Complete` over `CompleteNoEmit`.
+/// Each `process()` bumps N, writes it through COUT, marks X and changes Y,
+/// which only `monitor()` posts. EMIT selects `Complete` over
+/// `CompleteNoEmit`.
 #[derive(Default)]
 struct NoEmitRecord {
     n: f64,
     y: f64,
+    /// The Y `monitor()` last posted.
+    posted_y: f64,
     emit: bool,
     cout: String,
     marked: bool,
@@ -66,8 +69,11 @@ impl Record for NoEmitRecord {
             );
         CycleMarks::of(&X_POST, u128::from(std::mem::take(&mut self.marked)))
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["X"]
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        if self.y != self.posted_y {
+            m.post_named("Y", EventMask::VALUE | EventMask::LOG);
+            self.posted_y = self.y;
+        }
     }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         match name {
@@ -186,7 +192,7 @@ fn stamp_and_alarm(db: &PvDatabase) -> (u16, u16, epics_base_rs::types::WallTime
 }
 
 /// `scalerRecord.c:470`: a non-idle cycle runs no stamp and no alarm reset,
-/// so the init UDF/INVALID survives it on either dispatch path; the
+/// so the init UDF/INVALID survives it; the
 /// completing cycle is what commits and stamps.
 #[epics_macros_rs::epics_test]
 async fn a_no_emit_cycle_leaves_the_stamp_and_the_alarm() {
@@ -195,12 +201,6 @@ async fn a_no_emit_cycle_leaves_the_stamp_and_the_alarm() {
     assert_eq!((init.0, init.1), (17, 3), "init UDF/INVALID");
     cycle(&mut ioc).await;
     assert_eq!(stamp_and_alarm(&ioc.db), init, "engine path");
-    {
-        let rec = ioc.db.get_record("N").unwrap();
-        rec.write().process_local().unwrap();
-    }
-    assert_eq!(stamp_and_alarm(&ioc.db), init, "process_local");
-    assert_eq!(count(&mut ioc.x), 1, "process_local posts the mark too");
 
     ioc.db
         .put_record_field_from_ca("N", "EMIT", EpicsValue::Short(1))

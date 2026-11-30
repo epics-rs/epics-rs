@@ -792,8 +792,7 @@ async fn test_mss_propagates_amsg_only_change_posts_amsg_event() {
         .await
         .unwrap();
 
-    // Now subscribe to AMSG with ALARM mask AFTER cycle 1, so
-    // last_posted seeds at "msg1".
+    // Now subscribe to AMSG with ALARM mask AFTER cycle 1.
     let mut amsg_rx = {
         let rec = db.get_record("DST_AMSG").unwrap();
         let mut inst = rec.write();
@@ -904,7 +903,7 @@ async fn test_record_posts_carry_per_event_dbe_mask() {
         event.mask()
     );
 
-    // Subscribe AMSG after cycle 1 so last_posted seeds at "msg1".
+    // Subscribe AMSG after cycle 1.
     let mut amsg_rx = {
         let rec = db.get_record("DST_MASK").unwrap();
         let mut inst = rec.write();
@@ -982,7 +981,7 @@ async fn test_process_cycle_posts_no_udf_event() {
     }
     .expect("UDF subscription must be accepted");
 
-    // Foreign-process path — `process_record` → `process_local`.
+    // Foreign-process path — `process_record`.
     db.process_record("UDF_REC").await.unwrap();
     {
         let rec = db.get_record("UDF_REC").unwrap();
@@ -994,7 +993,7 @@ async fn test_process_cycle_posts_no_udf_event() {
     }
     assert!(
         udf_rx.try_recv().is_err(),
-        "process_local must post no .UDF event — C posts UDF from no monitor()"
+        "process_record must post no .UDF event — C posts UDF from no monitor()"
     );
 
     // The link/scan path (`process_record_with_links`) — the same rule.
@@ -3305,8 +3304,8 @@ async fn test_complete_async_record() {
 
 /// Defect 1 regression: the async-completion path
 /// (`complete_async_record_inner`) must post SEVR/STAT/AMSG with
-/// their per-field C masks — exactly like the synchronous path and
-/// `process_local` — not collapse them onto one record-wide mask.
+/// their per-field C masks — exactly like the synchronous path — not
+/// collapse them onto one record-wide mask.
 ///
 /// C `recGblResetAlarms` posts SEVR with `DBE_VALUE` only. The pre-fix
 /// async path pushed SEVR into `changed_fields`, which `notify_from_
@@ -5153,7 +5152,11 @@ async fn test_ao_asyn_readback_clears_udf_via_framework() {
     // framework to skip the forward VAL->RVAL convert.
     {
         let mut g = rec.write();
-        assert!(g.record.apply_raw_readback(150), "ao claims the readback");
+        assert_eq!(
+            g.record.apply_raw_readback(150),
+            RawReadback::Applied,
+            "ao claims the readback"
+        );
         g.record.set_device_did_compute(true);
     }
 
@@ -5352,7 +5355,7 @@ async fn test_calc_multi_input_pp_processes_passive_source() {
 }
 
 /// `process_record` (the public direct-process API) fetches input links like
-/// the engine path. It used to call the reduced `process_local`, which fetched
+/// the engine path. It used to call a reduced path that fetched
 /// no INPx, so a direct process of a calc/sub read stale A..U inputs; it now
 /// delegates to the canonical link-fetching engine path.
 #[epics_macros_rs::epics_test]
@@ -7350,52 +7353,49 @@ async fn test_sscn_serves_menu_index_and_65535_sentinel() {
 /// `process()` after `recGblGetTimeStampSimm`, applied across all four
 /// array record types.
 ///
-/// In the Rust port the ordering is structural: every notify path
-/// (main, AsyncPendingNotify, complete_async_record) calls
-/// `apply_timestamp` *before* building the snapshot and invoking
-/// `notify_from_snapshot`. This test pins that contract for all four
-/// `ArrayKind` variants by subscribing to NORD, processing once, and
-/// verifying the delivered MonitorEvent timestamp is fresh.
+/// C compares NORD against its value at `process()` entry
+/// (`waveformRecord.c:127/147`, `aaoRecord.c:156/184`), so each record here
+/// reads a 3-element source through INP (aao: closed-loop DOL) and NORD moves
+/// inside the cycle; the test subscribes to NORD, processes once, and checks
+/// the delivered event's timestamp is fresh.
 #[epics_macros_rs::epics_test]
 async fn test_array_records_nord_monitor_uses_post_process_timestamp() {
+    use epics_base_rs::server::ioc_builder::IocBuilder;
     use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::server::records::waveform::{ArrayKind, WaveformRecord};
     use epics_base_rs::types::{DbFieldType, WallTime};
 
-    for (kind, name) in [
-        (ArrayKind::Waveform, "WF_KIND"),
-        (ArrayKind::Aai, "AAI_KIND"),
-        (ArrayKind::Aao, "AAO_KIND"),
-        (ArrayKind::SubArray, "SUBA_KIND"),
+    let (db, _) = IocBuilder::new()
+        .db_string(
+            r#"
+record(waveform, "SRC") { field(FTVL, "DOUBLE") field(NELM, "10") }
+record(waveform, "WF_KIND") { field(FTVL, "DOUBLE") field(NELM, "10") field(INP, "SRC") }
+record(aai, "AAI_KIND") { field(FTVL, "DOUBLE") field(NELM, "10") field(INP, "SRC") }
+record(aao, "AAO_KIND") {
+  field(FTVL, "DOUBLE") field(NELM, "10") field(OMSL, "closed_loop") field(DOL, "SRC")
+}
+record(subArray, "SUBA_KIND") {
+  field(FTVL, "DOUBLE") field(MALM, "10") field(NELM, "10") field(INDX, "0") field(INP, "SRC")
+}
+"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.put_pv("SRC", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
+        .await
+        .unwrap();
+
+    for (is_sub_array, name) in [
+        (false, "WF_KIND"),
+        (false, "AAI_KIND"),
+        (false, "AAO_KIND"),
+        (true, "SUBA_KIND"),
     ] {
-        let db = PvDatabase::new();
-        db.add_record(name, Box::new(WaveformRecord::with_kind(kind)))
-            .await
-            .unwrap();
-
-        // Configure DOUBLE buffer with NELM=10 — gives the put room
-        // to actually move NORD from 0 → N. For subArray, also set
-        // INDX=0 / MALM=10 so the slice is valid.
-        if let Some(rec) = db.get_record(name) {
-            let mut inst = rec.write();
-            inst.record.put_field("NELM", EpicsValue::Long(10)).unwrap();
-            inst.record
-                .put_field("FTVL", EpicsValue::Short(10))
-                .unwrap();
-            if matches!(kind, ArrayKind::SubArray) {
-                inst.record.put_field("INDX", EpicsValue::Long(0)).unwrap();
-                inst.record.put_field("MALM", EpicsValue::Long(10)).unwrap();
-            }
-        }
-
-        // Wall-clock baseline AFTER record setup; the NORD event
-        // timestamp must be ≥ this value.
+        // Wall-clock baseline; the NORD event timestamp must be ≥ this value.
         let start = WallTime::now();
 
-        // Subscribe to NORD with VALUE mask. add_subscriber seeds
-        // last_posted with the current NORD (=0), so the next
-        // process cycle will treat the 0→N transition as a real
-        // change.
         let mut nord_rx = if let Some(rec) = db.get_record(name) {
             let mut inst = rec.write();
             inst.add_subscriber("NORD", 1, DbFieldType::Long, EventMask::VALUE.bits())
@@ -7405,15 +7405,6 @@ async fn test_array_records_nord_monitor_uses_post_process_timestamp() {
         }
         .unwrap_or_else(|| panic!("NORD subscription must be accepted for {name}"));
 
-        // Stage the new array onto VAL. set_val updates VAL and
-        // implicitly NORD (now =3). Processing applies the
-        // timestamp and posts subscribed-field events.
-        if let Some(rec) = db.get_record(name) {
-            let mut inst = rec.write();
-            inst.record
-                .set_val(EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
-                .unwrap();
-        }
         let mut visited = epics_base_rs::server::database::ProcStack::new();
         db.process_record_with_links(name, &mut visited)
             .await
@@ -7424,19 +7415,20 @@ async fn test_array_records_nord_monitor_uses_post_process_timestamp() {
             .unwrap_or_else(|_| panic!("NORD monitor event must be delivered for {name}"));
         // NORD is DBF_ULONG on waveform/aai/aao and DBF_LONG on subArray
         // (subArrayRecord.dbd.pod:394).
-        let nord_is_3 = match kind {
-            ArrayKind::SubArray => matches!(
+        let nord_is_3 = if is_sub_array {
+            matches!(
                 event.value().as_value().cloned().unwrap(),
                 EpicsValue::Long(3)
-            ),
-            _ => matches!(
+            )
+        } else {
+            matches!(
                 event.value().as_value().cloned().unwrap(),
                 EpicsValue::ULong(3)
-            ),
+            )
         };
         assert!(
             nord_is_3,
-            "{name}: NORD payload should reflect post-set_val length (3), got {:?}",
+            "{name}: NORD payload should reflect the fetched length (3), got {:?}",
             event.value().as_value().cloned().unwrap()
         );
         let ts = event.time();
@@ -7451,27 +7443,20 @@ async fn test_array_records_nord_monitor_uses_post_process_timestamp() {
     }
 }
 
-/// Regression: `complete_async_record_inner`'s subscriber-snapshot loop
-/// previously appended every subscribed non-{VAL,SEVR,STAT,UDF} field
-/// unconditionally — no `last_posted` change check, no `last_posted`
-/// update — while the main path (`process_record_with_links_inner`
-/// L794-820) gates on actual change. The asymmetry meant every
-/// async-completion cycle re-sent every subscribed auxiliary field even
-/// when its value was unchanged, multiplying monitor traffic for
-/// records that pair an async write with a sticky metadata field
-/// subscription.
-///
-/// This test pins the post-fix behaviour for both halves of the gate:
+/// The async completion pass runs the record's `monitor()` as the
+/// synchronous path does (C's `pact` arm reaches the same `monitor()` call),
+/// so an auxiliary field posts exactly when that `monitor()` posts it:
 /// (a) unchanged → no event; (b) changed → event flows through.
 #[epics_macros_rs::epics_test]
 async fn test_complete_async_record_gates_subscribed_field_on_change() {
     use epics_base_rs::server::recgbl::EventMask;
     use epics_base_rs::types::DbFieldType;
 
-    /// An async record with a change-detected auxiliary field. A `dbCommon`
-    /// field will not do: C's `monitor()` posts none of them.
+    /// An async record whose `monitor()` posts an auxiliary field against its
+    /// own last-posted copy, as a C `monitor()` does with its `p*` fields.
     struct AsyncAuxRecord {
         aux: f64,
+        last_aux: f64,
     }
     impl Record for AsyncAuxRecord {
         fn record_type(&self) -> &'static str {
@@ -7479,6 +7464,12 @@ async fn test_complete_async_record_gates_subscribed_field_on_change() {
         }
         fn process(&mut self) -> epics_base_rs::error::CaResult<ProcessOutcome> {
             Ok(ProcessOutcome::async_pending())
+        }
+        fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+            if self.aux != self.last_aux {
+                m.post_named("AUX", EventMask::VALUE | EventMask::LOG);
+                self.last_aux = self.aux;
+            }
         }
         fn get_field(&self, name: &str) -> Option<EpicsValue> {
             match name {
@@ -7509,7 +7500,7 @@ async fn test_complete_async_record_gates_subscribed_field_on_change() {
         }
     }
     // The record changes AUX itself, as device support would: no put path
-    // posts it, so only the cycle's change detection can.
+    // posts it, so only the cycle's `monitor()` can.
     let set_aux = |db: &PvDatabase, v: f64| {
         let rec = db.get_record("ASYNC_GATE").unwrap();
         rec.write()
@@ -7519,9 +7510,15 @@ async fn test_complete_async_record_gates_subscribed_field_on_change() {
     };
 
     let db = PvDatabase::new();
-    db.add_record("ASYNC_GATE", Box::new(AsyncAuxRecord { aux: 1.0 }))
-        .await
-        .unwrap();
+    db.add_record(
+        "ASYNC_GATE",
+        Box::new(AsyncAuxRecord {
+            aux: 1.0,
+            last_aux: 1.0,
+        }),
+    )
+    .await
+    .unwrap();
 
     let mut aux_rx = if let Some(rec) = db.get_record("ASYNC_GATE") {
         let mut inst = rec.write();
@@ -7613,9 +7610,7 @@ async fn test_put_pv_and_post_propagates_nord_side_effect_on_waveform() {
             .unwrap();
     }
 
-    // Subscribe to NORD and VAL separately. add_subscriber seeds
-    // last_posted with current values (NORD=0, VAL=empty array) so
-    // the next change is treated as new.
+    // Subscribe to NORD and VAL separately.
     let (mut nord_rx, mut val_rx) = if let Some(rec) = db.get_record("WF_GW") {
         let mut inst = rec.write();
         let n = inst
@@ -9567,9 +9562,8 @@ async fn test_lsi_mpst_always_posts_value_on_unchanged_cycle() {
 }
 
 /// A `sub` record's registered subroutine must run on the MAIN engine
-/// processing path (SCAN / event / CA-put / FLNK), not only on the by-name
-/// `process_local` path. C `subRecord.c::do_sub` runs the subroutine on
-/// every `process()`. Before the fix the main engine called
+/// processing path (SCAN / event / CA-put / FLNK). C `subRecord.c::do_sub`
+/// runs the subroutine on every `process()`. Before the fix the main engine called
 /// `record.process()` (a no-op for `sub`) without invoking the framework's
 /// `SubroutineFn`, so VAL never updated when the record was scanned.
 #[epics_macros_rs::epics_test]
@@ -9602,7 +9596,7 @@ async fn sub_record_subroutine_runs_on_main_engine_path() {
         inst.subroutine = Some(Arc::new(Subroutine::Plain(sub_fn)));
     }
 
-    // Drive the MAIN engine path (not process_local).
+    // Drive the MAIN engine path.
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("SUBM", &mut visited)
         .await
@@ -9925,7 +9919,7 @@ async fn asub_record_val_is_return_status_and_negative_soft_alarms() {
 /// aSub `EFLG` gates `VALx` output-array monitor posting (C
 /// `aSubRecord.c::monitor`): NEVER suppresses it, ON CHANGE (default) posts on
 /// change, ALWAYS posts every process even when unchanged. Exercised through
-/// the real foreign-process monitor path (`process_record` -> `process_local`).
+/// the real foreign-process monitor path (`process_record`).
 #[epics_macros_rs::epics_test]
 async fn asub_eflg_gates_valx_output_monitor_posting() {
     use epics_base_rs::server::recgbl::EventMask;
@@ -11193,9 +11187,7 @@ fn asub_ftype_menu_fields_load_by_label() {
 
 /// permissive `OVAL`/`OFLG` are `SPC_NOMOD` trackers that C `monitor()`
 /// never posts (`permissiveRecord.c:90-117` posts only `&prec->val` and
-/// `&prec->wflg`). The framework's generic subscribed-field change loop
-/// would otherwise post any changed subscribed field, so the record lists
-/// them in `event_posted_fields()` to exclude them. A `.OVAL`/`.OFLG`
+/// `&prec->wflg`). A `.OVAL`/`.OFLG`
 /// subscriber must therefore receive no change update even though
 /// `process()` updates both trackers every cycle — while VAL and WFLG must
 /// still post on change.
@@ -11211,9 +11203,7 @@ async fn test_permissive_oval_oflg_not_monitor_posted() {
         .unwrap();
 
     let mask = (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits();
-    // Subscribe at baseline (VAL=WFLG=OVAL=OFLG=0); add_subscriber seeds
-    // last_posted to the current value, so the change must be staged AFTER
-    // subscribing to exercise the generic change loop.
+    // Subscribe at baseline (VAL=WFLG=OVAL=OFLG=0), then stage the change.
     let (mut val_rx, mut oval_rx, mut wflg_rx, mut oflg_rx) = {
         let rec = db.get_record("PERM").unwrap();
         let mut inst = rec.write();
@@ -11260,9 +11250,8 @@ async fn test_permissive_oval_oflg_not_monitor_posted() {
 }
 
 /// state `OVAL` is a `SPC_NOMOD` tracker C `monitor()` never posts
-/// (`stateRecord.c:120-129` posts only `&prec->val[0]`). It is excluded
-/// from the generic subscribed-field change loop via `event_posted_fields()`,
-/// so a `.OVAL` subscriber receives no change update even though `process()`
+/// (`stateRecord.c:120-129` posts only `&prec->val[0]`), so a `.OVAL`
+/// subscriber receives no change update even though `process()`
 /// copies VAL into OVAL on change — while VAL must still post on change.
 #[epics_macros_rs::epics_test]
 async fn test_state_oval_not_monitor_posted() {
@@ -11315,24 +11304,19 @@ async fn test_state_oval_not_monitor_posted() {
 /// posts a closed set and compares against the record's own `*_lst` / MARK
 /// state, which the put never touched but the put's post did satisfy.
 ///
-/// The port's put path posted the field but did not advance `last_posted`, so
-/// the NEXT process cycle's generic change-detection loop compared the new
-/// value against the pre-put one, found it "changed", and published a SECOND
-/// event that C never sends. `SVAL` (ai simulation value) is the sample: a
-/// plain, non-`pp(TRUE)`, non-metadata auxiliary field.
+/// `SVAL` (ai simulation value) is the sample: a plain, non-`pp(TRUE)`,
+/// non-metadata auxiliary field.
 #[epics_macros_rs::epics_test]
 async fn test_put_time_post_is_the_only_post_for_that_put() {
     use epics_base_rs::server::recgbl::EventMask;
     use epics_base_rs::types::DbFieldType;
 
-    /// Borrows ai's field declarations and claims no `monitor()` post, so
-    /// the walk change-detects SVAL. This test goes with the walk (M1).
+    /// Borrows ai's field declarations; its `monitor()` is the default, which
+    /// posts VAL alone.
     #[derive(Default, epics_macros_rs::EpicsRecord)]
     #[record(type = "ai", crate_path = "epics_base_rs")]
     struct WalkProbe {
-        #[field(type = "Double")]
         val: f64,
-        #[field(type = "Double")]
         sval: f64,
     }
 
@@ -11361,8 +11345,7 @@ async fn test_put_time_post_is_the_only_post_for_that_put() {
         "the put must post SVAL exactly once"
     );
 
-    // The next process cycle re-reads every subscribed field. SVAL has not
-    // moved since the put published it, so C's `monitor()` sends nothing.
+    // The next process cycle: C's `monitor()` posts no SVAL.
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("PUTPOST", &mut visited)
         .await
@@ -11371,21 +11354,4 @@ async fn test_put_time_post_is_the_only_post_for_that_put() {
         sval_rx.try_recv().is_err(),
         "process must NOT re-post a field the put already published"
     );
-
-    // The change detector is still live: a value that moves without a post
-    // still publishes on the next cycle.
-    {
-        let rec = db.get_record("PUTPOST").expect("record exists");
-        let mut inst = rec.write();
-        inst.record
-            .put_field("SVAL", EpicsValue::Double(9.0))
-            .unwrap();
-    }
-    let mut visited = epics_base_rs::server::database::ProcStack::new();
-    db.process_record_with_links("PUTPOST", &mut visited)
-        .await
-        .unwrap();
-    sval_rx
-        .try_recv()
-        .expect("an unposted SVAL change must still publish on the next cycle");
 }

@@ -39,7 +39,8 @@
 //! C compares strings, never a `to_f64()` deadband. The port emitted one VAL
 //! event per subscriber per cycle for all three.
 
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{ProcStack, PvDatabase};
+use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::stringin::StringinRecord;
@@ -50,104 +51,89 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 const ALWAYS: i16 = 1;
 
 // ---------------------------------------------------------------------------
-// The gate itself, at the record boundary the framework consumes.
+// The gate itself, per cycle.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn stringin_monitor_gate_only_on_change() {
-    let mut rec = StringinRecord::new("hello");
+/// What a `DBE_VALUE` and a `DBE_LOG` subscriber of `S.VAL` each receive from
+/// one cycle per step: a put of the step's string, which processes the
+/// record, or with `None` a scan pass.
+async fn val_events(rec: Box<dyn Record>, steps: &[Option<&str>]) -> Vec<(usize, usize)> {
+    let db = PvDatabase::new();
+    db.add_record("S", rec).await.unwrap();
+    let (mut value, mut log) = {
+        let inst = db.get_record("S").unwrap();
+        let mut inst = inst.write();
+        let mut sub = |sid, mask: EventMask| {
+            inst.add_subscriber("VAL", sid, DbFieldType::String, mask.bits())
+                .unwrap()
+        };
+        (sub(1, EventMask::VALUE), sub(2, EventMask::LOG))
+    };
+    let mut cycles = Vec::new();
+    for step in steps {
+        match step {
+            Some(val) => {
+                db.put_record_field_from_ca("S", "VAL", EpicsValue::String((*val).into()))
+                    .await
+                    .unwrap();
+            }
+            None => db
+                .process_record_with_links("S", &mut ProcStack::new())
+                .await
+                .unwrap(),
+        }
+        let drain = |rx: &mut EventReader| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        cycles.push((drain(&mut value), drain(&mut log)));
+    }
+    cycles
+}
 
-    rec.process().unwrap();
+#[epics_macros_rs::epics_test]
+async fn stringin_monitor_gate_only_on_change() {
+    let rec = StringinRecord::new("hello");
     assert_eq!(
-        rec.monitor_value_changed(),
-        Some(true),
-        "first cycle: OVAL was empty, VAL is \"hello\" — strncmp differs"
-    );
-    rec.process().unwrap();
-    assert_eq!(
-        rec.monitor_value_changed(),
-        Some(false),
-        "second cycle: OVAL == VAL — C posts nothing"
-    );
-
-    rec.put_field("VAL", EpicsValue::String("world".into()))
-        .unwrap();
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(true), "hello -> world");
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(false), "unchanged again");
-
-    assert!(
-        !rec.uses_monitor_deadband(),
-        "a string has no MDEL/ADEL deadband: the analog owner must not see it"
+        val_events(Box::new(rec), &[None, Some("world"), None]).await,
+        [(0, 0), (1, 1), (0, 0)],
+        "init seeds OVAL; hello -> world is the one strncmp change"
     );
 }
 
 /// The secondary defect: a numeric-LOOKING string went through the analog
 /// deadband, where `"12"` and `"12.0"` compare equal. C's `strncmp` sees a
 /// change; `to_f64()` does not.
-#[test]
-fn stringin_numeric_looking_value_is_compared_as_a_string() {
-    let mut rec = StringinRecord::new("12");
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(true));
-    rec.process().unwrap();
+#[epics_macros_rs::epics_test]
+async fn stringin_numeric_looking_value_is_compared_as_a_string() {
+    let rec = StringinRecord::new("12");
     assert_eq!(
-        rec.monitor_value_changed(),
-        Some(false),
-        "\"12\" unchanged — the oracle's T:SIN posts nothing after connect"
-    );
-
-    rec.put_field("VAL", EpicsValue::String("12.0".into()))
-        .unwrap();
-    rec.process().unwrap();
-    assert_eq!(
-        rec.monitor_value_changed(),
-        Some(true),
+        val_events(Box::new(rec), &[None, Some("12.0")]).await,
+        [(0, 0), (1, 1)],
         "\"12\" -> \"12.0\" is a strncmp change, whatever the MDEL deadband would say"
     );
 }
 
-#[test]
-fn stringin_mpst_apst_always_override_the_change_gate() {
-    let mut rec = StringinRecord::new("hello");
-    assert_eq!(
-        rec.monitor_always_post(),
-        (false, false),
-        "default MPST/APST are On Change"
-    );
-
-    rec.put_field("MPST", EpicsValue::Short(ALWAYS)).unwrap();
-    assert_eq!(
-        rec.monitor_always_post(),
-        (true, false),
-        "MPST=Always OR-adds DBE_VALUE on an unchanged cycle"
-    );
-    rec.put_field("APST", EpicsValue::Short(ALWAYS)).unwrap();
-    assert_eq!(
-        rec.monitor_always_post(),
-        (true, true),
-        "APST=Always OR-adds DBE_LOG"
-    );
+#[epics_macros_rs::epics_test]
+async fn stringin_mpst_apst_always_override_the_change_gate() {
+    for (field, want) in [("MPST", (1, 0)), ("APST", (0, 1))] {
+        let mut rec = StringinRecord::new("hello");
+        rec.put_field(field, EpicsValue::Short(ALWAYS)).unwrap();
+        assert_eq!(
+            val_events(Box::new(rec), &[None, None]).await,
+            [want, want],
+            "{field}=Always adds its class on an unchanged cycle"
+        );
+    }
 }
 
-#[test]
-fn stringout_monitor_gate_only_on_change() {
+#[epics_macros_rs::epics_test]
+async fn stringout_monitor_gate_only_on_change() {
+    let rec = StringoutRecord::new("hello");
+    assert_eq!(
+        val_events(Box::new(rec), &[None, Some("world"), None]).await,
+        [(0, 0), (1, 1), (0, 0)]
+    );
     let mut rec = StringoutRecord::new("hello");
-
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(true));
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(false));
-
-    rec.put_field("VAL", EpicsValue::String("world".into()))
-        .unwrap();
-    rec.process().unwrap();
-    assert_eq!(rec.monitor_value_changed(), Some(true));
-
-    assert!(!rec.uses_monitor_deadband());
     rec.put_field("MPST", EpicsValue::Short(ALWAYS)).unwrap();
-    assert_eq!(rec.monitor_always_post(), (true, false));
+    assert_eq!(val_events(Box::new(rec), &[None]).await, [(1, 0)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +167,7 @@ async fn cycles_posted(mpst: i16, name: &str) -> usize {
     // Six scan cycles with VAL never written — the oracle's 6 s window.
     let mut events = 0;
     for _ in 0..6 {
-        let mut visited = epics_base_rs::server::database::ProcStack::new();
+        let mut visited = ProcStack::new();
         db.process_record_with_links(name, &mut visited)
             .await
             .unwrap();

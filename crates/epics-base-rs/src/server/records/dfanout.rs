@@ -1,6 +1,7 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::EpicsValue;
 use crate::types::PvString;
 
@@ -12,8 +13,12 @@ const DFANOUT_SELM_CHOICES: &[&str] = &["All", "Specified", "Mask"];
 /// (OUTA..OUTP) selected by SELM/SELN. Manual `Record` impl so the
 /// analog limit alarms, MDEL/ADEL deadband and UDF check from C
 /// `dfanoutRecord.c` are available (the derive macro provided none).
+#[derive(RecordFields)]
+#[record(type = "dfanout", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct DfanoutRecord {
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub val: f64,
+    #[field(accept(Enum), get = Self::get_selm)]
     pub selm: i16,
     /// Link selection. C declares SELN as `DBF_USHORT`
     /// (dfanoutRecord.dbd.pod:188): unsigned 0..65535, used as a bit
@@ -35,26 +40,45 @@ pub struct DfanoutRecord {
     pub outn: PvString,
     pub outo: PvString,
     pub outp: PvString,
+    #[field(put = Self::put_dol_sell)]
     pub dol: PvString,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub omsl: i16,
+    #[field(put = Self::put_dol_sell)]
     pub sell: PvString,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub ivoa: i16,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub ivov: f64,
     // Limit-alarm configuration (C `dfanoutRecord.c::checkAlarms`).
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub hihi: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub high: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub low: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub lolo: f64,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub hhsv: i16,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub hsv: i16,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub lsv: i16,
+    #[field(put = Self::put_omsl_ivoa_hhsv_hsv_lsv_llsv)]
     pub llsv: i16,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub hyst: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub lalm: f64,
     // Monitor deadband state.
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub mdel: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub adel: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub mlst: f64,
+    #[field(put = Self::put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst)]
     pub alst: f64,
 }
 
@@ -182,6 +206,100 @@ impl DfanoutRecord {
     }
 }
 
+impl DfanoutRecord {
+    // SELM is DBF_MENU (dfanoutRecord.dbd.pod): served as DBR_ENUM,
+    // labels from menu_field_choices.
+    #[inline(always)]
+    fn get_selm(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.selm as u16))
+    }
+
+    #[inline(always)]
+    fn put_val_ivov_hihi_high_low_lolo_hyst_lalm_mdel_adel_mlst_alst(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        let v = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        match name {
+            "VAL" => self.val = v,
+            "IVOV" => self.ivov = v,
+            "HIHI" => self.hihi = v,
+            "HIGH" => self.high = v,
+            "LOW" => self.low = v,
+            "LOLO" => self.lolo = v,
+            "HYST" => self.hyst = v,
+            "LALM" => self.lalm = v,
+            "MDEL" => self.mdel = v,
+            "ADEL" => self.adel = v,
+            "MLST" => self.mlst = v,
+            "ALST" => self.alst = v,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_dol_sell(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                match name {
+                    "DOL" => self.dol = s,
+                    "SELL" => self.sell = s,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_omsl_ivoa_hhsv_hsv_lsv_llsv(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                match name {
+                    "OMSL" => self.omsl = v,
+                    "IVOA" => self.ivoa = v,
+                    "HHSV" => self.hhsv = v,
+                    "HSV" => self.hsv = v,
+                    "LSV" => self.lsv = v,
+                    "LLSV" => self.llsv = v,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        self.out_slot(name).map(|s| EpicsValue::String(s.clone()))
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn put_other_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        match (self.out_slot_mut(name), value) {
+            (Some(slot), EpicsValue::String(s)) => {
+                *slot = s;
+                Ok(())
+            }
+            (Some(_), _) => Err(CaError::TypeMismatch(name.into())),
+            (None, _) => Err(CaError::FieldNotFound(name.to_string())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for DfanoutRecord {
     // The menus are stored as `i16` and served as ENUM, so they stay General.
     crate::slot_map!(crate::server::record::dbd_generated::slots::dfanout;
@@ -211,20 +329,28 @@ impl Record for DfanoutRecord {
         crate::server::record::CycleHooks::NONE
     }
 
-    /// `monitor()` posts VAL alone (`dfanoutRecord.c:283-298`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::DFANOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `dfanoutRecord.c:283-299`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::dfanout::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -259,10 +385,6 @@ impl Record for DfanoutRecord {
             "SELM" => Some(DFANOUT_SELM_CHOICES),
             _ => None,
         }
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        true
     }
 
     /// C `dfanoutRecord.c:102-105`:
@@ -373,179 +495,12 @@ impl Record for DfanoutRecord {
         self.lalm = val;
     }
 
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            CycleCell::Hyst => CycleRead::Value(CycleValue::Double(self.hyst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SELL" => Some(self.sell.as_bytes()),
-            // OUTA..OUTP, which the output row reads every cycle.
-            _ => {
-                let [b'O', b'U', b'T', slot] = *link_field.as_bytes() else {
-                    return None;
-                };
-                Some(match slot {
-                    b'A' => self.outa.as_bytes(),
-                    b'B' => self.outb.as_bytes(),
-                    b'C' => self.outc.as_bytes(),
-                    b'D' => self.outd.as_bytes(),
-                    b'E' => self.oute.as_bytes(),
-                    b'F' => self.outf.as_bytes(),
-                    b'G' => self.outg.as_bytes(),
-                    b'H' => self.outh.as_bytes(),
-                    b'I' => self.outi.as_bytes(),
-                    b'J' => self.outj.as_bytes(),
-                    b'K' => self.outk.as_bytes(),
-                    b'L' => self.outl.as_bytes(),
-                    b'M' => self.outm.as_bytes(),
-                    b'N' => self.outn.as_bytes(),
-                    b'O' => self.outo.as_bytes(),
-                    b'P' => self.outp.as_bytes(),
-                    _ => return None,
-                })
-            }
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            // SELM is DBF_MENU (dfanoutRecord.dbd.pod): served as DBR_ENUM,
-            // labels from menu_field_choices.
-            "SELM" => Some(EpicsValue::Enum(self.selm as u16)),
-            "SELN" => Some(EpicsValue::UShort(self.seln)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "SELL" => Some(EpicsValue::String(self.sell.clone().into())),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Double(self.ivov)),
-            "HIHI" => Some(EpicsValue::Double(self.hihi)),
-            "HIGH" => Some(EpicsValue::Double(self.high)),
-            "LOW" => Some(EpicsValue::Double(self.low)),
-            "LOLO" => Some(EpicsValue::Double(self.lolo)),
-            "HHSV" => Some(EpicsValue::Short(self.hhsv)),
-            "HSV" => Some(EpicsValue::Short(self.hsv)),
-            "LSV" => Some(EpicsValue::Short(self.lsv)),
-            "LLSV" => Some(EpicsValue::Short(self.llsv)),
-            "HYST" => Some(EpicsValue::Double(self.hyst)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            _ => self.out_slot(name).map(|s| EpicsValue::String(s.clone())),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" | "IVOV" | "HIHI" | "HIGH" | "LOW" | "LOLO" | "HYST" | "LALM" | "MDEL"
-            | "ADEL" | "MLST" | "ALST" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                match name {
-                    "VAL" => self.val = v,
-                    "IVOV" => self.ivov = v,
-                    "HIHI" => self.hihi = v,
-                    "HIGH" => self.high = v,
-                    "LOW" => self.low = v,
-                    "LOLO" => self.lolo = v,
-                    "HYST" => self.hyst = v,
-                    "LALM" => self.lalm = v,
-                    "MDEL" => self.mdel = v,
-                    "ADEL" => self.adel = v,
-                    "MLST" => self.mlst = v,
-                    "ALST" => self.alst = v,
-                    _ => unreachable!(),
-                }
-                Ok(())
-            }
-            // SELN is `DBF_USHORT` (dfanoutRecord.dbd.pod:188): client
-            // puts arrive converted to UShort; internal SELL link reads
-            // still pass a Short. Cast both into the unsigned field
-            // (C `dbPut` truncation).
-            "SELN" => match value {
-                EpicsValue::UShort(v) => {
-                    self.seln = v;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.seln = v as u16;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // SELM is DBF_MENU (dfanoutRecord.dbd.pod): a client put arrives
-            // converted to Enum; internal callers may still pass a Short
-            // index. Store the menu index either way.
-            "SELM" => match value {
-                EpicsValue::Enum(v) => {
-                    self.selm = v as i16;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.selm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SELM".into())),
-            },
-            "OMSL" | "IVOA" | "HHSV" | "HSV" | "LSV" | "LLSV" => match value {
-                EpicsValue::Short(v) => {
-                    match name {
-                        "OMSL" => self.omsl = v,
-                        "IVOA" => self.ivoa = v,
-                        "HHSV" => self.hhsv = v,
-                        "HSV" => self.hsv = v,
-                        "LSV" => self.lsv = v,
-                        "LLSV" => self.llsv = v,
-                        _ => unreachable!(),
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "DOL" | "SELL" => match value {
-                EpicsValue::String(s) => {
-                    match name {
-                        "DOL" => self.dol = s,
-                        "SELL" => self.sell = s,
-                        _ => unreachable!(),
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => match (self.out_slot_mut(name), value) {
-                (Some(slot), EpicsValue::String(s)) => {
-                    *slot = s;
-                    Ok(())
-                }
-                (Some(_), _) => Err(CaError::TypeMismatch(name.into())),
-                (None, _) => Err(CaError::FieldNotFound(name.to_string())),
-            },
-        }
     }
 }
 

@@ -1,17 +1,23 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{MENU_SIMM, ProcessOutcome, RawSoftEntry, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Binary input record matching C biRecord behavior.
 /// RVAL from device support is converted to VAL (0 or 1).
+#[derive(RecordFields)]
+#[record(type = "bi")]
 pub struct BiRecord {
+    #[field(put = Self::put_val)]
     pub val: u16,
     // RVAL/ORAW/MASK are DBF_ULONG (biRecord.dbd.pod:199/203/208): unsigned
     // 32-bit raw/mask words. C stores epicsUInt32, so high-bit masks must
     // round-trip without sign loss.
+    #[field(accept(Long))]
     pub rval: u32,
     pub oraw: u32, // old raw value for monitor
+    #[field(accept(Long))]
     pub mask: u32, // hardware mask from device support
     // Strings
     pub znam: PvString,
@@ -30,8 +36,10 @@ pub struct BiRecord {
     /// `SPC_NOMOD` — read-only to clients. 0 = initial sample / filter
     /// inactive; the sign encodes the filter's rounding hysteresis.
     pub afvl: f64,
+    #[field(accept(Enum))]
     pub lalm: u16, // last alarm value (for COS alarm)
     // Monitor
+    #[field(accept(Enum))]
     pub mlst: u16, // last monitored value
     // Simulation
     pub simm: i16,
@@ -44,6 +52,7 @@ pub struct BiRecord {
     pub sims: i16,
     pub sdly: f64,
     // Internal: skip RVAL->VAL when soft INP set VAL directly
+    #[state]
     skip_convert: bool,
 }
 
@@ -83,6 +92,40 @@ impl BiRecord {
     }
 }
 
+impl BiRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Enum(v) => {
+                self.val = v;
+                Ok(())
+            }
+            EpicsValue::Long(v) => {
+                self.val = v as u16;
+                Ok(())
+            }
+            EpicsValue::Short(v) => {
+                self.val = v as u16;
+                Ok(())
+            }
+            // C rset `put_enum_str` (biRecord.c:208-217), reached from
+            // `dbConvert.c::putStringEnum`. The framework's put paths
+            // already resolve a DBR_STRING through `enum_str_state`
+            // before they reach here; a direct caller takes the same
+            // converter, so there is one string→state rule.
+            EpicsValue::String(ref s) => {
+                let resolved = crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
+                if let EpicsValue::Enum(v) = resolved {
+                    self.val = v;
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+}
+
+#[record_impl]
 impl Record for BiRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::bi;
         fields:
@@ -115,6 +158,23 @@ impl Record for BiRecord {
     /// which the port states as `DeviceUdf::Defined`.
     fn rederives_udf_on_computed_read(&self) -> bool {
         false
+    }
+
+    /// C `biRecord.c:282-305`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::bi;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(bi::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(bi::RVAL, mask);
+            self.oraw = self.rval;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -152,45 +212,6 @@ impl Record for BiRecord {
         Ok(ProcessOutcome::complete())
     }
 
-    /// C `biRecord.c:298-299` posts RVAL with `monitor_mask | DBE_VALUE |
-    /// DBE_LOG` outside the `if (monitor_mask)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("RVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`biRecord.c:283-305`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::BI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if(prec->oraw!=prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`biRecord.c:297-303`), minus the post. Outside init, `monitor()` is
-    /// the only writer of `oraw`, so an RVAL put posts again from its cycle
-    /// unless the cycle reads back the value `oraw` already holds.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval),
-        ))
-    }
-
     fn set_device_did_compute(&mut self, did_compute: bool) {
         self.skip_convert = did_compute;
     }
@@ -206,7 +227,7 @@ impl Record for BiRecord {
     /// `pr->rval = value & mask`, devAsynUInt32Digital.c:689) enters RVAL, and
     /// biRecord's `rval -> 0/1` convert resolves VAL. C returns 0 from
     /// `processBi`, so the record runs that convert; the hook performs the
-    /// (identical) convert inline and returns `true` so the framework's
+    /// (identical) convert inline and returns `Applied` so the framework's
     /// `set_device_did_compute(true)` makes `process()` skip the forward pass
     /// — which would otherwise recompute VAL from the same RVAL (a no-op here,
     /// but the structural guarantee the output family relies on).
@@ -218,10 +239,10 @@ impl Record for BiRecord {
     /// through `set_val` keeps `set_val` single-meaning (a Soft Channel `bi`
     /// linked to a non-binary source still passes its value through as C does).
     /// Input twin of `bo::apply_raw_readback`.
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
-        true
+        crate::server::record::RawReadback::Applied
     }
 
     fn refused_async_read_keeps_udf(&self) -> bool {
@@ -367,241 +388,13 @@ impl Record for BiRecord {
         Some(EpicsValue::ULong(u32::from(self.sval as u16)))
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
-            CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
-            CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Afvl, CycleValue::Double(v)) => self.afvl = v,
             (CycleCell::Lalm, CycleValue::UShort(v)) => self.lalm = v,
-            (CycleCell::Mlst, CycleValue::UShort(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Enum(self.val)),
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "ORAW" => Some(EpicsValue::ULong(self.oraw)),
-            "MASK" => Some(EpicsValue::ULong(self.mask)),
-            "ZNAM" => Some(EpicsValue::String(self.znam.clone())),
-            "ONAM" => Some(EpicsValue::String(self.onam.clone())),
-            "ZSV" => Some(EpicsValue::Short(self.zsv)),
-            "OSV" => Some(EpicsValue::Short(self.osv)),
-            "COSV" => Some(EpicsValue::Short(self.cosv)),
-            "AFTC" => Some(EpicsValue::Double(self.aftc)),
-            "AFVL" => Some(EpicsValue::Double(self.afvl)),
-            "LALM" => Some(EpicsValue::UShort(self.lalm)),
-            "MLST" => Some(EpicsValue::UShort(self.mlst)),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SVAL" => Some(EpicsValue::ULong(self.sval)),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Enum(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.val = v as u16;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.val = v as u16;
-                    Ok(())
-                }
-                // C rset `put_enum_str` (biRecord.c:208-217), reached from
-                // `dbConvert.c::putStringEnum`. The framework's put paths
-                // already resolve a DBR_STRING through `enum_str_state`
-                // before they reach here; a direct caller takes the same
-                // converter, so there is one string→state rule.
-                EpicsValue::String(ref s) => {
-                    let resolved =
-                        crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
-                    if let EpicsValue::Enum(v) = resolved {
-                        self.val = v;
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // RVAL/MASK are DBF_ULONG: a client put arrives as ULong, internal
-            // / device-support callers may still pass Long (same bit pattern).
-            "RVAL" => match value {
-                EpicsValue::ULong(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.rval = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MASK" => match value {
-                EpicsValue::ULong(v) => {
-                    self.mask = v;
-                    Ok(())
-                }
-                EpicsValue::Long(v) => {
-                    self.mask = v as u32;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ZNAM" => match value {
-                EpicsValue::String(v) => {
-                    self.znam = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ONAM" => match value {
-                EpicsValue::String(v) => {
-                    self.onam = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ZSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.zsv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.osv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "COSV" => match value {
-                EpicsValue::Short(v) => {
-                    self.cosv = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "AFTC" => match value {
-                EpicsValue::Double(v) => {
-                    self.aftc = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // AFVL is SPC_NOMOD (read-only to clients); this arm exists so
-            // the framework alarm-filter owner can write the accumulator back.
-            "AFVL" => match value {
-                EpicsValue::Double(v) => {
-                    self.afvl = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            // LALM/MLST are DBF_USHORT: accept a client UShort put, tolerate an
-            // internal Enum (same u16 value).
-            "LALM" => match value {
-                EpicsValue::UShort(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.lalm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "MLST" => match value {
-                EpicsValue::UShort(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                EpicsValue::Enum(v) => {
-                    self.mlst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMM" => match value {
-                EpicsValue::Short(v) => {
-                    self.simm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIML" => match value {
-                EpicsValue::String(v) => {
-                    self.siml = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIOL" => match value {
-                EpicsValue::String(v) => {
-                    self.siol = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SIMS" => match value {
-                EpicsValue::Short(v) => {
-                    self.sims = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SDLY" => match value {
-                EpicsValue::Double(v) => {
-                    self.sdly = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "SVAL" => match value {
-                EpicsValue::ULong(v) => {
-                    self.sval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     /// `SIMM` is `DBF_MENU menu(menuSimm)` (`biRecord.dbd.pod`): the binary
@@ -613,20 +406,5 @@ impl Record for BiRecord {
             "SIMM" => Some(MENU_SIMM),
             _ => None,
         }
-    }
-
-    /// C `biRecord.c:251-256` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
     }
 }

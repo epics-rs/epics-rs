@@ -2060,15 +2060,14 @@ pub(super) fn ext_time_pair((secs, ns, utag): (i64, i32, u64)) -> (crate::types:
 ///   raised it.
 ///
 /// NOT the single owner of these masks, despite an earlier comment here that
-/// claimed so. Two of the five `recGblResetAlarms` post sites call this helper
+/// claimed so. Two of the four `recGblResetAlarms` post sites call this helper
 /// — the synchronous process epilogue (`process_record_with_links_inner`) and
 /// the `CompleteAlarmOnly` cycle that skips that epilogue (transform
-/// IVLA="Do Nothing"). The other three still open-code the identical mask
+/// IVLA="Do Nothing"). The other two still open-code the identical mask
 /// arithmetic and can therefore drift from it:
 ///
 /// * `complete_async_record_inner` — the async-completion epilogue;
-/// * `sim_process_tail` — the SIMM-mode input tail;
-/// * `RecordInstance::process_local` — the foreign-process / QSRV-group path.
+/// * `sim_process_tail` — the SIMM-mode input tail.
 ///
 /// (The SDIS-disable post in `process_record_with_links_inner` is NOT a
 /// client: it carries C's `dbAccess.c:586-593` mask, not
@@ -2190,13 +2189,6 @@ impl AlarmPosts {
         } else {
             crate::server::recgbl::EventMask::ALARM
         }
-    }
-
-    /// The posts as a list, for the callers that hold them.
-    pub fn to_vec(self) -> Vec<(&'static str, crate::server::recgbl::EventMask)> {
-        let mut out = Vec::new();
-        self.for_each(|desc, mask| out.push((desc.name, mask)));
-        out
     }
 }
 
@@ -4043,17 +4035,77 @@ impl LinkInputs {
     }
 }
 
+/// C `dbProcess`'s `disa == disv` return (`dbAccess.c:570-593`). DISS is
+/// read here, after the SDIS read that may have written it (`:582`). The
+/// engine arm expands it in place: called out of line, even cold, it cost
+/// calc ~30 instructions a cycle that never takes it. The owned arm reaches
+/// it through [`PvDatabase::process_disabled`].
+macro_rules! disabled_exit {
+    ($guard:ident, $traced:ident) => {{
+        let notify = {
+            let instance = $guard.hold();
+            // C `dbAccess.c:570-571`.
+            if $traced {
+                trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
+            }
+            // C `dbAccess.c:575-577` — clear rpro/putf and arm
+            // notifyCompletion BEFORE the alarm check. Disabled
+            // records skip processing entirely, so any pending
+            // reprocess request is dropped (the next non-
+            // disabled cycle will pick up fresh state) and the
+            // CA put-notify caller must be released. A disabled
+            // record drives no FLNK/OUT chain, so leaving the
+            // wait-set here is its whole contribution.
+            instance.common.rpro = 0;
+            instance.common.putf = false;
+            let notify = instance.notify.take();
+
+            // C `dbAccess.c:579-580` — a record already in DISABLE_ALARM
+            // skips the transition and its NSTA/NSEV clear, so a LINK alarm
+            // the SDIS read raised stays pending for the next enabled cycle.
+            if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
+                use crate::server::recgbl::EventMask;
+                instance.common.sevr =
+                    crate::server::record::AlarmSeverity::from_u16(instance.common.diss as u16);
+                instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
+                instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
+                instance.common.nsta = 0;
+                // C `dbAccess.c:586-593` posts each field with
+                // its own mask:
+                //   db_post_events(&stat, DBE_VALUE);
+                //   db_post_events(&sevr, DBE_VALUE);
+                //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
+                // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
+                // subscriber on `.STAT`/`.SEVR` must NOT receive
+                // this disable event. Only the value field
+                // carries DBE_ALARM.
+                instance.notify_field("STAT", EventMask::VALUE);
+                instance.notify_field("SEVR", EventMask::VALUE);
+                instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
+            }
+            notify
+        };
+        $guard.release();
+        // Fire dbNotifyCompletion outside the record lock —
+        // C `dbAccess.c:622-623` runs it at `all_done` after
+        // the disable bail. Without this, a CA WRITE_NOTIFY
+        // landing on a disabled record stalls until socket
+        // disconnect. `leave` fires the completion oneshot when
+        // this empties the wait-set.
+        if let Some(ws) = notify {
+            ws.leave();
+        }
+    }};
+}
+
 impl PvDatabase {
-    /// Process a record by name (process_local + notify).
+    /// Process a record by name, as a C `dbProcess` does.
     /// Alias-aware (epics-base PR #336).
     pub async fn process_record(&self, name: impl AsRef<[u8]>) -> CaResult<()> {
         let name = name.as_ref();
         // Delegate to the canonical engine path so a direct process fetches
         // input links (DOL/INPx), runs the record body, evaluates alarms,
         // writes outputs and dispatches FLNK exactly as a C `dbProcess` does.
-        // The reduced `process_local` path this used to call fetched no links,
-        // so a direct process of a calc/sub/aSub used stale A..U inputs; that
-        // path now exists only as an internal record-body unit-test helper.
         // Acquires the entry record's advisory write gate (foreign caller).
         let mut visited = ProcStack::new();
         self.process_record_with_links(name, &mut visited).await
@@ -7124,29 +7176,48 @@ impl PvDatabase {
             // Never written: a frame that is no hop frame runs its tail in
             // place.
             let unused = &mut ManuallyDrop::new(None);
-            return match cycle_plan {
-                CyclePlan::General => self.process_cycle::<false, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-                CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
-                    ctx,
-                    &mut cycle_end,
-                    &mut guard,
-                    visited,
-                    unused,
-                ),
-            };
+            let mut arm = cycle_plan;
+            loop {
+                return match arm {
+                    CyclePlan::General => self.process_cycle::<false, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::ConstSoftIn => self.process_cycle::<true, false, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::DbSoftIn => self.process_cycle::<true, true, false>(
+                        ctx,
+                        &mut cycle_end,
+                        &mut guard,
+                        visited,
+                        unused,
+                    ),
+                    CyclePlan::OwnedSoftIn => {
+                        match self.process_owned_cycle(
+                            name,
+                            traced,
+                            &mut cycle_end,
+                            &mut guard,
+                            visited,
+                        ) {
+                            Some(result) => result,
+                            // The arm replan would have given it.
+                            None => {
+                                arm = CyclePlan::ConstSoftIn;
+                                continue;
+                            }
+                        }
+                    }
+                };
+            }
         }
         let parked = visited.parked();
         let mut tail = None;
@@ -7158,13 +7229,15 @@ impl PvDatabase {
                 visited,
                 &mut tail,
             ),
-            CyclePlan::ConstSoftIn => self.process_cycle_outlined::<true, false>(
-                ctx,
-                &mut cycle_end,
-                &mut guard,
-                visited,
-                &mut tail,
-            ),
+            // A hop frame parks its FLNK: the engine arm the owned one folds.
+            CyclePlan::ConstSoftIn | CyclePlan::OwnedSoftIn => self
+                .process_cycle_outlined::<true, false>(
+                    ctx,
+                    &mut cycle_end,
+                    &mut guard,
+                    visited,
+                    &mut tail,
+                ),
             CyclePlan::DbSoftIn => self.process_cycle_outlined::<true, true>(
                 ctx,
                 &mut cycle_end,
@@ -7182,6 +7255,57 @@ impl PvDatabase {
             std::mem::forget(guard);
         }
         result
+    }
+
+    /// A [`CyclePlan::OwnedSoftIn`](crate::server::record::record_instance::CyclePlan::OwnedSoftIn)
+    /// cycle, or `None` with nothing run for a record that no longer answers
+    /// [`Record::process_owner`](crate::server::record::Record::process_owner).
+    /// SDIS is a constant on this arm, so its disable test reads DISA alone.
+    #[inline(never)]
+    fn process_owned_cycle(
+        &self,
+        name: &[u8],
+        traced: bool,
+        cycle_end: &mut CycleEndGuard<'_>,
+        guard: &mut DataGuard<'_>,
+        visited: &mut ProcStack,
+    ) -> Option<CaResult<()>> {
+        let (status, call) = {
+            let instance = guard.hold();
+            if instance.common.disa == instance.common.disv {
+                Self::process_disabled(guard, traced);
+                return Some(Ok(()));
+            }
+            let mut snapshot = crate::server::record::ProcessSnapshot::new();
+            let (status, call, posts) = instance.run_owned_process(&mut snapshot, |name| {
+                if traced {
+                    trace_dbprocess(format_args!("dbProcess of '{name}'"));
+                }
+            })?;
+            cycle_end.merge_in(instance.pact_exit_without_release());
+            publish_cycle(instance, &snapshot, posts);
+            (status, call)
+        };
+        let mut cycle_status = CycleStatus::OK;
+        cycle_status.record(status);
+        Some(self.run_full_tail(
+            name,
+            call,
+            &crate::server::record::record_instance::ProcessPlan::PLAIN_INPUT,
+            false,
+            &mut crate::server::record::ProcessActions::new(),
+            &cycle_status,
+            cycle_end,
+            guard,
+            visited,
+        ))
+    }
+
+    /// [`disabled_exit!`] for the owned arm, kept out of its line.
+    #[cold]
+    #[inline(never)]
+    fn process_disabled(guard: &mut DataGuard<'_>, traced: bool) {
+        disabled_exit!(guard, traced);
     }
 
     /// [`Self::process_cycle`] in a frame of its own, for a hop frame: the
@@ -7269,32 +7393,31 @@ impl PvDatabase {
             // `DISV=3` does NOT disable the record in C (softIoc-verified).
             // Handing back the constant here disabled it forever.
             //
-            // Which of the two it is, is asked in the guard that reads DISV and
-            // DISS: a record with no SDIS source still honours a DISA a client
-            // put there, so the test below stays, but the link clone, the read
-            // and the second guard that re-reads DISA after it all belong to
-            // the sourced case alone.
+            // Which of the two it is, is asked in the guard that compares DISA
+            // with DISV: a record with no SDIS source still honours a DISA a
+            // client put there, so the test below stays, but the link clone, the
+            // read and the second guard that compares them after it all belong
+            // to the sourced case alone. That guard reads DISV anew, as C's
+            // `:569` does: the read may process a source that writes it.
             //
             // The same guard answers the cycle's PACT-exit question. C reads
-            // DISA/DISV/DISS and the record's notify state under the one
+            // DISA/DISV and the record's notify state under the one
             // `dbScanLock`; the port asked for them in two acquisitions with
             // nothing but read-only tests in between.
-            let (sdis_link, disv, diss, disa) = {
+            let (sdis_link, disabled) = {
                 let instance = guard.hold();
                 let sourced = !PLAIN && !instance.parsed_sdis.is_constant();
                 no_sim_pact_exit = instance.pact_exit_without_release();
                 (
                     sourced.then(|| Arc::clone(instance.parsed_sdis.shared())),
-                    instance.common.disv,
-                    instance.common.diss,
-                    instance.common.disa,
+                    instance.common.disa == instance.common.disv,
                 )
             };
 
             // `dbProcess` returns this read's status when the record is disabled
             // (`dbAccess.c:566-572`).
             let mut sdis_status = Ok(());
-            let disa = match sdis_link {
+            let disabled = match sdis_link {
                 Some(sdis_link) => {
                     guard.release();
                     // C `dbGetLink(&prec->sdis, DBR_SHORT, &prec->disa)`, the
@@ -7311,77 +7434,16 @@ impl PvDatabase {
                     if matches!(fetch, crate::server::recgbl::simm::LinkFetch::Failed) {
                         sdis_status = Err(DbStatus::FAILED);
                     }
-                    if let Some(val) = fetch.value() {
-                        let disa_val = val.to_dbf_i16().unwrap_or(0);
-                        guard.hold().common.disa = disa_val;
-                    }
-                    guard.hold().common.disa
-                }
-                None => disa,
-            };
-            if disa == disv {
-                let notify = {
                     let instance = guard.hold();
-                    // C `dbAccess.c:570-571`.
-                    if traced {
-                        trace_dbprocess(format_args!("dbProcess of Disabled '{}'", instance.name));
+                    if let Some(val) = fetch.value() {
+                        instance.common.disa = val.to_dbf_i16().unwrap_or(0);
                     }
-                    // C `dbAccess.c:575-577` — clear rpro/putf and arm
-                    // notifyCompletion BEFORE the alarm check. Disabled
-                    // records skip processing entirely, so any pending
-                    // reprocess request is dropped (the next non-
-                    // disabled cycle will pick up fresh state) and the
-                    // CA put-notify caller must be released. A disabled
-                    // record drives no FLNK/OUT chain, so leaving the
-                    // wait-set here is its whole contribution.
-                    instance.common.rpro = 0;
-                    instance.common.putf = false;
-                    let notify = instance.notify.take();
-
-                    // Reset nsta/nsev so stale alarm state doesn't bleed
-                    // into a subsequent (re-enabled) cycle. C resets
-                    // them after the sevr/stat transition; doing it
-                    // first here is observationally identical because
-                    // the SDIS bail short-circuits any record-support
-                    // path that could read them.
-                    instance.common.nsta = 0;
-                    instance.common.nsev = crate::server::record::AlarmSeverity::NoAlarm;
-
-                    // C `dbAccess.c:580-581` — if already in
-                    // DISABLE_ALARM, the alarm post is skipped entirely
-                    // (the alarm cycle is debounced). The rpro/putf
-                    // clear above still ran, matching C's pre-`goto
-                    // all_done` ordering.
-                    if instance.common.stat != crate::server::recgbl::alarm_status::DISABLE_ALARM {
-                        use crate::server::recgbl::EventMask;
-                        instance.common.sevr =
-                            crate::server::record::AlarmSeverity::from_u16(diss as u16);
-                        instance.common.stat = crate::server::recgbl::alarm_status::DISABLE_ALARM;
-                        // C `dbAccess.c:586-593` posts each field with
-                        // its own mask:
-                        //   db_post_events(&stat, DBE_VALUE);
-                        //   db_post_events(&sevr, DBE_VALUE);
-                        //   db_post_events(&val,  DBE_VALUE|DBE_ALARM);
-                        // STAT/SEVR get DBE_VALUE only — a DBE_ALARM-only
-                        // subscriber on `.STAT`/`.SEVR` must NOT receive
-                        // this disable event. Only the value field
-                        // carries DBE_ALARM.
-                        instance.notify_field("STAT", EventMask::VALUE);
-                        instance.notify_field("SEVR", EventMask::VALUE);
-                        instance.notify_field("VAL", EventMask::VALUE | EventMask::ALARM);
-                    }
-                    notify
-                };
-                guard.release();
-                // Fire dbNotifyCompletion outside the record lock —
-                // C `dbAccess.c:622-623` runs it at `all_done` after
-                // the disable bail. Without this, a CA WRITE_NOTIFY
-                // landing on a disabled record stalls until socket
-                // disconnect. `leave` fires the completion oneshot when
-                // this empties the wait-set.
-                if let Some(ws) = notify {
-                    ws.leave();
+                    instance.common.disa == instance.common.disv
                 }
+                None => disabled,
+            };
+            if disabled {
+                disabled_exit!(guard, traced);
                 return sdis_status.map_err(CaError::ProcessStatus);
             }
         }
@@ -7450,6 +7512,14 @@ impl PvDatabase {
                 }
                 return Err(CaError::ProcessStatus(DbStatus::MISSING_SUP));
             }
+        }
+
+        if !PLAIN
+            && plan
+                .hooks
+                .has(crate::server::record::CycleHooks::PROCESS_ENTRY)
+        {
+            guard.hold().record.process_entry();
         }
 
         // 0.5. An input's `readValue()`: C reads SIML and simulates at the top
@@ -8223,8 +8293,8 @@ impl PvDatabase {
                 // Tell the record whether this is its own scheduled re-entry
                 // (the `ReprocessAfter` timer, a put-notify completion) or a
                 // fresh cycle. Only this path can be a continuation; the
-                // `process_local` and simulated-read paths always run a fresh
-                // `process()`, which is the hook's default.
+                // simulated-read path always runs a fresh `process()`, which is
+                // the hook's default.
                 instance.set_process_continuation(is_continuation);
 
                 // Apply the aSub LFLG=READ resolution computed above (outside the
@@ -8244,7 +8314,7 @@ impl PvDatabase {
                 // alarms (BAD_SUB / SOFT at BRSV) or its `udf = isnan(val)` update
                 // happen. Same one-shot flag the aSub bad-SNAM skip arms, consumed
                 // Invoke the registered subroutine (sub/aSub SNAM) before the
-                // record body, on the same dispatch path as process_local. The
+                // record body. The
                 // framework owns the SubroutineFn registry (the record's own
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
@@ -8305,9 +8375,9 @@ impl PvDatabase {
                     crate::server::record::RecordProcessResult::CompleteNoEmit { .. }
                 )
             {
-                // This path calls `record.process()` directly, not through
-                // `process_local`'s PACT swap, so an async wait sets PACT here
-                // for the entry guard to refuse the next `dbProcess`.
+                // This path calls `record.process()` directly, so an async wait
+                // sets PACT here for the entry guard to refuse the next
+                // `dbProcess`.
                 if async_pending {
                     guard.hold().enter_pact();
                 } else if let crate::server::record::RecordProcessResult::CompleteNoEmit {
@@ -8378,9 +8448,7 @@ impl PvDatabase {
                     if rec.process_plan().hooks.has(CycleHooks::HAND_POSTED) {
                         super::field_io::emit_cycle_posts(&mut instance);
                     }
-                    // The pass's posts, through the owner this path shares with
-                    // `RecordInstance::process_local`.
-                    let changed_fields = instance.collect_notify_posts(fields);
+                    let posts = instance.collect_notify_posts(fields);
                     // C parity (calcoutRecord.c:277-282, sCalcoutRecord.c:400-404):
                     // a record that defers its output by ODLY via a timer
                     // (`callbackRequestProcessCallbackDelayed`) keeps `pact=TRUE`
@@ -8403,7 +8471,7 @@ impl PvDatabase {
                     if holds_pact_until_continuation {
                         instance.enter_pact();
                     }
-                    changed_fields
+                    posts
                 };
                 // Partition exactly as the synchronous Complete path: link
                 // writes fire here (C `dbPutLink` precedes `monitor()`);
@@ -8931,7 +8999,7 @@ impl PvDatabase {
                     }
 
                     // OUT stage: soft channel -> link put, non-soft -> device.write()
-                    // Must run BEFORE check_deadband_ext so MLST is not prematurely
+                    // Must run BEFORE monitor() so MLST is not prematurely
                     // updated for async writes that return early.
                     let out_value = if sim_output.is_some() {
                         // Simulated OUTPUT record: C `writeValue` redirects the output
@@ -13189,7 +13257,7 @@ fn apply_refused_read_alarm(instance: &mut RecordInstance) {
 /// silently reordered it after the SIOL read.
 ///
 /// The posting masks are per-field, identical to the async-completion
-/// path (`complete_async_record`) and `process_local`:
+/// path (`complete_async_record`):
 ///
 /// * the deadband-tracked field (default `VAL`) posts the classes that
 ///   actually fired — MDEL → `DBE_VALUE`, ADEL → `DBE_LOG`, alarm

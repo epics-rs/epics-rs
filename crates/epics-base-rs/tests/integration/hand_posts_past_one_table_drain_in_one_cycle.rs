@@ -56,9 +56,6 @@ impl Record for TwoTakeRecord {
     fn cycle_posts_remain(&self) -> bool {
         self.owed != 0
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &NAMES
-    }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         NAMES.contains(&name).then_some(EpicsValue::Double(0.0))
     }

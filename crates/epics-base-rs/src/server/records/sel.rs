@@ -1,21 +1,12 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::EpicsValue;
 use crate::types::PvString;
 
 /// Number of input signals A..L (C `selRecord.c::SEL_MAX`).
 const SEL_MAX: usize = 12;
-
-/// The fields `selRecord.c::monitor` posts from its own copies, bit order.
-const SEL_MARKED: [&str; SEL_MAX + 1] = [
-    "SELN", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L",
-];
-
-/// VAL and [`SEL_MARKED`]: everything `monitor()` posts.
-const SEL_MONITORED: [&str; SEL_MAX + 2] = [
-    "VAL", "SELN", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L",
-];
 
 const SEL_PREV_FIELDS: [&str; SEL_MAX] = [
     "LA", "LB", "LC", "LD", "LE", "LF", "LG", "LH", "LI", "LJ", "LK", "LL",
@@ -47,8 +38,11 @@ static SEL_INPUT_LINKS: &[(&str, &str)] = &[
 ];
 
 /// Sel (select) record — selects one of A-L based on SELM algorithm.
+#[derive(RecordFields)]
+#[record(type = "sel", get_else = Self::get_other_field)]
 pub struct SelRecord {
     pub val: f64,
+    #[field(accept(Enum), get = Self::get_selm)]
     pub selm: i16, // 0=Specified, 1=High, 2=Low, 3=Median
     /// Selection number. C declares SELN as `DBF_USHORT`
     /// (selRecord.dbd.pod:295): an unsigned 0..65535 index — `do_sel`
@@ -56,54 +50,93 @@ pub struct SelRecord {
     pub seln: u16,
     pub nvl: PvString, // NVL link (for SELN)
     // Input links
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpa: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpb: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpc: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpd: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpe: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpf: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpg: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inph: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpi: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpj: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpk: PvString,
+    #[field(put = Self::put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl)]
     pub inpl: PvString,
     // Input values
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub a: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub b: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub c: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub d: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub e: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub f: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub g: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub h: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub i: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub j: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub k: f64,
+    #[field(put = Self::put_a_b_c_d_e_f_g_h_i_j_k_l)]
     pub l: f64,
     // Limit-alarm configuration (C `selRecord.c::checkAlarms`).
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub hihi: f64,
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub high: f64,
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub low: f64,
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub lolo: f64,
+    #[field(put = Self::put_hhsv_hsv_lsv_llsv)]
     pub hhsv: i16, // HIHI severity
-    pub hsv: i16,  // HIGH severity
-    pub lsv: i16,  // LOW severity
+    #[field(put = Self::put_hhsv_hsv_lsv_llsv)]
+    pub hsv: i16, // HIGH severity
+    #[field(put = Self::put_hhsv_hsv_lsv_llsv)]
+    pub lsv: i16, // LOW severity
+    #[field(put = Self::put_hhsv_hsv_lsv_llsv)]
     pub llsv: i16, // LOLO severity
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub hyst: f64, // alarm deadband
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub lalm: f64, // last alarmed value (C `prec->lalm`)
     /// MLST / ALST — C `selRecord.dbd`, both `DBF_DOUBLE`
     /// `special(SPC_NOMOD)`. `monitor()` deadbands VAL against them
     /// (selRecord.c:316,319). The record served neither, so the
     /// framework had no cell to remember the last posted value in and
     /// treated every cycle as the first one.
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub mlst: f64,
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub alst: f64,
     /// MDEL / ADEL, `DBF_DOUBLE`, the deadbands against MLST / ALST.
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub mdel: f64,
+    #[field(put = Self::put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel)]
     pub adel: f64,
     /// True when `do_sel` detected an out-of-range SELN in Specified
     /// mode — raises `SOFT_ALARM/INVALID` in `check_alarms`.
+    #[state]
     soft_alarm: bool,
     /// Set by the framework (`set_fetch_gate_failed`) when this cycle's
     /// `fetch_values` failed — the LAST input link read, in any SELM, or the
@@ -112,6 +145,7 @@ pub struct SelRecord {
     /// must freeze. Consumed (reset to false) each `process()` so the
     /// by-name dispatch path — which never reports a fetch outcome —
     /// never freezes spuriously.
+    #[state]
     fetch_gate_failed: bool,
     /// This cycle's `do_sel` reached `prec->val = val; prec->udf =
     /// isnan(prec->val)` (`selRecord.c:401-402`) — i.e. it did not take one of
@@ -119,13 +153,13 @@ pub struct SelRecord {
     /// write for `sel`, so a cycle that took a `return`, or whose
     /// `fetch_values` failed (`:114`), leaves UDF frozen. Consumed by
     /// `check_alarms`, which owns the write.
+    #[state]
     value_computed: bool,
     /// LA..LL, C's `pprev` copies: the A..L `monitor()` last posted.
+    #[state]
     prev: [f64; SEL_MAX],
     /// C `prec->nlst`: the SELN `monitor()` last posted.
     nlst: u16,
-    /// This cycle's `advance_monitored` posts: bit 0 SELN, bits 1.. A..L.
-    monitored_changes: u16,
 }
 
 impl Default for SelRecord {
@@ -179,30 +213,11 @@ impl Default for SelRecord {
             value_computed: false,
             prev: [0.0; SEL_MAX],
             nlst: 0,
-            monitored_changes: 0,
         }
     }
 }
 
 impl SelRecord {
-    /// C `selRecord.c::monitor` (:325-338) advances NLST and LA..LL inside
-    /// each change test, outside `if (monitor_mask)`, on every cycle, the
-    /// failed-fetch one included.
-    fn advance_monitored(&mut self) {
-        let mut changes = 0;
-        if self.nlst != self.seln {
-            self.nlst = self.seln;
-            changes |= 1;
-        }
-        for (i, (new, prev)) in self.get_values().iter().zip(&mut self.prev).enumerate() {
-            if *new != *prev {
-                *prev = *new;
-                changes |= 2 << i;
-            }
-        }
-        self.monitored_changes = changes;
-    }
-
     fn get_values(&self) -> [f64; SEL_MAX] {
         [
             self.a, self.b, self.c, self.d, self.e, self.f, self.g, self.h, self.i, self.j, self.k,
@@ -230,6 +245,123 @@ impl SelRecord {
     }
 }
 
+impl SelRecord {
+    // SELM is DBF_MENU (selRecord.dbd.pod:290): served as DBR_ENUM,
+    // the choice labels come from menu_field_choices.
+    #[inline(always)]
+    fn get_selm(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Enum(self.selm as u16))
+    }
+
+    #[inline(always)]
+    fn put_inpa_inpb_inpc_inpd_inpe_inpf_inpg_inph_inpi_inpj_inpk_inpl(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        match value {
+            EpicsValue::String(s) => {
+                match name {
+                    "INPA" => self.inpa = s,
+                    "INPB" => self.inpb = s,
+                    "INPC" => self.inpc = s,
+                    "INPD" => self.inpd = s,
+                    "INPE" => self.inpe = s,
+                    "INPF" => self.inpf = s,
+                    "INPG" => self.inpg = s,
+                    "INPH" => self.inph = s,
+                    "INPI" => self.inpi = s,
+                    "INPJ" => self.inpj = s,
+                    "INPK" => self.inpk = s,
+                    "INPL" => self.inpl = s,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_a_b_c_d_e_f_g_h_i_j_k_l(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        let v = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        match name {
+            "A" => self.a = v,
+            "B" => self.b = v,
+            "C" => self.c = v,
+            "D" => self.d = v,
+            "E" => self.e = v,
+            "F" => self.f = v,
+            "G" => self.g = v,
+            "H" => self.h = v,
+            "I" => self.i = v,
+            "J" => self.j = v,
+            "K" => self.k = v,
+            "L" => self.l = v,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_hihi_high_low_lolo_hyst_lalm_mlst_alst_mdel_adel(
+        &mut self,
+        name: &'static str,
+        value: EpicsValue,
+    ) -> CaResult<()> {
+        let v = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
+        match name {
+            "HIHI" => self.hihi = v,
+            "HIGH" => self.high = v,
+            "LOW" => self.low = v,
+            "LOLO" => self.lolo = v,
+            "HYST" => self.hyst = v,
+            "LALM" => self.lalm = v,
+            "MLST" => self.mlst = v,
+            "ALST" => self.alst = v,
+            "MDEL" => self.mdel = v,
+            "ADEL" => self.adel = v,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_hhsv_hsv_lsv_llsv(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                match name {
+                    "HHSV" => self.hhsv = v,
+                    "HSV" => self.hsv = v,
+                    "LSV" => self.lsv = v,
+                    "LLSV" => self.llsv = v,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        SEL_PREV_FIELDS
+            .iter()
+            .position(|f| *f == name)
+            .map(|i| EpicsValue::Double(self.prev[i]))
+    }
+}
+
+#[record_impl]
 impl Record for SelRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::sel;
         fields:
@@ -271,57 +403,33 @@ impl Record for SelRecord {
         crate::server::record::CycleHooks::INPUT_FETCH
     }
 
-    /// `monitor()` posts VAL, SELN and A..L alone (`selRecord.c:321-338`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::SEL_FIELDS,
-                    SEL_MONITORED,
-                )
-            },
-        )
-    }
-
-    /// SELN against NLST and A..L against LA..LL, with `monitor_mask |
-    /// DBE_VALUE | DBE_LOG` (`selRecord.c:325-338`); `advance_monitored` made
-    /// the comparisons.
-    fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
-        use crate::server::record::{CycleMarks, CyclePostMask, uniform_post_table};
-        static POSTS: [(crate::server::record::FieldIx, CyclePostMask); SEL_MAX + 1] =
-            uniform_post_table(
-                crate::server::record::dbd_generated::SEL_FIELDS,
-                &SEL_MARKED,
-                CyclePostMask::MonitorValueLog,
-            );
-        CycleMarks::of(
-            &POSTS,
-            u128::from(std::mem::take(&mut self.monitored_changes)),
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &SEL_MARKED
-    }
-
-    /// The deadband classes, with the walk told to take this cycle's SELN and
-    /// A..L marks only when there are any.
-    fn monitor_value_classes(
-        &mut self,
-        gate: crate::server::record::MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let mut classes = crate::server::record::monitor_deadband_classes(
-            self,
-            gate.array_monitor_post,
-            last_posted,
+    /// C `selRecord.c:306-340`: SELN and A..L post on every cycle they moved,
+    /// the failed-fetch one included.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_deadband};
+        use crate::server::record::dbd_generated::slots::sel;
+        let mut mask = m.alarm_mask();
+        check_deadband(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
         );
-        classes.marked = self.monitored_changes != 0;
-        classes
-    }
-
-    fn has_array_monitor_post(&self) -> bool {
-        false
+        check_deadband(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(sel::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.nlst != self.seln {
+            self.nlst = self.seln;
+            m.post(sel::SELN, mask);
+        }
+        m.post_moved(sel::A, &self.get_values(), &mut self.prev, false, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -365,7 +473,6 @@ impl Record for SelRecord {
         // and raises none of `do_sel`'s own alarms. Consumed as a one-shot so
         // the by-name path, which files no fetch report, never freezes.
         if std::mem::take(&mut self.fetch_gate_failed) {
-            self.advance_monitored();
             return Ok(ProcessOutcome::complete());
         }
         let vals = self.get_values();
@@ -449,7 +556,6 @@ impl Record for SelRecord {
         if value_selected {
             self.value_computed = true;
         }
-        self.advance_monitored();
         Ok(ProcessOutcome::complete())
     }
 
@@ -550,230 +656,12 @@ impl Record for SelRecord {
         self.lalm = val;
     }
 
-    /// C reads `prec->inpa..inpl` off the record and copies nothing; the generic
-    /// `get_field` path hands back an owned `EpicsValue` per link, which is
-    /// 12 clones on every cycle of a record that wires none of them.
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        let [b'I', b'N', b'P', slot] = *link_field.as_bytes() else {
-            return None;
-        };
-        Some(match slot {
-            b'A' => self.inpa.as_bytes(),
-            b'B' => self.inpb.as_bytes(),
-            b'C' => self.inpc.as_bytes(),
-            b'D' => self.inpd.as_bytes(),
-            b'E' => self.inpe.as_bytes(),
-            b'F' => self.inpf.as_bytes(),
-            b'G' => self.inpg.as_bytes(),
-            b'H' => self.inph.as_bytes(),
-            b'I' => self.inpi.as_bytes(),
-            b'J' => self.inpj.as_bytes(),
-            b'K' => self.inpk.as_bytes(),
-            b'L' => self.inpl.as_bytes(),
-            _ => return None,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Double(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Double(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Double(self.alst)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Double(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Double(self.adel)),
-            CycleCell::Hyst => CycleRead::Value(CycleValue::Double(self.hyst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Double(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Double(v)) => self.lalm = v,
-            (CycleCell::Alst, CycleValue::Double(v)) => self.alst = v,
-            (CycleCell::Mlst, CycleValue::Double(v)) => self.mlst = v,
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
         Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Double(self.val)),
-            // SELM is DBF_MENU (selRecord.dbd.pod:290): served as DBR_ENUM,
-            // the choice labels come from menu_field_choices.
-            "SELM" => Some(EpicsValue::Enum(self.selm as u16)),
-            "SELN" => Some(EpicsValue::UShort(self.seln)),
-            "NVL" => Some(EpicsValue::String(self.nvl.clone().into())),
-            "INPA" => Some(EpicsValue::String(self.inpa.clone().into())),
-            "INPB" => Some(EpicsValue::String(self.inpb.clone().into())),
-            "INPC" => Some(EpicsValue::String(self.inpc.clone().into())),
-            "INPD" => Some(EpicsValue::String(self.inpd.clone().into())),
-            "INPE" => Some(EpicsValue::String(self.inpe.clone().into())),
-            "INPF" => Some(EpicsValue::String(self.inpf.clone().into())),
-            "INPG" => Some(EpicsValue::String(self.inpg.clone().into())),
-            "INPH" => Some(EpicsValue::String(self.inph.clone().into())),
-            "INPI" => Some(EpicsValue::String(self.inpi.clone().into())),
-            "INPJ" => Some(EpicsValue::String(self.inpj.clone().into())),
-            "INPK" => Some(EpicsValue::String(self.inpk.clone().into())),
-            "INPL" => Some(EpicsValue::String(self.inpl.clone().into())),
-            "A" => Some(EpicsValue::Double(self.a)),
-            "B" => Some(EpicsValue::Double(self.b)),
-            "C" => Some(EpicsValue::Double(self.c)),
-            "D" => Some(EpicsValue::Double(self.d)),
-            "E" => Some(EpicsValue::Double(self.e)),
-            "F" => Some(EpicsValue::Double(self.f)),
-            "G" => Some(EpicsValue::Double(self.g)),
-            "H" => Some(EpicsValue::Double(self.h)),
-            "I" => Some(EpicsValue::Double(self.i)),
-            "J" => Some(EpicsValue::Double(self.j)),
-            "K" => Some(EpicsValue::Double(self.k)),
-            "L" => Some(EpicsValue::Double(self.l)),
-            "HIHI" => Some(EpicsValue::Double(self.hihi)),
-            "HIGH" => Some(EpicsValue::Double(self.high)),
-            "LOW" => Some(EpicsValue::Double(self.low)),
-            "LOLO" => Some(EpicsValue::Double(self.lolo)),
-            "HHSV" => Some(EpicsValue::Short(self.hhsv)),
-            "HSV" => Some(EpicsValue::Short(self.hsv)),
-            "LSV" => Some(EpicsValue::Short(self.lsv)),
-            "LLSV" => Some(EpicsValue::Short(self.llsv)),
-            "HYST" => Some(EpicsValue::Double(self.hyst)),
-            "LALM" => Some(EpicsValue::Double(self.lalm)),
-            "MLST" => Some(EpicsValue::Double(self.mlst)),
-            "ALST" => Some(EpicsValue::Double(self.alst)),
-            "MDEL" => Some(EpicsValue::Double(self.mdel)),
-            "ADEL" => Some(EpicsValue::Double(self.adel)),
-            "NLST" => Some(EpicsValue::UShort(self.nlst)),
-            _ => SEL_PREV_FIELDS
-                .iter()
-                .position(|f| *f == name)
-                .map(|i| EpicsValue::Double(self.prev[i])),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.val = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            // SELM is DBF_MENU (selRecord.dbd.pod:290): a client put arrives
-            // converted to Enum; internal callers may still pass a Short
-            // index. Store the menu index either way.
-            "SELM" => match value {
-                EpicsValue::Enum(v) => {
-                    self.selm = v as i16;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.selm = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SELM".into())),
-            },
-            "SELN" => match value {
-                // DBF_USHORT (selRecord.dbd.pod:295): client puts arrive
-                // converted to UShort; internal SELL/NVL link reads still
-                // pass a Short. Cast both into the unsigned field (C
-                // DBF_USHORT truncation).
-                EpicsValue::UShort(v) => {
-                    self.seln = v;
-                    Ok(())
-                }
-                EpicsValue::Short(v) => {
-                    self.seln = v as u16;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("SELN".into())),
-            },
-            "NVL" => match value {
-                EpicsValue::String(s) => {
-                    self.nvl = s;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("NVL".into())),
-            },
-            "INPA" | "INPB" | "INPC" | "INPD" | "INPE" | "INPF" | "INPG" | "INPH" | "INPI"
-            | "INPJ" | "INPK" | "INPL" => match value {
-                EpicsValue::String(s) => {
-                    match name {
-                        "INPA" => self.inpa = s,
-                        "INPB" => self.inpb = s,
-                        "INPC" => self.inpc = s,
-                        "INPD" => self.inpd = s,
-                        "INPE" => self.inpe = s,
-                        "INPF" => self.inpf = s,
-                        "INPG" => self.inpg = s,
-                        "INPH" => self.inph = s,
-                        "INPI" => self.inpi = s,
-                        "INPJ" => self.inpj = s,
-                        "INPK" => self.inpk = s,
-                        "INPL" => self.inpl = s,
-                        _ => unreachable!(),
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K" | "L" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                match name {
-                    "A" => self.a = v,
-                    "B" => self.b = v,
-                    "C" => self.c = v,
-                    "D" => self.d = v,
-                    "E" => self.e = v,
-                    "F" => self.f = v,
-                    "G" => self.g = v,
-                    "H" => self.h = v,
-                    "I" => self.i = v,
-                    "J" => self.j = v,
-                    "K" => self.k = v,
-                    "L" => self.l = v,
-                    _ => unreachable!(),
-                }
-                Ok(())
-            }
-            "HIHI" | "HIGH" | "LOW" | "LOLO" | "HYST" | "LALM" | "MLST" | "ALST" | "MDEL"
-            | "ADEL" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.into()))?;
-                match name {
-                    "HIHI" => self.hihi = v,
-                    "HIGH" => self.high = v,
-                    "LOW" => self.low = v,
-                    "LOLO" => self.lolo = v,
-                    "HYST" => self.hyst = v,
-                    "LALM" => self.lalm = v,
-                    "MLST" => self.mlst = v,
-                    "ALST" => self.alst = v,
-                    "MDEL" => self.mdel = v,
-                    "ADEL" => self.adel = v,
-                    _ => unreachable!(),
-                }
-                Ok(())
-            }
-            "HHSV" | "HSV" | "LSV" | "LLSV" => match value {
-                EpicsValue::Short(v) => {
-                    match name {
-                        "HHSV" => self.hhsv = v,
-                        "HSV" => self.hsv = v,
-                        "LSV" => self.lsv = v,
-                        "LLSV" => self.llsv = v,
-                        _ => unreachable!(),
-                    }
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.to_string())),
-        }
     }
 
     fn menu_field_choices(&self, field: &str) -> Option<&'static [&'static str]> {

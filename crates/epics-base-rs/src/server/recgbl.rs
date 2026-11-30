@@ -126,17 +126,8 @@ impl std::ops::BitAnd for EventMask {
 ///
 /// Each carries its own C mask, assembled by the alarm-post owner
 /// (`processing::alarm_field_posts` and its siblings) from
-/// [`AlarmResetResult`]. The generic per-cycle change-detection loop
-/// (`RecordInstance::collect_subscriber_posts`) must therefore SKIP every field
-/// named here: emitting one from the record-wide snapshot as well would send a
-/// subscriber two events for one C `db_post_events`, the second carrying the
-/// framework's default `alarm_bits | DBE_VALUE | DBE_LOG` — a mask C never uses
-/// for these fields.
-///
-/// The two sides are kept in step by construction: a field the alarm-post owner
-/// emits belongs in this list, and the change-detection loop excludes exactly
-/// this list. (`UDF` is NOT here — it is not a `recGblResetAlarms` post; the
-/// framework posts it from its own undefined-value rule.)
+/// [`AlarmResetResult`]; no record `monitor()` posts them. (`UDF` is NOT
+/// here — it is not a `recGblResetAlarms` post.)
 pub const RECGBL_POSTED_ALARM_FIELDS: [&str; 4] = ["SEVR", "STAT", "AMSG", "ACKS"];
 
 /// Result of rec_gbl_reset_alarms: whether alarm state changed.
@@ -407,6 +398,39 @@ pub fn rec_gbl_reset_alarms(common: &mut CommonFields) -> AlarmResetResult {
         prev_stat,
         amsg_changed,
         acks_posted,
+    }
+}
+
+/// C `recGblCheckDeadband` (`recGbl.c:345-369`): add `add_mask` and advance
+/// `*poldval` when `newval` moved past `deadband`.
+#[inline(always)]
+pub fn check_deadband(
+    poldval: &mut f64,
+    newval: f64,
+    deadband: f64,
+    monitor_mask: &mut EventMask,
+    add_mask: EventMask,
+) {
+    if crate::server::record::record_instance::check_deadband(newval, *poldval, deadband) {
+        *monitor_mask |= add_mask;
+        *poldval = newval;
+    }
+}
+
+/// The integer records' deadband, `mdel < 0 || DELTA(mlst, val) >
+/// (epicsUInt64) mdel` (`longinRecord.c:377`, `int64inRecord.c:370`).
+#[inline(always)]
+pub fn check_delta<T: Copy + Into<i64>>(
+    last: &mut T,
+    val: T,
+    deadband: T,
+    monitor_mask: &mut EventMask,
+    add_mask: EventMask,
+) {
+    let deadband: i64 = deadband.into();
+    if deadband < 0 || (*last).into().abs_diff(val.into()) > deadband as u64 {
+        *monitor_mask |= add_mask;
+        *last = val;
     }
 }
 

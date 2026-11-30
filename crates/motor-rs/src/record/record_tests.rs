@@ -8974,15 +8974,20 @@ fn test_accs_roundtrip_via_pv() {
 
 #[test]
 fn test_monitor_deadband_value_is_rbv_not_val() {
-    // The harness applies MDEL/ADEL to monitor_deadband_value(). For a motor
-    // record that must be the readback (RBV), not the VAL setpoint.
+    // C monitor() (motorRecord.cc:3476-3506) deadbands the readback (RBV)
+    // against MDEL/ADEL, not the VAL setpoint.
+    use epics_base_rs::server::record::EventMask;
     let mut rec = MotorRecord::new();
+    rec.disp.mdel = 1.0;
     rec.pos.rbv = 42.0;
     rec.pos.val = 10.0; // setpoint differs from readback
-    assert_eq!(
-        rec.monitor_deadband_value(),
-        Some(epics_base_rs::server::record::AlarmLimit::Double(42.0))
-    );
+    rec.mark(crate::fields::m::RBV);
+    let posts = rec.test_monitor(EventMask::NONE);
+    assert_eq!(posts, [("RBV", EventMask::VALUE | EventMask::LOG)]);
+    assert_eq!(rec.disp.mlst, 42.0);
+    rec.pos.rbv = 42.5;
+    rec.mark(crate::fields::m::RBV);
+    assert_eq!(rec.test_monitor(EventMask::NONE), [("RBV", EventMask::LOG)]);
 }
 
 // --- Pause/Go resume semantics (C pp + maybeRetry, motorRecord.cc
@@ -11151,13 +11156,11 @@ fn test_special_sends_at_put_time_not_on_the_pass() {
 }
 
 #[test]
-fn test_mlst_alst_writable_by_framework_deadband_owner() {
+fn test_mlst_alst_accept_put_field() {
     // C monitor() 3485-3501 anchors the MDEL/ADEL deadbands at the
-    // last POSTED readback by writing MLST/ALST. The framework's
-    // deadband owner performs that write through put_field
-    // (`store_monitor_last_posted`); the arms must accept it even though
-    // the fields stay SPC_NOMOD toward CA. Pre-fix the write was FieldNotFound
-    // (silently swallowed) and the anchor read 0.0 forever.
+    // last POSTED readback by writing MLST/ALST. The arms accept a
+    // put_field write of both even though the fields stay SPC_NOMOD toward
+    // CA. Pre-fix the write was FieldNotFound (silently swallowed).
     let mut rec = MotorRecord::new();
     rec.put_field("MLST", EpicsValue::Double(3.5)).unwrap();
     rec.put_field("ALST", EpicsValue::Double(4.5)).unwrap();
@@ -12558,87 +12561,92 @@ fn test_jog_refusal_clears_both_buttons() {
     assert!(rec.ctrl.jogr == 0, "JOGR released too (C 2100-2104)");
 }
 
-#[test]
-fn test_alarm_cycle_fans_out_alarm_mask_to_monitored_fields() {
+#[tokio::test]
+async fn test_alarm_cycle_fans_out_alarm_mask_to_monitored_fields() {
     // C `monitor()` (motorRecord.cc:3456-3646): on a cycle whose alarm
     // transition fired, every field in the posting list goes out even
     // when unmarked — `local_mask = monitor_mask | (MARKED(x) ?
     // DBE_VAL_LOG : 0)` is non-zero for unmarked fields once
     // `monitor_mask != 0` — up to the short circuit, below which a field
     // posts only when one there is marked.
+    use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::server::record::RecordInstance;
     use epics_base_rs::types::DbFieldType;
 
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
-    let mut instance = RecordInstance::new("M1", rec);
-    // A record is born UDF/`STAT=UDF` (dbCommon.dbd `initial("UDF")`), and
-    // clearing that on the first process IS an alarm transition. This test is
-    // about a QUIESCENT cycle, so start from the already-processed state:
-    // defined value, alarm committed at NO_ALARM.
-    instance.common.udf = 0;
-    instance.common.stat = epics_base_rs::server::recgbl::alarm_status::NO_ALARM;
-
-    let _dmov_rx = instance
-        .add_subscriber(
-            "DMOV",
-            1,
-            DbFieldType::Char,
-            (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits(),
+    let db = PvDatabase::new();
+    db.add_record("M1", Box::new(rec)).await.unwrap();
+    let cell = db.get_record("M1").unwrap();
+    let every = (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits();
+    let (mut dmov_rx, mut drbv_rx) = {
+        let mut instance = cell.write();
+        // A record is born UDF/`STAT=UDF` (dbCommon.dbd `initial("UDF")`), and
+        // clearing that on the first process IS an alarm transition. This test
+        // is about a QUIESCENT cycle, so start from the already-processed
+        // state: defined value, alarm committed at NO_ALARM.
+        instance.common.udf = 0;
+        instance.common.stat = epics_base_rs::server::recgbl::alarm_status::NO_ALARM;
+        instance.common.sevr = epics_base_rs::server::record::AlarmSeverity::NoAlarm;
+        (
+            instance
+                .add_subscriber("DMOV", 1, DbFieldType::Char, every)
+                .expect("DMOV subscriber"),
+            instance
+                .add_subscriber("DRBV", 2, DbFieldType::Double, every)
+                .expect("DRBV subscriber"),
         )
-        .expect("DMOV subscriber");
-    let _drbv_rx = instance
-        .add_subscriber(
-            "DRBV",
-            2,
-            DbFieldType::Double,
-            (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits(),
-        )
-        .expect("DRBV subscriber");
+    };
+    let mut process = async |set: &dyn Fn(&mut MotorRecord)| {
+        while dmov_rx.try_recv().is_ok() {}
+        while drbv_rx.try_recv().is_ok() {}
+        {
+            let mut instance = cell.write();
+            let rec = instance
+                .record
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<MotorRecord>())
+                .expect("motor record downcast");
+            set(rec);
+        }
+        db.process_record("M1").await.unwrap();
+        let mask = |rx: &mut epics_base_rs::server::event_queue::EventReader| {
+            rx.try_recv().ok().map(|e| e.mask())
+        };
+        (mask(&mut dmov_rx), mask(&mut drbv_rx))
+    };
 
     // Quiescent pass: no alarm transition, DMOV unchanged — no DMOV post.
-    let (snap, _) = instance.process_local().unwrap();
-    assert!(
-        !snap.iter().any(|(k, _, _)| k == "DMOV"),
-        "no alarm and no change: DMOV must not post"
-    );
+    let (dmov, _) = process(&|_| {}).await;
+    assert_eq!(dmov, None, "no alarm and no change: DMOV must not post");
 
     // Raise a motor alarm without touching DMOV: MSTA RA_PROBLEM drives
     // STATE_ALARM/MAJOR in the alarm hook (C `alarm_sub`,
     // motorRecord.cc:3400-3403). A STUP still BUSY fires no implicit
     // GET_INFO (2546), so nothing below the short circuit is marked.
-    let rec = instance
-        .record
-        .as_any_mut()
-        .and_then(|a| a.downcast_mut::<MotorRecord>())
-        .expect("motor record downcast");
-    rec.stat.msta.insert(MstaFlags::PROBLEM);
-    rec.stat.stup = 2;
-    let (snap, _) = instance.process_local().unwrap();
-    let mask = |field: &str| snap.iter().find(|(k, _, _)| k == field).map(|(_, _, m)| *m);
+    let (dmov, drbv) = process(&|rec| {
+        rec.stat.msta.insert(MstaFlags::PROBLEM);
+        rec.stat.stup = 2;
+    })
+    .await;
     assert_eq!(
-        mask("DRBV"),
+        drbv,
         Some(EventMask::ALARM),
         "alarm cycle posts unchanged listed fields with DBE_ALARM alone"
     );
     // The short circuit (3550-3551): with nothing below it marked, the
     // fields under it do not post on the alarm.
-    assert_eq!(mask("DMOV"), None, "nothing marked below the short circuit");
+    assert_eq!(dmov, None, "nothing marked below the short circuit");
 
     // Clearing the alarm with STUP OFF: the implicit GET_INFO a driverless
     // record refuses still marks STUP (2550-2557), so the group below the
     // short circuit posts the alarm too.
-    let rec = instance
-        .record
-        .as_any_mut()
-        .and_then(|a| a.downcast_mut::<MotorRecord>())
-        .expect("motor record downcast");
-    rec.stat.msta.remove(MstaFlags::PROBLEM);
-    rec.stat.stup = 0;
-    let (snap, _) = instance.process_local().unwrap();
-    let mask = |field: &str| snap.iter().find(|(k, _, _)| k == field).map(|(_, _, m)| *m);
-    assert_eq!(mask("DMOV"), Some(EventMask::ALARM), "STUP marked");
+    let (dmov, _) = process(&|rec| {
+        rec.stat.msta.remove(MstaFlags::PROBLEM);
+        rec.stat.stup = 0;
+    })
+    .await;
+    assert_eq!(dmov, Some(EventMask::ALARM), "STUP marked");
 }
 
 #[test]

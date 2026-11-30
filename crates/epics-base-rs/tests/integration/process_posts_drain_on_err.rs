@@ -79,9 +79,6 @@ impl Record for MarkRecord {
         self.drains += 1;
         CycleMarks::of(&X_POST, u128::from(std::mem::take(&mut self.marked)))
     }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["X"]
-    }
     fn get_field(&self, name: &str) -> Option<EpicsValue> {
         match name {
             "X" => Some(EpicsValue::Double(0.0)),

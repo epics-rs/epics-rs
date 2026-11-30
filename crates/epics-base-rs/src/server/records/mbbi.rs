@@ -1,21 +1,31 @@
 use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
 use crate::server::record::{MENU_SIMM, ProcessOutcome, RawSoftEntry, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::{EpicsValue, PvString};
 
 /// Multi-bit binary input record — manual Record impl for raw↔index conversion.
+#[derive(RecordFields)]
+#[record(type = "mbbi")]
 pub struct MbbiRecord {
+    #[field(put = Self::put_val)]
     pub val: u16,
     // RVAL/ORAW/MASK are DBF_ULONG (mbbiRecord.dbd.pod:604,608,613) — u32
     // storage so high-bit (>= 2^31) raw/mask values round-trip without
     // sign loss; served as EpicsValue::ULong.
+    #[field(accept(Long))]
     pub rval: u32,
+    #[field(accept(Long))]
     pub oraw: u32,
+    #[field(accept(Long))]
     pub mask: u32,
     // SHFT/NOBT/MLST/LALM are DBF_USHORT (mbbiRecord.dbd.pod:633,133,618,623).
+    #[field(accept(Enum))]
     pub shft: u16,
+    #[field(accept(Enum))]
     pub nobt: u16,
+    #[field(accept(Enum))]
     pub mlst: u16,
+    #[field(accept(Enum))]
     pub lalm: u16,
     pub zrsv: i16,
     pub onsv: i16,
@@ -41,21 +51,37 @@ pub struct MbbiRecord {
     /// Alarm filter accumulator. 0 = initial sample.
     pub afvl: f64,
     // State raw values ZRVL..FFVL are DBF_ULONG (mbbiRecord.dbd.pod:144-264).
+    #[field(accept(Long))]
     pub zrvl: u32,
+    #[field(accept(Long))]
     pub onvl: u32,
+    #[field(accept(Long))]
     pub twvl: u32,
+    #[field(accept(Long))]
     pub thvl: u32,
+    #[field(accept(Long))]
     pub frvl: u32,
+    #[field(accept(Long))]
     pub fvvl: u32,
+    #[field(accept(Long))]
     pub sxvl: u32,
+    #[field(accept(Long))]
     pub svvl: u32,
+    #[field(accept(Long))]
     pub eivl: u32,
+    #[field(accept(Long))]
     pub nivl: u32,
+    #[field(accept(Long))]
     pub tevl: u32,
+    #[field(accept(Long))]
     pub elvl: u32,
+    #[field(accept(Long))]
     pub tvvl: u32,
+    #[field(accept(Long))]
     pub ttvl: u32,
+    #[field(accept(Long))]
     pub ftvl: u32,
+    #[field(accept(Long))]
     pub ffvl: u32,
     pub zrst: PvString,
     pub onst: PvString,
@@ -79,11 +105,14 @@ pub struct MbbiRecord {
     // SVAL is `DBF_ULONG` (mbbiRecord.dbd.pod:299-301) — the BUFFER C's
     // `readValue` reads SIOL into (`dbGetLink(&prec->siol, DBR_ULONG,
     // &prec->sval)`, mbbiRecord.c:388) before publishing `val = sval`.
+    #[field(accept(Long))]
     pub sval: u32,
     pub sims: i16,
     pub sdly: f64,
+    #[state]
     skip_convert: bool,
     /// `special()` re-labelled the state VAL sits on; the put drains it.
+    #[state]
     label_post: bool,
     /// C's DBF_SHORT `sdef`: a `.db` value until `init_common`
     /// writes it, and C tests it as nonzero.
@@ -229,112 +258,33 @@ impl MbbiRecord {
     }
 }
 
-/// Helper macro: maps EPICS field name strings to struct fields.
-macro_rules! mbb_get_field {
-    // `String`-tagged fields (the SIML/SIOL link grammar) store a Rust
-    // `String`; `EpicsValue::String` wraps `PvString`, so convert with
-    // `.into()`.
-    (@get $self:expr, $field:ident, String) => {
-        Some(EpicsValue::String($self.$field.clone().into()))
-    };
-    // `PvStr`-tagged fields are genuine DBF_STRING state-name data
-    // (`field(ZRST..FFST,DBF_STRING) size(26)` in `mbbiRecord.dbd`),
-    // stored byte-for-byte in a `PvString`, so the bytes pass through
-    // verbatim — a non-UTF-8 state string round-trips unchanged.
-    (@get $self:expr, $field:ident, PvStr) => {
-        Some(EpicsValue::String($self.$field.clone()))
-    };
-    (@get $self:expr, $field:ident, $variant:ident) => {
-        Some(EpicsValue::$variant($self.$field.clone()))
-    };
-    ($self:expr, $name:expr, $( $str:literal => $field:ident : $variant:ident ),* $(,)?) => {
-        match $name {
-            // C `mbbiRecord.c:53` is `#define cvt_dbaddr NULL` — unlike mbbo,
-            // mbbi never re-types VAL, so it is DBF_ENUM with or without a
-            // state table.
-            "VAL" => Some(EpicsValue::Enum($self.val)),
-            // `field(SDEF,DBF_SHORT) { special(SPC_NOMOD) }`
-            // (mbbiRecord.dbd.pod:628) — readable over CA, never writable.
-            "SDEF" => Some(EpicsValue::Short($self.sdef)),
-            $( $str => mbb_get_field!(@get $self, $field, $variant), )*
-            _ => None,
-        }
-    };
-}
-
-macro_rules! mbb_put_field {
-    // `String`-tagged fields (the SIML/SIOL link grammar) store a Rust
-    // `String`; the extracted payload is a `PvString`, so convert with
-    // `.as_str_lossy().into_owned()`.
-    (@put $self:expr, $field:ident, String, $value:expr, $name:expr) => {
-        if let EpicsValue::String(v) = $value {
-            $self.$field = v;
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    // `PvStr`-tagged fields are genuine DBF_STRING state-name data stored
-    // in a `PvString`; move the wire bytes in verbatim so a non-UTF-8
-    // state string is preserved.
-    (@put $self:expr, $field:ident, PvStr, $value:expr, $name:expr) => {
-        if let EpicsValue::String(v) = $value {
-            $self.$field = v;
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    // DBF_ULONG fields (RVAL/ORAW/MASK/ZRVL..FFVL): accept the native
-    // unsigned carrier and tolerate the legacy signed `Long` that device
-    // support / autosave presented before these were retyped to their true
-    // unsigned dbd type (mbbiRecord.dbd.pod). The reinterpret preserves the
-    // bit pattern, so a high-bit value round-trips.
-    (@put $self:expr, $field:ident, ULong, $value:expr, $name:expr) => {
-        $self.$field = match $value {
-            EpicsValue::ULong(v) => v,
-            EpicsValue::Long(v) => v as u32,
-            _ => return Err(CaError::TypeMismatch($name.into())),
-        };
-    };
-    // DBF_USHORT fields (NOBT/SHFT/MLST/LALM): accept the native unsigned
-    // carrier and tolerate the legacy `Enum`/`Short` carriers.
-    (@put $self:expr, $field:ident, UShort, $value:expr, $name:expr) => {
-        $self.$field = match $value {
-            EpicsValue::UShort(v) => v,
-            EpicsValue::Enum(v) => v,
-            EpicsValue::Short(v) => v as u16,
-            _ => return Err(CaError::TypeMismatch($name.into())),
-        };
-    };
-    (@put $self:expr, $field:ident, $variant:ident, $value:expr, $name:expr) => {
-        if let EpicsValue::$variant(v) = $value {
-            $self.$field = v;
-        } else {
-            return Err(CaError::TypeMismatch($name.into()));
-        }
-    };
-    ($self:expr, $name:expr, $value:expr, $( $str:literal => $field:ident : $variant:ident ),* $(,)?) => {
-        match $name {
-            "VAL" => {
-                match $value {
-                    EpicsValue::Enum(v) => { $self.val = v; }
-                    EpicsValue::Long(v) => { $self.val = v as u16; }
-                    EpicsValue::Short(v) => { $self.val = v as u16; }
-                    // C rset `put_enum_str` — the one string→state converter.
-                    EpicsValue::String(ref s) => {
-                        let resolved = crate::server::record::resolve_enum_state_string("VAL", &*$self,
-                            s,
-                        )?;
-                        if let EpicsValue::Enum(v) = resolved { $self.val = v; }
-                    }
-                    _ => return Err(CaError::TypeMismatch("VAL".into())),
+impl MbbiRecord {
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Enum(v) => {
+                self.val = v;
+            }
+            EpicsValue::Long(v) => {
+                self.val = v as u16;
+            }
+            EpicsValue::Short(v) => {
+                self.val = v as u16;
+            }
+            // C rset `put_enum_str` — the one string→state converter.
+            EpicsValue::String(ref s) => {
+                let resolved = crate::server::record::resolve_enum_state_string("VAL", &*self, s)?;
+                if let EpicsValue::Enum(v) = resolved {
+                    self.val = v;
                 }
             }
-            $( $str => { mbb_put_field!(@put $self, $field, $variant, $value, $str); } )*
-            _ => return Err(CaError::FieldNotFound($name.to_string())),
+            _ => return Err(CaError::TypeMismatch("VAL".into())),
         }
-    };
+        Ok(())
+    }
 }
 
+#[record_impl]
 impl Record for MbbiRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::mbbi;
         fields:
@@ -389,6 +339,23 @@ impl Record for MbbiRecord {
     /// `DeviceUdf::Defined`.
     fn rederives_udf_on_computed_read(&self) -> bool {
         false
+    }
+
+    /// C `mbbiRecord.c:351-367`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::mbbi;
+        let mut mask = m.alarm_mask();
+        if self.mlst != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.mlst = self.val;
+        }
+        m.post(mbbi::VAL, mask);
+        let mask = mask | EventMask::VALUE | EventMask::LOG;
+        if self.oraw != self.rval {
+            m.post(mbbi::RVAL, mask);
+            self.oraw = self.rval;
+        }
     }
 
     fn record_type(&self) -> &'static str {
@@ -572,21 +539,6 @@ impl Record for MbbiRecord {
         ]))
     }
 
-    /// C `mbbiRecord.c:355-358` `monitor()`: `if (prec->mlst != prec->val) { events |=
-    /// DBE_VALUE | DBE_LOG; prec->mlst = prec->val; }` — compared and
-    /// committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.mlst != self.val;
-        if changed {
-            self.mlst = self.val;
-        }
-        Some(changed)
-    }
-
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 1 {
             // C `mbbiRecord.c:129-130`, after the pass-0 return.
@@ -612,122 +564,6 @@ impl Record for MbbiRecord {
         }
         self.skip_convert = false;
         Ok(ProcessOutcome::complete())
-    }
-
-    /// C `mbbiRecord.c:363-366` posts RVAL with `events | DBE_VALUE |
-    /// DBE_LOG` outside the `if (events)` that gates VAL.
-    fn fields_posted_with_value_mask(
-        &self,
-    ) -> &'static [(&'static str, crate::server::record::ValuePostGate)] {
-        &[("RVAL", crate::server::record::ValuePostGate::OnChangeForced)]
-    }
-
-    /// `monitor()` decides RVAL from the record's own `oraw`, so the
-    /// framework keeps no published copy of it.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["RVAL"]
-    }
-
-    /// `monitor()` posts VAL and RVAL alone (`mbbiRecord.c:349-367`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::MBBI_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
-    }
-
-    /// C `if (prec->oraw != prec->rval) { ...; prec->oraw = prec->rval; }`
-    /// (`mbbiRecord.c:363-366`), minus the post. Outside init, `monitor()` is
-    /// the only writer of `oraw`.
-    fn take_secondary_value_changes(
-        &mut self,
-        _value_mask: crate::server::recgbl::EventMask,
-    ) -> crate::server::record::SecondaryTake {
-        crate::server::record::SecondaryTake::unguarded(u64::from(
-            crate::server::record::SecondaryTake::advance(&mut self.oraw, self.rval),
-        ))
-    }
-
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Enum(self.val)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::UShort(self.mlst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::UShort(self.lalm)),
-            CycleCell::Aftc => CycleRead::Value(CycleValue::Double(self.aftc)),
-            CycleCell::Afvl => CycleRead::Value(CycleValue::Double(self.afvl)),
-            _ => CycleRead::Absent,
-        }
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        mbb_get_field!(self, name,
-            "RVAL" => rval: ULong, "ORAW" => oraw: ULong, "MASK" => mask: ULong,
-            "SHFT" => shft: UShort, "MLST" => mlst: UShort, "LALM" => lalm: UShort,
-            "NOBT" => nobt: UShort,
-            "SIMM" => simm: Short, "SIML" => siml: String, "SIOL" => siol: String,
-            "SVAL" => sval: ULong, "SIMS" => sims: Short,
-            "SDLY" => sdly: Double,
-            "ZRSV" => zrsv: Short, "ONSV" => onsv: Short, "TWSV" => twsv: Short, "THSV" => thsv: Short,
-            "FRSV" => frsv: Short, "FVSV" => fvsv: Short, "SXSV" => sxsv: Short, "SVSV" => svsv: Short,
-            "EISV" => eisv: Short, "NISV" => nisv: Short, "TESV" => tesv: Short, "ELSV" => elsv: Short,
-            "TVSV" => tvsv: Short, "TTSV" => ttsv: Short, "FTSV" => ftsv: Short, "FFSV" => ffsv: Short,
-            "UNSV" => unsv: Short, "COSV" => cosv: Short,
-            "AFTC" => aftc: Double, "AFVL" => afvl: Double,
-            "ZRVL" => zrvl: ULong, "ONVL" => onvl: ULong, "TWVL" => twvl: ULong, "THVL" => thvl: ULong,
-            "FRVL" => frvl: ULong, "FVVL" => fvvl: ULong, "SXVL" => sxvl: ULong, "SVVL" => svvl: ULong,
-            "EIVL" => eivl: ULong, "NIVL" => nivl: ULong, "TEVL" => tevl: ULong, "ELVL" => elvl: ULong,
-            "TVVL" => tvvl: ULong, "TTVL" => ttvl: ULong, "FTVL" => ftvl: ULong, "FFVL" => ffvl: ULong,
-            "ZRST" => zrst: PvStr, "ONST" => onst: PvStr, "TWST" => twst: PvStr, "THST" => thst: PvStr,
-            "FRST" => frst: PvStr, "FVST" => fvst: PvStr, "SXST" => sxst: PvStr, "SVST" => svst: PvStr,
-            "EIST" => eist: PvStr, "NIST" => nist: PvStr, "TEST" => test: PvStr, "ELST" => elst: PvStr,
-            "TVST" => tvst: PvStr, "TTST" => ttst: PvStr, "FTST" => ftst: PvStr, "FFST" => ffst: PvStr,
-        )
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        mbb_put_field!(self, name, value,
-            "RVAL" => rval: ULong, "ORAW" => oraw: ULong, "MASK" => mask: ULong,
-            "SHFT" => shft: UShort, "MLST" => mlst: UShort, "LALM" => lalm: UShort,
-            "NOBT" => nobt: UShort,
-            "SIMM" => simm: Short, "SIML" => siml: String, "SIOL" => siol: String,
-            "SVAL" => sval: ULong, "SIMS" => sims: Short,
-            "SDLY" => sdly: Double,
-            "ZRSV" => zrsv: Short, "ONSV" => onsv: Short, "TWSV" => twsv: Short, "THSV" => thsv: Short,
-            "FRSV" => frsv: Short, "FVSV" => fvsv: Short, "SXSV" => sxsv: Short, "SVSV" => svsv: Short,
-            "EISV" => eisv: Short, "NISV" => nisv: Short, "TESV" => tesv: Short, "ELSV" => elsv: Short,
-            "TVSV" => tvsv: Short, "TTSV" => ttsv: Short, "FTSV" => ftsv: Short, "FFSV" => ffsv: Short,
-            "UNSV" => unsv: Short, "COSV" => cosv: Short,
-            "AFTC" => aftc: Double, "AFVL" => afvl: Double,
-            "ZRVL" => zrvl: ULong, "ONVL" => onvl: ULong, "TWVL" => twvl: ULong, "THVL" => thvl: ULong,
-            "FRVL" => frvl: ULong, "FVVL" => fvvl: ULong, "SXVL" => sxvl: ULong, "SVVL" => svvl: ULong,
-            "EIVL" => eivl: ULong, "NIVL" => nivl: ULong, "TEVL" => tevl: ULong, "ELVL" => elvl: ULong,
-            "TVVL" => tvvl: ULong, "TTVL" => ttvl: ULong, "FTVL" => ftvl: ULong, "FFVL" => ffvl: ULong,
-            "ZRST" => zrst: PvStr, "ONST" => onst: PvStr, "TWST" => twst: PvStr, "THST" => thst: PvStr,
-            "FRST" => frst: PvStr, "FVST" => fvst: PvStr, "SXST" => sxst: PvStr, "SVST" => svst: PvStr,
-            "EIST" => eist: PvStr, "NIST" => nist: PvStr, "TEST" => test: PvStr, "ELST" => elst: PvStr,
-            "TVST" => tvst: PvStr, "TTST" => ttst: PvStr, "FTST" => ftst: PvStr, "FFST" => ffst: PvStr,
-        );
-        Ok(())
     }
 
     fn set_device_did_compute(&mut self, did: bool) {
@@ -862,12 +698,12 @@ impl Record for MbbiRecord {
     /// devAsynUInt32Digital.c:903 with the `@asynMask`), and mbbiRecord's
     /// convert (mbbiRecord.c:172-190) then shifts `rval >> SHFT` and resolves
     /// the state index. The hook performs the (identical) shift + lookup
-    /// inline and returns `true` so the framework skips the forward convert.
+    /// inline and returns `Applied` so the framework skips the forward convert.
     ///
     /// This is the *device-distinct* entry, separate from the Soft Channel
     /// `set_val` pass-through above — routing the device raw here is what lets
     /// `set_val` stay single-meaning. Input twin of `mbbo::apply_raw_readback`.
-    fn apply_raw_readback(&mut self, raw: i32) -> bool {
+    fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         let shifted = if self.shft > 0 {
             self.rval.checked_shr(self.shft as u32).unwrap_or(0)
@@ -875,6 +711,6 @@ impl Record for MbbiRecord {
             self.rval
         };
         self.val = self.raw_to_val(shifted);
-        true
+        crate::server::record::RawReadback::Applied
     }
 }

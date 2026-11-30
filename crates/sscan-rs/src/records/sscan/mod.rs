@@ -27,8 +27,8 @@ use epics_base_rs::server::database::{AsyncDbHandle, RecordBand};
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
 use epics_base_rs::server::record::{
-    CycleHooks, DeclaredFields, EventMask, FieldDesc, FieldIx, FieldMetadataOverride, LinkReadAs,
-    OwnFrame, ProcessContext, ProcessOutcome, Record, ScanType, Special,
+    CycleHooks, EventMask, FieldDesc, FieldIx, FieldMetadataOverride, LinkReadAs, OwnFrame,
+    ProcessContext, ProcessOutcome, Record, ScanType, Special,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName, WallTime};
 
@@ -1460,14 +1460,10 @@ impl Record for SscanRecord {
         self.posts.pop_front()
     }
 
-    /// Every post a pass makes is one of C's `db_post_events` calls.
-    fn process_posted_fields(&self) -> Option<DeclaredFields> {
-        Some(&const { epics_base_rs::server::record::declared_set(SSCAN_FIELDS, []) })
-    }
-
-    fn process_posts_value_monitor(&self) -> bool {
-        false
-    }
+    /// `sscanRecord.c` has no `monitor()`: every post a pass makes is one of
+    /// its hand `db_post_events` calls, taken by
+    /// [`Record::take_cycle_posted_value`].
+    fn monitor(&mut self, _: &mut epics_base_rs::server::record::Monitor<'_>) {}
 
     /// C calls `recGblFwdLink` only when a scan completes or is killed.
     fn should_fire_forward_link(&self) -> bool {

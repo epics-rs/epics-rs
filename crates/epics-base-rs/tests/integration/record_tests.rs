@@ -1,4 +1,5 @@
 #![allow(unused_imports, clippy::all)]
+use crate::engine_cycle_posts::Engine;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{PvDatabase, RecordLoad};
 use epics_base_rs::server::record::*;
@@ -117,8 +118,9 @@ fn test_ao_readback_inverts_full_conversion_chain() {
     rec.linr = 2; // LINEAR
     rec.eslo = 5.0;
     rec.eoff = 7.0;
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(10),
+        RawReadback::Applied,
         "ao owns the raw->eng readback convert"
     );
     assert_eq!(rec.rval, 10, "raw value stored to RVAL");
@@ -133,7 +135,7 @@ fn test_ao_readback_no_conversion_passthrough() {
     // LINR=NO_CONVERSION, default ASLO=1/AOFF=0/ROFF=0 → VAL == raw.
     let mut rec = AoRecord::new(0.0);
     rec.linr = 0;
-    assert!(rec.apply_raw_readback(42));
+    assert_eq!(rec.apply_raw_readback(42), RawReadback::Applied);
     assert_eq!(rec.rval, 42);
     match rec.get_field("VAL") {
         Some(EpicsValue::Double(v)) => assert!((v - 42.0).abs() < 1e-9, "got {v}"),
@@ -153,7 +155,7 @@ fn test_ao_readback_skip_convert_bypasses_forward_convert() {
     rec.eoff = 0.0;
     rec.drvl = 0.0;
     rec.drvh = 100.0; // a forward convert would clamp VAL to this
-    assert!(rec.apply_raw_readback(150)); // eng VAL = 150 (eslo=1, eoff=0)
+    assert_eq!(rec.apply_raw_readback(150), RawReadback::Applied); // eng VAL = 150 (eslo=1, eoff=0)
     assert_eq!(rec.rval, 150);
     assert!((rec.val - 150.0).abs() < 1e-9);
 
@@ -208,14 +210,15 @@ fn test_mbbo_declines_float64_readback() {
     );
 }
 
-// The default apply_raw_readback returns false: an input record (ai) whose own
+// The default apply_raw_readback declines: an input record (ai) whose own
 // convert() is already raw->eng must NOT claim to handle the readback, or the
 // asyn store would skip the framework's RVAL->VAL convert that ai relies on.
 #[test]
 fn test_ai_does_not_claim_raw_readback() {
     let mut rec = AiRecord::new(0.0);
-    assert!(
-        !rec.apply_raw_readback(5),
+    assert_eq!(
+        rec.apply_raw_readback(5),
+        RawReadback::Declined,
         "ai keeps the legacy raw->RVAL + framework-convert path"
     );
 }
@@ -235,8 +238,9 @@ fn test_mbbo_readback_maps_raw_to_state_index() {
     rec.mask = 0x0C; // bits 2-3
     rec.shft = 2;
     // raw 0x08 → masked 0x08 → shifted (>>2) = 2 → TWVL=2 → state index 2.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x08),
+        RawReadback::Applied,
         "mbbo owns the readback state map"
     );
     assert_eq!(rec.rval, 0x08, "RVAL keeps the masked (unshifted) raw");
@@ -254,7 +258,7 @@ fn test_mbbo_readback_unknown_state_is_65535() {
     rec.mask = 0x0C;
     rec.shft = 2;
     // raw 0x0C → masked 0x0C → shifted 3; no state has raw value 3.
-    assert!(rec.apply_raw_readback(0x0C));
+    assert_eq!(rec.apply_raw_readback(0x0C), RawReadback::Applied);
     assert_eq!(rec.rval, 0x0C);
     assert_eq!(rec.val, 65535, "no matching state → unknown sentinel");
 }
@@ -270,15 +274,15 @@ fn test_bo_readback_maps_raw_to_binary_both_mask_modes() {
     // C Int32 `initBo` stores the read raw whatever MASK holds.
     let mut rec = BoRecord::new(0);
     rec.mask = 0x04;
-    assert!(rec.apply_raw_readback(0x02));
+    assert_eq!(rec.apply_raw_readback(0x02), RawReadback::Applied);
     assert_eq!(rec.rval, 0x02);
     assert_eq!(rec.val, 1);
-    assert!(rec.apply_raw_readback(0));
+    assert_eq!(rec.apply_raw_readback(0), RawReadback::Applied);
     assert_eq!(rec.val, 0);
     // mask == 0 (asynInt32 bo): rval = raw (unmasked), val = (raw != 0).
     let mut rec2 = BoRecord::new(0);
     rec2.mask = 0;
-    assert!(rec2.apply_raw_readback(0x02));
+    assert_eq!(rec2.apply_raw_readback(0x02), RawReadback::Applied);
     assert_eq!(
         rec2.rval, 0x02,
         "asynInt32 bo keeps the unmasked raw in RVAL"
@@ -294,7 +298,7 @@ fn test_bo_readback_skip_convert_preserves_rval() {
     use epics_base_rs::server::records::bo::BoRecord;
     let mut rec = BoRecord::new(0);
     rec.mask = 0; // asynInt32 bo: RVAL holds the raw, not just 0/1
-    assert!(rec.apply_raw_readback(0x2A)); // rval=0x2A, val=1
+    assert_eq!(rec.apply_raw_readback(0x2A), RawReadback::Applied); // rval=0x2A, val=1
     assert_eq!(rec.rval, 0x2A);
     assert_eq!(rec.val, 1);
     rec.set_device_did_compute(true);
@@ -320,7 +324,7 @@ fn test_mbbo_direct_readback_maps_raw_and_skip_convert_preserves_low_bits() {
     rec.mask = 0x0F;
     rec.shft = 2;
     // raw 0x0F → masked 0x0F → val = 0x0F >> 2 = 3; bits 0,1 set.
-    assert!(rec.apply_raw_readback(0x0F));
+    assert_eq!(rec.apply_raw_readback(0x0F), RawReadback::Applied);
     assert_eq!(rec.rval, 0x0F, "RVAL keeps the masked (unshifted) raw");
     assert_eq!(rec.val, 3, "VAL = masked raw >> SHFT");
     rec.set_device_did_compute(true);
@@ -329,10 +333,6 @@ fn test_mbbo_direct_readback_maps_raw_and_skip_convert_preserves_low_bits() {
         rec.rval, 0x0F,
         "skip_convert preserves the readback RVAL with its sub-SHFT bits"
     );
-    // C `bitsFromVAL` before monitor() (mbboDirectRecord.c:240).
-    rec.monitor_value_changed();
-    assert_eq!(rec.bits[0], 1);
-    assert_eq!(rec.bits[1], 1);
     // One-shot: the next normal process forward-converts, which truncates the
     // low bits: (3 << 2) & 0x0F = 0x0C — proving the gate mattered.
     let _ = rec.process().unwrap();
@@ -354,15 +354,19 @@ fn test_bi_readback_maps_raw_to_binary_both_mask_modes() {
     // resolves to 1, it is NOT stored verbatim.
     let mut rec = BiRecord::new(0);
     rec.mask = 0;
-    assert!(rec.apply_raw_readback(5), "bi claims the device readback");
+    assert_eq!(
+        rec.apply_raw_readback(5),
+        RawReadback::Applied,
+        "bi claims the device readback"
+    );
     assert_eq!(rec.rval, 5, "asynInt32 bi keeps the unmasked raw in RVAL");
     assert_eq!(rec.val, 1, "VAL is 0/1, not the raw count");
-    assert!(rec.apply_raw_readback(0));
+    assert_eq!(rec.apply_raw_readback(0), RawReadback::Applied);
     assert_eq!(rec.val, 0);
     // The MASK is the dset's to apply (asyn `processBi`), not the record's.
     let mut rec2 = BiRecord::new(0);
     rec2.mask = 0x80;
-    assert!(rec2.apply_raw_readback(0x81));
+    assert_eq!(rec2.apply_raw_readback(0x81), RawReadback::Applied);
     assert_eq!(rec2.rval, 0x81);
     assert_eq!(rec2.val, 1, "a set RVAL is 1 (C gives 1, not 129)");
 }
@@ -379,8 +383,9 @@ fn test_mbbi_direct_readback_maps_raw_mask_shift_bits() {
     rec.mask = 0x3C; // bits 2-5
     rec.shft = 2;
     // raw 0x3C → masked 0x3C → val = 0x3C >> 2 = 0x0F; bits 0-3 set.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x3C),
+        RawReadback::Applied,
         "mbbiDirect claims the readback"
     );
     assert_eq!(rec.rval, 0x3C, "RVAL keeps the masked (unshifted) raw");
@@ -392,21 +397,17 @@ fn test_mbbi_direct_readback_maps_raw_mask_shift_bits() {
     let _ = rec.process().unwrap();
     assert_eq!(rec.rval, 0x3C, "skip_convert preserves the readback RVAL");
     assert_eq!(rec.val, 0x0F);
-    // C derives the bits in monitor() (mbbiDirectRecord.c:218-226).
-    rec.monitor_value_changed();
-    assert_eq!(rec.bits[0], 1);
-    assert_eq!(rec.bits[3], 1);
-    assert_eq!(rec.bits[4], 0);
 }
 
 // Family boundary: longin's VAL *is* the raw (C processLi sets pr->val, no
 // RVAL->VAL convert), so it declines apply_raw_readback and the asyn store
-// keeps routing it through set_val (the default hook returns false).
+// keeps routing it through set_val (the default hook declines).
 #[test]
 fn test_longin_declines_raw_readback() {
     use epics_base_rs::server::records::longin::LonginRecord;
-    assert!(
-        !LonginRecord::new(0).apply_raw_readback(3),
+    assert_eq!(
+        LonginRecord::new(0).apply_raw_readback(3),
+        RawReadback::Declined,
         "longin VAL is the raw — no convert to claim"
     );
 }
@@ -426,8 +427,9 @@ fn test_mbbi_readback_masks_shifts_and_maps_state() {
     rec.mask = 0x0C; // bits 2-3
     rec.shft = 2;
     // raw 0x08 -> masked 0x08 -> shifted (>>2) = 2 -> TWVL=2 -> state index 2.
-    assert!(
+    assert_eq!(
         rec.apply_raw_readback(0x08),
+        RawReadback::Applied,
         "mbbi claims the device readback"
     );
     assert_eq!(rec.rval, 0x08, "RVAL is the dset's (C processMbbi masks)");
@@ -603,25 +605,24 @@ fn test_read_only_field() {
     #[derive(EpicsRecord)]
     #[record(type = "ai", crate_path = "epics_base_rs")]
     struct TestRecord {
-        #[field(type = "Double")]
         pub val: f64,
-        #[field(type = "String", read_only)]
-        pub name: String,
+        #[field(read_only)]
+        pub egu: String,
     }
 
     let mut rec = TestRecord {
         val: 1.0,
-        name: "fixed".into(),
+        egu: "fixed".into(),
     };
 
-    match rec.get_field("NAME") {
+    match rec.get_field("EGU") {
         Some(EpicsValue::String(s)) => assert_eq!(s, "fixed"),
         other => panic!("expected String, got {:?}", other),
     }
 
-    rec.put_field("NAME", EpicsValue::String("changed".into()))
+    rec.put_field("EGU", EpicsValue::String("changed".into()))
         .unwrap();
-    assert_eq!(rec.name, "changed");
+    assert_eq!(rec.egu, "changed");
 
     rec.put_field("VAL", EpicsValue::Double(2.0)).unwrap();
     match rec.get_field("VAL") {
@@ -994,21 +995,18 @@ async fn test_hyst_alarm_hysteresis() {
     assert_eq!(instance.common.sevr, AlarmSeverity::NoAlarm);
 }
 
-/// A VAL subscriber of every class, so the cycle's VAL post carries its value.
-fn watch_val(instance: &mut RecordInstance) -> epics_base_rs::server::event_queue::EventReader {
-    use epics_base_rs::server::recgbl::EventMask;
-    instance
-        .add_subscriber(
-            "VAL",
-            1,
-            DbFieldType::Double,
-            (EventMask::VALUE | EventMask::LOG | EventMask::ALARM).bits(),
-        )
-        .unwrap()
+/// One ai cycle at `val`, and the mask of its VAL post.
+async fn ai_val_mask(e: &mut Engine, val: f64) -> epics_base_rs::server::recgbl::EventMask {
+    e.inst().record.set_val(EpicsValue::Double(val)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    e.process()
+        .await
+        .mask("VAL")
+        .unwrap_or(epics_base_rs::server::recgbl::EventMask::NONE)
 }
 
-#[test]
-fn test_deadband_mdel() {
+#[epics_macros_rs::epics_test]
+async fn test_deadband_mdel() {
     // MDEL gates the DBE_VALUE class only. ADEL=0 archives every
     // actual change (C `recGblCheckDeadband` with deadband 0 fires on
     // any non-zero delta, aiRecord.c `monitor()` posts DBE_ARCHIVE),
@@ -1017,90 +1015,62 @@ fn test_deadband_mdel() {
     let mut rec = AiRecord::default();
     rec.mdel = 5.0;
     rec.adel = 0.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    // The VAL post carries a value only to a subscriber.
-    let _val_sub = watch_val(&mut instance);
-    let val_mask = |snap: &epics_base_rs::server::record::ProcessSnapshot| {
-        snap.iter()
-            .find(|(k, _, _)| k == "VAL")
-            .map(|(_, _, m)| *m)
-            .unwrap_or(EventMask::NONE)
-    };
+    let mut e = Engine::new("TEST", rec, &["VAL"]).await;
 
     // Unchanged value on the FIRST process: neither deadband fires, but the
     // record leaves its born-UDF alarm (STAT=UDF, dbCommon.dbd `initial("UDF")`)
     // for NO_ALARM, so `recGblResetAlarms` returns DBE_ALARM and C posts VAL
     // with a non-zero monitor_mask anyway (`aiRecord.c::monitor`: `if
     // (monitor_mask) db_post_events(prec, &prec->val, monitor_mask)`).
-    instance.record.set_val(EpicsValue::Double(0.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert_eq!(val_mask(&snap), EventMask::ALARM);
-
+    assert_eq!(ai_val_mask(&mut e, 0.0).await, EventMask::ALARM);
     // |3-0| < MDEL=5: VALUE throttled; ADEL=0 archives the change.
-    instance.record.set_val(EpicsValue::Double(3.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert_eq!(val_mask(&snap), EventMask::LOG);
-
+    assert_eq!(ai_val_mask(&mut e, 3.0).await, EventMask::LOG);
     // |6-0| > 5: both classes fire, MLST -> 6.
-    instance.record.set_val(EpicsValue::Double(6.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert_eq!(val_mask(&snap), EventMask::VALUE | EventMask::LOG);
-
+    assert_eq!(
+        ai_val_mask(&mut e, 6.0).await,
+        EventMask::VALUE | EventMask::LOG
+    );
     // |10-6| < 5: VALUE throttled again.
-    instance.record.set_val(EpicsValue::Double(10.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert_eq!(val_mask(&snap), EventMask::LOG);
-
+    assert_eq!(ai_val_mask(&mut e, 10.0).await, EventMask::LOG);
     // |12-6| > 5: both classes fire.
-    instance.record.set_val(EpicsValue::Double(12.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert_eq!(val_mask(&snap), EventMask::VALUE | EventMask::LOG);
+    assert_eq!(
+        ai_val_mask(&mut e, 12.0).await,
+        EventMask::VALUE | EventMask::LOG
+    );
 }
 
-#[test]
-fn test_deadband_mdel_zero() {
+#[epics_macros_rs::epics_test]
+async fn test_deadband_mdel_zero() {
     use epics_base_rs::server::recgbl::EventMask;
     let mut rec = AiRecord::default();
     rec.mdel = 0.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    // The VAL post carries a value only to a subscriber.
-    let _val_sub = watch_val(&mut instance);
+    let mut e = Engine::new("TEST", rec, &["VAL"]).await;
 
     // MDEL=0 does not fire on a zero delta; the VAL post this first process
     // does carry is the born-UDF -> NO_ALARM transition (DBE_ALARM), which C
     // folds into the same `db_post_events(&prec->val, monitor_mask)`.
-    instance.record.set_val(EpicsValue::Double(0.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
+    e.inst().record.set_val(EpicsValue::Double(0.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
     assert_eq!(
-        snap.iter().find(|(k, _, _)| k == "VAL").map(|(_, _, m)| *m),
+        e.process().await.mask("VAL"),
         Some(EventMask::ALARM),
         "no deadband fired — only the initial alarm transition"
     );
 
-    instance.record.set_val(EpicsValue::Double(0.001)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert!(snap.iter().any(|(k, _, _)| k == "VAL"));
+    e.inst().record.set_val(EpicsValue::Double(0.001)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    assert!(e.process().await.posted("VAL"));
 }
 
-#[test]
-fn test_deadband_mdel_negative() {
+#[epics_macros_rs::epics_test]
+async fn test_deadband_mdel_negative() {
     let mut rec = AiRecord::default();
     rec.mdel = -1.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    // The VAL post carries a value only to a subscriber.
-    let _val_sub = watch_val(&mut instance);
+    let mut e = Engine::new("TEST", rec, &["VAL"]).await;
 
-    instance.record.set_val(EpicsValue::Double(0.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
-    assert!(snap.iter().any(|(k, _, _)| k == "VAL"));
+    e.inst().record.set_val(EpicsValue::Double(0.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    assert!(e.process().await.posted("VAL"));
 }
 
 #[test]
@@ -1114,7 +1084,7 @@ fn test_bi_state_alarm() {
     instance.common.udf = 0;
 
     // bi STATE alarm lives in the `Record::check_alarms` hook (C
-    // `biRecord.c::checkAlarms`); `process_local` calls it before
+    // `biRecord.c::checkAlarms`); the process cycle calls it before
     // `evaluate_alarms`. Mirror that order here.
     instance.record.check_alarms(&mut instance.common);
     instance.evaluate_alarms();
@@ -1141,7 +1111,7 @@ fn test_mbbi_state_alarm() {
     instance.common.udf = 0;
 
     // mbbi STATE alarm lives in the `Record::check_alarms` hook (C
-    // `mbbiRecord.c::checkAlarms`); `process_local` calls it before
+    // `mbbiRecord.c::checkAlarms`); the process cycle calls it before
     // `evaluate_alarms`. Mirror that order here.
     instance.record.check_alarms(&mut instance.common);
     instance.evaluate_alarms();
@@ -1175,31 +1145,9 @@ fn test_mbbi_unsv() {
     assert_eq!(instance.common.sevr, AlarmSeverity::NoAlarm);
 }
 
-#[test]
-fn test_deadband_alarm_on_change_bypasses_value_deadband() {
-    // C `recGbl.c:202-222` (`recGblResetAlarms`): SEVR is posted only
-    // when `prev_sevr != new_sevr`, and STAT only when `stat_mask` is
-    // set (sevr change / stat change / amsg change). The alarm-field
-    // posts are NOT gated by the VAL monitor deadband (MDEL/ADEL) —
-    // `db_post_events(&pdbc->stat, …)` runs independently of the
-    // value-change check. This test verifies the C-correct behavior:
-    // a genuine SEVR transition posts SEVR and STAT even though the
-    // VAL change is smaller than MDEL. `process_local` returns
-    // SEVR/STAT in `alarm_posts` (each with its own C event mask),
-    // not in the `changed_fields` snapshot. VAL itself still posts —
-    // with `val_mask = DBE_ALARM` alone (recGbl.c:212; ai `monitor()`
-    // posts VAL whenever `monitor_mask` is non-zero), so a
-    // `DBE_ALARM`-only subscriber sees the value at the alarm moment
-    // while `DBE_VALUE` subscribers stay deadband-throttled.
-    use epics_base_rs::server::recgbl::EventMask;
-    let mut rec = AiRecord::default();
-    rec.mdel = 100.0; // VAL change of 1.0 is below the value deadband.
-    let mut instance = RecordInstance::new("TEST", rec);
-    // The VAL post carries a value only to a subscriber.
-    let _val_sub = watch_val(&mut instance);
-    // HIGH=0.5/Major so VAL=1.0 trips a HIGH alarm — a real
-    // NoAlarm -> Major SEVR transition.
-    instance.common.analog_alarm = Some(analog_alarm_config(
+/// HIGH=0.5/Major, so VAL=1.0 trips a NoAlarm -> Major transition.
+fn high_major() -> AnalogAlarmConfig {
+    analog_alarm_config(
         [
             AlarmLimit::Double(1000.0),
             AlarmLimit::Double(0.5),
@@ -1212,62 +1160,63 @@ fn test_deadband_alarm_on_change_bypasses_value_deadband() {
             AlarmSeverity::Minor as i16,
             AlarmSeverity::Major as i16,
         ],
-    ));
+    )
+}
 
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, alarm_posts) = instance.process_local().unwrap();
+#[epics_macros_rs::epics_test]
+async fn test_deadband_alarm_on_change_bypasses_value_deadband() {
+    // C `recGbl.c:202-222` (`recGblResetAlarms`): SEVR is posted only
+    // when `prev_sevr != new_sevr`, and STAT only when `stat_mask` is
+    // set (sevr change / stat change / amsg change). The alarm-field
+    // posts are NOT gated by the VAL monitor deadband (MDEL/ADEL) —
+    // `db_post_events(&pdbc->stat, …)` runs independently of the
+    // value-change check. A genuine SEVR transition posts SEVR and STAT
+    // even though the VAL change is smaller than MDEL. VAL itself still
+    // posts — with `val_mask = DBE_ALARM` alone (recGbl.c:212; ai
+    // `monitor()` posts VAL whenever `monitor_mask` is non-zero), so a
+    // `DBE_ALARM`-only subscriber sees the value at the alarm moment
+    // while `DBE_VALUE` subscribers stay deadband-throttled.
+    use epics_base_rs::server::recgbl::EventMask;
+    let mut rec = AiRecord::default();
+    rec.mdel = 100.0; // VAL change of 1.0 is below the value deadband.
+    let mut e = Engine::new("TEST", rec, &["VAL", "SEVR", "STAT", "AMSG"]).await;
+    e.inst().common.analog_alarm = Some(high_major());
+
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
     // VAL's DBE_VALUE class is deadband-filtered (|1.0 - 0.0| <
     // MDEL=100), but the default ADEL=0 archives the change (DBE_LOG)
     // and the alarm transition adds `val_mask = DBE_ALARM`
     // (recGbl.c:212) — so VAL posts with DBE_LOG|DBE_ALARM, never
     // DBE_VALUE.
-    let val_mask = snap.iter().find(|(k, _, _)| k == "VAL").map(|(_, _, m)| *m);
     assert_eq!(
-        val_mask,
+        posts.mask("VAL"),
         Some(EventMask::LOG | EventMask::ALARM),
         "alarm transition under a silent MDEL must post VAL with \
          DBE_LOG|DBE_ALARM, without DBE_VALUE"
     );
-    // SEVR / STAT are NOT in the snapshot — they ride the per-field
-    // `alarm_posts` list instead.
-    assert!(!snap.iter().any(|(k, _, _)| k == "SEVR"));
-    assert!(!snap.iter().any(|(k, _, _)| k == "STAT"));
-    // SEVR posted DBE_VALUE on a sevr change.
-    let sevr_mask = alarm_posts
-        .iter()
-        .find(|(f, _)| *f == "SEVR")
-        .map(|(_, m)| *m);
     assert_eq!(
-        sevr_mask,
+        posts.mask("SEVR"),
         Some(EventMask::VALUE),
         "SEVR must post with DBE_VALUE only"
     );
     // STAT posted DBE_ALARM (sevr change) | DBE_VALUE (stat change).
-    let stat_mask = alarm_posts
-        .iter()
-        .find(|(f, _)| *f == "STAT")
-        .map(|(_, m)| *m);
     assert_eq!(
-        stat_mask,
+        posts.mask("STAT"),
         Some(EventMask::ALARM | EventMask::VALUE),
         "STAT must post with DBE_ALARM | DBE_VALUE on a sevr+stat change"
     );
-    // Defect 2: AMSG must be posted alongside STAT with the SAME mask.
-    // C `recGblResetAlarms` posts AMSG whenever any alarm field moved;
-    // `process_local` previously omitted it entirely.
-    let amsg_mask = alarm_posts
-        .iter()
-        .find(|(f, _)| *f == "AMSG")
-        .map(|(_, m)| *m);
+    // C `recGblResetAlarms` posts AMSG whenever any alarm field moved.
     assert_eq!(
-        amsg_mask, stat_mask,
+        posts.mask("AMSG"),
+        posts.mask("STAT"),
         "AMSG must be posted with the same mask as STAT"
     );
 }
 
-#[test]
-fn test_per_field_masks_narrow_deadband_and_aux_posts() {
+#[epics_macros_rs::epics_test]
+async fn test_per_field_masks_narrow_deadband_and_aux_posts() {
     // C posts each field with its own mask in one `db_post_events`
     // call per field; one record-wide mask collapses that. Two rules
     // pinned here (aiRecord.c `monitor()` 460-465):
@@ -1285,46 +1234,41 @@ fn test_per_field_masks_narrow_deadband_and_aux_posts() {
     //     posts with `monitor_mask | DBE_VALUE | DBE_LOG` (calc A..L,
     //     ao RVAL) are a different family, exercised elsewhere.
     use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::types::DbFieldType;
     let mut rec = AiRecord::default();
     rec.mdel = 100.0; // VALUE class stays deadband-throttled
     rec.adel = 0.5; // LOG class fires on |delta| > 0.5
-    let mut instance = RecordInstance::new("TEST", rec);
-    let _rval_rx = instance
-        .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-        .expect("RVAL subscriber");
+    let mut e = Engine::new("TEST", rec, &["VAL", "RVAL"]).await;
 
     // Priming pass: MLST/ALST start at the never-posted sentinel, so
     // the first cycle posts VAL unconditionally and seeds both.
-    instance.record.set_device_did_compute(true);
-    let _ = instance.process_local().unwrap();
+    e.inst().record.set_device_did_compute(true);
+    e.process().await;
 
     // ADEL crosses (|1.0 - 0.0| > 0.5), MDEL does not (< 100), and
     // RVAL changes in the same pass.
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst()
         .record
         .put_field("RVAL", EpicsValue::Long(42))
         .unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _) = instance.process_local().unwrap();
-    let mask_of = |f: &str| snap.iter().find(|(k, _, _)| k == f).map(|(_, _, m)| *m);
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
     assert_eq!(
-        mask_of("VAL"),
+        posts.mask("VAL"),
         Some(EventMask::LOG),
         "ADEL-only crossing posts VAL with DBE_LOG alone; the changed \
          RVAL must not leak DBE_VALUE into the deadband post"
     );
     assert_eq!(
-        mask_of("RVAL"),
+        posts.mask("RVAL"),
         Some(EventMask::LOG),
         "ai RVAL posts with VAL's raw monitor_mask (DBE_LOG here, MDEL \
          uncrossed), not a forced DBE_VALUE|DBE_LOG (aiRecord.c:463)"
     );
 }
 
-#[test]
-fn test_acks_posts_once_with_dbe_value_only() {
+#[epics_macros_rs::epics_test]
+async fn test_acks_posts_once_with_dbe_value_only() {
     // W10-E1. C `recGblResetAlarms` posts ACKS EXACTLY ONCE, with a literal
     // `DBE_VALUE`, from inside `if (stat_mask)` (recGbl.c:214-217):
     //
@@ -1339,219 +1283,142 @@ fn test_acks_posts_once_with_dbe_value_only() {
     // `alarm_bits | DBE_VALUE | DBE_LOG` — a `.ACKS` monitor saw two events, one
     // of them with a mask C never uses for that field.
     use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::types::DbFieldType;
     let mut rec = AiRecord::default();
     rec.mdel = 100.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    let _acks_rx = instance
-        .add_subscriber("ACKS", 1, DbFieldType::Enum, EventMask::VALUE.bits())
-        .expect("ACKS subscriber");
-    // HIGH=0.5/Major so VAL=1.0 raises a NoAlarm -> Major transition, which
-    // makes `recGblResetAlarms` fire the ack rule and move ACKS 0 -> 2.
-    instance.common.analog_alarm = Some(analog_alarm_config(
-        [
-            AlarmLimit::Double(1000.0),
-            AlarmLimit::Double(0.5),
-            AlarmLimit::Double(-1000.0),
-            AlarmLimit::Double(-2000.0),
-        ],
-        [
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Minor as i16,
-            AlarmSeverity::Major as i16,
-        ],
-    ));
+    let mut e = Engine::new("TEST", rec, &["ACKS"]).await;
+    // VAL=1.0 raises a NoAlarm -> Major transition, which makes
+    // `recGblResetAlarms` fire the ack rule and move ACKS 0 -> 2.
+    e.inst().common.analog_alarm = Some(high_major());
 
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, alarm_posts) = instance.process_local().unwrap();
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
 
     assert_eq!(
-        instance.common.acks,
+        e.inst().common.acks,
         AlarmSeverity::Major,
         "the ack rule fired and raised ACKS"
     );
-    // The ONLY ACKS post is the alarm-field one, with DBE_VALUE.
-    let acks_posts: Vec<_> = alarm_posts.iter().filter(|(f, _)| *f == "ACKS").collect();
-    assert_eq!(acks_posts.len(), 1, "exactly one ACKS post");
+    let acks: Vec<_> = posts.0.iter().filter(|(f, ..)| f == "ACKS").collect();
+    assert_eq!(acks.len(), 1, "exactly one ACKS post: {acks:?}");
     assert_eq!(
-        *acks_posts[0],
-        ("ACKS", EventMask::VALUE),
+        acks[0].1,
+        EventMask::VALUE,
         "C posts ACKS with a literal DBE_VALUE (recGbl.c:216)"
-    );
-    // ...and NOT a second time from the record-wide change-detection snapshot.
-    assert!(
-        !snap.iter().any(|(k, _, _)| k == "ACKS"),
-        "ACKS must not also ride the generic snapshot — C posts it once"
     );
 }
 
-#[test]
-fn test_no_alarm_change_does_not_post_sevr_stat() {
+#[epics_macros_rs::epics_test]
+async fn test_no_alarm_change_does_not_post_sevr_stat() {
     // C `recGbl.c:202-208`: when `prev_sevr == new_sevr` and
     // `prev_stat == new_stat`, `recGblResetAlarms` posts neither
     // SEVR nor STAT. A record processed with no alarm transition
-    // must not emit alarm-field monitor events — neither in the
-    // record-wide snapshot nor in the per-field `alarm_posts` list.
+    // must not emit alarm-field monitor events.
     let mut rec = AiRecord::default();
     rec.mdel = 100.0;
-    let mut instance = RecordInstance::new("TEST", rec);
+    let mut e = Engine::new("TEST", rec, &["SEVR", "STAT"]).await;
     // The FIRST process is an alarm transition — a record is born
     // `STAT=UDF` (dbCommon.dbd `initial("UDF")`) and clears it here — so it
-    // posts STAT/SEVR in C too. The no-transition cycle is the next one.
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (_first, first_posts) = instance.process_local().unwrap();
+    // posts STAT in C too (recGbl.c:206-208). The no-transition cycle is
+    // the next one.
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
     assert!(
-        first_posts.iter().any(|(f, _)| *f == "STAT"),
-        "STAT moved UDF -> NO_ALARM, and C posts the field that changed \
-         (recGbl.c:206-208). SEVR did not move on this bare instance, so C \
-         posts no SEVR (recGbl.c:202-205)."
+        e.process().await.posted("STAT"),
+        "STAT moved UDF -> NO_ALARM, and C posts the field that changed"
     );
 
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, alarm_posts) = instance.process_local().unwrap();
-    assert!(!snap.iter().any(|(k, _, _)| k == "SEVR"));
-    assert!(!snap.iter().any(|(k, _, _)| k == "STAT"));
-    assert!(!alarm_posts.iter().any(|(f, _)| *f == "SEVR"));
-    assert!(!alarm_posts.iter().any(|(f, _)| *f == "STAT"));
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
+    assert!(!posts.posted("SEVR"), "{:?}", posts.fields());
+    assert!(!posts.posted("STAT"), "{:?}", posts.fields());
 }
 
-#[test]
-fn test_alarm_cycle_does_not_fan_out_for_default_records() {
+#[epics_macros_rs::epics_test]
+async fn test_alarm_cycle_does_not_fan_out_for_default_records() {
     // The alarm-cycle fanout (posting unchanged monitored fields with
     // DBE_ALARM) is record-type-specific: C motorRecord.cc `monitor()`
     // posts its whole list once `monitor_mask != 0`, but
     // aiRecord.c `monitor()` posts only VAL with `monitor_mask` and
-    // RVAL when it actually changed. `alarm_cycle_monitored_fields`
-    // defaults to empty, so an ai alarm transition must NOT post an
-    // unchanged subscribed RVAL.
-    use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::types::DbFieldType;
+    // RVAL when it actually changed. So an ai alarm transition must NOT
+    // post an unchanged subscribed RVAL.
     let mut rec = AiRecord::default();
     rec.mdel = 100.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    instance.common.analog_alarm = Some(analog_alarm_config(
-        [
-            AlarmLimit::Double(1000.0),
-            AlarmLimit::Double(0.5),
-            AlarmLimit::Double(-1000.0),
-            AlarmLimit::Double(-2000.0),
-        ],
-        [
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Minor as i16,
-            AlarmSeverity::Major as i16,
-        ],
-    ));
-    let _rval_rx = instance
-        .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::ALARM.bits())
-        .expect("RVAL subscriber");
+    let mut e = Engine::new("TEST", rec, &["VAL", "RVAL"]).await;
+    e.inst().common.analog_alarm = Some(high_major());
 
     // VAL=1.0 trips HIGH/Major — a real alarm transition; RVAL is
     // untouched.
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _alarm_posts) = instance.process_local().unwrap();
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
+    assert!(posts.posted("VAL"), "the alarm transition posts VAL");
     assert!(
-        snap.iter().any(|(k, _, _)| k == "VAL"),
-        "the alarm transition posts VAL"
-    );
-    assert!(
-        !snap.iter().any(|(k, _, _)| k == "RVAL"),
+        !posts.posted("RVAL"),
         "ai has no alarm-cycle fanout list: unchanged RVAL must not post"
     );
 }
 
-#[test]
-fn test_ai_rval_not_posted_when_val_within_deadband() {
+#[epics_macros_rs::epics_test]
+async fn test_ai_rval_not_posted_when_val_within_deadband() {
     // C aiRecord.c:460-465 nests the RVAL post inside `if (monitor_mask)`:
     // when VAL stays within both MDEL and ADEL and no alarm changes,
     // monitor_mask == 0 and C posts NOTHING — not even a changed RVAL. The
     // pre-fix port posted RVAL through the generic aux path on any RVAL
     // change, over-notifying a client monitoring ai.RVAL directly under a
     // non-default MDEL.
-    use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::types::DbFieldType;
     let mut rec = AiRecord::default();
     rec.mdel = 100.0;
     rec.adel = 100.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    let _rval_rx = instance
-        .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-        .expect("RVAL subscriber");
-    // Priming pass seeds MLST/ALST and last_posted[RVAL].
-    instance.record.set_device_did_compute(true);
-    let _ = instance.process_local().unwrap();
+    let mut e = Engine::new("TEST", rec, &["VAL", "RVAL"]).await;
+    // Priming pass seeds MLST/ALST.
+    e.inst().record.set_device_did_compute(true);
+    e.process().await;
 
     // VAL 0 -> 1: below MDEL and ADEL (no crossing), no alarm; RVAL 0 -> 42.
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst()
         .record
         .put_field("RVAL", EpicsValue::Long(42))
         .unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _) = instance.process_local().unwrap();
+    e.inst().record.set_device_did_compute(true);
+    let posts = e.process().await;
     assert!(
-        !snap.iter().any(|(k, _, _)| k == "VAL"),
+        !posts.posted("VAL"),
         "VAL within both deadbands: monitor_mask == 0, VAL not posted"
     );
     assert!(
-        !snap.iter().any(|(k, _, _)| k == "RVAL"),
+        !posts.posted("RVAL"),
         "RVAL must not post when monitor_mask == 0 (C nests it in `if(monitor_mask)`)"
     );
 }
 
-#[test]
-fn test_ai_rval_alarm_only_cycle_posts_alarm_mask_not_value_log() {
+#[epics_macros_rs::epics_test]
+async fn test_ai_rval_alarm_only_cycle_posts_alarm_mask_not_value_log() {
     // On an alarm transition with VAL inside MDEL/ADEL, C monitor_mask is
     // DBE_ALARM, and ai posts RVAL with that raw mask (aiRecord.c:463) —
     // DBE_ALARM alone, NOT a forced DBE_VALUE|DBE_LOG. A DBE_VALUE-only
     // subscriber must not receive the RVAL event.
     use epics_base_rs::server::recgbl::EventMask;
-    use epics_base_rs::types::DbFieldType;
     let mut rec = AiRecord::default();
     rec.mdel = 100.0;
     rec.adel = 100.0;
-    let mut instance = RecordInstance::new("TEST", rec);
-    instance.common.analog_alarm = Some(analog_alarm_config(
-        [
-            AlarmLimit::Double(1000.0),
-            AlarmLimit::Double(0.5),
-            AlarmLimit::Double(-1000.0),
-            AlarmLimit::Double(-2000.0),
-        ],
-        [
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Major as i16,
-            AlarmSeverity::Minor as i16,
-            AlarmSeverity::Major as i16,
-        ],
-    ));
-    let _rval_rx = instance
-        .add_subscriber("RVAL", 1, DbFieldType::Long, EventMask::ALARM.bits())
-        .expect("RVAL subscriber");
-    // Prime at VAL=0 (no alarm), seeding MLST/ALST and last_posted[RVAL].
-    instance.record.set_device_did_compute(true);
-    let _ = instance.process_local().unwrap();
+    let mut e = Engine::new("TEST", rec, &["RVAL"]).await;
+    e.inst().common.analog_alarm = Some(high_major());
+    // Prime at VAL=0 (no alarm), seeding MLST/ALST.
+    e.inst().record.set_device_did_compute(true);
+    e.process().await;
 
     // VAL=1.0 trips HIGH/Major; VAL stays within MDEL/ADEL of 0; RVAL 0 -> 7.
-    instance.record.set_val(EpicsValue::Double(1.0)).unwrap();
-    instance
+    e.inst().record.set_val(EpicsValue::Double(1.0)).unwrap();
+    e.inst()
         .record
         .put_field("RVAL", EpicsValue::Long(7))
         .unwrap();
-    instance.record.set_device_did_compute(true);
-    let (snap, _) = instance.process_local().unwrap();
-    let rval_mask = snap
-        .iter()
-        .find(|(k, _, _)| k == "RVAL")
-        .map(|(_, _, m)| *m);
+    e.inst().record.set_device_did_compute(true);
     assert_eq!(
-        rval_mask,
+        e.process().await.mask("RVAL"),
         Some(EventMask::ALARM),
         "alarm-only cycle posts RVAL with DBE_ALARM alone (raw monitor_mask), not VALUE|LOG"
     );
@@ -1616,107 +1483,86 @@ fn test_ai_udf_cycle_leaves_lalm_and_zeroes_afvl() {
     );
 }
 
-#[test]
-fn test_waveform_onchange_gates_val_and_posts_hash() {
+#[epics_macros_rs::epics_test]
+async fn test_waveform_onchange_gates_val_and_posts_hash() {
     // C waveform monitor() (waveformRecord.c:298-324): in On Change mode the
     // VAL post (DBE_VALUE/DBE_LOG) and the HASH post (literal DBE_VALUE) fire
     // only when the array-content hash differs from the stored HASH.
     use epics_base_rs::server::recgbl::EventMask;
     use epics_base_rs::server::records::waveform::WaveformRecord;
-    use epics_base_rs::types::DbFieldType;
     let mut rec = WaveformRecord::new(10, DbFieldType::Long);
     rec.mpst = 1; // On Change
     rec.apst = 1; // On Change
-    let mut instance = RecordInstance::new("WF", rec);
-    let _val_rx = instance
-        .add_subscriber("VAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
-        .expect("VAL subscriber");
-    let _hash_rx = instance
-        .add_subscriber("HASH", 2, DbFieldType::ULong, EventMask::VALUE.bits())
-        .expect("HASH subscriber");
+    let mut e = Engine::new("WF", rec, &["VAL", "HASH"]).await;
+    let put = |e: &Engine, v: Vec<i32>| {
+        e.inst()
+            .record
+            .put_field("VAL", EpicsValue::LongArray(v.into()))
+            .unwrap()
+    };
 
     // Cycle 1: write [1,2,3] → hash changes → VAL and HASH post.
-    instance
-        .record
-        .put_field("VAL", EpicsValue::LongArray(vec![1, 2, 3].into()))
-        .unwrap();
-    let (snap, _) = instance.process_local().unwrap();
+    put(&e, vec![1, 2, 3]);
+    let posts = e.process().await;
     assert!(
-        snap.iter().any(|(k, _, _)| k == "VAL"),
+        posts.posted("VAL"),
         "On Change: VAL posts when content hash changes"
     );
-    let hash_post = snap.iter().find(|(k, _, _)| k == "HASH");
-    assert!(hash_post.is_some(), "HASH posts on a hash change");
     assert_eq!(
-        hash_post.unwrap().2,
-        EventMask::VALUE,
-        "HASH posts with a literal DBE_VALUE (waveformRecord.c:319)"
+        posts.mask("HASH"),
+        Some(EventMask::VALUE),
+        "HASH posts on a hash change, with a literal DBE_VALUE (waveformRecord.c:319)"
     );
     // HASH == epicsMemHash over the first NORD=3 i32 LE elements [1,2,3].
     assert_eq!(
-        instance.record.get_field("HASH"),
+        e.inst().record.get_field("HASH"),
         Some(EpicsValue::ULong(0x3429_76d1)),
         "HASH equals epicsMemHash(i32[1,2,3] LE)"
     );
 
     // Cycle 2: same content → hash unchanged → neither VAL nor HASH post.
-    instance
-        .record
-        .put_field("VAL", EpicsValue::LongArray(vec![1, 2, 3].into()))
-        .unwrap();
-    let (snap, _) = instance.process_local().unwrap();
+    put(&e, vec![1, 2, 3]);
+    let posts = e.process().await;
     assert!(
-        !snap.iter().any(|(k, _, _)| k == "VAL"),
+        !posts.posted("VAL"),
         "On Change: VAL suppressed when content hash is unchanged"
     );
     assert!(
-        !snap.iter().any(|(k, _, _)| k == "HASH"),
+        !posts.posted("HASH"),
         "HASH not posted when the hash is unchanged"
     );
 
     // Cycle 3: new content → hash changes → VAL and HASH post again.
-    instance
-        .record
-        .put_field("VAL", EpicsValue::LongArray(vec![1, 2, 4].into()))
-        .unwrap();
-    let (snap, _) = instance.process_local().unwrap();
+    put(&e, vec![1, 2, 4]);
+    let posts = e.process().await;
     assert!(
-        snap.iter().any(|(k, _, _)| k == "VAL"),
+        posts.posted("VAL"),
         "On Change: VAL posts again on new content"
     );
-    assert!(
-        snap.iter().any(|(k, _, _)| k == "HASH"),
-        "HASH posts again on new content"
-    );
+    assert!(posts.posted("HASH"), "HASH posts again on new content");
 }
 
-#[test]
-fn test_waveform_always_mode_never_posts_hash() {
+#[epics_macros_rs::epics_test]
+async fn test_waveform_always_mode_never_posts_hash() {
     // C waveform monitor() in the default Always mode (mpst=apst=0) never
     // enters the hash block: HASH is neither computed nor posted, and VAL
     // posts every cycle with DBE_VALUE|DBE_LOG. A HASH subscriber must see
     // no process-driven HASH event.
-    use epics_base_rs::server::recgbl::EventMask;
     use epics_base_rs::server::records::waveform::WaveformRecord;
-    use epics_base_rs::types::DbFieldType;
     // mpst=apst=0 (Always) by default.
     let rec = WaveformRecord::new(10, DbFieldType::Long);
-    let mut instance = RecordInstance::new("WF", rec);
-    let _hash_rx = instance
-        .add_subscriber("HASH", 1, DbFieldType::ULong, EventMask::VALUE.bits())
-        .expect("HASH subscriber");
+    let mut e = Engine::new("WF", rec, &["HASH"]).await;
 
-    instance
+    e.inst()
         .record
         .put_field("VAL", EpicsValue::LongArray(vec![1, 2, 3].into()))
         .unwrap();
-    let (snap, _) = instance.process_local().unwrap();
     assert!(
-        !snap.iter().any(|(k, _, _)| k == "HASH"),
+        !e.process().await.posted("HASH"),
         "Always mode: HASH is never posted (C never enters the hash block)"
     );
     assert_eq!(
-        instance.record.get_field("HASH"),
+        e.inst().record.get_field("HASH"),
         Some(EpicsValue::ULong(0)),
         "Always mode: HASH stays 0 (never computed)"
     );
@@ -1731,85 +1577,91 @@ fn test_pact_reads_zero_when_idle() {
     }
 }
 
-#[test]
-fn test_lcnt_zero_after_process() {
-    let mut instance = RecordInstance::new("TEST", AoRecord::new(0.0));
-    instance.common.lcnt = 5;
-    let _ = instance.process_local().unwrap();
-    assert_eq!(instance.common.lcnt, 0);
+#[epics_macros_rs::epics_test]
+async fn test_lcnt_zero_after_process() {
+    let mut e = Engine::new("TEST", AoRecord::new(0.0), &[]).await;
+    e.inst().common.lcnt = 5;
+    e.process().await;
+    assert_eq!(e.inst().common.lcnt, 0);
 }
 
-#[test]
-fn test_lcnt_increments_on_reentrance() {
-    let mut instance = RecordInstance::new("TEST", AoRecord::new(0.0));
-    instance.enter_pact();
-    let _ = instance.process_local().unwrap();
-    assert_eq!(instance.common.lcnt, 1);
-    let _ = instance.process_local().unwrap();
-    assert_eq!(instance.common.lcnt, 2);
+#[epics_macros_rs::epics_test]
+async fn test_lcnt_increments_on_reentrance() {
+    let mut e = Engine::new("TEST", AoRecord::new(0.0), &[]).await;
+    e.inst().enter_pact();
+    e.process().await;
+    assert_eq!(e.inst().common.lcnt, 1);
+    e.process().await;
+    assert_eq!(e.inst().common.lcnt, 2);
 }
 
-#[test]
-fn test_lcnt_alarm_threshold() {
+#[epics_macros_rs::epics_test]
+async fn test_lcnt_alarm_threshold() {
     // C `dbProcess` (dbAccess.c:543-556): the SCAN_ALARM raise fires on
     // the attempt whose PRE-increment lcnt equals MAX_LOCK=10 — i.e.
-    // the 11th consecutive reentrant attempt, not the 10th.
-    let mut instance = RecordInstance::new("TEST", AoRecord::new(0.0));
-    instance.enter_pact();
+    // the 11th consecutive reentrant attempt, not the 10th. It never fires
+    // over INVALID (`:547`), the severity iocInit gives a UDF record
+    // (iocInit.c:524-525), so one cycle clears UDF first.
+    let mut e = Engine::new("TEST", AoRecord::new(0.0), &[]).await;
+    e.process().await;
+    e.inst().enter_pact();
     for _ in 0..10 {
-        let _ = instance.process_local().unwrap();
+        e.process().await;
     }
-    assert_eq!(instance.common.lcnt, 10);
+    assert_eq!(e.inst().common.lcnt, 10);
     assert_eq!(
-        instance.common.sevr,
+        e.inst().common.sevr,
         AlarmSeverity::NoAlarm,
         "C fires at lcnt++ == MAX_LOCK: 10 attempts only increment"
     );
-    let _ = instance.process_local().unwrap();
-    assert_eq!(instance.common.sevr, AlarmSeverity::Invalid);
+    e.process().await;
+    let inst = e.inst();
+    assert_eq!(inst.common.sevr, AlarmSeverity::Invalid);
     // C `menuAlarmStat.dbd`: SCAN_ALARM = 13.
     assert_eq!(
-        instance.common.stat,
+        inst.common.stat,
         epics_base_rs::server::recgbl::alarm_status::SCAN_ALARM
     );
     // C `recGblSetSevrMsg(..., "Async in progress")` — the alarm text
     // lands in AMSG via the reset (epics-base PR #568).
-    assert_eq!(instance.common.amsg, "Async in progress");
+    assert_eq!(inst.common.amsg, "Async in progress");
 }
 
-#[test]
-fn test_lcnt_alarm_posts_exactly_once() {
+#[epics_macros_rs::epics_test]
+async fn test_lcnt_alarm_posts_exactly_once() {
     // C posts the SCAN_ALARM transition exactly once: subsequent
     // reentrant attempts bail on `stat == SCAN_ALARM` / `sevr >=
     // INVALID_ALARM` (dbAccess.c:544-546). The pre-fix guard re-posted
     // the unchanged SEVR/STAT/VAL on every attempt past the threshold.
-    let mut instance = RecordInstance::new("TEST", AoRecord::new(0.0));
-    instance.enter_pact();
+    let mut e = Engine::new("TEST", AoRecord::new(0.0), &["VAL", "SEVR", "STAT", "AMSG"]).await;
+    // Out of the INVALID iocInit gives a UDF record, which C never raises
+    // SCAN_ALARM over (dbAccess.c:547).
+    e.process().await;
+    e.inst().enter_pact();
     for _ in 0..10 {
-        let _ = instance.process_local().unwrap();
+        e.process().await;
     }
-    // 11th attempt: fresh raise — snapshot carries the transition.
-    let (snapshot, _) = instance.process_local().unwrap();
+    // 11th attempt: fresh raise — the transition posts.
     assert!(
-        snapshot.iter().any(|(f, _, _)| f == "SEVR"),
+        e.process().await.posted("SEVR"),
         "the fresh SCAN_ALARM raise must post SEVR"
     );
     // 12th and later attempts: already raised — nothing re-posts.
-    let (snapshot, _) = instance.process_local().unwrap();
+    let posts = e.process().await;
     assert!(
-        snapshot.is_empty(),
+        posts.is_empty(),
         "an already-raised SCAN_ALARM must not re-post on later \
          reentrant attempts, got {:?}",
-        snapshot.iter().collect::<Vec<_>>()
+        posts.fields()
     );
 }
 
-#[test]
-fn test_lcnt_reset_on_success() {
-    let mut instance = RecordInstance::new("TEST", AoRecord::new(0.0));
-    instance.common.lcnt = 5;
-    let _ = instance.process_local().unwrap();
-    assert_eq!(instance.common.lcnt, 0);
+#[epics_macros_rs::epics_test]
+async fn test_lcnt_reset_on_success() {
+    let mut e = Engine::new("TEST", AoRecord::new(0.0), &[]).await;
+    e.inst().common.lcnt = 5;
+    e.process().await;
+    assert_eq!(e.inst().common.lcnt, 0);
 }
 
 #[epics_macros_rs::epics_test]
@@ -2009,35 +1861,33 @@ impl Record for NoUdfClearRecord {
     }
 }
 
-#[test]
-fn test_udf_cleared_after_process() {
-    let rec = AiRecord::new(1.0);
-    let mut instance = RecordInstance::new("TEST", rec);
-    assert!(instance.common.udf != 0);
-    instance.process_local().unwrap();
-    assert!(instance.common.udf == 0);
+#[epics_macros_rs::epics_test]
+async fn test_udf_cleared_after_process() {
+    let mut e = Engine::new("TEST", AiRecord::new(1.0), &[]).await;
+    assert!(e.inst().common.udf != 0);
+    e.process().await;
+    assert!(e.inst().common.udf == 0);
 }
 
-#[test]
-fn test_udf_not_cleared_when_clears_udf_false() {
-    let rec = NoUdfClearRecord { val: 1.0 };
-    let mut instance = RecordInstance::new("TEST", rec);
-    assert!(instance.common.udf != 0);
-    instance.process_local().unwrap();
-    assert!(instance.common.udf != 0);
+#[epics_macros_rs::epics_test]
+async fn test_udf_not_cleared_when_clears_udf_false() {
+    let mut e = Engine::new("TEST", NoUdfClearRecord { val: 1.0 }, &[]).await;
+    assert!(e.inst().common.udf != 0);
+    e.process().await;
+    assert!(e.inst().common.udf != 0);
 }
 
-#[test]
-fn test_udf_alarm_persists() {
+#[epics_macros_rs::epics_test]
+async fn test_udf_alarm_persists() {
     use epics_base_rs::server::recgbl;
-    let rec = NoUdfClearRecord { val: 1.0 };
-    let mut instance = RecordInstance::new("TEST", rec);
-    instance.common.udf = 1;
-    instance.process_local().unwrap();
-    assert!(instance.common.udf != 0);
-    instance.evaluate_alarms();
-    let result = recgbl::rec_gbl_reset_alarms(&mut instance.common);
-    assert!(result.alarm_changed || instance.common.sevr == AlarmSeverity::Invalid);
+    let mut e = Engine::new("TEST", NoUdfClearRecord { val: 1.0 }, &[]).await;
+    e.inst().common.udf = 1;
+    e.process().await;
+    let mut inst = e.inst();
+    assert!(inst.common.udf != 0);
+    inst.evaluate_alarms();
+    let result = recgbl::rec_gbl_reset_alarms(&mut inst.common);
+    assert!(result.alarm_changed || inst.common.sevr == AlarmSeverity::Invalid);
 }
 
 // ---- Snapshot generation tests ----
@@ -2607,7 +2457,7 @@ fn test_mbbi_aftc_writes_afvl_back_each_cycle() {
     inst.common.udf = 0;
 
     // AFTC alarm filter runs inside `Record::check_alarms` (C
-    // `mbbiRecord.c::checkAlarms`), the hook `process_local` invokes.
+    // `mbbiRecord.c::checkAlarms`), the hook the process cycle invokes.
     inst.record.check_alarms(&mut inst.common);
     inst.evaluate_alarms();
     let afvl_after_first = inst
@@ -2838,7 +2688,7 @@ fn test_mbbi_lalm_updates_when_cosv_set() {
 
     // Transition 0 → 2: COS_ALARM fires (cosv=Major), LALM must
     // advance to 2. COS/LALM logic lives in `Record::check_alarms`
-    // (C `mbbiRecord.c::checkAlarms`), the hook `process_local` runs.
+    // (C `mbbiRecord.c::checkAlarms`), the hook the process cycle runs.
     inst.record.set_val(EpicsValue::Enum(2)).unwrap();
     inst.record.check_alarms(&mut inst.common);
     inst.evaluate_alarms();
@@ -2903,7 +2753,7 @@ fn test_bi_lalm_updates_when_cosv_set() {
     inst.common.udf = 0;
 
     // COS/LALM logic lives in `Record::check_alarms` (C
-    // `biRecord.c::checkAlarms`), the hook `process_local` runs.
+    // `biRecord.c::checkAlarms`), the hook the process cycle runs.
     inst.record.set_val(EpicsValue::Enum(1)).unwrap();
     inst.record.check_alarms(&mut inst.common);
     inst.evaluate_alarms();

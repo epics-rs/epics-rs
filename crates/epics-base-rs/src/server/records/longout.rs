@@ -7,11 +7,14 @@
 //! opt-in for behaviour overrides. Once the macro grows a
 //! `should_output_fn` knob this file can switch back to the derive form.
 
-use crate::error::{CaError, CaResult};
-use crate::server::record::{CycleCell, CycleRead, CycleValue};
+use crate::error::CaResult;
+use crate::server::record::{CycleCell, CycleValue};
 use crate::server::record::{MENU_YES_NO, ProcessOutcome, Record};
-use crate::types::{EpicsValue, PvString};
+use crate::server::record::{RecordFields, record_impl};
+use crate::types::PvString;
 
+#[derive(RecordFields)]
+#[record(type = "longout")]
 pub struct LongoutRecord {
     pub val: i32,
     pub egu: PvString,
@@ -83,6 +86,7 @@ pub struct LongoutRecord {
     /// [`Record::special("OUT", true)`] — `RecordInstance::put_common_field`
     /// fires it after `common.text.out` is updated, so OUT is owned by
     /// the RecordInstance (common-field side), not by this struct.
+    #[state]
     pub first_output_done: bool,
     /// `OOCH` (Output Exec. on OUT Change) — C `menuYesNo`. When YES
     /// (1), changing the OUT field at runtime forces the very next
@@ -95,6 +99,7 @@ pub struct LongoutRecord {
     /// [`Record::closed_loop_dol_read_failed`] and cleared by `process()`, so a
     /// dead closed-loop DOL leaves VAL exactly as the last successful cycle (or
     /// a client put) left it instead of re-clamping it into the drive window.
+    #[state]
     pub skip_convert: bool,
 }
 
@@ -181,6 +186,7 @@ const LONGOUT_OOPT_CHOICES: &[&str] = &[
     "Transition To Non-zero",
 ];
 
+#[record_impl]
 impl Record for LongoutRecord {
     // The alarm ladder lives in dbCommon's analog block; the menus are
     // stored as `i16` and served as ENUM. Neither maps.
@@ -211,8 +217,28 @@ impl Record for LongoutRecord {
         crate::server::record::CycleHooks::OUTPUT_HOOKS
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `longoutRecord.c:372-395`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::{EventMask, check_delta};
+        let mut mask = m.alarm_mask();
+        check_delta(
+            &mut self.mlst,
+            self.val,
+            self.mdel,
+            &mut mask,
+            EventMask::VALUE,
+        );
+        check_delta(
+            &mut self.alst,
+            self.val,
+            self.adel,
+            &mut mask,
+            EventMask::LOG,
+        );
+        m.post(
+            crate::server::record::dbd_generated::slots::longout::VAL,
+            mask,
+        );
     }
 
     fn record_type(&self) -> &'static str {
@@ -285,18 +311,6 @@ impl Record for LongoutRecord {
         }
     }
 
-    /// `monitor()` posts VAL alone (`longoutRecord.c:371-395`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LONGOUT_FIELDS,
-                    ["VAL"],
-                )
-            },
-        )
-    }
-
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         if !self.skip_convert && self.drvh > self.drvl {
             self.val = self.val.clamp(self.drvl, self.drvh);
@@ -327,35 +341,6 @@ impl Record for LongoutRecord {
         }
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "DOL" => Some(self.dol.as_bytes()),
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn cycle_cell(&self, cell: CycleCell) -> CycleRead {
-        match cell {
-            CycleCell::Val => CycleRead::Value(CycleValue::Long(self.val)),
-            CycleCell::Mdel => CycleRead::Value(CycleValue::Long(self.mdel)),
-            CycleCell::Adel => CycleRead::Value(CycleValue::Long(self.adel)),
-            CycleCell::Mlst => CycleRead::Value(CycleValue::Long(self.mlst)),
-            CycleCell::Alst => CycleRead::Value(CycleValue::Long(self.alst)),
-            CycleCell::Lalm => CycleRead::Value(CycleValue::Long(self.lalm)),
-            _ => CycleRead::Absent,
-        }
-    }
-
     fn put_cycle_cell(&mut self, cell: CycleCell, value: CycleValue) -> CaResult<()> {
         match (cell, value) {
             (CycleCell::Lalm, CycleValue::Long(v)) => {
@@ -363,186 +348,8 @@ impl Record for LongoutRecord {
                 self.lalm = v;
                 self.on_put("LALM");
             }
-            (CycleCell::Alst, CycleValue::Long(v)) => {
-                self.validate_put("ALST", &CycleValue::Long(v).lend())?;
-                self.alst = v;
-                self.on_put("ALST");
-            }
-            (CycleCell::Mlst, CycleValue::Long(v)) => {
-                self.validate_put("MLST", &CycleValue::Long(v).lend())?;
-                self.mlst = v;
-                self.on_put("MLST");
-            }
             (cell, value) => return self.put_field(cell.name(), value.into()),
         }
-        Ok(())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::Long(self.val)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Long(self.hopr)),
-            "LOPR" => Some(EpicsValue::Long(self.lopr)),
-            "DRVH" => Some(EpicsValue::Long(self.drvh)),
-            "DRVL" => Some(EpicsValue::Long(self.drvl)),
-            // HIHI/HIGH/LOW/LOLO/HHSV/HSV/LSV/LLSV/HYST fall through to the
-            // common-field path (their single owner) — see the struct comment.
-            "LALM" => Some(EpicsValue::Long(self.lalm)),
-            "IVOA" => Some(EpicsValue::Short(self.ivoa)),
-            "IVOV" => Some(EpicsValue::Long(self.ivov)),
-            "ADEL" => Some(EpicsValue::Long(self.adel)),
-            "MDEL" => Some(EpicsValue::Long(self.mdel)),
-            "ALST" => Some(EpicsValue::Long(self.alst)),
-            "MLST" => Some(EpicsValue::Long(self.mlst)),
-            "OMSL" => Some(EpicsValue::Short(self.omsl)),
-            "DOL" => Some(EpicsValue::String(self.dol.clone().into())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "OOPT" => Some(EpicsValue::Short(self.oopt)),
-            "PVAL" => Some(EpicsValue::Long(self.pval)),
-            "OOCH" => Some(EpicsValue::Short(self.ooch)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        self.validate_put(name, &value)?;
-        match name {
-            "VAL" => {
-                if let EpicsValue::Long(v) = value {
-                    self.val = v;
-                }
-            }
-            "EGU" => {
-                if let EpicsValue::String(v) = value {
-                    self.egu.set_bytes(v.as_bytes());
-                }
-            }
-            "HOPR" => {
-                if let EpicsValue::Long(v) = value {
-                    self.hopr = v;
-                }
-            }
-            "LOPR" => {
-                if let EpicsValue::Long(v) = value {
-                    self.lopr = v;
-                }
-            }
-            "DRVH" => {
-                if let EpicsValue::Long(v) = value {
-                    self.drvh = v;
-                }
-            }
-            "DRVL" => {
-                if let EpicsValue::Long(v) = value {
-                    self.drvl = v;
-                }
-            }
-            // HIHI/HIGH/LOW/LOLO/HHSV/HSV/LSV/LLSV/HYST are not handled here:
-            // they hit the `_ =>` arm below and fall through to
-            // `put_common_field`, the single owner of the analog-alarm ladder.
-            "LALM" => {
-                if let EpicsValue::Long(v) = value {
-                    self.lalm = v;
-                }
-            }
-            "IVOA" => {
-                if let EpicsValue::Short(v) = value {
-                    self.ivoa = v;
-                }
-            }
-            "IVOV" => {
-                if let EpicsValue::Long(v) = value {
-                    self.ivov = v;
-                }
-            }
-            "ADEL" => {
-                if let EpicsValue::Long(v) = value {
-                    self.adel = v;
-                }
-            }
-            "MDEL" => {
-                if let EpicsValue::Long(v) = value {
-                    self.mdel = v;
-                }
-            }
-            "ALST" => {
-                if let EpicsValue::Long(v) = value {
-                    self.alst = v;
-                }
-            }
-            "MLST" => {
-                if let EpicsValue::Long(v) = value {
-                    self.mlst = v;
-                }
-            }
-            "OMSL" => {
-                if let EpicsValue::Short(v) = value {
-                    self.omsl = v;
-                }
-            }
-            "DOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.dol = v;
-                }
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                }
-            }
-            "OOPT" => {
-                if let EpicsValue::Short(v) = value {
-                    self.oopt = v;
-                }
-            }
-            "PVAL" => {
-                // PVAL (DBF_LONG, "Previous Value", longoutRecord.dbd.pod:438-440)
-                // carries no `special()`/`pp()`, so C `dbPut` stores it verbatim —
-                // `caput LO.PVAL 5` succeeds. It is TRANSIENT: C seeds it from VAL
-                // at `longoutRecord.c:126` and re-latches it at `:492`, outside
-                // `if (doDevSupWrite)`, so the stored value stands only until the
-                // next process cycle — not the next cycle that WRITES. (This
-                // comment used to cite `:105`, which is
-                // `recGblRecordError(S_dev_noDSET, ...)`, and the write-gated
-                // reading it asserted is what the port implemented.) Mirrors VAL's
-                // DBF_LONG arm above. The port previously refused it as read-only.
-                if let EpicsValue::Long(v) = value {
-                    self.pval = v;
-                }
-            }
-            "OOCH" => {
-                if let EpicsValue::Short(v) = value {
-                    self.ooch = v;
-                }
-            }
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
-        }
-        self.on_put(name);
         Ok(())
     }
 
@@ -593,6 +400,7 @@ impl Record for LongoutRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EpicsValue;
 
     #[test]
     fn oopt_every_time_default() {

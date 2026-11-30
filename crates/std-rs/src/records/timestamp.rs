@@ -1,11 +1,16 @@
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
-    EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, ProcessContext, ProcessOutcome, Record, ValuePostGate,
+    EPICS_TIME_EVENT_DEVICE_TIME, FieldDesc, FieldIx, Monitor, ProcessContext, ProcessOutcome,
+    Record, declared_field_ix,
 };
+use epics_base_rs::server::record::{RecordFields, record_impl};
 use epics_base_rs::types::{EpicsValue, PvString};
 
 use super::dbd_generated;
 use chrono::{Local, TimeZone};
+
+const RVAL: FieldIx = declared_field_ix(dbd_generated::TIMESTAMP_FIELDS, "RVAL");
 
 /// EPICS epoch: 1990-01-01 00:00:00 UTC
 const EPICS_EPOCH_OFFSET: i64 = 631152000;
@@ -40,8 +45,15 @@ const TIMESTAMP_FORMATS: &[&str] = &[
 /// Timestamp record — generates formatted timestamp strings.
 ///
 /// Ported from EPICS std module `timestampRecord.c`.
+#[derive(RecordFields)]
+#[record(
+    type = "timestamp",
+    crate_path = "epics_base_rs",
+    slots = "crate::records::dbd_generated::slots"
+)]
 pub struct TimestampRecord {
     /// Current formatted timestamp string (VAL).
+    #[field(put = Self::put_val)]
     pub val: PvString,
     /// Previous value for change detection (OVAL).
     pub oval: PvString,
@@ -63,6 +75,7 @@ pub struct TimestampRecord {
     /// `tse == epicsTimeEventDeviceTime`: device-time takes the raw OS
     /// clock (`epicsTimeFromTime_t(&time, time(0))`, whole seconds, no
     /// fraction); any other value uses the EPICS time-stamp framework.
+    #[state]
     tse: i16,
 }
 
@@ -187,6 +200,22 @@ fn round_subsec_to_millis(nsec: u32) -> u32 {
     frac / 1_000_000
 }
 
+impl TimestampRecord {
+    #[inline(always)]
+    fn put_val(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::String(v) => {
+                // VAL is a `char[40]` field in C; the last byte is the
+                // NUL terminator, so 39 visible bytes at most.
+                self.val = truncate_to(v, VAL_VISIBLE_MAX);
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch(name.into())),
+        }
+    }
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
 impl Record for TimestampRecord {
     epics_base_rs::slot_map!(crate::records::dbd_generated::slots::timestamp;
         RVAL => rval);
@@ -200,62 +229,10 @@ impl Record for TimestampRecord {
         // RVAL is refreshed on every process (`timestampRecord.c:94`) — a caget
         // of RVAL between posts reads the current second — so only the
         // *posting* is gated, never the value. The OVAL compare and copy are
-        // C's `monitor()`'s, and live in `monitor_value_changed`.
+        // C's `monitor()`'s, and live in `Record::monitor`.
         self.val = formatted;
         self.rval = sec_past_epoch;
         Ok(ProcessOutcome::complete())
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => Some(EpicsValue::String(self.val.clone())),
-            "OVAL" => Some(EpicsValue::String(self.oval.clone())),
-            "RVAL" => Some(EpicsValue::ULong(self.rval)),
-            "TST" => Some(EpicsValue::Short(self.tst)),
-            _ => None,
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                EpicsValue::String(v) => {
-                    // VAL is a `char[40]` field in C; the last byte is the
-                    // NUL terminator, so 39 visible bytes at most.
-                    self.val = truncate_to(v, VAL_VISIBLE_MAX);
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "RVAL" => match value {
-                EpicsValue::ULong(v) => {
-                    self.rval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "TST" => match value {
-                EpicsValue::Short(v) => {
-                    // TST is a plain DBF_MENU field — C stores whatever
-                    // value is written and `format_timestamp` selects
-                    // the format via a `switch` whose `default:` branch
-                    // covers any out-of-range value. Do NOT clamp here:
-                    // C `timestampRecord.dbd` declares no field range,
-                    // and a read-back must reflect the raw value.
-                    self.tst = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::String(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => Err(CaError::FieldNotFound(name.into())),
-        }
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {
@@ -273,56 +250,21 @@ impl Record for TimestampRecord {
         self.tse = ctx.tse;
     }
 
-    /// C `monitor()` posts VAL only inside its `strncmp(oval, val)` gate
-    /// (`timestampRecord.c:158`), so an alarm alone posts nothing.
-    fn alarm_alone_posts_value(&self) -> bool {
-        false
-    }
-
-    /// C `monitor()`'s single gate: the `strncmp(oval, val)` string change
-    /// (`timestampRecord.c:158`). Reported here so the framework's VAL monitor
-    /// mask is live only on a cycle that re-rendered a different string — which
-    /// is also the gate `RVAL` hangs off (see
-    /// [`Self::fields_posted_with_value_mask`]).
-    /// C `timestampRecord.c:158-162` `monitor()`: the `strncmp(oval, val)`
-    /// mismatch posts VAL *and* RVAL and then copies VAL into OVAL. Compared
-    /// and committed HERE, at C's position, never captured during `process()`.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
+    /// C `monitor()` (`timestampRecord.c:152-164`): VAL and RVAL, with the
+    /// alarm mask and `DBE_VALUE|DBE_LOG`, only when the rendered string moved
+    /// (`strncmp(oval, val)`), then OVAL takes VAL. An alarm alone posts
+    /// nothing, and RVAL, refreshed every process, posts only with VAL.
+    fn monitor(&mut self, m: &mut Monitor<'_>) {
+        if self.oval != self.val {
+            let mask = m.alarm_mask() | EventMask::VALUE | EventMask::LOG;
+            m.post_val(mask);
+            m.post_ix(RVAL, mask);
             self.oval.clone_from(&self.val);
         }
-        Some(changed)
-    }
-
-    /// C posts `RVAL` from *inside* the VAL-string-change guard, with VAL's own
-    /// monitor mask and with no test of RVAL's own value
-    /// (`db_post_events(&ptimestamp->rval, monitor_mask)`,
-    /// `timestampRecord.c:160`) — so the seconds count reaches monitors exactly
-    /// when the rendered string moves, and no more often.
-    ///
-    /// Left to the generic change-detection loop instead, `RVAL` posts on every
-    /// process that crosses a second — ~59 spurious `DBE_VALUE|DBE_LOG` events a
-    /// minute per subscriber under a coarse TST such as `HH:MM`, whose VAL only
-    /// changes once a minute.
-    fn fields_posted_with_value_mask(&self) -> &'static [(&'static str, ValuePostGate)] {
-        &[("RVAL", ValuePostGate::WithValue)]
     }
 
     fn clears_udf(&self) -> bool {
         true
-    }
-
-    /// C `monitor()` posts VAL and RVAL alone (`timestampRecord.c:158-162`).
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(
-            &const {
-                epics_base_rs::server::record::declared_set(
-                    dbd_generated::TIMESTAMP_FIELDS,
-                    ["VAL", "RVAL"],
-                )
-            },
-        )
     }
 }
 

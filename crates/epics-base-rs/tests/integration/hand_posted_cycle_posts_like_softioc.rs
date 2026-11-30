@@ -264,24 +264,14 @@ impl Record for Throttle {
     fn process_passive_fields(&self) -> &'static [&'static str] {
         &["VAL"]
     }
-    fn process_posted_fields(&self) -> Option<epics_base_rs::server::record::DeclaredFields> {
-        Some(
-            &const {
-                epics_base_rs::server::record::declared_set(FIELDS, ["VAL", "WAIT", "SENT", "STS"])
-            },
-        )
-    }
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["WAIT", "SENT", "STS"]
-    }
-    /// C `process()`'s closing VAL post (`throttleRecord.c:296-302`).
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        if !std::mem::take(&mut self.process_tail) {
-            return Some(false);
+    /// C `process()`'s closing VAL post (`throttleRecord.c:298-305`).
+    fn monitor(&mut self, m: &mut epics_base_rs::server::record::Monitor<'_>) {
+        let mut mask = m.alarm_mask();
+        if std::mem::take(&mut self.process_tail) && self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            self.oval = self.val;
         }
-        let changed = self.oval != self.val;
-        self.oval = self.val;
-        Some(changed)
+        m.post_val(mask);
     }
     /// `delayFuncCallback` (`throttleRecord.c:530-538`).
     fn delayed_value_put(&mut self) -> ProcessActions {

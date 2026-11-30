@@ -12,8 +12,8 @@
 //! The port hoists the IVOA decision out of each `process()` into one
 //! framework owner that runs AFTER `Record::process` returns, so the ordering
 //! is process -> arm -> monitor gate rather than C's arm -> monitor. That is
-//! only safe because `Record::monitor_value_changed` compares LIVE and commits
-//! the tracker at C's position; while each record captured the verdict during
+//! only safe because each record's `monitor()` compares LIVE and commits the
+//! tracker at C's position; while each record captured the verdict during
 //! `process()`, the flag was the verdict on the PRE-arm value and the IVOV
 //! write's post landed a cycle late.
 //!

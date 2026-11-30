@@ -1207,8 +1207,12 @@ impl MotorRecord {
 
     fn fold_tweak(&mut self) -> bool {
         let forward = self.ctrl.twf != 0;
-        self.ctrl.twf = 0;
-        self.ctrl.twr = 0;
+        if std::mem::take(&mut self.ctrl.twf) != 0 {
+            self.internal.put_posted |= m::POST_TWF;
+        }
+        if std::mem::take(&mut self.ctrl.twr) != 0 {
+            self.internal.put_posted |= m::POST_TWR;
+        }
 
         // No hard-limit gate here: C's fold (motorRecord.cc:2167-2181) is
         // unconditional — `val += twv * dir` runs on the latched button with no
@@ -1799,6 +1803,7 @@ impl MotorRecord {
         let min_rdbd = self.conv.mres.abs();
         if self.retry.rdbd < min_rdbd {
             self.retry.rdbd = min_rdbd;
+            self.internal.put_posted |= m::POST_RDBD;
         }
     }
 
@@ -1840,6 +1845,7 @@ impl MotorRecord {
             return false;
         }
         self.internal.sync = 0;
+        self.internal.put_posted |= m::POST_SYNC;
         self.sync_target_position();
         true
     }

@@ -14,7 +14,9 @@ use epics_base_rs::server::device_support::{
     DeviceAlarm, DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf, PropertyPost,
 };
 use epics_base_rs::server::device_support::{IoIntrAction, ReadStart, WriteStart};
-use epics_base_rs::server::record::{CommonFields, DevSup, OwnFrame, OwnRecord, Record, ScanType};
+use epics_base_rs::server::record::{
+    CommonFields, DevSup, OwnFrame, OwnRecord, RawReadback, Record, ScanType,
+};
 use epics_base_rs::types::EpicsValue;
 use epics_base_rs::types::c_parse::{long_to_int, strtol_errno, strtoul_errno, ulong_to_uint};
 use epics_libcom_rs::cfmt::CFloat;
@@ -47,16 +49,6 @@ pub struct AsynLink {
     pub drv_info: String,
 }
 
-/// The outcome of a store that landed a value.
-///
-/// `wrote_val` is `store_read_value`'s answer: `true` when the adapter
-/// produced the finished VAL (C `return 2`), `false` when it left the raw
-/// reading in RVAL for the record to convert (C `return 0`). Either way the
-/// record is DEFINED, because every asyn dset pairs its success arm with
-/// `pr->udf = 0` before returning — `processAi:850-852`, `processBi:1161-1164`,
-/// `processMbbi:1268-1270`, `processLi:1057-1060` (devAsynInt32.c). Kept here
-/// rather than on `DeviceReadOutcome` so the framework's constructors never
-/// grow a form that infers UDF from the value half.
 /// An output transfer's alarm before its dset's default applies: the
 /// result's own, or the status it failed with.
 fn write_alarm(ran: &AsynResult<RequestResult>) -> Result<(u16, u16), AsynStatus> {
@@ -66,11 +58,31 @@ fn write_alarm(ran: &AsynResult<RequestResult>) -> Result<(u16, u16), AsynStatus
     }
 }
 
-fn stored(wrote_val: bool) -> DeviceReadOutcome {
-    if wrote_val {
-        DeviceReadOutcome::computed(DeviceUdf::Defined)
-    } else {
-        DeviceReadOutcome::converted(DeviceUdf::Defined)
+/// Where [`AsynDeviceSupport::store_read_value`] left a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// In `VAL`, final: the record's convert is skipped.
+    Final,
+    /// In `RVAL`, for the record's own `raw -> VAL` convert.
+    Raw,
+    /// Refused by the record's inverse convert: C `processAo`'s `return -1`
+    /// (devAsynInt32.c:983-991).
+    Rejected,
+}
+
+/// The outcome of a store.
+///
+/// `Final` is C's `return 2`, `Raw` its `return 0`. Either way the record is
+/// DEFINED, because every asyn dset pairs its success arm with `pr->udf = 0`
+/// before returning — `processAi:850-852`, `processBi:1161-1164`,
+/// `processMbbi:1268-1270`, `processLi:1057-1060` (devAsynInt32.c). Kept here
+/// rather than on `DeviceReadOutcome` so the framework's constructors never
+/// grow a form that infers UDF from the value half.
+fn stored(stored: Stored) -> DeviceReadOutcome {
+    match stored {
+        Stored::Final => DeviceReadOutcome::computed(DeviceUdf::Defined),
+        Stored::Raw => DeviceReadOutcome::converted(DeviceUdf::Defined),
+        Stored::Rejected => DeviceReadOutcome::failed(),
     }
 }
 
@@ -3616,9 +3628,9 @@ impl AsynDeviceSupport {
     ///   as the init-time [`Self::apply_linear_eslo_eoff`]); without it the raw
     ///   counts reached VAL straight and the computed ESLO/EOFF were dead.
     /// - records (`asynInt32` or `asynUInt32Digital`) with a non-trivial
-    ///   `raw -> VAL` convert claim the raw via `apply_raw_readback` (`true`):
-    ///   it sets both RVAL and VAL the way C's `processXxx` does, and returning
-    ///   `true` (computed) makes the framework skip the record's forward
+    ///   `raw -> VAL` convert claim the raw via `apply_raw_readback`
+    ///   (`Applied`): it sets both RVAL and VAL the way C's `processXxx` does,
+    ///   and `Final` (computed) makes the framework skip the record's forward
     ///   convert, which would otherwise recompute RVAL from the stale VAL and
     ///   discard the readback. Outputs: ao (engineering inverse), mbbo/bo/
     ///   mbboDirect (state table / 0-1 / bit map). Inputs: bi (0/1 map,
@@ -3630,13 +3642,13 @@ impl AsynDeviceSupport {
     /// - everything else (longin/longout): set VAL directly, return `true`
     ///   (device support produced the final value, as before) — longin/longout
     ///   VAL *is* the raw (no convert).
-    fn store_read_value(&mut self, record: &mut dyn Record, val: EpicsValue) -> bool {
+    fn store_read_value(&mut self, record: &mut dyn Record, val: EpicsValue) -> Stored {
         if self.iface == Some(InterfaceType::Float64) {
             if let EpicsValue::Double(raw) = val {
                 if self.readback.smoo {
                     let eng = self.apply_float64_ai_conversion(record, raw);
                     let _ = record.set_val(EpicsValue::Double(eng));
-                    return true;
+                    return Stored::Final;
                 }
                 // asynFloat64 ao output readback: the record owns the forward
                 // ASLO/AOFF scaling (`VAL = value*ASLO + AOFF`), the float64
@@ -3645,7 +3657,7 @@ impl AsynDeviceSupport {
                 // `processAo` (devAsynFloat64.c:647-649). Returning `true`
                 // skips the forward convert, matching INIT_DO_NOT_CONVERT.
                 if record.apply_float64_readback(raw) {
-                    return true;
+                    return Stored::Final;
                 }
             }
         }
@@ -3674,8 +3686,31 @@ impl AsynDeviceSupport {
                 // SHFT/state table), so the one dispatch covers both the
                 // asynInt32 and the asynUInt32Digital readback. ai routes via
                 // the ESLO branch below; longin declines (default `false`).
-                if record.apply_raw_readback(self.dset_rval(record, raw)) {
-                    return true;
+                let rval = self.dset_rval(record, raw);
+                match record.apply_raw_readback(rval) {
+                    RawReadback::Applied => return Stored::Final,
+                    RawReadback::Rejected => {
+                        // C stores the raw before the convert that refuses it
+                        // (devAsynInt32.c:974), and the alarm replaces the
+                        // result's, which C's `return -1` never raises.
+                        let _ = record.put_field("RVAL", EpicsValue::Long(rval));
+                        self.dev_print(
+                            crate::trace::TraceMask::ERROR,
+                            file!(),
+                            line!(),
+                            format_args!(
+                                "{} {}::processAo cvtRawToEngBpt failed\n",
+                                self.record_name,
+                                self.dset.driver()
+                            ),
+                        );
+                        self.last_alarm_status =
+                            epics_base_rs::server::recgbl::alarm_status::WRITE_ALARM;
+                        self.last_alarm_severity =
+                            epics_base_rs::server::record::AlarmSeverity::Invalid as u16;
+                        return Stored::Rejected;
+                    }
+                    RawReadback::Declined => {}
                 }
                 // asynInt32 ai linear convert: raw -> RVAL, then the framework
                 // runs the `raw -> eng` convert (C `processAi` return 0). Gated
@@ -3683,12 +3718,12 @@ impl AsynDeviceSupport {
                 // did not claim the readback above falls through to set_val.
                 if self.iface == Some(InterfaceType::Int32) && self.readback.eslo {
                     let _ = record.put_field("RVAL", EpicsValue::Long(raw));
-                    return false;
+                    return Stored::Raw;
                 }
             }
         }
         store_delivered(self.iface == Some(InterfaceType::Octet), record, val);
-        true
+        Stored::Final
     }
 
     /// The ASLO/AOFF/SMOO arithmetic of C `devAsynFloat64::processAi`
@@ -4060,9 +4095,9 @@ impl AsynDeviceSupport {
                     match self.param_value_for_iface(&ci.value, ci.octet_nul) {
                         Ok(Some(val)) => {
                             let val = self.cap_octet_read_value(val);
-                            let wrote_val = self.store_read_value(record, val);
+                            let wrote = self.store_read_value(record, val);
                             if good {
-                                read_outcome = stored(wrote_val);
+                                read_outcome = stored(wrote);
                             }
                             // C's ring-0 array copy is the callback's, and
                             // dumps nothing.
@@ -4090,9 +4125,9 @@ impl AsynDeviceSupport {
                     // "Data has already been copied to the record in
                     // interruptCallback" (devAsynOctet.c:772,
                     // devAsynXXXArray.cpp:301).
-                    read_outcome = stored(true);
+                    read_outcome = stored(Stored::Final);
                 } else if spent {
-                    read_outcome = stored(false);
+                    read_outcome = stored(Stored::Raw);
                 }
                 if self.dset == Dset::Octet {
                     self.print_callback_value(record);
@@ -4174,8 +4209,7 @@ impl AsynDeviceSupport {
                     // Transport success: store the mean and define the
                     // record — C `processAiAverage` ends `pr->rval = rval;
                     // pr->udf = 0; return 0` (devAsynInt32.c:920-922).
-                    let wrote_val = self.store_read_value(record, val);
-                    return Ok(stored(wrote_val));
+                    return Ok(stored(self.store_read_value(record, val)));
                 }
                 None => {
                     // No samples since the last process. C `processAiAverage`
@@ -4229,8 +4263,8 @@ impl AsynDeviceSupport {
                         // the store below pairs with `DeviceUdf::Untouched`.
                         if !data.is_empty() {
                             let val = self.octet_value(&data);
-                            let wrote_val = self.store_read_value(record, val);
-                            read_outcome = if wrote_val {
+                            let wrote = self.store_read_value(record, val);
+                            read_outcome = if wrote == Stored::Final {
                                 DeviceReadOutcome::computed(DeviceUdf::Untouched)
                             } else {
                                 DeviceReadOutcome::ok()
@@ -4251,21 +4285,21 @@ impl AsynDeviceSupport {
                             self.last_ts = Some(ts.into());
                         }
                     } else {
+                        // Ahead of the store, whose refusal replaces the alarm.
+                        self.last_alarm_status = result.alarm_status;
+                        self.last_alarm_severity = result.alarm_severity;
+                        self.last_ts = result.timestamp.map(Into::into);
                         if let Some(val) = self.result_to_value(&result) {
-                            let wrote_val = self.store_read_value(record, val);
-                            read_outcome = stored(wrote_val);
+                            read_outcome = stored(self.store_read_value(record, val));
                         } else if self.iface_type == "asynOctet" {
                             // A write-read whose write came up short read
                             // nothing, and processCommon still succeeds
                             // (devAsynOctet.c:853-860, :816-818).
-                            read_outcome = stored(true);
+                            read_outcome = stored(Stored::Final);
                         }
                         if let Some(read) = result.octet.take() {
                             self.octet_buf = read.into_parts().0;
                         }
-                        self.last_alarm_status = result.alarm_status;
-                        self.last_alarm_severity = result.alarm_severity;
-                        self.last_ts = result.timestamp.map(Into::into);
                     }
                 }
                 // A read that failed with its value, a parameter's status: C
@@ -4278,7 +4312,7 @@ impl AsynDeviceSupport {
                 }
                 // `processCommon` succeeds, defining the record (devAsynOctet.c:816-818,
                 // devAsynXXXArray.cpp:334-336).
-                Err(e) if self.drop_refusal(&e) => read_outcome = stored(true),
+                Err(e) if self.drop_refusal(&e) => read_outcome = stored(Stored::Final),
                 Err(e) => {
                     // Convert asyn error to EPICS alarm (C parity: asynStatusToEpicsAlarm)
                     let (alarm_status, alarm_severity) = asyn_error_to_alarm(&e);
@@ -4609,16 +4643,25 @@ impl DeviceSupport for AsynDeviceSupport {
                         // ao seeds VAL from the raw readback via its
                         // `raw -> eng` inverse: C `initAo` sets `rval=value`
                         // and returns INIT_OK so aoRecord runs the readback
-                        // convert (devAsynInt32.c:947-957). longout/mbbo
-                        // have no such inverse (VAL == raw / state-map) and
-                        // decline the hook (default `false`). An asynFloat64
+                        // convert (devAsynInt32.c:947-957); a raw it refuses
+                        // still lands in RVAL, and aoRecord.c:143-144 breaks
+                        // with nothing raised. longout/mbbo have no such
+                        // inverse (VAL == raw / state-map) and decline the
+                        // hook. An asynFloat64
                         // ao seeds VAL with the forward ASLO/AOFF scaling
                         // (C `initAo`, devAsynFloat64.c:628-630) via the
                         // float64 readback hook.
                         let seeded = match val {
                             EpicsValue::Long(raw) => {
                                 let rval = self.dset_rval(&*record, raw);
-                                record.apply_raw_readback(rval)
+                                match record.apply_raw_readback(rval) {
+                                    RawReadback::Applied => true,
+                                    RawReadback::Rejected => {
+                                        let _ = record.put_field("RVAL", EpicsValue::Long(rval));
+                                        true
+                                    }
+                                    RawReadback::Declined => false,
+                                }
                             }
                             EpicsValue::Double(raw) => record.apply_float64_readback(raw),
                             _ => false,
@@ -7193,7 +7236,10 @@ mod tests {
         );
 
         let mut int64in = Int64inRecord::new(0);
-        assert!(ads.store_read_value(&mut int64in, EpicsValue::Int64(v)));
+        assert_eq!(
+            ads.store_read_value(&mut int64in, EpicsValue::Int64(v)),
+            Stored::Final
+        );
         assert_eq!(int64in.val(), Some(EpicsValue::Int64(v)));
         let mut ai = AiRecord::new(0.0);
         ads.store_read_value(&mut ai, EpicsValue::Int64(v));
@@ -7453,22 +7499,65 @@ mod tests {
         let mut bo = BoRecord::new(0);
         bo.mask = 0x04;
         ads.readback = ReadbackFields::of(&bo);
-        assert!(ads.store_read_value(&mut bo, EpicsValue::Long(0x02)));
+        assert_eq!(
+            ads.store_read_value(&mut bo, EpicsValue::Long(0x02)),
+            Stored::Final
+        );
         assert_eq!((bo.rval, bo.val), (0x02, 1), "asynInt32 bo keeps the raw");
 
         let mut mbbi = MbbiRecord::new(0);
         mbbi.nobt = 4;
         mbbi.mask = 0x0F;
         ads.readback = ReadbackFields::of(&mbbi);
-        assert!(ads.store_read_value(&mut mbbi, EpicsValue::Long(0x32)));
+        assert_eq!(
+            ads.store_read_value(&mut mbbi, EpicsValue::Long(0x32)),
+            Stored::Final
+        );
         assert_eq!(mbbi.rval, 0x02, "asynInt32 mbbi masks");
 
         ads.set_iface_type("asynUInt32Digital");
         let mut bo = BoRecord::new(0);
         bo.mask = 0x04;
         ads.readback = ReadbackFields::of(&bo);
-        assert!(ads.store_read_value(&mut bo, EpicsValue::Long(0x02)));
+        assert_eq!(
+            ads.store_read_value(&mut bo, EpicsValue::Long(0x02)),
+            Stored::Final
+        );
         assert_eq!((bo.rval, bo.val), (0, 0), "asynUInt32Digital bo masks");
+    }
+
+    /// A raw the ao's inverse refuses is devAsynInt32's to report: RVAL takes
+    /// it, VAL holds, and the read's alarm is WRITE/INVALID with C's trace
+    /// line (devAsynInt32.c:974, :983-991).
+    #[test]
+    fn a_refused_ao_readback_is_the_dsets_alarm() {
+        use epics_base_rs::server::records::ao::AoRecord;
+
+        let mut ads = make_adapter(ScanType::Passive);
+        let (_dir, log) = trace_log(&ads, crate::trace::TraceMask::ERROR);
+        let mut ao = AoRecord::new(5.0);
+        // A breakpoint LINR with no table loaded: `cvtRawToEngBpt` fails.
+        ao.put_field(
+            "LINR",
+            EpicsValue::Short(epics_base_rs::server::cvt_bpt::LINR_FIRST_USER_TABLE),
+        )
+        .unwrap();
+        ads.readback = ReadbackFields::of(&ao);
+
+        assert_eq!(
+            ads.store_read_value(&mut ao, EpicsValue::Long(42)),
+            Stored::Rejected
+        );
+        assert_eq!((ao.rval, ao.val), (42, 5.0));
+        assert_eq!(
+            (ads.last_alarm_status, ads.last_alarm_severity),
+            (
+                epics_base_rs::server::recgbl::alarm_status::WRITE_ALARM,
+                epics_base_rs::server::record::AlarmSeverity::Invalid as u16
+            )
+        );
+        let line = "TEST:REC devAsynInt32::processAo cvtRawToEngBpt failed";
+        assert_eq!(lines_with(&log, line), 1);
     }
 
     fn make_adapter(scan: ScanType) -> AsynDeviceSupport {
@@ -12708,12 +12797,6 @@ mod tests {
             rec.val, 0x0F,
             "VAL = (raw & mask) >> SHFT, not the raw 0x3C"
         );
-        // The bits are the record's, derived once in C monitor().
-        rec.set_device_did_compute(true);
-        rec.process().unwrap();
-        rec.monitor_value_changed();
-        assert_eq!(rec.bits[0], 1);
-        assert_eq!(rec.bits[3], 1);
     }
 
     /// The `apply_raw_readback` hook in isolation: given an already-positioned

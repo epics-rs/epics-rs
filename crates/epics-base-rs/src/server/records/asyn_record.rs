@@ -99,12 +99,10 @@ pub struct AsynRecord {
     /// attaches to. The connect path keys on it, and its `DBF_STRING` type
     /// matches the declaration. Initial `""` matches `asynRecord.dbd`'s
     /// `initial("")` and this struct's `Default`.
-    #[field(type = "String")]
     pub port: String,
     /// `field(TFIL,DBF_STRING) size(40)` — trace I/O file. Modeled solely to
     /// carry the `"Unknown"` constant `init_record` seeds, which the `.dbd`
     /// `initial(...)` cannot (see the type-level note).
-    #[field(type = "String")]
     pub tfil: String,
 }
 

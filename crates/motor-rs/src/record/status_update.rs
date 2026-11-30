@@ -106,9 +106,17 @@ impl MotorRecord {
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
-        self.pos.rmp = epics_base_rs::types::c_cast::f64_to_i32((status.position() + 0.5).floor());
-        self.pos.rep =
+        let rmp = epics_base_rs::types::c_cast::f64_to_i32((status.position() + 0.5).floor());
+        if self.pos.rmp != rmp {
+            self.pos.rmp = rmp;
+            self.internal.put_posted |= m::POST_RMP;
+        }
+        let rep =
             epics_base_rs::types::c_cast::f64_to_i32((status.encoder_position() + 0.5).floor());
+        if self.pos.rep != rep {
+            self.pos.rep = rep;
+            self.internal.put_posted |= m::POST_REP;
+        }
         let msta = MstaFlags::from_status(status);
         // C process() 1277-1278, right after update_values.
         if msta != self.stat.msta {
@@ -117,7 +125,11 @@ impl MotorRecord {
         self.stat.msta = msta;
         self.stat.vbas_unsupported = !status.vbas_supported;
         // C devMotorAsyn.c:469-474.
-        self.stat.rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
+        let rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
+        if self.stat.rvel != rvel {
+            self.stat.rvel = rvel;
+            self.internal.put_posted |= m::POST_RVEL;
+        }
     }
 
     /// C `process_motor_info` (motorRecord.cc:3652-3768), which reads the

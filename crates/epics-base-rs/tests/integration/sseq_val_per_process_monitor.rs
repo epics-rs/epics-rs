@@ -15,9 +15,8 @@
 //! comparison to the previous value. A run `caput VAL 1;2;2;3` therefore posts
 //! FOUR value events, the repeated `2` included; the port's default MDEL/ADEL
 //! deadband path (`MDEL == 0` → "post on any change") deduped the unchanged
-//! repeat to three. The record now returns `monitor_value_changed = Some(false)`
-//! and `monitor_always_post = (true, false)`, encoding "value class always,
-//! archive class never".
+//! repeat to three. The record's `monitor()` now posts VAL with the alarm
+//! mask and `DBE_VALUE` every cycle: value class always, archive class never.
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::recgbl::EventMask;

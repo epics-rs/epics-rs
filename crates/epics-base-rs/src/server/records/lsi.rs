@@ -1,5 +1,6 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{FieldDeclaration, MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::types::PvString;
 use crate::types::{EpicsValue, SharedArray};
 
@@ -224,26 +225,39 @@ impl LongStringVal {
 // Long string input record (EPICS 7).
 // Native CA type is DBR_CHAR array; SIZV (default 256) sets the max byte count.
 // LEN and OLEN are VAL's and OVAL's element counts.
+#[derive(RecordFields)]
+#[record(type = "lsi", get_else = Self::get_other_field)]
 pub struct LsiRecord {
+    #[field(hand, get = Self::val, put = Self::put_val)]
     pub val: LongStringVal,
+    #[field(hand, get = Self::get_oval)]
     pub oval: LongStringVal,
+    #[field(put = Self::put_sizv)]
     pub sizv: u16,
+    #[field(put = Self::put_simm)]
     pub simm: i16,
+    #[field(put = Self::put_siml)]
     pub siml: PvString,
+    #[field(put = Self::put_siol)]
     pub siol: PvString,
+    #[field(put = Self::put_sims)]
     pub sims: i16,
+    #[field(put = Self::put_sdly)]
     pub sdly: f64,
     /// `menuPost` Post Value Monitors: `menuPost_OnChange` (0, default)
     /// posts DBE_VALUE only on a real change; `menuPost_Always` (1) posts
     /// DBE_VALUE every write (C `lsiRecord.dbd.pod` MPST, monitor:
     /// `if (mpst == menuPost_Always) events |= DBE_VALUE;`).
+    #[field(put = Self::put_mpst)]
     pub mpst: i16,
     /// `menuPost` Post Archive Monitors: same as [`Self::mpst`] for the
     /// DBE_LOG (archive) mask (C `lsiRecord.dbd.pod` APST, monitor:
     /// `if (apst == menuPost_Always) events |= DBE_LOG;`).
+    #[field(put = Self::put_apst)]
     pub apst: i16,
     /// LEN owed by `special()` on a VAL put, or by `monitor()`'s
     /// `len != olen` on the cycle it ran; `take_cycle_posted_fields` takes it.
+    #[state]
     len_marked: bool,
 }
 
@@ -296,6 +310,112 @@ impl LsiRecord {
     }
 }
 
+impl LsiRecord {
+    #[inline(always)]
+    fn put_sizv(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        // SIZV is DBF_USHORT (lsiRecord.dbd.pod:75): a client put
+        // arrives as UShort, internal callers may still pass Short.
+        self.sizv = match value {
+            EpicsValue::UShort(v) => v,
+            EpicsValue::Short(v) => v as u16,
+            _ => return Err(CaError::TypeMismatch("SIZV".into())),
+        };
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_simm(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.simm = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMM".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siml(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siml = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIML".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_siol(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(v) = value {
+            self.siol = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIOL".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sims(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.sims = v;
+        } else {
+            return Err(CaError::TypeMismatch("SIMS".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_sdly(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            self.sdly = v;
+        } else {
+            return Err(CaError::TypeMismatch("SDLY".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_mpst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.mpst = v;
+        } else {
+            return Err(CaError::TypeMismatch("MPST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_apst(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Short(v) = value {
+            self.apst = v;
+        } else {
+            return Err(CaError::TypeMismatch("APST".into()));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_oval(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::CharArray(self.oval.elements().clone()))
+    }
+
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        let capacity = self.capacity();
+        self.val.put(value, capacity)
+    }
+
+    /// The fields no member stores.
+    #[inline(always)]
+    fn get_other_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "LEN" => Some(EpicsValue::ULong(self.val.len())),
+            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
+            _ => None,
+        }
+    }
+}
+
+#[record_impl]
 impl Record for LsiRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::lsi;
         fields:;
@@ -308,6 +428,26 @@ impl Record for LsiRecord {
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         crate::server::record::CycleHooks::WRITE_POSTED
+    }
+
+    /// C `lsiRecord.c:202-224`.
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::lsi;
+        let mut mask = m.alarm_mask();
+        if self.oval != self.val {
+            mask |= EventMask::VALUE | EventMask::LOG;
+            if self.oval.copy_from(&self.val) {
+                m.post(lsi::LEN, EventMask::VALUE | EventMask::LOG);
+            }
+        }
+        if self.mpst == MENU_POST_ALWAYS {
+            mask |= EventMask::VALUE;
+        }
+        if self.apst == MENU_POST_ALWAYS {
+            mask |= EventMask::LOG;
+        }
+        m.post(lsi::VAL, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -383,10 +523,6 @@ impl Record for LsiRecord {
         self.field_is_long_string(field).then_some(self.sizv)
     }
 
-    fn uses_monitor_deadband(&self) -> bool {
-        false
-    }
-
     /// `lsiRecord.c::process` has no unconditional UDF re-derive; UDF is
     /// cleared only by the init-time `dbLoadLinkLS` when it loads a value
     /// (`lsiRecord.c:85-89`, applied by the init-seed owner) and by the
@@ -440,44 +576,6 @@ impl Record for LsiRecord {
         self.val.len()
     }
 
-    /// C `lsiRecord.c:206-210` `monitor()`: `if (prec->len != prec->olen ||
-    /// memcmp(prec->oval, prec->val, prec->len)) { events |= DBE_VALUE |
-    /// DBE_LOG; memcpy(prec->oval, prec->val, prec->len); }` — compared and
-    /// committed HERE, at C's position. (`olen` follows from the separate
-    /// `if (prec->len != prec->olen)` two lines down, which also posts LEN.)
-    ///
-    /// For `lso` this is what makes the IVOA = Set_output_to_IVOV write post
-    /// on its OWN cycle: the framework's IVOA owner runs after
-    /// `process()` returns, so a flag captured in `process()` would be the
-    /// verdict on the PRE-arm value.
-    fn monitor_value_changed(&mut self) -> Option<bool> {
-        let changed = self.oval != self.val;
-        if changed {
-            // Unchanged bytes have an unchanged length, and the take that
-            // `marked` guarantees has already cleared the mark.
-            self.len_marked = self.oval.copy_from(&self.val);
-        }
-        Some(changed)
-    }
-
-    /// C `lsiRecord.c:212-214`: `if (len != olen) { olen = len; db_post_events(&len,
-    /// DBE_VALUE | DBE_LOG); }`, marked by `monitor_value_changed` as it
-    /// commits OVAL, whose length is OLEN.
-    fn monitor_value_classes(
-        &mut self,
-        _gate: crate::server::record::MonitorValueGate,
-        _last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let changed = self.monitor_value_changed() == Some(true);
-        let (val_always, archive_always) = self.monitor_always_post();
-        crate::server::record::MonitorValueClasses {
-            value: changed || val_always,
-            archive: changed || archive_always,
-            hash_changed: false,
-            marked: self.len_marked,
-        }
-    }
-
     /// C `special()` sets `len` and posts it on every VAL put (lsiRecord.c:197),
     /// changed or not; `monitor()` posts it again only when `len != olen`.
     fn special(
@@ -503,31 +601,6 @@ impl Record for LsiRecord {
             LEN_POST_NAMED,
         );
         CycleMarks::of(&LEN_POST, std::mem::take(&mut self.len_marked) as u128)
-    }
-
-    /// LEN posts from `special()` and from `monitor()`'s `olen` compare, never
-    /// against what a subscriber was last sent.
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["LEN"]
-    }
-
-    /// C `monitor()` posts VAL and LEN alone (lsiRecord.c:204-223); the
-    /// OVAL/OLEN copy it makes is never posted.
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::LSI_FIELDS,
-                    ["VAL", "LEN"],
-                )
-            },
-        )
-    }
-
-    fn monitor_always_post(&self) -> (bool, bool) {
-        // C `lsiRecord.c` monitor: `if (mpst == menuPost_Always) events |=
-        // DBE_VALUE; if (apst == menuPost_Always) events |= DBE_LOG;`.
-        (self.mpst == MENU_POST_ALWAYS, self.apst == MENU_POST_ALWAYS)
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
@@ -570,40 +643,6 @@ impl Record for LsiRecord {
         }
     }
 
-    fn link_text_ref(&self, link_field: &str) -> Option<&[u8]> {
-        match link_field {
-            "SIML" => Some(self.siml.as_bytes()),
-            "SIOL" => Some(self.siol.as_bytes()),
-            _ => None,
-        }
-    }
-
-    fn simm_cells(&self) -> Option<crate::server::record::SimmCells> {
-        Some(crate::server::record::SimmCells {
-            simm: self.simm,
-            sims: self.sims,
-            sdly: self.sdly,
-        })
-    }
-
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => self.val(),
-            "OVAL" => Some(EpicsValue::CharArray(self.oval.elements().clone())),
-            "SIZV" => Some(EpicsValue::UShort(self.sizv)),
-            "LEN" => Some(EpicsValue::ULong(self.val.len())),
-            "OLEN" => Some(EpicsValue::ULong(self.oval.len())),
-            "SIMM" => Some(EpicsValue::Short(self.simm)),
-            "SIML" => Some(EpicsValue::String(self.siml.clone().into())),
-            "SIOL" => Some(EpicsValue::String(self.siol.clone().into())),
-            "SIMS" => Some(EpicsValue::Short(self.sims)),
-            "SDLY" => Some(EpicsValue::Double(self.sdly)),
-            "MPST" => Some(EpicsValue::Short(self.mpst)),
-            "APST" => Some(EpicsValue::Short(self.apst)),
-            _ => None,
-        }
-    }
-
     /// C `lsiRecord.c:46-55`: SIZV clamps to [16, 0x7fff] and sizes VAL.
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
@@ -622,75 +661,6 @@ impl Record for LsiRecord {
             ("LEN", EpicsValue::ULong(n)) => self.val.set_len(n),
             ("OLEN", EpicsValue::ULong(n)) => self.oval.set_len(n),
             (name, value) => return self.put_field(name, value),
-        }
-        Ok(())
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => {
-                let capacity = self.capacity();
-                self.val.put(value, capacity)?;
-            }
-            "SIZV" => {
-                // SIZV is DBF_USHORT (lsiRecord.dbd.pod:75): a client put
-                // arrives as UShort, internal callers may still pass Short.
-                self.sizv = match value {
-                    EpicsValue::UShort(v) => v,
-                    EpicsValue::Short(v) => v as u16,
-                    _ => return Err(CaError::TypeMismatch("SIZV".into())),
-                };
-            }
-            "SIMM" => {
-                if let EpicsValue::Short(v) = value {
-                    self.simm = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMM".into()));
-                }
-            }
-            "SIML" => {
-                if let EpicsValue::String(v) = value {
-                    self.siml = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIML".into()));
-                }
-            }
-            "SIOL" => {
-                if let EpicsValue::String(v) = value {
-                    self.siol = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIOL".into()));
-                }
-            }
-            "SIMS" => {
-                if let EpicsValue::Short(v) = value {
-                    self.sims = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SIMS".into()));
-                }
-            }
-            "SDLY" => {
-                if let EpicsValue::Double(v) = value {
-                    self.sdly = v;
-                } else {
-                    return Err(CaError::TypeMismatch("SDLY".into()));
-                }
-            }
-            "MPST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.mpst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("MPST".into()));
-                }
-            }
-            "APST" => {
-                if let EpicsValue::Short(v) = value {
-                    self.apst = v;
-                } else {
-                    return Err(CaError::TypeMismatch("APST".into()));
-                }
-            }
-            _ => return Err(CaError::FieldNotFound(name.to_string())),
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{FieldMetadataOverride, ProcessOutcome, Record};
+use crate::server::record::{RecordFields, record_impl};
 use crate::server::records::count_put;
 use crate::types::{EpicsValue, PvString};
 
@@ -19,14 +20,21 @@ use crate::types::{EpicsValue, PvString};
 /// The numeric values are CA-wire-visible (DBR_SHORT) and must match
 /// `menuCompressALG` so a C client setting `ALG=4` reaches the
 /// Circular-Buffer code path.
+#[derive(RecordFields)]
+#[record(type = "compress")]
 pub struct CompressRecord {
+    #[field(hand, get = Self::get_val, put = Self::put_val)]
     pub val: Vec<f64>,
+    #[field(hand, get = Self::get_nsam, put = Self::put_nsam)]
     pub nsam: i32, // Number of samples (buffer size)
-    pub alg: i16,  // See top-of-struct doc — matches menuCompressALG
-    pub n: i32,    // Number of values to compress
+    pub alg: i16, // See top-of-struct doc — matches menuCompressALG
+    #[field(hand, get = Self::get_n, put = Self::put_n)]
+    pub n: i32, // Number of values to compress
+    #[field(hand, get = Self::get_nuse, put = Self::put_nuse)]
     pub nuse: i32, // Number of elements used
-    pub off: i32,  // Current write offset (see `put_one` for BALG-dependent role)
-    pub res: i16,  // Reset flag
+    #[field(hand, get = Self::get_off, put = Self::put_off)]
+    pub off: i32, // Current write offset (see `put_one` for BALG-dependent role)
+    pub res: i16, // Reset flag
     pub balg: i16, // 0=FIFO, 1=LIFO — `menuBufferingALG`
     /// `ILIL` (input low limit). When `ILIL < IHIL`, samples outside
     /// `[ILIL, IHIL]` are dropped before compression (C
@@ -37,6 +45,7 @@ pub struct CompressRecord {
     /// `INX` cycle counter for alg=Average. C `prec->inx` —
     /// increments on every accumulator update, resets to 0 after the
     /// N-th waveform when the average is emitted.
+    #[field(hand, get = Self::get_inx, put = Self::put_inx)]
     pub inx: i32,
     /// `CVB` (compress value buffer) — C `prec->cvb`. The running
     /// scalar accumulator for the N-to-1 *scalar* path
@@ -44,11 +53,13 @@ pub struct CompressRecord {
     /// running extreme, Average keeps the incremental mean
     /// `(inx*cvb + value)/(inx+1)`. Exposed as a readable field so a
     /// CA client can observe the partial accumulation mid-cycle.
+    #[field(hand, get = Self::get_cvb, put = Self::put_cvb)]
     pub cvb: f64,
     /// `OUSE` (old number used) — C `prec->ouse`, `special(SPC_NOMOD)`
     /// (compressRecord.dbd.pod:481-484). The latch behind C `monitor()`'s
     /// "post NUSE only when it changed" rule (compressRecord.c:104-108); see
     /// `Self::monitor`. Readable, never client-writable.
+    #[field(hand, get = Self::get_ouse, put = Self::put_ouse)]
     pub ouse: i32,
     /// `PBUF` (partial buffer) — epics-base 7.0.8.
     /// `0 = NO` (default): VAL is read by clients as the whole NSAM
@@ -60,15 +71,21 @@ pub struct CompressRecord {
     /// a growing array of only valid data instead of trailing zeros.
     /// Both modes update internal state identically; the difference
     /// is purely in what `get_field("VAL")` returns.
+    #[field(put = Self::put_pbuf)]
     pub pbuf: i16,
+    #[field(put = Self::put_egu)]
     pub egu: PvString,
+    #[field(put = Self::put_hopr)]
     pub hopr: f64,
+    #[field(put = Self::put_lopr)]
     pub lopr: f64,
+    #[field(put = Self::put_prec)]
     pub prec: i16,
     // Internal element-wise summing buffer for the rolling-Average
     // algorithm (alg=3) — C `prec->sptr`. The N-to-1 algorithms keep
     // their running state in `cvb`/`inx` (`compress_scalar`) or work
     // a whole waveform in one call (`compress_array`).
+    #[state]
     accum: Vec<f64>,
     // Per-cycle completion gate mirroring C `compressRecord.c::process`
     // `status`. The ingestion (`push_value`/`push_array`, run during the
@@ -79,23 +96,26 @@ pub struct CompressRecord {
     // (link error / empty read / no INP) leaves `cycle_ingested` false, so the
     // epilogue runs — C forces `status = 0` on those paths. Both are reset
     // each cycle in `pre_process_actions`.
+    #[state]
     cycle_ingested: bool,
+    #[state]
     cycle_emitted: bool,
     /// `INPN` — C `prec->inpn`, `DBF_LONG special(SPC_NOMOD)`
     /// (compressRecord.dbd.pod:503-506), "Number of elements in Working
     /// Buffer": INP's `dbGetNelements` — the source field's `no_elements`
     /// (a compress's NSAM, a subArray's MALM), not what a read delivers —
     /// latched by [`Record::set_inp_nelements`] ahead of the read.
+    #[field(hand, get = Self::get_inpn, put = Self::put_inpn)]
     inpn: usize,
     /// C's `prec->wptr`: `Some` once a cycle latched INPN, the `dbCalloc` of
     /// INPN doubles that [`Record::set_inp_nelements`] made, holding what the
     /// reads since wrote. A `.db` INPN does not allocate it.
+    #[state]
     wptr: Option<Vec<f64>>,
     /// The posts of the `monitor()` an SPC_RESET `special()` ran, a bit per
     /// `RESET_POSTS` entry, until the put drains them.
+    #[state]
     reset_posts: u64,
-    /// This cycle's `monitor()` found `nuse != ouse` (`compressRecord.c:105`).
-    nuse_moved: bool,
 }
 
 impl Default for CompressRecord {
@@ -132,7 +152,6 @@ impl Default for CompressRecord {
             inpn: 0,
             wptr: None,
             reset_posts: 0,
-            nuse_moved: false,
         }
     }
 }
@@ -215,11 +234,12 @@ impl CompressRecord {
     /// C calls `monitor()` from exactly two places, and so does the port: the
     /// SPC_RESET `special()` ([`Record::special`]) and the publication epilogue
     /// of `process()` (`:365-371`, skipped on an accumulate-only cycle — which
-    /// is why an accumulating compress does not re-post NUSE).
+    /// is why an accumulating compress does not re-post NUSE), the port's
+    /// [`Record::monitor`].
     ///
     /// Returns whether NUSE moved against the OUSE latch, the record's half
-    /// of C's NUSE condition; `alarm_mask` is the framework's.
-    fn monitor(&mut self) -> bool {
+    /// of C's NUSE condition.
+    fn latch_ouse(&mut self) -> bool {
         let moved = self.nuse != self.ouse;
         self.ouse = self.nuse;
         moved
@@ -559,14 +579,9 @@ const COMPRESS_BALG_CHOICES: &[&str] = &["FIFO Buffer", "LIFO Buffer"];
 /// so this list is the [`Record::special`] trigger set.
 const COMPRESS_SPC_RESET_FIELDS: &[&str] = &["RES", "ALG", "PBUF", "BALG", "N"];
 
-/// C `monitor()`'s posts (`compressRecord.c:105-110`): NUSE when it moved,
-/// NUSE when only the alarm did, then VAL.
-/// `monitor()` from a cycle: NUSE with `monitor_mask | DBE_VALUE | DBE_LOG`.
-const CYCLE_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 1] = [(
-    "NUSE",
-    crate::server::record::CyclePostMask::MonitorValueLog,
-)];
-
+/// The posts of the `monitor()` an SPC_RESET `special()` runs
+/// (`compressRecord.c:105-110`): NUSE when it moved, NUSE when only the alarm
+/// did, then VAL.
 const RESET_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 3] = [
     ("NUSE", crate::server::record::CyclePostMask::ResetValueLog),
     (
@@ -576,6 +591,217 @@ const RESET_POSTS_NAMED: [(&str, crate::server::record::CyclePostMask); 3] = [
     ("VAL", crate::server::record::CyclePostMask::ResetValueLog),
 ];
 
+impl CompressRecord {
+    #[inline(always)]
+    fn put_pbuf(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::Short(v) => {
+                self.pbuf = v;
+                Ok(())
+            }
+            EpicsValue::String(s) => {
+                // epics-base menu field accepts YES/NO strings.
+                self.pbuf = match s.as_str_lossy().to_ascii_uppercase().as_str() {
+                    "YES" => 1,
+                    "NO" | "" => 0,
+                    _ => return Err(CaError::TypeMismatch(format!("PBUF: {s}"))),
+                };
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("PBUF".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_egu(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::String(s) = value {
+            self.egu = s;
+            Ok(())
+        } else {
+            Err(CaError::TypeMismatch("EGU".into()))
+        }
+    }
+
+    #[inline(always)]
+    fn put_hopr(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.hopr = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("HOPR".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_lopr(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.lopr = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("LOPR".into()))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_prec(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.prec = value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch("PREC".into()))? as i16;
+        Ok(())
+    }
+
+    // C `get_array_info` (compressRecord.c:409-431): `*no_elements = nuse`
+    // regardless of PBUF, with the circular buffer linearised per BALG. The
+    // PBUF field is purely a processing-time control (early-emit for N-to-1
+    // algorithms); it does NOT change what a CA client sees on read.
+    #[inline(always)]
+    fn get_val(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::DoubleArray(self.linearise_val().into()))
+    }
+
+    // NSAM/N/OFF/NUSE/OUSE/INX are C's DBF_ULONG (INPN alone is DBF_LONG,
+    // :503). The value variant is what CA and PVA project the native type
+    // from — CA promotes DBF_ULONG to DBR_DOUBLE (db_convert.h), PVA serves
+    // uint32 — so it must agree with the `FieldDesc`. The counters are stored
+    // `i32` (the ring arithmetic is signed) and every writer floors them at 0,
+    // so `as u32` is exact.
+    #[inline(always)]
+    fn get_nsam(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.nsam as u32))
+    }
+
+    #[inline(always)]
+    fn get_nuse(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.nuse as u32))
+    }
+
+    #[inline(always)]
+    fn get_ouse(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.ouse as u32))
+    }
+
+    #[inline(always)]
+    fn get_inpn(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Long(self.inpn as i32))
+    }
+
+    #[inline(always)]
+    fn get_n(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.n as u32))
+    }
+
+    #[inline(always)]
+    fn get_off(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.off as u32))
+    }
+
+    #[inline(always)]
+    fn get_inx(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::ULong(self.inx as u32))
+    }
+
+    #[inline(always)]
+    fn get_cvb(&self) -> Option<EpicsValue> {
+        Some(EpicsValue::Double(self.cvb))
+    }
+
+    // C `compressRecord.c` has NO raw-overwrite path for VAL: VAL *is* the
+    // circular buffer and a CA put is handled by `put_array_info`, which feeds
+    // data through the algorithm and advances `off`/`nuse`. Replacing
+    // `self.val` directly desynced `nuse`/`off` and could shrink the backing
+    // buffer below `nsam`, panicking `linearise_val` (out-of-bounds index).
+    // Route the array through the normal `push_array` ingestion so the buffer
+    // invariant is preserved.
+    #[inline(always)]
+    fn put_val(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match value {
+            EpicsValue::DoubleArray(arr) => {
+                self.push_array(&arr);
+                Ok(())
+            }
+            EpicsValue::Double(v) => {
+                self.push_value(v);
+                Ok(())
+            }
+            _ => Err(CaError::TypeMismatch("VAL".into())),
+        }
+    }
+
+    #[inline(always)]
+    fn put_n(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match count_put(&value) {
+            Some(v) => {
+                self.n = v;
+                Ok(())
+            }
+            None => Err(CaError::TypeMismatch("N".into())),
+        }
+    }
+
+    // C `field(NSAM,DBF_ULONG){ promptgroup special(SPC_NOMOD) }`: settable at
+    // `.db` load, runtime-immutable (the field_io `read_only` gate; the
+    // FieldDesc carries `read_only: true`). This serves the builder, sizing
+    // the sample buffer like `new()` (a `.db` stores through `load_field`).
+    #[inline(always)]
+    fn put_nsam(&mut self, _name: &'static str, value: EpicsValue) -> CaResult<()> {
+        match count_put(&value) {
+            Some(n) => {
+                let n = n.max(1);
+                self.nsam = n as i32;
+                self.val = vec![0.0; n as usize];
+                // Resizing the ring invalidates the cursor and used count.
+                self.nuse = 0;
+                self.off = 0;
+                Ok(())
+            }
+            None => Err(CaError::TypeMismatch("NSAM".into())),
+        }
+    }
+
+    // OFF/NUSE/OUSE/INPN/INX/CVB are `special(SPC_NOMOD)`: a runtime put is
+    // refused by `check_no_mod_in_db_put`, so reaching here is a `.db` store,
+    // which C's `dbPutString` makes.
+    #[inline(always)]
+    fn db_store(name: &'static str, value: EpicsValue) -> CaResult<f64> {
+        value
+            .to_f64()
+            .ok_or_else(|| CaError::TypeMismatch(name.to_string()))
+    }
+
+    #[inline(always)]
+    fn put_off(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.off = Self::db_store(name, value)? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_nuse(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.nuse = Self::db_store(name, value)? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_ouse(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.ouse = Self::db_store(name, value)? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_inpn(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.inpn = Self::db_store(name, value)? as usize;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_inx(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.inx = Self::db_store(name, value)? as i32;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put_cvb(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
+        self.cvb = Self::db_store(name, value)?;
+        Ok(())
+    }
+}
+
+#[record_impl]
 impl Record for CompressRecord {
     crate::slot_map!(crate::server::record::dbd_generated::slots::compress;
         fields:;
@@ -598,8 +824,16 @@ impl Record for CompressRecord {
             .union(crate::server::record::CycleHooks::INP_NELEMENTS)
     }
 
-    fn has_array_monitor_post(&self) -> bool {
-        false
+    /// C `compressRecord.c:101-111`, on a publishing cycle only (`:365`).
+    fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        use crate::server::recgbl::EventMask;
+        use crate::server::record::dbd_generated::slots::compress;
+        let alarm = m.alarm_mask();
+        let mask = alarm | EventMask::LOG | EventMask::VALUE;
+        if self.latch_ouse() || !alarm.is_empty() {
+            m.post(compress::NUSE, mask);
+        }
+        m.post(compress::VAL, mask);
     }
 
     fn record_type(&self) -> &'static str {
@@ -666,23 +900,13 @@ impl Record for CompressRecord {
     ) -> CaResult<()> {
         if after && COMPRESS_SPC_RESET_FIELDS.contains(&field) {
             self.reset();
-            self.reset_posts = if self.monitor() { 0b101 } else { 0b110 };
+            self.reset_posts = if self.latch_ouse() { 0b101 } else { 0b110 };
         }
         Ok(())
     }
 
-    /// A put's drain takes the `special()` posts; a cycle takes NUSE's mark.
+    /// A put's drain takes the `special()` posts.
     fn take_cycle_posted_fields(&mut self) -> crate::server::record::CycleMarks {
-        if std::mem::take(&mut self.nuse_moved) {
-            static CYCLE_POSTS: [(
-                crate::server::record::FieldIx,
-                crate::server::record::CyclePostMask,
-            ); 1] = crate::server::record::declared_post_table(
-                crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                CYCLE_POSTS_NAMED,
-            );
-            return crate::server::record::CycleMarks::of(&CYCLE_POSTS, 1);
-        }
         static RESET_POSTS: [(
             crate::server::record::FieldIx,
             crate::server::record::CyclePostMask,
@@ -694,52 +918,6 @@ impl Record for CompressRecord {
             &RESET_POSTS,
             u128::from(std::mem::take(&mut self.reset_posts)),
         )
-    }
-
-    /// `monitor()` posts VAL and NUSE alone (`compressRecord.c:101-111`).
-    fn process_posted_fields(&self) -> Option<crate::server::record::DeclaredFields> {
-        Some(
-            &const {
-                crate::server::record::declared_set(
-                    crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                    ["VAL", "NUSE"],
-                )
-            },
-        )
-    }
-
-    fn fields_posted_only_when_marked(&self) -> &'static [&'static str] {
-        &["NUSE"]
-    }
-
-    /// The `alarm_mask ||` half of NUSE's test (`compressRecord.c:105`).
-    fn alarm_cycle_monitored_fields(&self) -> crate::server::record::DeclaredFields {
-        &const {
-            crate::server::record::declared_set(
-                crate::server::record::dbd_generated::COMPRESS_FIELDS,
-                ["NUSE"],
-            )
-        }
-    }
-
-    fn alarm_cycle_posts_value_log(&self) -> bool {
-        true
-    }
-
-    /// The deadband classes, with the walk told to take NUSE's mark only on a
-    /// cycle that moved it.
-    fn monitor_value_classes(
-        &mut self,
-        gate: crate::server::record::MonitorValueGate,
-        last_posted: &mut [f64; 2],
-    ) -> crate::server::record::MonitorValueClasses {
-        let mut classes = crate::server::record::monitor_deadband_classes(
-            self,
-            gate.array_monitor_post,
-            last_posted,
-        );
-        classes.marked = self.nuse_moved;
-        classes
     }
 
     /// The `recGblResetAlarms` half of C's SPC_RESET `special()`. C's `monitor()`
@@ -784,53 +962,13 @@ impl Record for CompressRecord {
             // included — so OUSE does NOT latch and NUSE is not posted.
             return Ok(ProcessOutcome::complete_no_emit());
         }
-        // C `compressRecord.c:365-371`: the epilogue calls `monitor(prec)`,
-        // which is where OUSE latches on a publishing cycle.
-        self.nuse_moved = self.monitor();
+        // C `compressRecord.c:365-371`: the epilogue's `monitor(prec)` is
+        // `Record::monitor`, which latches OUSE.
         Ok(ProcessOutcome::complete())
     }
 
     // CompressRecord missing egu/hopr/lopr/prec struct fields entirely;
     // DBR_GR display limits zeroed for compress PVs (compressRecord.c:478-479,455).
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        match name {
-            "VAL" => {
-                // C `get_array_info` (compressRecord.c:409-431):
-                // `*no_elements = nuse` regardless of PBUF, with the
-                // circular buffer linearised per BALG. The PBUF field
-                // is purely a processing-time control (early-emit for
-                // N-to-1 algorithms); it does NOT change what a CA
-                // client sees on read.
-                Some(EpicsValue::DoubleArray(self.linearise_val().into()))
-            }
-            // NSAM/N/OFF/NUSE/OUSE/INX are C's DBF_ULONG (INPN alone is
-            // DBF_LONG, :503). The value variant is what CA and PVA project the
-            // native type from — CA promotes DBF_ULONG to DBR_DOUBLE
-            // (db_convert.h), PVA serves uint32 — so it must agree with the
-            // `FieldDesc`. The counters are stored `i32` (the ring arithmetic is
-            // signed) and every writer floors them at 0, so `as u32` is exact.
-            "NSAM" => Some(EpicsValue::ULong(self.nsam as u32)),
-            "NUSE" => Some(EpicsValue::ULong(self.nuse as u32)),
-            "OUSE" => Some(EpicsValue::ULong(self.ouse as u32)),
-            "INPN" => Some(EpicsValue::Long(self.inpn as i32)),
-            "RES" => Some(EpicsValue::Short(self.res)),
-            "BALG" => Some(EpicsValue::Short(self.balg)),
-            "ALG" => Some(EpicsValue::Short(self.alg)),
-            "N" => Some(EpicsValue::ULong(self.n as u32)),
-            "OFF" => Some(EpicsValue::ULong(self.off as u32)),
-            "PBUF" => Some(EpicsValue::Short(self.pbuf)),
-            "ILIL" => Some(EpicsValue::Double(self.ilil)),
-            "IHIL" => Some(EpicsValue::Double(self.ihil)),
-            "INX" => Some(EpicsValue::ULong(self.inx as u32)),
-            "CVB" => Some(EpicsValue::Double(self.cvb)),
-            "EGU" => Some(EpicsValue::String(self.egu.clone())),
-            "HOPR" => Some(EpicsValue::Double(self.hopr)),
-            "LOPR" => Some(EpicsValue::Double(self.lopr)),
-            "PREC" => Some(EpicsValue::Short(self.prec)),
-            _ => None,
-        }
-    }
-
     /// A `.db` NSAM is stored, not sized: `init_record` allocates the sample buffer
     /// from it, as C does.
     fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
@@ -840,156 +978,6 @@ impl Record for CompressRecord {
                 Ok(())
             }
             _ => self.put_field(name, value),
-        }
-    }
-
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        match name {
-            "VAL" => match value {
-                // C `compressRecord.c` has NO raw-overwrite path for
-                // VAL: VAL *is* the circular buffer and a CA put is
-                // handled by `put_array_info`, which feeds data
-                // through the algorithm and advances `off`/`nuse`.
-                // Replacing `self.val` directly desynced `nuse`/`off`
-                // and could shrink the backing buffer below `nsam`,
-                // panicking `linearise_val` (out-of-bounds index).
-                // Route the array through the normal `push_array`
-                // ingestion so the buffer invariant is preserved.
-                EpicsValue::DoubleArray(arr) => {
-                    self.push_array(&arr);
-                    Ok(())
-                }
-                EpicsValue::Double(v) => {
-                    self.push_value(v);
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("VAL".into())),
-            },
-            "ALG" => match value {
-                EpicsValue::Short(v) => {
-                    self.alg = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("ALG".into())),
-            },
-            "N" => match count_put(&value) {
-                Some(v) => {
-                    self.n = v;
-                    Ok(())
-                }
-                None => Err(CaError::TypeMismatch("N".into())),
-            },
-            // The four SPC_RESET arms below (RES/ALG/N/BALG/PBUF) STORE ONLY.
-            // The reset is `special()`'s — C stores the value in `dbPut` and
-            // then runs `dbPutSpecial(paddr, 1)`, which is where `reset()`
-            // lives. That is also why RES reads back 0: `reset()` zeroes it
-            // after this arm stored the 1.
-            "RES" => match value {
-                EpicsValue::Short(v) => {
-                    self.res = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("RES".into())),
-            },
-            "BALG" => match value {
-                EpicsValue::Short(v) => {
-                    self.balg = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("BALG".into())),
-            },
-            "PBUF" => match value {
-                EpicsValue::Short(v) => {
-                    self.pbuf = v;
-                    Ok(())
-                }
-                EpicsValue::String(s) => {
-                    // epics-base menu field accepts YES/NO strings.
-                    self.pbuf = match s.as_str_lossy().to_ascii_uppercase().as_str() {
-                        "YES" => 1,
-                        "NO" | "" => 0,
-                        _ => return Err(CaError::TypeMismatch(format!("PBUF: {s}"))),
-                    };
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("PBUF".into())),
-            },
-            "ILIL" => match value {
-                EpicsValue::Double(v) => {
-                    self.ilil = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("ILIL".into())),
-            },
-            "IHIL" => match value {
-                EpicsValue::Double(v) => {
-                    self.ihil = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch("IHIL".into())),
-            },
-            // C `field(NSAM,DBF_ULONG){ promptgroup special(SPC_NOMOD) }`:
-            // settable at `.db` load, runtime-immutable (the field_io
-            // `read_only` gate; the FieldDesc carries `read_only: true`). This
-            // arm serves the builder, sizing the sample buffer like `new()` (a
-            // `.db` stores through `load_field`).
-            "NSAM" => match count_put(&value) {
-                Some(n) => {
-                    let n = n.max(1);
-                    self.nsam = n as i32;
-                    self.val = vec![0.0; n as usize];
-                    // Resizing the ring invalidates the cursor and used count.
-                    self.nuse = 0;
-                    self.off = 0;
-                    Ok(())
-                }
-                None => Err(CaError::TypeMismatch("NSAM".into())),
-            },
-            // OFF/NUSE/OUSE/INPN/INX/CVB are `special(SPC_NOMOD)`: a runtime put
-            // is refused by `check_no_mod_in_db_put`, so reaching here is a
-            // `.db` store, which C's `dbPutString` makes.
-            "OFF" | "NUSE" | "OUSE" | "INPN" | "INX" | "CVB" => {
-                let v = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch(name.to_string()))?;
-                match name {
-                    "OFF" => self.off = v as i32,
-                    "NUSE" => self.nuse = v as i32,
-                    "OUSE" => self.ouse = v as i32,
-                    "INPN" => self.inpn = v as usize,
-                    "INX" => self.inx = v as i32,
-                    _ => self.cvb = v,
-                }
-                Ok(())
-            }
-            "EGU" => {
-                if let EpicsValue::String(s) = value {
-                    self.egu = s;
-                    Ok(())
-                } else {
-                    Err(CaError::TypeMismatch("EGU".into()))
-                }
-            }
-            "HOPR" => {
-                self.hopr = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("HOPR".into()))?;
-                Ok(())
-            }
-            "LOPR" => {
-                self.lopr = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("LOPR".into()))?;
-                Ok(())
-            }
-            "PREC" => {
-                self.prec = value
-                    .to_f64()
-                    .ok_or_else(|| CaError::TypeMismatch("PREC".into()))?
-                    as i16;
-                Ok(())
-            }
-            _ => Err(CaError::FieldNotFound(name.to_string())),
         }
     }
 
@@ -1054,10 +1042,6 @@ impl Record for CompressRecord {
     /// answered from that fact, not by linearising the ring through `val()`.
     fn value_is_undefined(&self) -> bool {
         false
-    }
-
-    fn monitor_deadband_value(&self) -> Option<crate::server::record::AlarmLimit> {
-        None
     }
 
     /// C `compressRecord.c:327-343` — the INP ingest, and the one gate on it:
@@ -1200,7 +1184,6 @@ mod pbuf_tests {
         for fill in [0.0, f64::NAN, 2.0, 3.0] {
             assert!(matches!(rec.val(), Some(EpicsValue::DoubleArray(_))));
             assert!(!rec.value_is_undefined());
-            assert_eq!(rec.monitor_deadband_value(), None);
             rec.push_value(fill);
         }
     }
@@ -1212,39 +1195,6 @@ mod pbuf_tests {
         // Buffer (4).
         let rec = CompressRecord::default();
         assert_eq!(rec.alg, 0, "ALG has no C initial -> menu index 0");
-    }
-
-    /// `process_local` (the test-only record-body dispatch path) must honor the
-    /// same emit-gate as the production engine path: a compress that ingested
-    /// but did not emit (`CompleteNoEmit`, C `compressRecord.c:365` the
-    /// `if (status != 1)` epilogue gate) publishes nothing. Construct the
-    /// non-emit state by ingesting one sample of a 4-wide rolling Average, then
-    /// dispatch via `process_local`. Without the `CompleteNoEmit` early-return
-    /// in `process_local` this falls through to the publication epilogue and
-    /// posts the buffer — the regression this pins.
-    #[test]
-    fn process_local_suppresses_publication_on_non_emit_cycle() {
-        use crate::server::record::RecordInstance;
-
-        // Rolling Average (ALG 3), N=4: one sample ingested, no emit yet.
-        let mut cmp = CompressRecord::new(1, 3);
-        cmp.n = 4;
-        cmp.push_value(1.0);
-        assert!(
-            cmp.cycle_ingested && !cmp.cycle_emitted,
-            "1/4 samples → accumulating (CompleteNoEmit), not emitting"
-        );
-
-        let mut inst = RecordInstance::new("CMP", cmp);
-        let (snap, actions) = inst.process_local().unwrap();
-
-        assert!(
-            snap.is_empty(),
-            "a non-emit (CompleteNoEmit) cycle must publish no field changes via \
-             process_local — got {:?}",
-            snap.iter().collect::<Vec<_>>()
-        );
-        assert!(actions.is_empty(), "compress is soft → no process actions");
     }
 
     /// C compressRecord.c:334-340: a change in the INP source's element count

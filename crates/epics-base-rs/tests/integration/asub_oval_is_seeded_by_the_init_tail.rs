@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::server::recgbl::EventMask;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 async fn ioc() -> Arc<PvDatabase> {
     IocBuilder::new()
         .register_subroutine("three", |_| Ok(3))
+        .register_subroutine("four", |_| Ok(4))
         .db_string(
             r#"record(aSub, "OK") { field(SNAM, "three") field(VAL, "3") }
+record(aSub, "FOUR") { field(SNAM, "four") field(VAL, "3") }
 record(aSub, "NONE") { field(VAL, "3") }
 record(aSub, "READ") { field(LFLG, "READ") field(SNAM, "noSuch") field(VAL, "3") }
 record(aSub, "BAD") { field(SNAM, "noSuch") field(VAL, "3") }"#,
@@ -34,36 +37,27 @@ fn oval(db: &PvDatabase, name: &str) -> Option<EpicsValue> {
 #[epics_macros_rs::epics_test]
 async fn oval_is_val_only_past_the_snam_lookup() {
     let db = ioc().await;
-    for (name, want, posts) in [
-        ("OK", 3, false),
-        ("NONE", 3, false),
-        ("READ", 3, false),
-        ("BAD", 0, true),
-    ] {
+    for (name, want) in [("OK", 3), ("NONE", 3), ("READ", 3), ("BAD", 0)] {
         assert_eq!(oval(&db, name), Some(EpicsValue::Long(want)), "{name}.OVAL");
-        let rec = db.get_record(name).unwrap();
-        assert_eq!(
-            rec.write().record.monitor_value_changed(),
-            Some(posts),
-            "{name}: VAL 3 against OVAL {want}"
-        );
     }
 }
 
+/// The subroutine's 4 against the seeded OVAL 3 posts once and advances
+/// OVAL; the next cycle's 4 posts nothing.
 #[epics_macros_rs::epics_test]
 async fn a_posted_val_advances_oval() {
     let db = ioc().await;
-    let rec = db.get_record("OK").unwrap();
-    rec.write()
-        .record
-        .put_field("VAL", EpicsValue::Long(4))
+    let mut rx = db
+        .get_record("FOUR")
+        .unwrap()
+        .write()
+        .add_subscriber("VAL", 1, DbFieldType::Long, EventMask::VALUE.bits())
         .unwrap();
-    assert_eq!(rec.write().record.monitor_value_changed(), Some(true));
-    assert_eq!(oval(&db, "OK"), Some(EpicsValue::Long(4)));
-
-    // The subroutine puts 3 back; that is a change against OVAL 4.
-    db.process_record_with_links("OK", &mut ProcStack::new())
-        .await
-        .unwrap();
-    assert_eq!(oval(&db, "OK"), Some(EpicsValue::Long(3)));
+    for want in [1, 0] {
+        db.process_record_with_links("FOUR", &mut ProcStack::new())
+            .await
+            .unwrap();
+        assert_eq!(oval(&db, "FOUR"), Some(EpicsValue::Long(4)));
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), want);
+    }
 }

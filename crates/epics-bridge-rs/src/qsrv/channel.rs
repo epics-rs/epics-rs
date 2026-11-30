@@ -737,9 +737,7 @@ impl BridgeChannel {
         // notification. The Rust analogue is `process_record_with_links`
         // (INP/OUT/FLNK traversal with cycle tracking), the same
         // owner the CA-style passive PUT (`put_record_field_from_ca`)
-        // re-enters; the bare `process_record` (process_local + notify)
-        // would reply success after only the local record body ran,
-        // skipping the link chain.
+        // re-enters.
         // Bracket the backing write with the EPICS `asTrapWrite`
         // put-logging hook (pvxs wraps every QSRV put in a
         // `SecurityLogger`, singlesource.cpp:354-360). The `grant`

@@ -97,14 +97,14 @@ pub struct AoRecord {
     /// Cached last breakpoint interval index (C `lbrk`).
     #[state]
     lbrk: usize,
-    /// Set by [`Record::set_device_did_compute`] when asyn device support has
-    /// already produced the final `VAL`/`RVAL` from a raw device readback (the
-    /// `raw → eng` inverse convert, [`Record::apply_raw_readback`]). When set,
-    /// `process()` skips its forward `VAL → RVAL` `convert()` so the readback is
-    /// not overwritten — the output analogue of `ai`'s `skip_convert`, and the
-    /// faithful mirror of C `processAo`'s readback branch, which sets `rval`/
-    /// `val` directly and returns without calling `convertAo` (devAsynInt32.c:
-    /// 970-994). One-shot: cleared at the end of `process()`.
+    /// Set by [`Record::set_device_did_compute`] when a device without the
+    /// callback-readback contract read `VAL` ahead of `process()` on a driver
+    /// callback, and by [`Record::closed_loop_dol_read_failed`]; `process()` then
+    /// skips its forward `convert()`. One-shot: cleared at the end of
+    /// `process()`. An `asyn:READBACK` cycle does not set it: `convert()` runs
+    /// and the readback lands after it, in the OUT stage, as C's `processAo`
+    /// branch runs in `writeValue` after aoRecord.c:188's convert
+    /// (devAsynInt32.c:970-994).
     #[state]
     skip_convert: bool,
     // Simulation
@@ -626,12 +626,9 @@ impl Record for AoRecord {
         //   C `aoRecord.c:442` gates fetch_value on `!dbLinkIsConstant`,
         //   so a client caput to VAL is never clobbered by the constant.
         //
-        // skip_convert: asyn device support has already produced VAL/RVAL from
-        // a raw device readback via apply_raw_readback(); running the forward
-        // convert() would recompute RVAL from VAL (and apply OROC/drive limits
-        // C's readback path does not). C `processAo` returns from its readback
-        // branch without calling convertAo (devAsynInt32.c:970-994) — mirror
-        // that by skipping the forward convert this cycle.
+        // skip_convert: VAL was read ahead of process(), or a closed-loop DOL
+        // read failed (aoRecord.c:188). An asyn:READBACK cycle converts here;
+        // its readback overwrites RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             self.convert();
         }
@@ -679,9 +676,9 @@ impl Record for AoRecord {
 
     /// Apply a raw device readback to this output record: store the raw value
     /// into `RVAL` and the engineering `VAL` the `raw → eng` inverse convert
-    /// gives it. `Applied` makes the asyn store path treat `VAL` as final and
-    /// skip the framework's forward convert (paired with `skip_convert` for
-    /// the process-time readback). C `processAo`/`initAo` readback:
+    /// gives it. `Applied` makes the asyn store path treat `VAL` as final; a
+    /// process-time readback runs in the OUT stage, after the forward convert,
+    /// and overwrites what it computed. C `processAo`/`initAo` readback:
     /// `pr->rval = value; <raw→eng>; pr->val = value` (devAsynInt32.c:973-994,
     /// :955-957), the exact inverse of `convert` in reverse field order:
     /// un-ROFF, un-ASLO/AOFF, then the raw→engineering linearisation. A value
@@ -717,9 +714,9 @@ impl Record for AoRecord {
     /// `ASLO`/`AOFF` linear scaling (`VAL = value * ASLO + AOFF`). C `initAo`
     /// (devAsynFloat64.c:628-630) seeds the init read and `processAo`
     /// (:647-649) the output-callback read with the identical conversion;
-    /// neither touches `RVAL` (float64 `ao` has no raw path). Returns `true` so
-    /// the asyn store path skips the forward convert. The reverse scaling
-    /// `(OVAL - AOFF) / ASLO` lives on the device-write side
+    /// neither touches `RVAL` (float64 `ao` has no raw path). Returns `true`:
+    /// `VAL` is final. The reverse scaling `(OVAL - AOFF) / ASLO` lives on the
+    /// device-write side
     /// (devAsynFloat64.c:651-654).
     fn apply_float64_readback(&mut self, raw: f64) -> bool {
         let mut value = raw;

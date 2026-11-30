@@ -74,12 +74,14 @@ pub struct BusyRecord {
     pub siml: PvString,
     pub siol: PvString,
     pub sims: i16,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `convert_val_to_rval()` that would
-    /// recompute RVAL from VAL and discard the readback — C `processBusy`'s
-    /// callback branch sets `rval`/`val` and never re-converts
-    /// (devBusyAsyn.c:482-488). Mirrors [`bo`](super::bo).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback; `process()` then skips its forward
+    /// `convert_val_to_rval()`. One-shot. devBusyAsyn's always-on readback
+    /// does not set it: the convert runs and the readback overwrites RVAL/VAL
+    /// after it, in the OUT stage, as C's `processBusy` branch
+    /// (devBusyAsyn.c:482-488) runs in `writeValue` after busyRecord.c:210-214's
+    /// convert.
     #[state]
     skip_convert: bool,
 }
@@ -471,11 +473,9 @@ impl Record for BusyRecord {
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         // Step 1: DOL reading handled by framework (OMSL=ClosedLoop)
 
-        // Step 2: VAL → RVAL conversion — unless a device readback
-        // (`apply_raw_readback`) already set both RVAL and VAL, in which case
-        // skip the forward convert that would recompute RVAL from VAL and
-        // discard the readback. One-shot, mirrors bo (C `processBusy`'s
-        // callback branch returns without re-converting).
+        // Step 2: VAL → RVAL conversion, unless a device read VAL ahead of
+        // process(). A driver-callback cycle converts here; its readback
+        // overwrites RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             self.convert_val_to_rval();
         }
@@ -598,9 +598,9 @@ impl Record for BusyRecord {
     /// raw and resolve VAL to 0/1, mirroring C `processBusy`'s callback branch
     /// (devBusyAsyn.c:484-487 `pr->rval = value; pr->val = (pr->rval) ? 1 :
     /// 0`). No MASK split — busy has only the Int32 device support
-    /// (`asynBusyInt32`), whose readback is unmasked. Returns `Applied` so the
-    /// store reports `computed` and the framework skips the forward convert
-    /// (via `set_device_did_compute`).
+    /// (`asynBusyInt32`), whose readback is unmasked. `Applied` makes the
+    /// store treat VAL as final; a process-time readback runs in the OUT
+    /// stage, after the forward convert, and overwrites what it computed.
     fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };
@@ -694,10 +694,10 @@ mod tests {
         assert!(rec.can_device_write());
     }
 
-    /// devBusyAsyn.c:484-487 — the driver callback stores the raw unmasked
-    /// (`pr->rval = value`) and maps VAL to 0/1; the following process() must
-    /// not recompute RVAL from VAL (the one-shot `set_device_did_compute`
-    /// gate), or a non-0/1 raw readback would be discarded.
+    /// devBusyAsyn.c:484-487 stores the raw unmasked (`pr->rval = value`) and
+    /// maps VAL to 0/1. Read ahead of process(), that pair is kept by the
+    /// one-shot `set_device_did_compute` gate; recomputing RVAL from VAL would
+    /// discard a non-0/1 raw.
     #[test]
     fn raw_readback_is_kept_through_process() {
         let mut rec = BusyRecord::new();
@@ -709,7 +709,7 @@ mod tests {
         rec.set_device_did_compute(true);
         rec.process().unwrap();
         assert_eq!(rec.rval, 5, "readback RVAL survives the process cycle");
-        // One-shot: the next (non-readback) process converts VAL forward again.
+        // One-shot: the next process converts VAL forward again.
         rec.process().unwrap();
         assert_eq!(rec.rval, 1);
     }

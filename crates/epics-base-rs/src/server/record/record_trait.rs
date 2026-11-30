@@ -4564,14 +4564,14 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// (`device_support.rs:43-46`). An output record whose
     /// `convert()` is forward (engineering → raw) must invert it here — store
     /// the raw value into `RVAL` and compute the engineering `VAL` — because
-    /// the framework's forward convert would otherwise recompute `RVAL` from
-    /// the stale `VAL` and discard the readback (C `processAo`/`initAo` set
-    /// `rval`/`val` directly, devAsynInt32.c:955-957/:973-994).
+    /// its own convert runs the other way and, on a readback cycle, before the
+    /// readback (C `processAo`/`initAo` set `rval`/`val` directly,
+    /// devAsynInt32.c:955-957/:973-994).
     ///
     /// Returns [`RawReadback::Applied`] when the record fully produced `VAL`
-    /// from the raw value (the asyn store path then reports `computed` so the
-    /// forward convert is skipped), and [`RawReadback::Rejected`], with both
-    /// fields untouched, when its inverse cannot take it. The default declines:
+    /// from the raw value (the asyn store path then treats `VAL` as final),
+    /// and [`RawReadback::Rejected`], with both fields untouched, when its
+    /// inverse cannot take it. The default declines:
     /// records whose own `convert()` is already `raw → eng` (`ai`) or that
     /// need no conversion (`longout`, `mbbo`, whose `set_val` re-derives from
     /// the raw value) keep the legacy raw → `RVAL` / direct-`VAL` path.
@@ -4593,7 +4593,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// side. Mirrors C `initAo`/`processAo` (devAsynFloat64.c:628-630/:647-649).
     ///
     /// Returns `true` when the record produced `VAL` from the raw value (the
-    /// asyn store path then reports `computed`, skipping the forward convert).
+    /// asyn store path then treats `VAL` as final).
     /// The default returns `false`: records with no float64 readback scaling
     /// keep the raw `set_val` path.
     fn apply_float64_readback(&mut self, _raw: f64) -> bool {

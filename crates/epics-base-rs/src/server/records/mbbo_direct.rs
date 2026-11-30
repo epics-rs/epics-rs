@@ -60,12 +60,14 @@ pub struct MbboDirectRecord {
     pub sims: i16,
     #[field(put = Self::put_sdly)]
     pub sdly: f64,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `VAL -> RVAL` convert that would
-    /// recompute RVAL from VAL and discard the readback — C `processMbboDirect`
-    /// sets `rval`/`val` from the callback and returns without re-converting
-    /// (devAsynUInt32Digital.c:1084-1090).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback, and by [`Record::closed_loop_dol_read_failed`];
+    /// `process()` then skips its forward convert. One-shot. An
+    /// `asyn:READBACK` cycle does not set it: the convert runs and the
+    /// readback overwrites RVAL/VAL after it, in the OUT stage, as C's
+    /// `processMbboDirect` branch (devAsynUInt32Digital.c:1084-1090) runs in
+    /// `writeValue` after mbboDirectRecord.c:198's convert.
     #[state]
     skip_convert: bool,
 }
@@ -572,9 +574,9 @@ impl Record for MbboDirectRecord {
     /// 1058-1065). RVAL is the unshifted value the dset stores; VAL is the shifted
     /// value (no state table — Direct is the raw value). B0..B1F are derived
     /// by C's own `bitsFromVAL` sites, `init_record_tail` and
-    /// `monitor`. Returns `Applied` so the store reports
-    /// `computed` and the framework skips the forward convert (via
-    /// `set_device_did_compute`).
+    /// `monitor`. `Applied` makes the store treat VAL as final; a
+    /// process-time readback runs in the OUT stage, after the forward convert,
+    /// and overwrites what it computed.
     fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.shft > 0 {
@@ -730,10 +732,11 @@ impl Record for MbboDirectRecord {
     /// `soft_channel_skips_convert` — the soft-channel convert-skip
     /// applies only to INPUT records.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // [`Self::convert`] is C's `convert(prec)`. Skipped when a device
-        // readback (`apply_raw_readback`) already set both RVAL and VAL, and
-        // when a failed closed-loop DOL read took C's `goto CONTINUE`
-        // (`closed_loop_dol_read_failed`).
+        // [`Self::convert`] is C's `convert(prec)`. Skipped when a device read
+        // VAL ahead of process(), and when a failed closed-loop DOL read took
+        // C's `goto CONTINUE` (`closed_loop_dol_read_failed`). An
+        // asyn:READBACK cycle converts here; its readback overwrites RVAL/VAL
+        // later, in the OUT stage.
         if !self.skip_convert {
             // `mbboDirectRecord.c:196-198`.
             self.val_to_bits();

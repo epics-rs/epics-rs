@@ -115,12 +115,15 @@ pub struct MbboRecord {
     /// no `CommonFields`.
     #[state]
     soft_alarm: bool,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `VAL -> RVAL` `convert()` that
-    /// would recompute RVAL from VAL and discard the readback — C
-    /// `processMbbo` sets `rval`/`val` from the callback and returns without
-    /// re-converting (devAsynInt32.c:1310-1330 / devAsynUInt32Digital.c:945-962).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback or VAL is still undefined (mbboRecord.c:210-213), and
+    /// by [`Record::closed_loop_dol_read_failed`]; `process()` then skips its
+    /// forward `convert()`. One-shot. An `asyn:READBACK` cycle does not set
+    /// it: the convert runs and the readback overwrites RVAL/VAL after it, in
+    /// the OUT stage, as C's `processMbbo` branch (devAsynInt32.c:1310-1330 /
+    /// devAsynUInt32Digital.c:945-962) runs in `writeValue` after
+    /// mbboRecord.c:217's convert.
     #[state]
     skip_convert: bool,
     /// `special()` re-labelled the state VAL sits on; the put drains it.
@@ -735,11 +738,10 @@ impl Record for MbboRecord {
     /// applies only to INPUT records (ai/bi/mbbi), where VAL is the
     /// engineering value.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // A device readback (`apply_raw_readback`) has already set both RVAL
-        // and VAL from the hardware; skip the forward VAL -> RVAL convert that
-        // would recompute RVAL from VAL and discard it. One-shot (C
-        // `processMbbo` readback returns without re-converting; a normal
-        // process always converts).
+        // `skip_convert`: a device read VAL ahead of process(), VAL is
+        // undefined, or a closed-loop DOL read failed. An asyn:READBACK cycle
+        // converts here; its readback overwrites RVAL/VAL later, in the OUT
+        // stage.
         self.soft_alarm = !self.skip_convert && self.convert();
         self.skip_convert = false;
         Ok(ProcessOutcome::complete())
@@ -789,9 +791,9 @@ impl Record for MbboRecord {
     /// the raw and resolve VAL through the state table, mirroring C
     /// `processMbbo`/`initMbbo` (devAsynInt32.c:1311-1330,1296 /
     /// devAsynUInt32Digital.c:945-963,930). `RVAL` is the unshifted value the
-    /// dset stores; VAL is the state index of the shifted raw. Returns
-    /// `Applied` so the store reports `computed` and the framework skips the
-    /// forward convert (via `set_device_did_compute`).
+    /// dset stores; VAL is the state index of the shifted raw. `Applied`
+    /// makes the store treat VAL as final; a process-time readback runs in the
+    /// OUT stage, after the forward convert, and overwrites what it computed.
     fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         let shifted = if self.shft > 0 {

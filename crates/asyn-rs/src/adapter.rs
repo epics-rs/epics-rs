@@ -61,7 +61,8 @@ fn write_alarm(ran: &AsynResult<RequestResult>) -> Result<(u16, u16), AsynStatus
 /// Where [`AsynDeviceSupport::store_read_value`] left a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
-    /// In `VAL`, final: the record's convert is skipped.
+    /// In `VAL`, final: an input skips its convert; an output's readback
+    /// already lands after its forward convert.
     Final,
     /// In `RVAL`, for the record's own `raw -> VAL` convert.
     Raw,
@@ -3632,9 +3633,9 @@ impl AsynDeviceSupport {
     /// - records (`asynInt32` or `asynUInt32Digital`) with a non-trivial
     ///   `raw -> VAL` convert claim the raw via `apply_raw_readback`
     ///   (`Applied`): it sets both RVAL and VAL the way C's `processXxx` does,
-    ///   and `Final` (computed) makes the framework skip the record's forward
-    ///   convert, which would otherwise recompute RVAL from the stale VAL and
-    ///   discard the readback. Outputs: ao (engineering inverse), mbbo/bo/
+    ///   and returns `Final` (computed). An output reads in its OUT stage, after
+    ///   its forward convert, so the readback overwrites that convert's RVAL.
+    ///   Outputs: ao (engineering inverse), mbbo/bo/
     ///   mbboDirect (state table / 0-1 / bit map). Inputs: bi (0/1 map,
     ///   `processBi`), mbbi (shift/state index, `processMbbi`), mbbiDirect
     ///   (shift/bits, `processMbbiDirect`), each given the RVAL from
@@ -3656,8 +3657,8 @@ impl AsynDeviceSupport {
                 // ASLO/AOFF scaling (`VAL = value*ASLO + AOFF`), the float64
                 // twin of `apply_raw_readback`. ai is caught above (it carries
                 // SMOO); ao has ASLO/AOFF but no SMOO so it lands here. C
-                // `processAo` (devAsynFloat64.c:647-649). Returning `true`
-                // skips the forward convert, matching INIT_DO_NOT_CONVERT.
+                // `processAo` (devAsynFloat64.c:647-649), which runs in
+                // `writeValue`, after the record's convert.
                 if record.apply_float64_readback(raw) {
                     return Stored::Final;
                 }
@@ -3672,10 +3673,9 @@ impl AsynDeviceSupport {
                 // engineering inverse, mbbo/bo/mbboDirect's state-table / 0-1 /
                 // bit map (outputs), and bi's 0/1 map + mbbi's state index +
                 // mbbiDirect's shift/bits (inputs). `apply_raw_readback`
-                // stores RVAL and computes VAL, and we return `true` (computed)
-                // so the framework skips the record's forward convert, which
-                // would recompute RVAL from the stale VAL and discard the
-                // readback. C `processAo` (devAsynInt32.c:973-994),
+                // stores RVAL and computes VAL, and we return `Final`: an input
+                // skips its convert, and an output reads in its OUT stage, after
+                // its forward convert. C `processAo` (devAsynInt32.c:973-994),
                 // `processMbbo`/`processBo`
                 // (devAsynInt32.c:1310-1330,1202-1203 /
                 // devAsynUInt32Digital.c:945-962,731-732),
@@ -3683,7 +3683,7 @@ impl AsynDeviceSupport {
                 // `processBi` (devAsynInt32.c / devAsynUInt32Digital.c:689),
                 // `processMbbi` (devAsynInt32.c:1270 / devAsynUInt32Digital.c:903)
                 // and `processMbbiDirect` (devAsynUInt32Digital.c:1031) all set
-                // both fields from the callback and return without re-converting.
+                // both fields from the callback.
                 // The hook is iface-agnostic (it uses the record's own
                 // SHFT/state table), so the one dispatch covers both the
                 // asynInt32 and the asynUInt32Digital readback. ai routes via
@@ -12549,9 +12549,9 @@ mod tests {
 
     /// The process-time driver readback (asyn:READBACK) for an asynInt32 ao:
     /// the ring-pop store routes the raw through `apply_raw_readback`, so VAL
-    /// gets the engineering value and the outcome is `computed` (the framework
-    /// then skips ao's forward convert via `set_device_did_compute`). Contrast
-    /// the input ai path, which routes raw -> RVAL and returns `ok` (convert).
+    /// gets the engineering value and the outcome is `computed`. The read runs
+    /// in the OUT stage, after ao's forward convert. Contrast the input ai
+    /// path, which routes raw -> RVAL and returns `ok` (convert).
     #[test]
     fn io_intr_readback_ao_inverts_raw_to_engineering_val() {
         use epics_base_rs::server::records::ao::AoRecord;
@@ -12576,7 +12576,7 @@ mod tests {
         let outcome = ads.read(&mut rec).unwrap();
         assert!(
             outcome.did_compute(),
-            "ao readback produces VAL itself → computed (framework skips the forward convert)"
+            "ao readback produces VAL itself → computed"
         );
         assert_eq!(
             rec.get_field("RVAL"),
@@ -12595,7 +12595,7 @@ mod tests {
     /// An `asynInt32` mbbo (no ESLO) driver readback: the store routes the raw
     /// through `apply_raw_readback` (the dispatch is no longer ESLO-gated), so
     /// VAL is the resolved STATE INDEX, not the raw counts, and the outcome is
-    /// `computed` (the framework skips the forward VAL->RVAL convert).
+    /// `computed`.
     #[test]
     fn io_intr_readback_mbbo_asynint32_maps_raw_to_state_index() {
         use epics_base_rs::server::records::mbbo::MbboRecord;
@@ -12624,7 +12624,7 @@ mod tests {
         let outcome = ads.read(&mut rec).unwrap();
         assert!(
             outcome.did_compute(),
-            "mbbo readback resolves VAL itself → computed (framework skips forward convert)"
+            "mbbo readback resolves VAL itself → computed"
         );
         assert_eq!(rec.rval, 0x08, "RVAL keeps the masked (unshifted) raw");
         assert_eq!(rec.val, 2, "VAL is the state index, not the raw 8");
@@ -13094,7 +13094,7 @@ mod tests {
     /// The process-time driver readback for an `asynFloat64` ao: the store path
     /// routes the raw double through `apply_float64_readback`, which applies the
     /// forward `ASLO`/`AOFF` scaling (`VAL = value*ASLO + AOFF`) and the outcome
-    /// is `computed` (the framework skips ao's forward convert). C `processAo`
+    /// is `computed`; the read runs after ao's forward convert. C `processAo`
     /// (devAsynFloat64.c:647-649). ao carries no SMOO so it never enters the ai
     /// branch above.
     #[test]

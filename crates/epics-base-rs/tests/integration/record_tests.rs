@@ -145,10 +145,11 @@ fn test_ao_readback_no_conversion_passthrough() {
 
 #[test]
 fn test_ao_readback_skip_convert_bypasses_forward_convert() {
-    // C `processAo` returns from its readback branch WITHOUT calling convertAo
-    // (devAsynInt32.c:970-994): the readback applies neither drive limits nor
-    // OROC. The skip_convert gate (set via set_device_did_compute) mirrors that
-    // — process() must not run the forward convert that would clamp VAL.
+    // A device that read RVAL/VAL ahead of process() sets skip_convert (via
+    // set_device_did_compute), so process() must not run the forward convert
+    // that would clamp VAL. An asyn:READBACK readback does not use the gate:
+    // C `processAo` applies it in writeValue, after aoRecord's convert, with
+    // neither drive limits nor OROC (devAsynInt32.c:970-994).
     let mut rec = AoRecord::new(0.0);
     rec.linr = 2; // LINEAR
     rec.eslo = 1.0;

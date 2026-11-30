@@ -52,12 +52,14 @@ pub struct BoRecord {
     pub siol: PvString,
     pub sims: i16,
     pub sdly: f64,
-    /// Set by `set_device_did_compute(true)` when a device readback has
-    /// already produced both RVAL and VAL (`apply_raw_readback`). One-shot:
-    /// `process()` then skips the forward `VAL -> RVAL` `val_to_rval()` that
-    /// would recompute RVAL from VAL and discard the readback — C `processBo`
-    /// sets `rval`/`val` from the callback and returns without re-converting
-    /// (devAsynInt32.c:1201-1204 / devAsynUInt32Digital.c:730-733).
+    /// Set by `set_device_did_compute(true)` when a device without the
+    /// callback-readback contract read RVAL/VAL ahead of `process()` on a
+    /// driver callback; `process()` then skips its forward `val_to_rval()`.
+    /// One-shot. An `asyn:READBACK` cycle does not set it: the convert runs
+    /// and the readback overwrites RVAL/VAL after it, in the OUT stage, as C's
+    /// `processBo` branch (devAsynInt32.c:1201-1204 /
+    /// devAsynUInt32Digital.c:730-733) runs in `writeValue` after
+    /// boRecord.c:207-211's convert.
     #[state]
     skip_convert: bool,
 }
@@ -409,11 +411,9 @@ impl Record for BoRecord {
         // `!dbLinkIsConstant`, so a client caput to VAL is never clobbered
         // by the constant every cycle.
 
-        // Convert val to rval using mask — unless a device readback
-        // (`apply_raw_readback`) already set both RVAL and VAL, in which case
-        // skip the forward convert that would recompute RVAL from VAL and
-        // discard the readback. One-shot (C `processBo` readback returns
-        // without re-converting; a normal process always converts).
+        // Convert val to rval using mask, unless a device read VAL ahead of
+        // process(). An asyn:READBACK cycle converts here; its readback
+        // overwrites RVAL/VAL later, in the OUT stage.
         if !self.skip_convert {
             self.val_to_rval();
         }
@@ -487,8 +487,9 @@ impl Record for BoRecord {
     /// the raw and resolve VAL to 0/1, mirroring C `processBo`/`initBo`
     /// (devAsynInt32.c:1202-1203,1187 / devAsynUInt32Digital.c:731-732,716).
     /// RVAL is the value the dset stores (masked or not, per the dset) and VAL
-    /// is `(RVAL != 0)`. Returns `Applied` so the store reports `computed` and the
-    /// framework skips the forward convert (via `set_device_did_compute`).
+    /// is `(RVAL != 0)`. `Applied` makes the store treat VAL as final; a
+    /// process-time readback runs in the OUT stage, after the forward convert,
+    /// and overwrites what it computed.
     fn apply_raw_readback(&mut self, raw: i32) -> crate::server::record::RawReadback {
         self.rval = raw as u32;
         self.val = if self.rval != 0 { 1 } else { 0 };

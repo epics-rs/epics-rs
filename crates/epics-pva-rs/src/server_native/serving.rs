@@ -1145,12 +1145,13 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
 
+            // A limit of 0, not one filled with hogs: the server's threads
+            // open and close files of their own (a passwd lookup per
+            // connection), so a filled limit can free a slot before the dial.
             set_limit(&libc::rlimit {
-                rlim_cur: 64,
+                rlim_cur: 0,
                 ..limit
             });
-            let hogs: Vec<_> =
-                std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
             let dial = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map(drop);
             assert_eq!(
                 dial.map_err(|e| e.raw_os_error()),
@@ -1158,7 +1159,6 @@ mod tests {
                 "{kind:?}: descriptors exhausted"
             );
             server.shutdown();
-            drop(hogs);
             set_limit(&limit);
 
             let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);

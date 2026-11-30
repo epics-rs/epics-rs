@@ -10556,8 +10556,8 @@ impl PvDatabase {
                 }
                 ProcessAction::ArmWatchdog => {
                     // C `wdogInit` from `special()` (histogram SDEL,
-                    // histogramRecord.c:266-268). The arm owner supersedes any
-                    // tick already in flight.
+                    // histogramRecord.c:266-268). A tick that has fired still
+                    // runs, and SDEL=0 leaves a pending one to fire once.
                     self.arm_watchdog_in(rec);
                 }
                 ProcessAction::ScanOnce => {

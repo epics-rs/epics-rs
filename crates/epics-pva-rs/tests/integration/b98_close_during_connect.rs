@@ -139,14 +139,16 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
         }
     });
 
+    let reactor = Reactor::current().expect("this test body runs inside an executor");
+    let pool = ConnectionPool::new();
     let ch = Arc::new(Channel::new_direct(
-        Reactor::current().expect("this test body runs inside an executor"),
+        reactor.clone(),
         "B98:PV".into(),
         "u".into(),
         "h".into(),
         Duration::from_secs(5),
         Duration::from_secs(40),
-        ConnectionPool::new(),
+        pool.clone(),
         addr,
     ));
     let connect = tokio::spawn({
@@ -158,6 +160,21 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
         .await
         .expect("the client sent no CREATE_CHANNEL");
     assert!(matches!(first, Some(Seen::Create)), "{first:?}");
+    // A second holder keeps the circuit open, as in destroy_channel.rs. Were
+    // the connect its only holder, the circuit would close with the
+    // DESTROY_CHANNEL still queued, and the server's channel would end with
+    // the connection instead.
+    let _circuit = pool
+        .get_or_connect(
+            &reactor,
+            addr,
+            b"u",
+            b"h",
+            Duration::from_secs(5),
+            Duration::from_secs(40),
+        )
+        .await
+        .expect("the channel's circuit");
     ch.close();
     let _ = release_tx.send(());
 

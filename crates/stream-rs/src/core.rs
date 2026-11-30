@@ -255,6 +255,8 @@ pub enum Entry<'a> {
     Exec(StreamIoStatus),
     /// The status of the put a suspended run waits for, 0 for success.
     LinkPut(i32),
+    /// The bus's timer expired ([`bus::Client::timer_expired`]).
+    BusTimer(&'a bus::Expiry),
 }
 
 /// The run an [`Entry`] belongs to: the one in progress when it was made,
@@ -433,14 +435,17 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     }
 
     /// Run `entry` on the core, the lock taken; nothing when the protocol
-    /// was aborted or `run` has ended. C tests `Aborted` before it takes
-    /// the lock; here the flags are read under it, as they are only shared
-    /// through it. The gate can wait out the end of `run` and the start of
-    /// the next, which C's window (AsynDriverInterface.cc:930 to
-    /// StreamCore.cc:961) is too short for.
+    /// was aborted or `run` has ended, but for the bus's timer. C tests
+    /// `Aborted` before it takes the lock; here the flags are read under it,
+    /// as they are only shared through it. The gate can wait out the end of
+    /// `run` and the start of the next, which C's window
+    /// (AsynDriverInterface.cc:930 to StreamCore.cc:961) is too short for.
     pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> Dispatch {
         let core = self.lock();
-        if core.has(ABORTED) || self.owner.has_ended(run) {
+        // the bus's timer runs whatever became of the run, as C's does; the
+        // callbacks it makes are tested as they come in
+        let bus_timer = matches!(entry, Entry::BusTimer(_));
+        if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
             return Dispatch::Done(0);
         }
         match entry {
@@ -455,6 +460,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Entry::Disconnect(status) => core.disconnect_callback(status),
             Entry::Timer => core.timer_callback(),
             Entry::Exec(status) => core.exec_callback(status),
+            Entry::BusTimer(expire) => expire.run(),
         }
         Dispatch::Done(0)
     }
@@ -515,6 +521,15 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
 
 /// The bus callbacks.
 impl<H: StreamCoreHooks> bus::Client for StreamCoreLock<H> {
+    fn timer_expired(&self, expire: &bus::Expiry) {
+        self.enter(Entry::BusTimer(expire));
+    }
+
+    fn hold(&self, f: &mut dyn FnMut()) {
+        let _core = self.lock();
+        f()
+    }
+
     fn lock_callback(&self, status: StreamIoStatus) {
         self.enter(Entry::Lock(status));
     }

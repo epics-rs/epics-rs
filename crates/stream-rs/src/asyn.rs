@@ -181,21 +181,23 @@ struct Inner {
     octet: Mutex<Option<SyncCallbackSubscription>>,
     /// The `timer`, made with the interface: a start restarts it.
     timer: Arc<CallbackCell<TimerExpiry>>,
+    /// What the `timer`'s fire hands [`Client::timer_expired`].
+    expiry: bus::Expiry,
 }
 
 /// The [`StreamBusInterface`] [`get_bus_interface`] hands out.
 pub struct AsynDriverInterface(Arc<Inner>);
 
 /// `expire(currentTime)` (AsynDriverInterface.cc:1343-1347): the timer's
-/// expiry, unless a start or a cancel came after the fire.
+/// expiry, run by the client under the lock [`Inner::cancel_timer`] takes.
 struct TimerExpiry(Weak<Inner>);
 
 impl CallbackBody for TimerExpiry {
     fn run(&self) {
         if let Some(me) = self.0.upgrade()
-            && me.timer.take_due_unless_restarted()
+            && let Some(client) = me.client()
         {
-            me.timer_expired();
+            client.timer_expired(&me.expiry);
         }
     }
 }
@@ -240,6 +242,17 @@ impl Inner {
             events: Mutex::new(None),
             octet: Mutex::new(None),
             timer: CallbackCell::new(TimerExpiry(me.clone())),
+            expiry: bus::Expiry::new({
+                let me = me.clone();
+                // unless a start or a cancel came after the fire
+                move || {
+                    if let Some(me) = me.upgrade()
+                        && me.timer.take_due_unless_restarted()
+                    {
+                        me.timer_expired();
+                    }
+                }
+            }),
         }
     }
 
@@ -561,7 +574,8 @@ impl Inner {
             "AsynDriverInterface::finish({}) start\n",
             self.client_name
         ));
-        self.cancel_timer();
+        // the client finishes holding what it holds for `cancel_timer`
+        self.timer.cancel();
         self.state.lock().io_action = IoAction::None;
         debug!(format!(
             "AsynDriverInterface::finish({}) done\n",
@@ -819,9 +833,13 @@ impl Inner {
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
 
-    /// `cancelTimer()`
+    /// `cancelTimer()`: held by the client, so an expiry it runs has ended
+    /// or finds the cancel.
     fn cancel_timer(&self) {
-        self.timer.cancel();
+        match self.client() {
+            Some(client) => client.hold(&mut || self.timer.cancel()),
+            None => self.timer.cancel(),
+        }
     }
 
     /// `readRequest(replyTimeout_ms, readTimeout_ms, expectedLength, async)`:
@@ -1721,7 +1739,8 @@ impl StreamBusInterface for AsynDriverInterface {
     /// (asynManager.c:1382-1385), so nothing of the port reaches a client
     /// that keeps the interface until it has let its record go.
     fn release(&self) {
-        self.0.cancel_timer();
+        // the client releases holding what it holds for `cancel_timer`
+        self.0.timer.cancel();
         self.0.events.lock().take();
         self.0.octet.lock().take();
         self.0.exception.lock().take();
@@ -1927,5 +1946,81 @@ mod tests {
         release.send(()).unwrap();
         ran.recv_timeout(budget).unwrap();
         assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    /// A record whose event callback holds the expiry until let go, its
+    /// entries ordered by one lock as the core's are.
+    struct HeldEvents {
+        core: parking_lot::ReentrantMutex<()>,
+        entered: Mutex<mpsc::Sender<()>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        running: std::sync::atomic::AtomicBool,
+    }
+
+    impl Client for HeldEvents {
+        fn timer_expired(&self, expire: &bus::Expiry) {
+            let _core = self.core.lock();
+            expire.run();
+        }
+        fn hold(&self, f: &mut dyn FnMut()) {
+            let _core = self.core.lock();
+            f();
+        }
+        fn lock_callback(&self, _: StreamIoStatus) {}
+        fn event_callback(&self, _: StreamIoStatus) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.running.store(true, SeqCst);
+            let _ = self.entered.lock().send(());
+            let _ = self.gate.lock().recv();
+            self.running.store(false, SeqCst);
+        }
+        fn interrupt_accept(&self) -> bool {
+            true
+        }
+        fn get_in_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn get_out_terminator(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn name(&self) -> String {
+            "rec".into()
+        }
+    }
+
+    /// cancelTimer from another thread returns only once an expiry already
+    /// running has (timer.cpp:154-167), so the expiry never acts after it.
+    #[test]
+    fn a_cancel_waits_for_the_expiry_in_progress() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let budget = fact_budget::FACT_BUDGET;
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let held = Arc::new(HeldEvents {
+            core: Default::default(),
+            entered: Mutex::new(entered_tx),
+            gate: Mutex::new(gate),
+            running: Default::default(),
+        });
+        let client: Arc<dyn Client> = held.clone();
+        let inner =
+            Arc::new_cyclic(|me| Inner::new(me, Arc::downgrade(&client), "rec".into(), "P".into()));
+        assert!(inner.accept_event(1, 1));
+        entered.recv_timeout(budget).unwrap();
+        let (returned_tx, returned) = mpsc::channel();
+        let canceller = {
+            let inner = inner.clone();
+            let held = held.clone();
+            std::thread::spawn(move || {
+                inner.cancel_timer();
+                returned_tx.send(held.running.load(SeqCst)).unwrap();
+            })
+        };
+        // absence-window: a cancel that does not wait returns at once.
+        let early = returned.recv_timeout(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let running = early.or_else(|_| returned.recv_timeout(budget)).unwrap();
+        canceller.join().unwrap();
+        assert!(!running, "cancel_timer returned while the expiry still ran");
     }
 }

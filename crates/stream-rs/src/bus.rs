@@ -102,8 +102,43 @@ impl OwnedReadInput {
     }
 }
 
+/// The expiry of a bus's own timer, which its [`Client`] runs as an entry
+/// ([`Client::timer_expired`]).
+#[derive(Clone)]
+pub struct Expiry(Arc<dyn Fn() + Send + Sync>);
+
+impl Expiry {
+    pub fn new(expire: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(expire))
+    }
+
+    pub fn run(&self) {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Expiry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Expiry")
+    }
+}
+
 /// `StreamBusInterface::Client`
 pub trait Client: Send + Sync {
+    /// The bus's timer expired: `expire`, run behind the gate the other
+    /// callbacks pass, holding what [`Self::hold`] holds. The default runs
+    /// it at once.
+    fn timer_expired(&self, expire: &Expiry) {
+        expire.run()
+    }
+    /// `f`, holding what every entry holds. A bus cancels its timer in it,
+    /// so the expiry [`Self::timer_expired`] runs has ended or finds the
+    /// cancel, as C's cancel waits it out (timer.cpp:154-167) without
+    /// C's deadlock on a cancel made holding the client. The default runs
+    /// it at once.
+    fn hold(&self, f: &mut dyn FnMut()) {
+        f()
+    }
     fn lock_callback(&self, status: StreamIoStatus);
     fn write_callback(&self, _status: StreamIoStatus) {}
     fn read_callback(&self, _status: StreamIoStatus, _input: ReadInput<'_>) -> isize {
@@ -157,7 +192,8 @@ pub trait StreamBusInterface: Send + Sync {
     }
     /// `release`: the client is done with the bus, which calls it back no
     /// more. C deletes the object; here the [`BusInterface`] may be
-    /// dropped later, once the client has let its record go.
+    /// dropped later, once the client has let its record go. Called, as
+    /// `finish` is, holding what [`Client::hold`] holds.
     fn release(&self) {}
     fn connect_request(&self, _connecttimeout_ms: u64) -> bool {
         false

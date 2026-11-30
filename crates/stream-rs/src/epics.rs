@@ -61,7 +61,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{BusInterface, OwnedReadInput, StreamIoStatus};
+use crate::bus::{BusInterface, Expiry, OwnedReadInput, StreamIoStatus};
 use crate::core::{
     ABORTED, ACCEPT_INPUT, Dispatch, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
     StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
@@ -491,6 +491,7 @@ enum OwnedEntry {
     Timer,
     Exec(StreamIoStatus),
     LinkPut(i32),
+    BusTimer(Expiry),
 }
 
 impl OwnedEntry {
@@ -505,6 +506,7 @@ impl OwnedEntry {
             Entry::Timer => Self::Timer,
             Entry::Exec(s) => Self::Exec(s),
             Entry::LinkPut(s) => Self::LinkPut(s),
+            Entry::BusTimer(expire) => Self::BusTimer(expire.clone()),
         }
     }
 
@@ -519,6 +521,7 @@ impl OwnedEntry {
             Self::Timer => Entry::Timer,
             Self::Exec(s) => Entry::Exec(*s),
             Self::LinkPut(s) => Entry::LinkPut(*s),
+            Self::BusTimer(expire) => Entry::BusTimer(expire),
         }
     }
 }

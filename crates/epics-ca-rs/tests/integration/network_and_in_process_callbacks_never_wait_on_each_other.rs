@@ -183,7 +183,7 @@ fn on_a_blocking_thread(body: impl FnOnce() + Send + 'static) {
         .build()
         .expect("build runtime");
     if let Err(e) = rt.block_on(rt.spawn_blocking(body)) {
-        std::panic::resume_unwind(e.into_panic());
+        epics_base_rs::runtime::background::facility::resume(e.into_panic());
     }
 }
 

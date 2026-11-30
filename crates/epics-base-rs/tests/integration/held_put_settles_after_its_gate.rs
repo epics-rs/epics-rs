@@ -3,6 +3,8 @@
 //! hold, and a link put connects its CP edge then. The line is softIoc's for
 //! `dbpf SO zz` with `SO.OUT` = `MS.VAL`, a `dbPut` into `MS` (R7.0.10-146).
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use crate::calink_ioc;
 
 use std::collections::HashMap;

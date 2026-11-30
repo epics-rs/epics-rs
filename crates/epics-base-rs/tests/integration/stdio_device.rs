@@ -6,7 +6,7 @@
 //! factory the record would have no device at all.
 //!
 //! Each test drives a record through the real `process()` path with
-//! `OUT="@errlog"` and captures the `errlog` `tracing` sink, asserting the
+//! `OUT="@errlog"` and captures errlog, asserting the
 //! record's VAL string was actually printed — not merely that processing left
 //! the record un-alarmed. That distinction matters: all three records carry
 //! VAL in two shapes (`stringout` a String, `lso`/`printf` a char array) and
@@ -15,59 +15,11 @@
 //! when nothing is printed.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 
+use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
-use tracing::subscriber::DefaultGuard;
-use tracing_subscriber::fmt::MakeWriter;
-
-/// A `tracing` writer that appends every formatted event into a shared buffer
-/// so a test can read back what the `errlog` sink received.
-#[derive(Clone, Default)]
-struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
-
-impl CaptureBuf {
-    fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
-impl Write for CaptureBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for CaptureBuf {
-    type Writer = CaptureBuf;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Install a thread-local subscriber capturing the `errlog` `tracing` sink for
-/// the lifetime of the returned guard. `#[epics_macros_rs::epics_test]` runs the body and every
-/// `.await` on a single (current-thread) runtime, so the thread-local default
-/// stays active across `process_record_with_links`, where the `stdio` device's
-/// `errlog_printf` is emitted inline.
-fn capture_errlog() -> (DefaultGuard, CaptureBuf) {
-    let buf = CaptureBuf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
-        .without_time()
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    (guard, buf)
-}
 
 /// Build a one-record IOC and process the named record, returning its alarm
 /// severity afterwards.
@@ -93,7 +45,7 @@ async fn build_and_process(db_content: &str, record: &str) -> AlarmSeverity {
 /// device and print VAL to the `errlog` stream, leaving the record un-alarmed.
 #[epics_macros_rs::epics_test]
 async fn stdio_stringout_prints_val_to_errlog() {
-    let (_guard, buf) = capture_errlog();
+    let capture = ErrlogCapture::start();
     let sevr = build_and_process(
         r#"record(stringout, "SO_ERR") {
     field(DTYP, "stdio")
@@ -109,10 +61,11 @@ async fn stdio_stringout_prints_val_to_errlog() {
         AlarmSeverity::Invalid,
         "valid stdio stringout must not be INVALID"
     );
+    let text = capture.finish().concat();
     assert!(
-        buf.contents().contains("stringout to errlog"),
+        text.contains("stringout to errlog"),
         "errlog sink should contain the stringout VAL; got: {:?}",
-        buf.contents()
+        text
     );
 }
 
@@ -121,7 +74,7 @@ async fn stdio_stringout_prints_val_to_errlog() {
 /// VAL never reaches the `errlog` sink.
 #[epics_macros_rs::epics_test]
 async fn stdio_lso_prints_char_array_val_to_errlog() {
-    let (_guard, buf) = capture_errlog();
+    let capture = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .db_string(
             r#"record(lso, "LSO_ERR") {
@@ -157,10 +110,11 @@ async fn stdio_lso_prints_char_array_val_to_errlog() {
         AlarmSeverity::Invalid,
         "valid stdio lso must not be INVALID"
     );
+    let text = capture.finish().concat();
     assert!(
-        buf.contents().contains("lso to errlog"),
+        text.contains("lso to errlog"),
         "errlog sink should contain the lso (char-array) VAL; got: {:?}",
-        buf.contents()
+        text
     );
 }
 
@@ -170,7 +124,7 @@ async fn stdio_lso_prints_char_array_val_to_errlog() {
 /// `can_device_write()` and so never reaches `dev.write()`.
 #[epics_macros_rs::epics_test]
 async fn stdio_printf_routes_to_dev_write_and_prints_to_errlog() {
-    let (_guard, buf) = capture_errlog();
+    let capture = ErrlogCapture::start();
     let sevr = build_and_process(
         r#"record(printf, "PF_ERR") {
     field(DTYP, "stdio")
@@ -186,10 +140,11 @@ async fn stdio_printf_routes_to_dev_write_and_prints_to_errlog() {
         AlarmSeverity::Invalid,
         "valid stdio printf must not be INVALID"
     );
+    let text = capture.finish().concat();
     assert!(
-        buf.contents().contains("printf to errlog"),
+        text.contains("printf to errlog"),
         "errlog sink should contain the printf VAL (proves printf reaches dev.write); got: {:?}",
-        buf.contents()
+        text
     );
 }
 

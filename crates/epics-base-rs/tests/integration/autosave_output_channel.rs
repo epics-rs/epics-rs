@@ -4,9 +4,9 @@
 //! write to stderr.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
 use epics_base_rs::server::autosave::backup::BackupConfig;
 use epics_base_rs::server::autosave::manager::AutosaveBuilder;
@@ -14,47 +14,6 @@ use epics_base_rs::server::autosave::save_set::{SaveSetConfig, SaveStrategy};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::IocApplication;
 use epics_base_rs::server::iocsh::IocShell;
-use tracing_subscriber::fmt::MakeWriter;
-
-#[derive(Clone, Default)]
-struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for CaptureBuf {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for CaptureBuf {
-    type Writer = CaptureBuf;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl CaptureBuf {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
-/// The errlog's lines, from every thread: the boot hooks and the shell run
-/// off the test's own.
-fn capture_errlog() -> CaptureBuf {
-    let buf = CaptureBuf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buf.clone())
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
-        .without_time()
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).unwrap();
-    buf
-}
 
 fn set_config(dir: &std::path::Path) -> SaveSetConfig {
     SaveSetConfig {
@@ -72,7 +31,7 @@ fn set_config(dir: &std::path::Path) -> SaveSetConfig {
 /// A boot restore that cannot read its file (dbrestore.c:827-828).
 #[epics_macros_rs::epics_test]
 async fn a_failed_boot_restore_is_on_the_errlog() {
-    let log = capture_errlog();
+    let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), "# R1.9\nT:A 1\n").unwrap();
     IocApplication::new()
@@ -83,18 +42,17 @@ async fn a_failed_boot_restore_is_on_the_errlog() {
         .run(|_| async { Ok(()) })
         .await
         .unwrap();
+    let text = log.finish().concat();
     assert!(
-        log.text()
-            .contains("../dbrestore.c:reboot_restore Can't open save file."),
-        "{:?}",
-        log.text()
+        text.contains("../dbrestore.c:reboot_restore Can't open save file."),
+        "{text:?}"
     );
 }
 
 /// A value the record refuses (dbrestore.c:982-983).
 #[epics_macros_rs::epics_test]
 async fn a_failed_restore_put_is_on_the_errlog() {
-    let log = capture_errlog();
+    let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), "# h\nT:C.CALC 1+(\n<END>\n").unwrap();
     let db = Arc::new(PvDatabase::new());
@@ -111,11 +69,10 @@ async fn a_failed_restore_put_is_on_the_errlog() {
     .await
     .unwrap();
     assert_eq!(result.failed_puts.len(), 1, "{result:?}");
+    let text = log.finish().concat();
     assert!(
-        log.text()
-            .contains("../dbrestore.c:reboot_restore restore for PV 'T:C.CALC' failed"),
-        "{:?}",
-        log.text()
+        text.contains("../dbrestore.c:reboot_restore restore for PV 'T:C.CALC' failed"),
+        "{text:?}"
     );
 }
 
@@ -123,7 +80,7 @@ async fn a_failed_restore_put_is_on_the_errlog() {
 /// the errlog.
 #[epics_macros_rs::epics_test]
 async fn a_listing_is_the_shells_and_an_error_the_errlogs() {
-    let log = capture_errlog();
+    let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(PvDatabase::new());
     let mgr = Arc::new(
@@ -155,10 +112,9 @@ async fn a_listing_is_the_shells_and_an_error_the_errlogs() {
     mgr.shutdown();
     let listed = std::fs::read_to_string(&out).unwrap();
     assert!(listed.contains("\n  s: \n"), "{listed:?}");
+    let text = log.finish().concat();
     assert!(
-        log.text()
-            .contains("../save_restore.c:do_manual_restore Can't open save file."),
-        "{:?}",
-        log.text()
+        text.contains("../save_restore.c:do_manual_restore Can't open save file."),
+        "{text:?}"
     );
 }

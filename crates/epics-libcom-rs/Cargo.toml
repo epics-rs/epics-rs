@@ -100,10 +100,6 @@ rtems-exec-gate = { path = "../../tools/rtems-exec-gate" }
 epics-macros-rs = { workspace = true }
 tempfile = "3"
 serial_test = "3"
-# Test-only: `runtime::log`'s tests install a bare `tracing` registry to prove
-# the
-# errlog sink stays silent when nothing is listening.
-tracing-subscriber = "0.3"
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
 

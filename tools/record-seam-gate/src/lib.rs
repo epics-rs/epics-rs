@@ -59,6 +59,11 @@
 //! file that no longer exists fails too: a waiver covering nothing is the same
 //! staleness the list form had.
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests may catch_unwind")
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

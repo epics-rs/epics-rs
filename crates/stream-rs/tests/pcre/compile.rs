@@ -5,6 +5,8 @@
 //! ERR67). AUTO_CALLOUT with `[[:<:]]` or `[[:>:]]` is not compared: C's
 //! callout offsets then point into its substitute string.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::c::{Rng, all_cases, c_compile, latin1_tables, names, on_big_stack};

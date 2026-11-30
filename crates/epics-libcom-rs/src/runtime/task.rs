@@ -435,7 +435,7 @@ pub fn test_ioc_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static
         .join();
     match joined {
         Ok(()) => rx.recv().expect("the IOC thread returned"),
-        Err(panic) => std::panic::resume_unwind(panic),
+        Err(panic) => crate::runtime::background::facility::resume(panic),
     }
 }
 
@@ -2606,7 +2606,9 @@ mod main_thread {
         thread.try_spawn(move || {
             SERVING.set(true);
             for job in rx {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                let _ = crate::runtime::background::facility::contain(
+                    std::panic::AssertUnwindSafe(job),
+                );
             }
         })?;
         Ok(tx)

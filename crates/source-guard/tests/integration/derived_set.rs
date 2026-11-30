@@ -2,6 +2,8 @@
 //! adds it, and an exemption that no longer names a file is an error rather
 //! than a line that quietly removes nothing.
 
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+
 use source_guard::sweep;
 use std::fs;
 

@@ -2052,7 +2052,7 @@ pub fn has_trap_write_listeners() -> bool {
 /// listener-call duration; the writer waits at most for the Vec
 /// clone.
 ///
-/// each listener call is wrapped in `catch_unwind` so a
+/// each listener call is wrapped in `contain` so a
 /// panicking listener does not unwind into the CA per-circuit task.
 /// The listener `Fn` type does NOT carry an `UnwindSafe` bound;
 /// `AssertUnwindSafe` is sound here because the dispatch shares no
@@ -2070,9 +2070,10 @@ pub fn dispatch_trap_write(msg: &TrapWriteMessage<'_>) {
         guard.iter().map(|(_, l)| l.clone()).collect()
     };
     for listener in snapshot {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            listener(msg);
-        }));
+        let result =
+            crate::runtime::background::facility::contain(std::panic::AssertUnwindSafe(|| {
+                listener(msg);
+            }));
         if let Err(payload) = result {
             let descr = if let Some(s) = payload.downcast_ref::<&'static str>() {
                 (*s).to_string()

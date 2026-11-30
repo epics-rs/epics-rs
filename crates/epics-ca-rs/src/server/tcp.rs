@@ -8561,21 +8561,21 @@ impl ParkedReads {
         read: ReadRequest,
         fetch: impl std::future::Future<Output = ReadResult> + Send + 'static,
     ) {
-        use futures_util::FutureExt;
         let token = self.next_token;
         self.next_token += 1;
         let tx = self.settled_tx.clone();
         let task = reactor.spawn(async move {
             // A fetch that panicked still settles, or every later read of its
             // channel would wait behind it.
-            let result = std::panic::AssertUnwindSafe(fetch)
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(epics_base_rs::error::CaError::Protocol(
-                        "GET fetch panicked".into(),
-                    ))
-                });
+            let result = epics_base_rs::runtime::background::facility::contain_future(
+                std::panic::AssertUnwindSafe(fetch),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(epics_base_rs::error::CaError::Protocol(
+                    "GET fetch panicked".into(),
+                ))
+            });
             let _ = tx.send(SettledRead { sid, token, result });
         });
         self.channels.entry(sid).or_default().push_back(ParkedRead {

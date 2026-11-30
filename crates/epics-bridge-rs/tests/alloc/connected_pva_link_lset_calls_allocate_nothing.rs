@@ -155,6 +155,6 @@ fn connected_pva_link_lset_calls_allocate_nothing() {
             });
         });
     if let Err(panic) = worker.join() {
-        std::panic::resume_unwind(panic);
+        epics_base_rs::runtime::background::facility::resume(panic);
     }
 }

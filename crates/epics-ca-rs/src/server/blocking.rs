@@ -1005,10 +1005,9 @@ fn refuse_client(peer: SocketAddr, cause: &AcquireError, send: impl FnOnce(&[u8]
     // `errlog` is the surviving sink because it is C's `epicsPrintf` /
     // `errlogPrintf` seam (`rsrv/caservertask.c:117`, `:1248`, `:1255`, all
     // three unconditional — C throttles the *accept loop* with a 15 s sleep,
-    // never the message) and because it reaches the console even with no
-    // `tracing` subscriber installed, which is the state an RTEMS IOC binary
-    // runs in. It is also a `tracing` event on `epics_base_rs::errlog`, so a
-    // subscriber-based application still sees every refusal. Nothing the
+    // never the message) and because it reaches the console with or without a
+    // `tracing` subscriber, and an RTEMS IOC binary installs none. An
+    // application that wants every refusal adds an errlog listener. Nothing the
     // `warn!` carried is lost: its `peer` and `nth` are in this line, and its
     // `error` is `reason`'s parenthesised tail.
     epics_base_rs::runtime::log::errlog_sev_vprintf(
@@ -2367,16 +2366,10 @@ mod tests {
         );
     }
 
-    /// Counts `tracing` events by target, on the thread that emits them.
-    ///
-    /// Installed with `with_default`, so it is scoped to the calling thread and
-    /// no concurrently-running test can add to its counts. Declaring a
-    /// `max_level_hint` is what makes `runtime::log::nothing_is_listening`
-    /// false, so `errlog`'s console fallback stays quiet and every record
-    /// arrives here exactly once.
+    /// Counts the `tracing` events emitted on the thread that installs it with
+    /// `with_default`, so no concurrently-running test can add to its count.
     struct RefusalRecorder {
-        errlog: Arc<AtomicUsize>,
-        elsewhere: Arc<AtomicUsize>,
+        events: Arc<AtomicUsize>,
     }
 
     impl tracing::Subscriber for RefusalRecorder {
@@ -2386,13 +2379,8 @@ mod tests {
         fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
             Some(tracing::level_filters::LevelFilter::TRACE)
         }
-        fn event(&self, event: &tracing::Event<'_>) {
-            let counter = if event.metadata().target() == "epics_base_rs::errlog" {
-                &self.errlog
-            } else {
-                &self.elsewhere
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
+        fn event(&self, _event: &tracing::Event<'_>) {
+            self.events.fetch_add(1, Ordering::Relaxed);
         }
         fn new_span(&self, _s: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
@@ -2420,14 +2408,14 @@ mod tests {
     fn every_refusal_produces_exactly_one_console_record() {
         const REFUSALS: usize = 7;
 
-        let errlog = Arc::new(AtomicUsize::new(0));
         let elsewhere = Arc::new(AtomicUsize::new(0));
         let recorder = RefusalRecorder {
-            errlog: errlog.clone(),
-            elsewhere: elsewhere.clone(),
+            events: elsewhere.clone(),
         };
 
-        let peer: SocketAddr = "127.0.0.1:5064".parse().expect("literal peer address");
+        // A peer no other test refuses: errlog is process-wide.
+        let peer: SocketAddr = "192.0.2.7:5064".parse().expect("literal peer address");
+        let capture = epics_base_rs::runtime::log::ErrlogCapture::start();
         tracing::subscriber::with_default(recorder, || {
             for _ in 0..REFUSALS {
                 refuse_client(
@@ -2441,15 +2429,18 @@ mod tests {
                 );
             }
         });
+        let errlog = capture
+            .finish()
+            .iter()
+            .filter(|l| l.contains(&format!("refused {peer} ")))
+            .count();
 
         assert_eq!(
-            errlog.load(Ordering::Relaxed),
-            REFUSALS,
-            "every refusal must reach the operator: {} of {REFUSALS} refusals \
+            errlog, REFUSALS,
+            "every refusal must reach the operator: {errlog} of {REFUSALS} refusals \
              produced an errlog record. A refusal that is not announced is \
              invisible at exactly the moment an operator is reading the console \
              to find out why clients stopped connecting.",
-            errlog.load(Ordering::Relaxed),
         );
         assert_eq!(
             elsewhere.load(Ordering::Relaxed),
@@ -4268,8 +4259,7 @@ mod tests {
 
         let errors = Arc::new(AtomicUsize::new(0));
         let recorder = RefusalRecorder {
-            errlog: Arc::new(AtomicUsize::new(0)),
-            elsewhere: errors.clone(),
+            events: errors.clone(),
         };
         let run = Arc::new(RunControl::running());
         let ctl = run.clone();

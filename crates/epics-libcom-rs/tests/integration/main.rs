@@ -2,10 +2,13 @@
 //! built as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_panic_tokio_catches_is_contained;
+mod b70_caught_panic_is_not_a_lost_thread;
 mod console_lines_survive_a_concurrent_stdout;
 mod errlog_console_strips_ansi_unless_a_terminal;
 mod errlog_escapes_come_from_the_console_predicate;
 mod errlog_exit_drains_the_queue;
+mod errlog_listener_panic_does_not_hang_exit;
 mod errlog_listeners_follow_the_live_list;
 mod errlog_no_console_reaches_only_listeners;
 mod rt_priority_default;

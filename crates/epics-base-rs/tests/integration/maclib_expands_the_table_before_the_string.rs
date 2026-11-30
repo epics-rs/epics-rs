@@ -34,6 +34,7 @@
 //! capture it is to point fd 2 somewhere else and put it back.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
 
 use std::collections::HashMap;
 

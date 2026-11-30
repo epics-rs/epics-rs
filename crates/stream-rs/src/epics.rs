@@ -2848,7 +2848,7 @@ mod tests {
             std::thread::scope(|s| {
                 let lent = s.spawn(|| slot.lend_borrowed(&mut b, &mut cb, || ()));
                 if let Err(panic) = lent.join() {
-                    std::panic::resume_unwind(panic);
+                    epics_base_rs::runtime::background::facility::resume(panic);
                 }
             })
         });

@@ -76,7 +76,8 @@ async fn dual_ioc_rs_resolves_a_pva_link_as_soft_ioc_pva() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn dual-ioc-rs");
-        // Its console, the port fallback warning included, is on stdout.
+        // Its console is both streams: errlog, the port fallback warning
+        // included, writes stderr, and its fmt subscriber stdout.
         let console = Arc::new(Mutex::new(String::new()));
         let readers = [
             Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,

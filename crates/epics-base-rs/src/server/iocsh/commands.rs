@@ -4296,7 +4296,7 @@ async fn dbtpn_lines(
         // (`dbNotify.c:550-551`), printed unquoted.
         let rendered = db.get_record(base).and_then(|rec| {
             let inst = rec.read();
-            Some(dbr_string_text(&inst.snapshot_for_field(&field)?))
+            Some(dbr_string_text(inst.snapshot_for_field(&field)?))
         });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
@@ -4331,21 +4331,22 @@ async fn dbtpn_lines(
     lines
 }
 
-/// One value as C `dbChannelGet(.., DBR_STRING, ..)` renders it — the
-/// unquoted form of what `dbtgf`'s `DBF_STRING` row prints.
-fn dbr_string_text(snap: &crate::server::snapshot::Snapshot) -> String {
-    use crate::types::{cvt_double_to_string, cvt_float_to_string};
-
-    let prec = snap.dbr_string_precision();
-    match &snap.value {
-        EpicsValue::Double(v) => cvt_double_to_string(*v, prec),
-        EpicsValue::Float(v) => cvt_float_to_string(*v, prec),
-        EpicsValue::String(s) => s.to_string(),
-        other => match other.get_convert(crate::types::DbFieldType::String) {
-            Ok(EpicsValue::String(s)) => s.to_string(),
-            _ => String::new(),
-        },
-    }
+/// What `dbtpn`'s `dbChannelGet(.., DBR_STRING, .., 1, ..)` leaves in its
+/// zeroed buffer (`dbNotify.c:537-551`, `:613`): the first element of the
+/// row `dbtgf` prints for `DBR_STRING` (`dbTest.c:539-542`), unquoted, and
+/// nothing for an empty array, of which `dbGet` converts no element
+/// (`dbAccess.c:995-1018`).
+fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
+    snap.value.truncate(1);
+    let row = dbr_string_row(&snap).or_else(|| {
+        match snap.value.get_convert(crate::types::DbFieldType::String) {
+            Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
+            Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
+            _ => None,
+        }
+    });
+    row.and_then(|row| row.into_iter().next())
+        .unwrap_or_default()
 }
 
 /// `dbtpn "name", "value"` — C `dbtpn` (`dbNotify.c:590-625`), registered at
@@ -13853,6 +13854,37 @@ record(ai, "SIM:C") { field(VAL, "1") }
                 "dbtpnCallback: success record=R:BO",
             ]
         );
+    }
+
+    /// `dbtpn` reads one element of `dbtgf`'s `DBR_STRING` row
+    /// (`dbNotify.c:537-551`, `dbTest.c:539-542`): an enum or menu field its
+    /// choice (`dbFastLinkConv.c:1548-1598`), an array its first element,
+    /// and an empty array nothing (`dbAccess.c:995-1018`).
+    #[test]
+    fn dbtpn_reads_back_the_first_dbr_string_element() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(bo, \"R:BO\") { field(ZNAM, \"Off\") field(ONAM, \"On\") field(VAL, \"1\") } \
+             record(waveform, \"R:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") \
+             field(PREC, \"2\") } \
+             record(waveform, \"R:WL\") { field(FTVL, \"LONG\") field(NELM, \"3\") } \
+             record(waveform, \"R:EMPTY\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") }",
+        )
+        .unwrap();
+        ctx.block_on(async {
+            db.ioc_init().await;
+            let wf = EpicsValue::DoubleArray(vec![1.5, 2.0, 3.0].into());
+            db.put_pv("R:WF", wf).await.unwrap();
+            let wl = EpicsValue::LongArray(vec![7, 8].into());
+            db.put_pv("R:WL", wl).await.unwrap();
+        });
+        let value = |pv: &[u8]| ctx.block_on(dbtpn_lines(&db, pv, None)).remove(0);
+        assert_eq!(value(b"R:BO"), "dbtpn:getCallback value On");
+        assert_eq!(value(b"R:BO.SCAN"), "dbtpn:getCallback value Passive");
+        assert_eq!(value(b"R:WF"), "dbtpn:getCallback value 1.50");
+        assert_eq!(value(b"R:WL"), "dbtpn:getCallback value 7");
+        assert_eq!(value(b"R:EMPTY"), "dbtpn:getCallback value ");
     }
 
     /// `calc.A` behind a live `INPA` takes its `DBR_STRING` precision from

@@ -26,19 +26,16 @@ use epics_base_rs::types::DbFieldType;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaClient, MonitorHandle};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// Point a soon-to-be-constructed `CaClient` at exactly this server so
 /// it skips UDP search.
 ///
-/// SAFETY: under nextest, the repo's runner, each test runs in its own
-/// process, and the env is set before `CaClient::new()` snapshots its
-/// resolver configuration.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -89,8 +86,10 @@ async fn recv_value(mon: &mut MonitorHandle) -> EpicsValue {
 /// `READ_NOTIFY` path called `get_full_snapshot()` and encoded it
 /// directly, never consulting `entry.filter_suffix`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_record_field_read_notify_applies_arr() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("CAFR8:WF:R1", WaveformRecord::new(10, DbFieldType::Double))
@@ -156,8 +155,10 @@ async fn ca_fr_8_record_field_read_notify_applies_arr() {
 /// A filtered record-field monitor still applies the
 /// same chain on updates, not only on the first `EVENT_ADD` frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_record_field_monitor_applies_arr_on_updates() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("CAFR8:WF:R2", WaveformRecord::new(10, DbFieldType::Double))
@@ -215,8 +216,10 @@ async fn ca_fr_8_record_field_monitor_applies_arr_on_updates() {
 /// without passing the channel's filter suffix, so `pv.rs` gave every
 /// `SimplePv` subscriber an empty `FilterChain`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_simplepv_monitor_applies_arr() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CAFR8:SP:R3", EpicsValue::DoubleArray(ramp(0.0, 10).into()))
@@ -276,8 +279,10 @@ async fn ca_fr_8_simplepv_monitor_applies_arr() {
 /// (matching `apply`'s scalar pass-through), so the channel resolves and
 /// the read returns the scalar unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CAFR8:SP:SCALAR", EpicsValue::Double(42.0))
@@ -318,8 +323,10 @@ async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
 /// raw waveform. Each malformed case must now fail to connect rather
 /// than return the unfiltered value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_malformed_suffix_rejects_channel_create() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("CAFR8:WF:R4", WaveformRecord::new(10, DbFieldType::Double))
@@ -386,8 +393,10 @@ async fn ca_fr_8_malformed_suffix_rejects_channel_create() {
 /// returns the seeded value — proving search-time resolution, not a
 /// value transform.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn ca_fr_8_dotted_filter_suffix_resolves_at_search() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("CAFR8:DOT:R5", WaveformRecord::new(10, DbFieldType::Double))

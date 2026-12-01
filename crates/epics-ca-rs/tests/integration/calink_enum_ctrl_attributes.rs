@@ -36,17 +36,14 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`. Tests here are
-/// `#[serial(epics_env)]` so the process-wide env is not raced.
+/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
 fn pin_env(port: u16) {
-    // SAFETY: serialized by `#[serial(epics_env)]`; no other thread
-    // reads/writes these vars concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -85,8 +82,10 @@ async fn metadata_when(
 /// `DBR_CTRL_DOUBLE` delivers them — precision 0 and zeroed limits, present
 /// rather than absent.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn an_enum_target_serves_the_converted_double_attributes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut src = MbbiRecord::new(1);
     src.zrst = "off".into();
     src.onst = "on".into();
@@ -143,8 +142,10 @@ async fn an_enum_target_serves_the_converted_double_attributes() {
 /// EGU/PREC/HOPR/LOPR arrive unchanged, because C's DBR_CTRL_DOUBLE and the
 /// native DBR_CTRL_DOUBLE are the same request for a DBF_DOUBLE channel.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_numeric_target_keeps_its_real_attributes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut src = AiRecord::new(50.0);
     src.egu = "degC".into();
     src.hopr = 100.0;
@@ -186,8 +187,10 @@ async fn a_numeric_target_keeps_its_real_attributes() {
 /// channel carried no attributes either — and is here to pin the gate, not
 /// as evidence of it.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_string_target_fetches_no_attributes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:ENUMATTR:STR", EpicsValue::String("hello".into()))

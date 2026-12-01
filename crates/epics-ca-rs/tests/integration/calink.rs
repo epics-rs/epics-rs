@@ -25,7 +25,6 @@ use epics_ca_rs::calink::{CaLinkResolver, install_calink_resolver};
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// A held, silent UDP socket that OWNS a dead CA port for the test's whole
 /// lifetime — for tests that want an unreachable upstream.
@@ -61,17 +60,13 @@ async fn pinned_client(port: u16) -> CaClient {
         .expect("CA client")
 }
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`. Tests that
-/// touch this are `#[serial(epics_env)]` so the process-wide env is
-/// not raced.
+/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
 fn pin_env(port: u16) {
-    // SAFETY: tests sharing process-wide env are serialized via
-    // `#[serial(epics_env)]`; no other thread reads/writes these vars
-    // concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -80,8 +75,10 @@ fn pin_env(port: u16) {
 /// monitor-backed cache. The resolver's `LinkSet::get_value` must
 /// return the value the upstream CA server hosts.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_link_resolves_remote_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:SRC", EpicsValue::Double(73.5))
@@ -127,8 +124,10 @@ async fn ca_link_resolves_remote_value() {
 /// behaviour is unit-tested on its owner; what needs a real channel is that
 /// the other four read the channel and not a default.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn link_diagnostics_reads_a_live_channel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::database::LinkSet;
 
     let server = CaServer::builder()
@@ -203,8 +202,10 @@ async fn link_diagnostics_reads_a_live_channel() {
 /// link — a connected, value-serving link is necessary but not
 /// sufficient.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_link_init_ready_flips_after_metadata_fetch() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:INITREADY", EpicsValue::Double(1.0))
@@ -249,8 +250,10 @@ async fn ca_link_init_ready_flips_after_metadata_fetch() {
 /// remote PV value into its own VAL. This is the exact C path:
 /// `aiRecord::process` → `dbGetLink` → `dbCaGetLink`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn record_with_ca_inp_link_reads_remote_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:INP:SRC", EpicsValue::Double(19.25))
@@ -324,8 +327,10 @@ async fn record_with_ca_inp_link_reads_remote_value() {
 ///   1. the warm's first monitor event drives VAL to the source's 5.0;
 ///   2. an independent remote write to 42.0 drives VAL to 42.0.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_cp_holder_processes_on_remote_change() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:CP:SRC", EpicsValue::Double(5.0))
@@ -446,8 +451,10 @@ async fn ca_cp_holder_processes_on_remote_change() {
 /// independent CA client GET against the upstream server reads it
 /// back — proving the write reached the server, not just the cache.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_link_out_write_updates_remote_pv() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:OUT:DST", EpicsValue::Double(1.0))
@@ -524,8 +531,10 @@ async fn ca_link_out_write_updates_remote_pv() {
 /// `CA_PROTO_WRITE` arm (C `dbCaPutLink` → `ca_array_put`); the two
 /// arms must route to the two distinct CA write opcodes.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_link_out_write_async_waits_for_completion() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("CALINK:OUT:ASYNC", EpicsValue::Double(1.0))
@@ -579,8 +588,10 @@ async fn ca_link_out_write_async_waits_for_completion() {
 /// EGU/PREC/HOPR/LOPR; a `DBR_CTRL` get on connect caches them, mirroring
 /// C `dbCa.c` `getAttribEventCallback` populating `pca->controlLimits` &c.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_link_exposes_remote_metadata() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // ai record with real display/control metadata so the upstream CTRL
     // get returns non-default limits/precision/units.
     let mut src = AiRecord::new(50.0);
@@ -654,8 +665,10 @@ async fn ca_link_exposes_remote_metadata() {
 /// `install_calink_resolver` registers under the `ca` scheme so the
 /// database's `registered_link_schemes` reports it.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn install_registers_ca_scheme() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // No server needed — the resolver registers regardless of
     // upstream connectivity. Own a dead port for the whole test so a
     // parallel `CaServer` cannot land on the number mid-run.

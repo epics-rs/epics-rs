@@ -46,18 +46,20 @@ where
     true
 }
 
-/// Sets `key` to `value` in this process, which must be the child
-/// [`rerun_with_env`] started for the calling test. Panics in any other
-/// process, where the variable would outlive the test.
+/// Sets `key` to `value` in this process, which must be a child
+/// [`rerun_with_env`] started. Any thread of the child may call it. Panics in
+/// any other process, where the variable would outlive the test.
 ///
 /// # Safety
 ///
-/// No other thread of the process may read the environment meanwhile: call
-/// it before the test starts its subject.
-pub unsafe fn set_in_own_process(key: &str, value: impl AsRef<OsStr>) {
+/// No other thread of the process may read the environment meanwhile except
+/// through `std::env`, whose lock orders those reads with this write.
+pub unsafe fn set_in_own_process(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
+    let key = key.as_ref();
     assert!(
-        in_own_process(),
-        "{key} set outside a process of its own: call rerun_with_env first"
+        std::env::var_os(CHILD).is_some(),
+        "{} set outside a process of its own: call rerun_with_env first",
+        key.display()
     );
     // SAFETY: the caller's.
     unsafe { std::env::set_var(key, value) };
@@ -151,6 +153,18 @@ mod tests {
         // SAFETY: no other thread of the child reads the environment.
         unsafe { set_in_own_process(PROBE, "known in the child") };
         assert_eq!(std::env::var(PROBE).as_deref(), Ok("known in the child"));
+    }
+
+    #[test]
+    fn any_thread_of_the_child_sets() {
+        if rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: no other thread of the child reads the environment.
+        thread::spawn(|| unsafe { set_in_own_process(PROBE, "from a spawned thread") })
+            .join()
+            .unwrap();
+        assert_eq!(std::env::var(PROBE).as_deref(), Ok("from a spawned thread"));
     }
 
     #[test]

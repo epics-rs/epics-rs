@@ -25,19 +25,16 @@ use epics_base_rs::server::records::bi::BiRecord;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// Point a soon-to-be-constructed `CaClient` at exactly this server so
 /// it skips UDP search.
 ///
-/// SAFETY: under nextest, the repo's runner, each test runs in its own
-/// process, and the env is set before `CaClient::new()` snapshots its
-/// resolver configuration.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -81,8 +78,10 @@ async fn read_index(ch: &epics_ca_rs::client::CaChannel) -> i64 {
 /// Owner path: a variant already matching the native type is encoded
 /// verbatim — conversion is the identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn matching_enum_put_lands_index() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("PNC:BI:ENUM").await;
     ch.put_with_timeout(&EpicsValue::Enum(1), fact_budget::FACT_BUDGET)
         .await
@@ -93,8 +92,10 @@ async fn matching_enum_put_lands_index() {
 /// Formerly-corrupted path: `Long(1)` on the ENUM-native `bi` must land
 /// as index 1. Pre-fix the DBR_ENUM header over Long bytes decoded to 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn long_put_on_enum_native_converts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("PNC:BI:LONG").await;
     ch.put_with_timeout(&EpicsValue::Long(1), fact_budget::FACT_BUDGET)
         .await
@@ -106,8 +107,10 @@ async fn long_put_on_enum_native_converts() {
 /// `convert_to` rather than the integer view — same header/payload
 /// invariant, different coercion path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn double_put_on_enum_native_converts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("PNC:BI:DBL").await;
     ch.put_with_timeout(&EpicsValue::Double(1.0), fact_budget::FACT_BUDGET)
         .await
@@ -118,8 +121,10 @@ async fn double_put_on_enum_native_converts() {
 /// Fire-and-forget lane: `put_nowait` shares the encoding seam but has
 /// no completion callback, so poll the readback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn nowait_long_put_on_enum_native_converts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, ch) = server_with_bi("PNC:BI:NOWAIT").await;
     ch.put_nowait(&EpicsValue::Long(1)).await.expect("put");
 

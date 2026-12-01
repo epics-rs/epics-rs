@@ -25,17 +25,14 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`. Tests here are
-/// `#[serial(epics_env)]` so the process-wide env is not raced.
+/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
 fn pin_env(port: u16) {
-    // SAFETY: serialized by `#[serial(epics_env)]`; no other thread
-    // reads/writes these vars concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -59,8 +56,10 @@ async fn process(db: &PvDatabase, rec: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_ca_link_reads_an_unnamed_mbbi_state_as_its_empty_string() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut src = MbbiRecord::new(2);
     src.zrst = "zero".into();
     src.onst = "one".into();
@@ -155,8 +154,10 @@ async fn client_resolver(port: u16) -> CaLinkResolver {
 /// event of either monitor (`dbCa.c:1001-1003`). This link is no native
 /// input, so the string monitor is its only feed.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn the_string_monitors_event_is_the_links_alarm_and_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const PV: &str = "CALINK:STRSTAMP:SRC";
     let mut src = BiRecord::new(0);
     src.znam = "off".into();
@@ -196,8 +197,10 @@ async fn the_string_monitors_event_is_the_links_alarm_and_time() {
 /// showing it, and the next string read of the ENUM channel re-adds it and
 /// fails until its first event.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_type_changing_reconnect_drops_the_string_monitor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const PV: &str = "CALINK:STRTYPE:SRC";
     let server = CaServer::builder()
         .port(0)

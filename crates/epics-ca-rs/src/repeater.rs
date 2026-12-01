@@ -897,6 +897,9 @@ mod tests {
     /// 10 (`udpiiu.cpp:639`), whatever thread the client called from.
     #[test]
     fn the_in_process_repeater_is_listed_as_cac_repeater_at_low() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::time::{Duration, Instant};
         let exe = std::env::current_exe().unwrap();
         let daemon = exe.with_file_name(format!("ca-repeater-rs{}", std::env::consts::EXE_SUFFIX));
@@ -919,8 +922,8 @@ mod tests {
                 .and_then(|s| s.local_addr())
                 .expect("probe port")
                 .port();
-            // SAFETY: nextest runs each test in its own process.
-            unsafe { std::env::set_var("EPICS_CA_REPEATER_PORT", port.to_string()) };
+            // SAFETY: the process reads its environment only through `std::env`.
+            unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
 
             rt.block_on(ensure_repeater(port));
 
@@ -1006,6 +1009,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_client_runtime_keeps_running_while_the_daemon_starts() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
         const TEST: &str =
@@ -1050,11 +1056,11 @@ mod tests {
             .and_then(|s| s.local_addr())
             .expect("probe port")
             .port();
-        // SAFETY: this process runs this one test and has no other thread yet.
+        // SAFETY: the process reads its environment only through `std::env`.
         unsafe {
-            std::env::set_var("EPICS_CA_REPEATER_PORT", port.to_string());
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string());
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         }
         // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
         // (lib.rs), so it never builds on the exec backend.

@@ -59,11 +59,10 @@ fn puts_past_a_stalled_console(
     }
     // From here nothing reads the console.
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; this is before `CaClient::new` reads them.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -107,6 +106,9 @@ fn puts_past_a_stalled_console(
 
 #[test]
 fn a_put_to_an_errlog_record_returns_while_the_console_is_stalled() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("ls.db");
     std::fs::write(

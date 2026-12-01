@@ -52,9 +52,7 @@
 //!
 //! The three `EPICS_CA_*` variables are process-global, set before the
 //! resolver exists because the client it lazily builds reads them once at
-//! construction. This file deliberately holds a single `#[test]` so there
-//! is no intra-binary concurrency under `cargo test`, and nextest runs one
-//! process per test.
+//! construction, so the test runs in a process of its own.
 
 #![cfg(exec_backend)]
 #![cfg(feature = "client-core")]
@@ -107,6 +105,9 @@ fn build_db(db: &str) -> Arc<PvDatabase> {
 
 #[test]
 fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // C `callbackInit` first, as every exec-model fixture does: the resolver
     // and the client spawn onto this executor.
     background_init();
@@ -125,17 +126,14 @@ fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
     // The client the resolver lazily builds reads these once at
     // construction, so they go in before the resolver exists.
     //
-    // SAFETY (edition 2024): under nextest, the repo's runner, each test runs
-    // in its own process, so no other thread in it reads or writes the
-    // environment concurrently (the background executor's workers touch it
-    // only through the client construction this test itself triggers, later).
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CA_NAME_SERVERS",
             format!("127.0.0.1:{}", addr.port()),
         );
-        std::env::set_var("EPICS_CA_ADDR_LIST", "");
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
 
     // Downstream: mount the resolver, then iocInit's link phases in

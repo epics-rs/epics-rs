@@ -36,7 +36,6 @@ use epics_base_rs::types::DbFieldType;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// The trigger byte: 0xC8 is 200 unsigned, -56 signed.
 const WIRE: [u8; 2] = [0xC8, 0xC9];
@@ -49,14 +48,12 @@ const LONGS_PV: &str = "CLI:LONGS";
 /// Point a soon-to-be-constructed `CaClient` at exactly this server so it
 /// skips UDP search.
 ///
-/// SAFETY: under nextest, the repo's runner, each test runs in its own
-/// process, and the env is set before `CaClient::new` snapshots its
-/// resolver configuration.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -113,8 +110,10 @@ async fn round_trip(dst: &CaChannel, value: &EpicsValue) -> Vec<i32> {
 }
 
 #[tokio::test]
-#[serial]
 async fn a_plain_get_of_a_char_waveform_re_puts_unsigned() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, src, dst) = pair().await;
     let (_, value) = src
         .get_with_timeout(fact_budget::FACT_BUDGET)
@@ -130,8 +129,10 @@ async fn a_plain_get_of_a_char_waveform_re_puts_unsigned() {
 /// The scalar half of the same decode: `make_read_reply` takes the
 /// `count == 1` fast path, a different line from the array decode above.
 #[tokio::test]
-#[serial]
 async fn a_single_element_get_takes_the_same_carrier() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, src, _dst) = pair().await;
     let (_, value) = src
         .get_with_timeout_count(fact_budget::FACT_BUDGET, 1u32)
@@ -145,8 +146,10 @@ async fn a_single_element_get_takes_the_same_carrier() {
 }
 
 #[tokio::test]
-#[serial]
 async fn a_monitor_of_a_char_waveform_re_puts_unsigned() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, src, dst) = pair().await;
     let mut mon = src.subscribe().await.expect("subscribe");
     let snap = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.recv())
@@ -164,8 +167,10 @@ async fn a_monitor_of_a_char_waveform_re_puts_unsigned() {
 /// The compound layouts (`DBR_TIME_CHAR` here) skip a metadata header and
 /// then decode the same value member, so they must answer identically.
 #[tokio::test]
-#[serial]
 async fn a_compound_char_get_re_puts_unsigned() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_client, src, dst) = pair().await;
     let snap = src
         .get_with_metadata(DbrClass::Time, fact_budget::FACT_BUDGET)
@@ -180,8 +185,10 @@ async fn a_compound_char_get_re_puts_unsigned() {
 
 /// The half that must NOT move: C's tools print the signed reading.
 #[tokio::test]
-#[serial]
 async fn caget_still_renders_the_signed_reading() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_ca_rs::cli::{CountPrefix, ValueFormat, format_value};
 
     let (_client, src, _dst) = pair().await;

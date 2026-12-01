@@ -14,7 +14,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 fn num(db: &PvDatabase, pv: &str) -> f64 {
     db.get_pv(pv).unwrap().to_f64().unwrap()
@@ -32,8 +31,10 @@ async fn until_rmt(sdb: &PvDatabase, want: f64) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_state_name_put_through_a_ca_link_selects_that_state() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .db_string(
@@ -47,11 +48,11 @@ async fn a_state_name_put_through_a_ca_link_selects_that_state() {
     let port = server.udp_port();
     let sdb = server.database().clone();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let (db, _h) = IocBuilder::new()

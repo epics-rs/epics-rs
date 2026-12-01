@@ -76,7 +76,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::blocking::{BlockingCaServer, bind_udp_search};
-use serial_test::serial;
 
 /// Load a small **real** record database (dbLoadRecords-style, then `iocInit`),
 /// exactly as the async `CaServer` builder does — the resulting `PvDatabase`
@@ -98,12 +97,11 @@ async fn build_real_db() -> Arc<PvDatabase> {
 /// End-to-end: a real IOC on the blocking (RTEMS-model) front-end serves the
 /// real epics-ca-rs client over real sockets — `caget`, `camonitor`
 /// (initial + post-`caput` update), and `caput_callback` (`WRITE_NOTIFY`).
-///
-/// `#[serial(epics_env)]` because the client reads its address list from the
-/// process-wide `EPICS_CA_*` env, shared with every other env-touching test.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // (1) Real record database.
     let db = build_real_db().await;
 
@@ -127,12 +125,11 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
     //     search reply carries `tcp_port` for the circuit). Same env-pinning
     //     pattern the async client/server integration tests use.
     //
-    // SAFETY: the env-touching tests are `#[serial(epics_env)]`, so no other
-    // thread reads/writes these concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", udp_port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{udp_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", udp_port.to_string());
     }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await

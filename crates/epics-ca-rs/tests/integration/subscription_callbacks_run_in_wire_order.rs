@@ -16,20 +16,18 @@ use epics_base_rs::server::records::ao::AoRecord;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient, CallbackMonitor};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 const PUTS: u32 = 200;
 const DBE_VALUE: u16 = 1;
 
 type Log = Arc<Mutex<Vec<(char, f64)>>>;
 
-/// SAFETY: the test is `#[serial]` and sets the env before `CaClient::new`
-/// snapshots it.
+/// SAFETY: the process reads its environment only through `std::env`.
 fn point_client_at(port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -44,8 +42,10 @@ async fn logged(ch: &CaChannel, name: char, log: &Log) -> CallbackMonitor {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn subscription_callbacks_run_in_wire_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("ORDER:A", AoRecord::new(0.0))

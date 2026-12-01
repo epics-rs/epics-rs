@@ -20,7 +20,6 @@ use epics_ca_rs::calink::{CaLinkResolver, install_calink_resolver};
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServerBuilder;
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -184,16 +183,17 @@ async fn ctrl_holding_proxy(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_network_ca_link_shape_is_set_at_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (server_udp, server_tcp) = serve().await;
     let (port, held, release) = ctrl_holding_proxy(server_udp, server_tcp).await;
-    // SAFETY: every test touching the process-wide CA env is
-    // `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await
@@ -256,16 +256,17 @@ async fn a_network_ca_link_shape_is_set_at_connect() {
 /// channel's count: C `compressRecord.c:327-331` asks `dbGetNelements`,
 /// which is `pca->nelements`, set by `connectionCallback`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_cp_compress_latches_the_count_before_the_ctrl_reply() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (server_udp, server_tcp) = serve().await;
     let (port, held, release) = ctrl_holding_proxy(server_udp, server_tcp).await;
-    // SAFETY: every test touching the process-wide CA env is
-    // `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let (db, _) = IocBuilder::new()
         .db_string(CP_DB, &Default::default())

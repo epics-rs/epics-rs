@@ -5157,30 +5157,29 @@ mod enum_readback_tests {
 #[cfg(all(test, unix))]
 mod expand_shell_vars_tests {
     use super::*;
-    use serial_test::serial;
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    #[serial(epics_env)]
     fn a_value_is_spliced_in_as_bytes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let key = "EPICS_RS_TEST_SHELL_VAR_BYTES";
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, std::ffi::OsStr::from_bytes(b"\xffb")) };
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process(key, std::ffi::OsStr::from_bytes(b"\xffb")) };
         let out = expand_shell_vars(format!("é:${{{key}}}:$({key})").as_bytes());
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
         assert_eq!(out, b"\xc3\xa9:\xffb:\xffb");
     }
 
     #[test]
-    #[serial(epics_env)]
     fn a_non_utf8_name_and_variable_name_expand_as_bytes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let key = std::ffi::OsStr::from_bytes(b"EPICS_RS_TEST_SHELL_VAR_\xff");
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, "v") };
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process(key, "v") };
         let out = expand_shell_vars(b"a\xfe:${EPICS_RS_TEST_SHELL_VAR_\xff}");
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
         assert_eq!(out, b"a\xfe:v");
     }
 }
@@ -5188,52 +5187,50 @@ mod expand_shell_vars_tests {
 #[cfg(test)]
 mod ignore_servers_tests {
     use super::*;
-    use serial_test::serial;
 
     #[test]
-    #[serial(epics_env)]
     fn empty_when_unset() {
-        unsafe { std::env::remove_var("EPICS_RS_CLIENT_IGNORE") };
+        if own_process::rerun_with_env(&[("EPICS_RS_CLIENT_IGNORE", None)]) {
+            return;
+        }
         assert!(epics_rs_client_ignore().is_empty());
     }
 
     #[test]
-    #[serial(epics_env)]
     fn parses_ip_literals() {
-        unsafe { std::env::set_var("EPICS_RS_CLIENT_IGNORE", "10.0.0.1 192.168.1.42") };
+        if own_process::rerun_with_env(&[("EPICS_RS_CLIENT_IGNORE", "10.0.0.1 192.168.1.42")]) {
+            return;
+        }
         let v = epics_rs_client_ignore();
         assert_eq!(v.len(), 2);
         assert!(v.contains(&Ipv4Addr::new(10, 0, 0, 1)));
         assert!(v.contains(&Ipv4Addr::new(192, 168, 1, 42)));
-        unsafe { std::env::remove_var("EPICS_RS_CLIENT_IGNORE") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn strips_port_suffix() {
-        unsafe { std::env::set_var("EPICS_RS_CLIENT_IGNORE", "10.0.0.1:5064") };
+        if own_process::rerun_with_env(&[("EPICS_RS_CLIENT_IGNORE", "10.0.0.1:5064")]) {
+            return;
+        }
         let v = epics_rs_client_ignore();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0], Ipv4Addr::new(10, 0, 0, 1));
-        unsafe { std::env::remove_var("EPICS_RS_CLIENT_IGNORE") };
     }
 
     #[test]
-    #[serial(epics_env)]
     fn silently_drops_garbage_entries() {
-        unsafe {
-            std::env::set_var(
-                "EPICS_RS_CLIENT_IGNORE",
-                "1.2.3.4 not-an-ip-or-host-that-resolves.invalid 5.6.7.8",
-            )
-        };
+        if own_process::rerun_with_env(&[(
+            "EPICS_RS_CLIENT_IGNORE",
+            "1.2.3.4 not-an-ip-or-host-that-resolves.invalid 5.6.7.8",
+        )]) {
+            return;
+        }
         let v = epics_rs_client_ignore();
         // The middle entry must be dropped (DNS resolution fails for
         // `.invalid` TLD per RFC 6761 — every resolver returns NXDOMAIN).
         assert!(v.contains(&Ipv4Addr::new(1, 2, 3, 4)));
         assert!(v.contains(&Ipv4Addr::new(5, 6, 7, 8)));
         assert_eq!(v.len(), 2);
-        unsafe { std::env::remove_var("EPICS_RS_CLIENT_IGNORE") };
     }
 }
 

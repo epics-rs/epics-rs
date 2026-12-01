@@ -22,7 +22,6 @@ use epics_base_rs::server::record::ParsedLink;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 use tokio::sync::{Semaphore, mpsc};
 
 /// The resolver, with its puts held at the lset's door until the test
@@ -96,11 +95,11 @@ async fn put_across_an_outage(dtyp: &str) -> (Arc<PvDatabase>, impl Sized, Arc<P
     let port = server.udp_port();
     let sdb = server.database().clone();
     tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let db_text = format!(
@@ -197,8 +196,10 @@ fn rmt(sdb: &PvDatabase) -> f64 {
 /// Boundary — a plain put (`CA_PUT`): the reconnect writes nothing, and the
 /// next put lands and counts the dropped one in `nNoWrite`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_plain_put_not_sent_is_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _h, sdb) = put_across_an_outage("Soft Channel").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     db.sync_external_link_puts().await;
@@ -222,8 +223,10 @@ async fn a_plain_put_not_sent_is_dropped() {
 /// record completes when its put is dropped, without a relink, and the
 /// reconnect writes nothing.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_put_callback_not_sent_completes_its_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _h, sdb) = put_across_an_outage("Async Soft Channel").await;
     let src = db.get_record("SRC").unwrap();
     assert!(

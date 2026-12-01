@@ -392,8 +392,10 @@ async fn server_get_nonexistent_pv_returns_error() {
 // Async `CaServer` path: no tokio reactor under `exec_backend`.
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn server_stats_bytes_in_out_track_real_traffic() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("STATS:BYTES", EpicsValue::Double(7.5))
@@ -406,12 +408,11 @@ async fn server_stats_bytes_in_out_track_real_traffic() {
 
     // Drive a real CA caget through the local TCP listener. Tell the
     // client exactly where to find this server so it skips UDP search.
-    // SAFETY: tokio test runtime is multi-threaded; we're mutating env
-    // before the client constructs its name-resolver state.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
@@ -475,8 +476,10 @@ async fn counter_reaches(counter: &std::sync::atomic::AtomicU64, want: u64) -> u
 // Async `CaServer` path: no tokio reactor under `exec_backend`.
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn server_stats_subscription_counters_track_camonitor_lifecycle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("STATS:SUB:PV", EpicsValue::Double(1.0))
@@ -488,9 +491,9 @@ async fn server_stats_subscription_counters_track_camonitor_lifecycle() {
     let _rs_handle = tokio::spawn(async move { server.run().await });
 
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");

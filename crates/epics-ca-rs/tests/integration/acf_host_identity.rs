@@ -17,15 +17,13 @@
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 fn point_client_at(port: u16) {
-    // SAFETY: the tests in this file are `#[serial]` and set the env before
-    // `CaClient::new()` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -61,8 +59,10 @@ async fn serve_with_acf(acf_path: &std::path::Path) -> u16 {
 /// The client claims the hostname the HAG names → C grants WRITE, so the
 /// put must succeed.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn claimed_host_name_matches_a_host_hag_and_grants_write() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp");
     let acf_path = dir.path().join("host.acf");
     std::fs::write(&acf_path, ACF).expect("write acf");
@@ -99,8 +99,10 @@ async fn claimed_host_name_matches_a_host_hag_and_grants_write() {
 /// does not list gets no WRITE. Without this, "grants write" above could
 /// pass on a server that simply ignores the HAG.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn unlisted_host_name_is_denied_write() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp");
     let acf_path = dir.path().join("host.acf");
     std::fs::write(&acf_path, ACF).expect("write acf");

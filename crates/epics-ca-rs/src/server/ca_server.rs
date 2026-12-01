@@ -1844,6 +1844,9 @@ mod listeners_need_the_tokio_runtime {
     #[cfg(exec_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_accepted_client_reads_a_value_on_the_exec_backend() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let server = super::CaServer::builder()
             .port(0)
             .pv("EXEC:VAL", epics_base_rs::types::EpicsValue::Long(4242))
@@ -1867,9 +1870,12 @@ mod listeners_need_the_tokio_runtime {
         });
 
         unsafe {
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{tcp_port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process(
+                "EPICS_CA_NAME_SERVERS",
+                format!("127.0.0.1:{tcp_port}"),
+            );
         }
 
         let client = crate::client::CaClient::new()

@@ -32,7 +32,6 @@ use epics_base_rs::server::record::{FieldDesc, FieldMetadataOverride, Record};
 use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_DOUBLE, DbFieldType, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::blocking::BlockingCaServer;
-use serial_test::serial;
 
 const UPSTREAM_DB: &str = "record(ao, \"DROPWAIT:AO\") { field(VAL, \"0\") }\n";
 const DOWN_DB: &str = r#"
@@ -159,12 +158,11 @@ impl Iocs {
         let port = server.local_addr().expect("local_addr").port();
         let srv = server.clone();
         let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
-        // SAFETY: `#[serial(epics_env)]` keeps the tests apart; the client
-        // reads these when the resolver first builds it.
+        // SAFETY: the process reads its environment only through `std::env`.
         unsafe {
-            std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         }
         let (downstream, _) = block_on_sync(
             IocBuilder::new()
@@ -552,8 +550,10 @@ const CALLER: &str = "caller";
 /// A drop of an in-process subscription on another thread returns only once
 /// its running callback has.
 #[test]
-#[serial(epics_env)]
 fn an_in_process_drop_waits_for_its_running_callback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -576,8 +576,10 @@ fn an_in_process_drop_waits_for_its_running_callback() {
 /// A drop of a network subscription on another thread returns only once its
 /// running callback has.
 #[test]
-#[serial(epics_env)]
 fn a_network_drop_waits_for_its_running_callback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -601,8 +603,10 @@ fn a_network_drop_waits_for_its_running_callback() {
 /// An in-process subscription dropped inside its own callback: the drop
 /// returns there.
 #[test]
-#[serial(epics_env)]
 fn an_in_process_subscription_dropped_inside_its_callback_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -629,8 +633,10 @@ fn an_in_process_subscription_dropped_inside_its_callback_returns() {
 /// A network subscription dropped inside its own callback: the drop returns
 /// there.
 #[test]
-#[serial(epics_env)]
 fn a_network_subscription_dropped_inside_its_callback_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -658,8 +664,10 @@ fn a_network_subscription_dropped_inside_its_callback_returns() {
 /// An in-process subscription dropped while `CAC-event` reads its record for
 /// a value already taken: that value reaches no callback.
 #[test]
-#[serial(epics_env)]
 fn no_in_process_callback_runs_after_its_drop() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let gate = Arc::new(Gate::default());
         let iocs = Iocs::start(&gate);
@@ -704,8 +712,10 @@ fn no_in_process_callback_runs_after_its_drop() {
 /// An in-process callback drops a network subscription while that
 /// subscription's callback drops the in-process one: both drops return.
 #[test]
-#[serial(epics_env)]
 fn callbacks_dropping_each_others_subscription_return() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -728,8 +738,10 @@ fn callbacks_dropping_each_others_subscription_return() {
 /// `db_cancel_event` waits off its own event task (`dbEvent.c:613-616`),
 /// so there the two wait on each other for good.
 #[test]
-#[serial(epics_env)]
 fn in_process_callbacks_of_two_contexts_dropping_each_others_subscription_return() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctxs = [iocs.downstream.ca_client(), iocs.downstream.ca_client()];
@@ -750,8 +762,10 @@ fn in_process_callbacks_of_two_contexts_dropping_each_others_subscription_return
 /// in place of `CAC-event`: two plain threads, each inside a callback, drop
 /// each other's subscription, and both drops return.
 #[test]
-#[serial(epics_env)]
 fn callers_delivering_two_contexts_dropping_each_others_subscription_return() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctxs = [iocs.downstream.ca_client(), iocs.downstream.ca_client()];
@@ -778,8 +792,10 @@ fn callers_delivering_two_contexts_dropping_each_others_subscription_return() {
 /// callback has. The subscription is owned by a route `CAC-event` lets go of
 /// when it drains the entry its own subscription had queued when dropped.
 #[test]
-#[serial(epics_env)]
 fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let (ctx, other) = (iocs.downstream.ca_client(), iocs.downstream.ca_client());
@@ -838,8 +854,10 @@ fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
 
 /// The same with `I1` run by a caller's delivery in place of `CAC-event`.
 #[test]
-#[serial(epics_env)]
 fn a_callers_delivery_and_a_network_callback_dropping_each_others_subscription_return() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -867,8 +885,10 @@ fn a_callers_delivery_and_a_network_callback_dropping_each_others_subscription_r
 /// running: another network subscription's value lands while that
 /// in-process callback runs on.
 #[test]
-#[serial(epics_env)]
 fn a_network_value_lands_while_a_network_callback_drops_a_running_in_process_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -918,8 +938,10 @@ fn a_network_value_lands_while_a_network_callback_drops_a_running_in_process_one
 /// reads its record for a value already taken: that value reaches no
 /// callback.
 #[test]
-#[serial(epics_env)]
 fn no_in_process_callback_runs_after_a_network_callback_drops_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let gate = Arc::new(Gate::default());
         let iocs = Iocs::start(&gate);
@@ -975,8 +997,10 @@ fn no_in_process_callback_runs_after_a_network_callback_drops_it() {
 /// An in-process callback, on `CAC-event`, drops a network subscription
 /// whose callback is running: the drop returns while that callback runs on.
 #[test]
-#[serial(epics_env)]
 fn an_in_process_callbacks_drop_returns_while_a_network_callback_runs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     on_a_blocking_thread(|| {
         let iocs = Iocs::start(&Arc::new(Gate::default()));
         let ctx = iocs.downstream.ca_client();
@@ -1122,14 +1146,18 @@ fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(last: La
 
 /// The entry `CAC-event` delivered is the last owner of X's route.
 #[test]
-#[serial(epics_env)]
 fn a_delivery_gets_through_while_cac_event_drops_the_last_entry_of_a_route() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_delivery_gets_through_while_cac_event_drops_a_running_subscription(LastOwner::Entry);
 }
 
 /// The queue slot `CAC-event` freed is the last owner of X's route.
 #[test]
-#[serial(epics_env)]
 fn a_delivery_gets_through_while_cac_event_frees_the_last_slot_of_a_route() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_delivery_gets_through_while_cac_event_drops_a_running_subscription(LastOwner::Slot);
 }

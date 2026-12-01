@@ -17,14 +17,15 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 const IN_PV: &str = "RMT:IN";
 const OUT_PV: &str = "RMT:OUT";
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn an_out_link_is_monitored_only_from_its_first_read() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv(IN_PV, EpicsValue::Double(1.0))
@@ -35,12 +36,11 @@ async fn an_out_link_is_monitored_only_from_its_first_read() {
     let port = server.udp_port();
     let served = server.database().clone();
     tokio::spawn(async move { server.run().await });
-    // SAFETY: every test touching the process-wide CA env is
-    // `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let client = CaClient::new_with_config(CaClientConfig::default())
         .await

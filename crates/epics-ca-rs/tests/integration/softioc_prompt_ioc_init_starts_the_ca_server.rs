@@ -44,11 +44,10 @@ fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<
         return None;
     }
 
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process; this is before `CaClient::new` reads them.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -75,6 +74,9 @@ fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<
 
 #[test]
 fn ioc_init_at_the_prompt_serves_ca() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("pr.db");
     std::fs::write(&db, "record(ao, \"PR\") { field(VAL, \"4.5\") }\n").expect("write db");

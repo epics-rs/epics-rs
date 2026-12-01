@@ -17,7 +17,6 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::{DBR_LONG, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::blocking::BlockingCaServer;
-use serial_test::serial;
 
 const UPSTREAM_DB: &str =
     "record(waveform, \"NETCNT:WF\") { field(FTVL, \"LONG\") field(NELM, \"4\") }\n";
@@ -55,12 +54,11 @@ async fn first_value(count: u32) -> EpicsValue {
     let port = server.local_addr().expect("local_addr").port();
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
-    // SAFETY: `#[serial(epics_env)]` keeps the tests apart; the client
-    // reads these when the resolver first builds it.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_ADDR_LIST", "");
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_NAME_SERVERS", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "");
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
     }
     let downstream = build_db("record(ao, \"NETCNT:LOCAL\") {}\n").await;
     install_calink_resolver(
@@ -108,8 +106,10 @@ async fn first_value(count: u32) -> EpicsValue {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_zero_count_gets_the_elements_the_record_holds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         first_value(0).await,
         EpicsValue::LongArray(vec![7, 8].into())
@@ -117,8 +117,10 @@ async fn a_zero_count_gets_the_elements_the_record_holds() {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn the_channels_count_gets_its_elements_zero_filled() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         first_value(4).await,
         EpicsValue::LongArray(vec![7, 8, 0, 0].into())
@@ -126,8 +128,10 @@ async fn the_channels_count_gets_its_elements_zero_filled() {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_count_past_the_channels_gets_the_channels_count() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         first_value(6).await,
         EpicsValue::LongArray(vec![7, 8, 0, 0].into())

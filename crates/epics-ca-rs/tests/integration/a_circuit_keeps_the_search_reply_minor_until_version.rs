@@ -22,7 +22,6 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_MINOR_VERSION, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader};
 use epics_ca_rs::server::blocking::{BlockingCaServer, bind_udp_search};
-use serial_test::serial;
 
 const PV: &str = "SEEDMINOR:WF";
 const NELM: usize = 4096;
@@ -202,16 +201,17 @@ impl Served {
 /// With the server's VERSION lost, the channel reports the search reply's
 /// minor and reads the whole 32 KiB waveform.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_circuit_whose_version_is_lost_frames_by_the_search_reply_minor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let served = Served::start().await;
     let search_port = served.search_port;
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", search_port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
     }
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel(PV);
@@ -226,12 +226,6 @@ async fn a_circuit_whose_version_is_lost_frames_by_the_search_reply_minor() {
     let minor = ch.host_minor_protocol().await;
     let read = ch.get_with_timeout(fact_budget::FACT_BUDGET).await;
 
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
     drop(ch);
     client.shutdown().await;
     served.stop();

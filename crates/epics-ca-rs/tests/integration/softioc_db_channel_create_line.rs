@@ -177,13 +177,15 @@ fn filter_lines(heard: &[String]) -> usize {
 
 #[test]
 fn ca_create_with_an_unknown_filter_prints_the_line_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let heard = named_port::on_a_named_port(|port| {
         let ioc = Ioc::start("record(ai, \"Y\") { field(VAL, \"2\") }\n", port)?;
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and this is before `CaClient::new` snapshots it.
+        // SAFETY: the process reads its environment only through `std::env`.
         unsafe {
-            std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+            own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+            own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

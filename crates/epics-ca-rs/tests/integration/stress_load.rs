@@ -18,7 +18,6 @@ use std::time::Duration;
 
 use c_ca_tools::{require_tool, spawn_softioc};
 use epics_base_rs::types::EpicsValue;
-use serial_test::serial;
 
 const STRESS_DB: &str = "
 record(longout, \"S:0\") { field(VAL, \"0\") }
@@ -36,16 +35,18 @@ record(ai, \"COUNTER\") { field(VAL, \"0\") }
 
 fn set_client_env(addr_list: &str, port: u16) {
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", addr_list);
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn many_concurrent_channels_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(STRESS_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -70,9 +71,11 @@ async fn many_concurrent_channels_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn rapid_create_drop_cycles() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(STRESS_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -95,9 +98,11 @@ async fn rapid_create_drop_cycles() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn burst_of_writes_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(STRESS_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);
@@ -126,9 +131,11 @@ async fn burst_of_writes_completes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 #[ignore = "spawns external libca softIoc; run with --include-ignored"]
 async fn monitor_keeps_up_with_high_update_rate() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     require_tool("softIoc");
     let ioc = spawn_softioc(STRESS_DB);
     set_client_env(&ioc.ca_addr_list(), ioc.udp_port);

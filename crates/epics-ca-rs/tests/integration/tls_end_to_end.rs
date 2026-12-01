@@ -40,6 +40,9 @@ fn fresh_cert_and_key() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rust_client_tls_to_rust_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // Generate one self-signed cert; the server presents it, the client
     // trusts it. With CN=127.0.0.1, rustls will accept the connection
     // when we connect by IP.
@@ -73,9 +76,9 @@ async fn rust_client_tls_to_rust_server() {
 
     // Set up the client to talk to that port over TLS.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", "127.0.0.1");
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", "127.0.0.1");
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let client = CaClient::new_with_config(CaClientConfig {

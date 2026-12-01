@@ -47,7 +47,6 @@ use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::CaLinkResolver;
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// The remote PV every test here links to.
 const PV: &str = "SEC:HOLD";
@@ -101,16 +100,13 @@ async fn serve_acf_pv() -> u16 {
     port
 }
 
-/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`. Every test here
-/// is `#[serial(epics_env)]` so the process-wide env is not raced.
+/// Point the ambient `EPICS_CA_*` env at `127.0.0.1:port`.
 fn pin_env(port: u16) {
-    // SAFETY: tests sharing process-wide env are serialized via
-    // `#[serial(epics_env)]`; no other thread reads/writes these vars
-    // concurrently.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -232,8 +228,10 @@ async fn open_out(db: &PvDatabase, resolver: &CaLinkResolver, name: &str) {
 /// write-denied link keeps serving `dbCaGetLink` and the two conditions are
 /// separate in C.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_connected_but_write_denied_link_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve_acf_pv().await;
     let resolver = resolver_claiming(port, DENIED_HOST).await;
 
@@ -265,8 +263,10 @@ async fn a_connected_but_write_denied_link_is_refused() {
 /// preempted `open` used to do — holds neither, and its write right stayed
 /// at the default `true`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_receiver_taken_with_the_channel_keeps_a_connect_it_lost_the_race_to() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::runtime::sync::broadcast::error::TryRecvError;
     use epics_ca_rs::client::ConnectionEvent;
     let port = serve_acf_pv().await;
@@ -310,8 +310,10 @@ async fn a_receiver_taken_with_the_channel_keeps_a_connect_it_lost_the_race_to()
 /// the write actually lands. Without this, "refuses" above would pass on a
 /// resolver that refuses everything.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_fully_granted_link_is_still_admitted_and_written() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve_acf_pv().await;
     let resolver = resolver_claiming(port, GRANTED_HOST).await;
 
@@ -355,8 +357,10 @@ async fn a_fully_granted_link_is_still_admitted_and_written() {
 /// `dbPutLink` raises LINK/INVALID on the writing record IN THIS CYCLE
 /// (`dbLink.c:443-446`), staging nothing.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_plain_out_write_to_a_write_denied_link_alarms_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, resolver) = denied_db().await;
     add_ao(&db, "HOLD", 5.0, false).await;
     open_out(&db, &resolver, "HOLD").await;
@@ -390,8 +394,10 @@ async fn a_plain_out_write_to_a_write_denied_link_alarms_the_record() {
 /// record, so an admitted-then-refused write completes the record as a
 /// success, still NO_ALARM.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_completion_out_write_to_a_write_denied_link_alarms_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, resolver) = denied_db().await;
     add_ao(&db, "HOLD:CB", 5.0, true).await;
     open_out(&db, &resolver, "HOLD:CB").await;

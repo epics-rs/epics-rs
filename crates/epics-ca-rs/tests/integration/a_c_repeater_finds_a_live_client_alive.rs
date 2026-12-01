@@ -41,11 +41,13 @@ async fn registered_client(repeater: &UdpSocket) -> SocketAddr {
 
 #[tokio::test]
 async fn c_repeaters_liveness_probe_collides_with_a_live_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let repeater = UdpSocket::bind("0.0.0.0:0").await.expect("bind repeater");
-    // SAFETY: nextest runs each test alone in its process, and the client
-    // resolves the port inside `CaClient::new` below.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CA_REPEATER_PORT",
             repeater.local_addr().unwrap().port().to_string(),
         );

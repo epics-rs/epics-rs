@@ -35,7 +35,6 @@
 
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 const DB: &str = r#"
 record(ai, "N1") {
@@ -48,12 +47,11 @@ record(compress, "CMP") {
 "#;
 
 fn point_client_at(port: u16) {
-    // SAFETY: this file's tests are `#[serial]` and set the env before
-    // `CaClient::new()` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 }
 
@@ -81,8 +79,10 @@ async fn access(client: &CaClient, pv: &str) -> (bool, bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn dbcommon_nomod_fields_advertise_no_write() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve().await;
     point_client_at(port);
     let client = CaClient::new().await.expect("client");
@@ -111,8 +111,10 @@ async fn dbcommon_nomod_fields_advertise_no_write() {
 /// state (`compressRecord.c:404` — `if (prec->balg == bufferingALG_LIFO)
 /// paddr->special = SPC_NOMOD;`), which no static field table can express.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn state_raised_nomod_advertises_no_write() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve().await;
     point_client_at(port);
     let client = CaClient::new().await.expect("client");
@@ -128,8 +130,10 @@ async fn state_raised_nomod_advertises_no_write() {
 /// And the wire bits agree with the gate: a client that ignores the advertised
 /// bits still gets the put refused.
 #[tokio::test(flavor = "multi_thread")]
-#[serial]
 async fn a_put_to_a_nomod_field_is_still_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = serve().await;
     point_client_at(port);
     let client = CaClient::new().await.expect("client");

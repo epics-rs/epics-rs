@@ -18,7 +18,6 @@ use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_STRING, DBR_TIME_DOUBLE, EpicsVa
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -343,8 +342,10 @@ async fn read_swallowing_proxy(udp: u16, tcp: u16) -> u16 {
 /// deadline: one the server never answers is still waiting past 30 s, and
 /// ends with the disconnect.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_network_get_waits_for_its_answer_with_no_deadline() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
@@ -369,11 +370,11 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
     });
     let (udp, tcp) = port_rx.recv().expect("server ports");
     let port = read_swallowing_proxy(udp, tcp).await;
-    // SAFETY: `#[serial(epics_env)]`.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let db = Arc::new(PvDatabase::new());
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
@@ -394,8 +395,4 @@ async fn a_network_get_waits_for_its_answer_with_no_deadline() {
     let late = within("the disconnect did not end the get", got).await;
     assert!(late.is_err(), "an unanswered get read {late:?}");
     serving.join().unwrap();
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }

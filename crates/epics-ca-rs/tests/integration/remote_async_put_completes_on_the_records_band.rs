@@ -14,13 +14,14 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::CaServer;
-use serial_test::serial;
 
 /// Boundary — the low band is busy for the whole put: a remote target's
 /// completing pass runs on OUT's HIGH band regardless.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_remote_completion_does_not_wait_for_the_low_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .pv("REMOTE:TGT", EpicsValue::Double(0.0))
@@ -29,11 +30,11 @@ async fn a_remote_completion_does_not_wait_for_the_low_band() {
         .expect("CA server");
     let port = server.udp_port();
     let _server = tokio::spawn(async move { server.run().await });
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
 
     let (db, _h) = IocBuilder::new()

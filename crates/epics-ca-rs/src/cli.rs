@@ -1698,25 +1698,25 @@ mod tests {
     ///
     /// Only NaN / inf are held back, and only because
     /// `Duration::from_secs_f64` panics on them (see `timeout_duration`).
-    /// Serialised because env-var mutation races any other reader.
-    #[serial_test::serial]
     #[test]
     fn env_default_timeout_passes_negatives_through_and_holds_back_nan_inf() {
-        // SAFETY: serial_test::serial guarantees no concurrent env access.
-        unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", "NaN") };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: the process reads its environment only through `std::env`.
+        unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "NaN") };
         assert_eq!(env_default_timeout(), DEFAULT_CLI_TIMEOUT_SECS);
-        unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", "inf") };
+        unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "inf") };
         assert_eq!(env_default_timeout(), DEFAULT_CLI_TIMEOUT_SECS);
-        unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", "-3") };
+        unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "-3") };
         assert_eq!(env_default_timeout(), -3.0, "C keeps the negative");
         assert_eq!(
             timeout_duration(env_default_timeout()),
             EXPIRED_TIMEOUT,
             "and it resolves to an already-expired deadline"
         );
-        unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", "2.5") };
+        unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", "2.5") };
         assert!((env_default_timeout() - 2.5).abs() < 1e-9);
-        unsafe { std::env::remove_var("EPICS_CLI_TIMEOUT") };
     }
 
     /// R14-17. The env var is scanned by `epicsScanDouble`, the same scanner
@@ -1728,12 +1728,14 @@ mod tests {
     ///   is the expired deadline -1 and NOT the 1 s default;
     /// * a trailing character is extraneous (`S_stdlib_extraneous`), so `"3x"`
     ///   is rejected and the default stands.
-    #[serial_test::serial]
     #[test]
     fn env_timeout_scans_with_epics_scan_double_not_str_parse() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let env = |v: &str| {
-            // SAFETY: serial_test::serial guarantees no concurrent env access.
-            unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", v) };
+            // SAFETY: the process reads its environment only through `std::env`.
+            unsafe { own_process::set_in_own_process("EPICS_CLI_TIMEOUT", v) };
             env_default_timeout()
         };
         assert_eq!(env(" -1 "), -1.0, "epicsParseDouble skips the whitespace");
@@ -1746,21 +1748,19 @@ mod tests {
         assert_eq!(env("3x"), DEFAULT_CLI_TIMEOUT_SECS, "extraneous character");
         assert_eq!(env("abc"), DEFAULT_CLI_TIMEOUT_SECS);
         assert_eq!(env(""), DEFAULT_CLI_TIMEOUT_SECS);
-        unsafe { std::env::remove_var("EPICS_CLI_TIMEOUT") };
     }
 
     /// C `use_ca_timeout_env` (tool_lib.c:646) sets `caTimeout` to any
     /// value `epicsScanDouble` accepts — including `0`, which then means
     /// "wait forever". `EPICS_CLI_TIMEOUT=0` must pass through as `0.0`
     /// and resolve to [`INDEFINITE_TIMEOUT`], not the 1 s default.
-    #[serial_test::serial]
     #[test]
     fn env_zero_resolves_to_indefinite() {
-        // SAFETY: serial_test::serial guarantees no concurrent env access.
-        unsafe { std::env::set_var("EPICS_CLI_TIMEOUT", "0") };
+        if own_process::rerun_with_env(&[("EPICS_CLI_TIMEOUT", "0")]) {
+            return;
+        }
         assert_eq!(env_default_timeout(), 0.0);
         assert_eq!(timeout_duration(env_default_timeout()), INDEFINITE_TIMEOUT);
-        unsafe { std::env::remove_var("EPICS_CLI_TIMEOUT") };
     }
 
     /// Every index of C `epicsAlarmConditionStrings` / `epicsAlarmSeverityStrings`

@@ -33,7 +33,6 @@ use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::{CaError, CaResult};
-use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::Command;
@@ -326,8 +325,10 @@ async fn read_ends_at_its_bound<T: std::fmt::Debug>(
 /// their one `ca_pend_io(caTimeout)` (`caget.c:234`, `caput.c:460`): the
 /// `caget` read, and the ENUM menu read of `caput` and `caput_callback`.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn ca_client_one_shot_reads_end_at_their_bound() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let server = CaServer::builder()
         .port(0)
         .record("R918:CLI:AI", AiRecord::new(1.0))
@@ -338,12 +339,11 @@ async fn ca_client_one_shot_reads_end_at_their_bound() {
     let (server_udp, server_tcp) = (server.udp_port(), server.tcp_port());
     tokio::spawn(async move { server.run().await });
     let (search_port, swallowed) = read_dropping_proxy(server_udp, server_tcp).await;
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its resolver configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", search_port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"));
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", search_port.to_string());
     }
     let client = CaClient::new().await.expect("CA client");
     // Held open so each one-shot connects over a circuit already up.
@@ -364,10 +364,4 @@ async fn ca_client_one_shot_reads_end_at_their_bound() {
         client.caput_callback("R918:CLI:BO", "1", 2.0),
     )
     .await;
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }

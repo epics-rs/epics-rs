@@ -33,14 +33,24 @@ pub(crate) fn register(registry: &mut CommandRegistry) {
     registry.register(cmd_dbap());
 }
 
-/// C `iocshArgStringRecord` reaches the handler as `args[0].sval`, which is
-/// `NULL` when the argument was omitted. Every command but `dbc`/`dbs` treats
-/// that as its usage error; those two treat it as "the default lock set".
+/// C `iocshArgStringRecord` reaches the handler as `args[0].sval`: `NULL`
+/// when the argument was omitted, `""` for an empty token. Only `NULL` is the
+/// usage error (for `dbc`/`dbs`/`dbp`, the default lock set); `""` is looked
+/// up, and `dbNameToAddr` reports it not found (`dbAccess.c:664-665`).
 fn record_arg(args: &[ArgValue], index: usize) -> Option<&[u8]> {
     match args.get(index) {
-        Some(ArgValue::String(s)) if !s.is_empty() => Some(s.as_bytes()),
+        Some(ArgValue::String(s)) => Some(s.as_bytes()),
         _ => None,
     }
+}
+
+/// C resolves the name against `lset_stack` whether or not anything is being
+/// debugged, so with no table the answer is an empty stack's. The table made
+/// here is not installed: a failed command leaves the process hooks off.
+fn table_or_empty(ctx: &CommandContext) -> Arc<BreakpointTable> {
+    ctx.db()
+        .breakpoints()
+        .unwrap_or_else(|| Arc::new(BreakpointTable::new()))
 }
 
 /// C's `if (!record_name) { printf("Usage: ..."); return -1; }` preamble,
@@ -158,13 +168,7 @@ fn cmd_dbd() -> CommandDef {
             let Some(name) = record_arg(args, 0) else {
                 return usage(ctx, "dbd");
             };
-            // No `breakpoints_or_install` here: with nothing being debugged
-            // there is no breakpoint to remove, and installing a table to say
-            // so would put the hooks on the hot path for a failed command.
-            let Some(table) = ctx.db().breakpoints() else {
-                return refuse(ctx, &BkptError::NotSet);
-            };
-            match table.clear(ctx.db(), name) {
+            match table_or_empty(ctx).clear(ctx.db(), name) {
                 Ok(()) => {
                     ctx.db().retire_breakpoints_if_idle();
                     Ok(CommandOutcome::Continue)
@@ -204,9 +208,7 @@ fn cmd_dbs() -> CommandDef {
 }
 
 fn resume(ctx: &CommandContext, name: Option<&[u8]>, stepping: bool) -> CommandResult {
-    let Some(table) = ctx.db().breakpoints() else {
-        return refuse(ctx, &BkptError::NoneStopped);
-    };
+    let table = table_or_empty(ctx);
     let outcome = if stepping {
         table.step(ctx.db(), name)
     } else {
@@ -270,10 +272,7 @@ fn cmd_dbp() -> CommandDef {
          \x20              3 - Fields of minor interest to a System developer.\n\
          \x20              4 - Internal record fields.",
         |args: &[ArgValue], ctx: &CommandContext| {
-            let Some(table) = ctx.db().breakpoints() else {
-                return refuse(ctx, &BkptError::NoneStopped);
-            };
-            let target = match table.print_target(ctx.db(), record_arg(args, 0)) {
+            let target = match table_or_empty(ctx).print_target(ctx.db(), record_arg(args, 0)) {
                 Ok(name) => name,
                 Err(e) => return refuse(ctx, &e),
             };
@@ -430,5 +429,36 @@ mod tests {
             console("dbd TEST_REC"),
             "   BKPT> No breakpoint set in this record\n"
         );
+    }
+
+    /// `""` is a name, not an omitted argument, and the lookup runs before
+    /// the stack is consulted, so nothing being debugged changes no answer.
+    #[test]
+    fn an_empty_or_unknown_name_is_looked_up_with_nothing_being_debugged() {
+        let shell = crate::server::iocsh::tests::make_shell();
+        shell.ctx.db().build_lock_sets();
+        let console = |line: &str| shell.file_and_console(line).1;
+        let not_found = "   BKPT> Record  not found\n";
+        for cmd in ["dbd", "dbc", "dbs", "dbp", "dbap"] {
+            assert_eq!(console(&format!("{cmd} \"\"")), not_found, "{cmd}");
+        }
+        assert_eq!(console("dbd NOPE"), "   BKPT> Record NOPE not found\n");
+        assert_eq!(
+            console("dbc TEST_REC"),
+            "   BKPT> Currently not stopped in this lockset\n"
+        );
+        assert_eq!(
+            console("dbp TEST_REC"),
+            "   BKPT> Currently not stopped in this lockset\n"
+        );
+        assert_eq!(
+            console("dbd TEST_REC"),
+            "   BKPT> No breakpoint set in this record\n"
+        );
+        assert!(
+            shell.ctx.db().breakpoints().is_none(),
+            "a failed command installs no table"
+        );
+        assert_eq!(console("dbb \"\""), not_found);
     }
 }

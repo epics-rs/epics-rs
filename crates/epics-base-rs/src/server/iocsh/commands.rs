@@ -3588,9 +3588,10 @@ fn cmd_gft() -> CommandDef {
                 LAST_BUFFER_TYPE, dbr_type_to_text,
             };
 
-            // C `db_test.c:44-47`, returning -1.
+            // C `db_test.c:44-47`, returning -1. It tests only for NULL, so
+            // `""` goes on to the lookup below, unlike `dba`'s `!*pname`.
             let name = match args.first() {
-                Some(ArgValue::String(s)) if !s.is_empty() => s,
+                Some(ArgValue::String(s)) => s,
                 _ => {
                     ctx.println("Usage: gft \"pv_name\"");
                     return Ok(CommandOutcome::Failed);
@@ -9779,6 +9780,11 @@ record(lso, "SOD") { field(SIZV, "128") }
         assert!(failed, "C returns -1");
 
         let (out, failed) = run_cmd_outcome(&ctx, "gft", &["NO:SUCH"]);
+        assert_eq!(out, "Channel couldn't be created\n");
+        assert!(failed, "C returns 1");
+
+        // `""` is not NULL, and `dbChannelCreate` refuses it (`dbChannel.c:457-458`).
+        let (out, failed) = run_cmd_outcome(&ctx, "gft", &[""]);
         assert_eq!(out, "Channel couldn't be created\n");
         assert!(failed, "C returns 1");
     }

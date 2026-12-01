@@ -61,18 +61,21 @@ in `server/tcp.rs::dispatch_message` does nothing but call `flow_ctrl_on()` /
 The event queue owns both rules that follow from the flag, so no
 monitor task has to test it:
 
-1. **Suspend.** `EventReader::recv`
-   (`crates/epics-base-rs/src/server/event_queue.rs`) suspends
-   on exactly C's `event_read` condition — `flowCtrlMode &&
-   nDuplicates == 0`, no drain pass in flight
-   (`QueInner::may_drain`). `spawn_monitor_sender`
-   (`server/monitor.rs:32`) simply awaits `recv` and has no pause
-   branch of its own; `flow_ctrl_off` wakes every suspended reader on
-   the circuit.
-2. **Coalesce.** A post arriving while the ring is short of room
-   replaces that monitor's *last* queued entry in place
-   (`overwrite_last`, `event_queue.rs:258-268`), leaving ring
-   occupancy and `nDuplicates` untouched.
+1. **Suspend.** The circuit's one monitor consumer,
+   `server/tcp.rs::run_circuit_monitors` (`run_event_task` on the
+   blocking backend), awaits `EventUser::poll_next`
+   (`crates/epics-base-rs/src/server/event_queue.rs`), C
+   `event_task`, which takes entries in ring order across every
+   monitor on the circuit. It suspends on exactly C's `event_read`
+   condition — `flowCtrlMode && nDuplicates == 0`, no drain pass in
+   flight (`QueInner::may_drain`) — so the consumer has no pause branch
+   of its own; `flow_ctrl_off` wakes every suspended reader on the
+   circuit.
+2. **Coalesce.** `EventSink::post`, C `db_queue_event_log`, replaces
+   the monitor's *last* queued entry in place when it already has one
+   queued and the queue is in flow control or within `EVENTSPERQUE`
+   of full, leaving ring occupancy and `nDuplicates` untouched;
+   otherwise it appends.
 
 So EVENTS_OFF stops writes to the TCP socket without losing state, and
 on EVENTS_ON the client receives the queued **backlog** — each earlier
@@ -81,37 +84,27 @@ monitor collapsed to the latest value. It is not a latest-value-only
 resume; that was the pre-R8-21 / R8-22 behaviour, replaced by
 `f057dc49` and `c45e60a8`.
 
-## Layer 2 — Per-subscription queue + coalesce slot
+## Layer 2 — Bounded monitor queues
 
 CA has no on-wire contract for "the server's per-subscription queue
 overflowed" — that's an internal property of each end. Both
-`epics-ca-rs` ends bound their per-subscription queues and use a
-coalesce slot for drop-oldest semantics.
+`epics-ca-rs` ends bound their monitor queues and, at the bound,
+replace the newest held value instead of growing.
 
 ### Client side
 
-`subscribe_with_deadband` (`client/mod.rs`) creates a bounded
-mpsc:
-
-```rust
-let queue_size = epics_base_rs::runtime::env::get("EPICS_CA_MONITOR_QUEUE")
-    .and_then(|s| s.parse::<usize>().ok())
-    .unwrap_or(256)
-    .max(8);
-let (callback_tx, callback_rx) = mpsc::channel(queue_size);
-```
+`CaChannel::subscribe_handle` (`client/mod.rs`) creates a bounded
+mpsc of `resolve_monitor_queue_size(EPICS_CA_MONITOR_QUEUE)` entries
+(default 256, floor `MIN_MONITOR_QUEUE_SIZE` = 10) and pairs it with a
+`CoalesceSlot` in a `Consumer::Handle`.
 
 When a `MonitorData` arrives, the coordinator calls
-`subscriptions.on_monitor_data(...)`. That decodes the payload to a
-`Snapshot` and does `try_send` (`subscription.rs:81`):
-
-```rust
-match rec.callback_tx.try_send(Ok(snapshot)) {
-    Ok(())                       => MonitorDeliveryOutcome::Queued,
-    Err(TrySendError::Full(_))   => MonitorDeliveryOutcome::Slotted,
-    Err(TrySendError::Closed(_)) => MonitorDeliveryOutcome::ConsumerGone,
-}
-```
+`SubscriptionRegistry::on_monitor_data`, which decodes the payload to
+a `Snapshot` and hands it to `Consumer::value`
+(`client/subscription.rs`). A paused subscription's value goes to the
+slot (`CoalesceSlot::route_value`); otherwise it is `try_send` to the
+channel: `Delivered` on success, `Slotted` when the channel is full,
+`ConsumerGone` when it is closed.
 
 A full queue puts the newest value in the coalesce slot, replacing the
 one there, as C `db_queue_event_log` replaces its last entry. A closed
@@ -124,46 +117,19 @@ in a tight loop.
 
 ### Server side
 
-Per-PV subscriptions use mpsc(64) plus a slot:
-
-```rust
-pub struct Subscriber {
-    pub sid: u32,
-    pub data_type: DbFieldType,
-    pub mask: u16,
-    pub tx: mpsc::Sender<MonitorEvent>,
-    pub coalesced: Arc<StdMutex<Option<MonitorEvent>>>,
-}
-```
-
-Producer (record processing → `notify_subscribers`):
-
-```rust
-match sub.tx.try_send(event.clone()) {
-    Ok(())  => {}                                      // queued
-    Err(_)  => {
-        if let Ok(mut slot) = sub.coalesced.lock() {
-            *slot = Some(event);                        // overwrite prior overflow
-        }
-    }
-}
-```
-
-Consumer (`spawn_monitor_sender`):
-
-```rust
-loop {
-    let next = if let Some(ev) = pv.pop_coalesced(sub_id).await {
-        Some(ev)               // drain coalesce slot first
-    } else {
-        rx.recv().await        // then the mpsc
-    };
-    // ... encode + write ...
-}
-```
-
-The same pattern applies to `RecordInstance::pop_coalesced` and the
-inline RecordField task in `tcp.rs:817`.
+Each circuit has one event user (`EventUser`, C `event_user`) and its
+ring (`EvQue`, C `event_que`); a monitor attaches to it, and the PV or
+record holds the producer half as `Subscriber::sink`, an `EventSink`.
+`notify_subscribers` posts through the sink (`EventSink::post` and its
+`post_in` / `post_parts` forms), the only way into the ring, and the
+circuit's consumer (`run_circuit_monitors`, or `run_event_task` on the
+blocking backend) is the only way out. The ring is bounded by
+construction: each attached monitor reserves `EVENT_ENTRIES` slots,
+and once ring space falls to `EVENTSPERQUE`
+(`EPICS_CAS_MAX_EVENTS_PER_CHAN`) a post replaces the monitor's last
+queued entry instead of appending. A `LogKind::Ref` monitor (a field C
+does not copy into the queue) queues at most one entry, which reads
+the field at delivery.
 
 This guarantees the **most recent value is always delivered**, even
 under sustained producer overload, at the cost of intermediate values
@@ -174,14 +140,15 @@ being dropped.
 Distinct from the EVENTS flow control above: the client transport
 also caps its outgoing TCP write queue.
 
-`client/transport.rs`:
+`client/transport.rs::send_frame`, with the threshold in
+`client/types.rs`:
 
 ```rust
-const SEND_BACKPRESSURE_FRAMES: usize = 4096;
+pub(crate) const SEND_BACKPRESSURE_FRAMES: usize = 4096;
 
-if pending_frames >= SEND_BACKPRESSURE_FRAMES {
-    eprintln!("CA: {server_addr}: send buffer stalled, closing");
-    // drop the connection — let the coordinator retry from scratch
+if pending >= SEND_BACKPRESSURE_FRAMES {
+    stderr_println!("CA: {server_addr}: send buffer stalled ({pending} frames pending), closing");
+    // close::retire the circuit — the coordinator retries from scratch
 }
 ```
 
@@ -191,9 +158,15 @@ write task is stalled (TCP write stuck) and we close the connection
 rather than letting the queue grow without bound. This matches libca
 `flushBlockThreshold` semantics.
 
-The write loop also wraps `writer.write_all` in a 10-second timeout
-(`SEND_TIMEOUT = 2 × ECHO_TIMEOUT_SECS`). If a TCP write hangs that
-long, the connection is declared dead.
+Each batch the write loop sends goes through `send_on_circuit`, which
+carries the `EPICS_CA_CONN_TMO` send watchdog (C `tcpSendWatchdog`). A
+stalled write does not end the circuit: on expiry the data circuit's
+`CircuitSendWatch` either restarts the watchdog while the read side is
+mid-message, or marks the circuit unresponsive (`UnresponsiveGate`,
+`TransportEvent::CircuitUnresponsive`) and waits, keeping the batch
+and resuming from the byte it stopped at. Only the read-side echo
+watchdog declares the circuit dead; a 0-byte write or a socket error
+ends it at once.
 
 ## Producer rate limiting (search engine bucket ring)
 
@@ -226,12 +199,12 @@ unresponsive ends can pin resources:
 |-------|----------|---------|
 | Client TCP | echo idle timeout | 30 s (`EPICS_CA_CONN_TMO`) |
 | Client TCP | echo response timeout | 5 s |
-| Client TCP | send watchdog | 10 s (2 × echo) |
+| Client TCP | send watchdog (marks unresponsive, does not close) | 30 s (`EPICS_CA_CONN_TMO`) |
 | Server TCP | inactivity timeout | 600 s (`EPICS_CAS_INACTIVITY_TMO`; 0 disables) |
 | Server TCP | OS keepalive | 15 s idle / 5 s probe |
 | Beacon monitor | re-register interval | 5 min |
 
-When any watchdog fires, the affected connection is closed, which
+When any other watchdog fires, the affected connection is closed, which
 funnels into the disconnect → re-search → reconnect path documented
 in [`05-state-machines.md`](05-state-machines.md).
 

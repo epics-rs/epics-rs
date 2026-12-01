@@ -342,8 +342,8 @@ For an existing C-based facility:
   prefers SAN dNSName, then SAN URI, then CN, falls back to SHA-256
   fingerprint
 - Server transport stream wrapping: ✅ complete — `handle_client<S>`
-  generic over the stream, all helpers + `monitor::spawn_monitor_sender<W>`
-  generic over the writer
+  generic over the stream; monitor updates reach it through the
+  circuit's `Outbox`, so `run_circuit_monitors` has no stream type
 - mTLS identity → ACF: ✅ complete — `run_tcp_listener` extracts the
   client cert after handshake and passes the derived identity as
   `initial_hostname`, taking precedence over `peer.ip()`

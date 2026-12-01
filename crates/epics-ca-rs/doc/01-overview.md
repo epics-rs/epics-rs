@@ -15,7 +15,7 @@ crates/epics-ca-rs/
 │   ├── repeater.rs         CA repeater daemon + ensure_repeater client helper
 │   ├── client/
 │   │   ├── mod.rs          CaClient, CaChannel, MonitorHandle, coordinator loop
-│   │   ├── search.rs       UDP search engine (AIMD, RTT, penalty, nameserver TCP)
+│   │   ├── search.rs       UDP search engine (bucket ring, penalty, nameserver TCP)
 │   │   ├── transport.rs    per-server TCP I/O, echo heartbeat, keepalive
 │   │   ├── subscription.rs SubscriptionRegistry, monitor coalescing
 │   │   ├── beacon_monitor.rs
@@ -27,7 +27,7 @@ crates/epics-ca-rs/
 │   │   ├── tcp.rs          TCP listener, per-client dispatch loop
 │   │   ├── udp.rs          UDP search responder (one task per interface)
 │   │   ├── beacon.rs       Beacon emitter (multi-NIC fan-out)
-│   │   ├── monitor.rs      FlowControlGate + spawn_monitor_sender
+│   │   ├── monitor.rs      monitor framing (deliver_monitor_event, send_event)
 │   │   ├── addr_list.rs    EPICS_CAS_* parsing, broadcast discovery
 │   │   └── ioc_app.rs      Re-export shim for ioc_app::IocApplication
 │   └── bin/
@@ -90,7 +90,7 @@ channel.
 | Task | Source | Responsibility |
 |------|--------|----------------|
 | coordinator | `client/mod.rs::run_coordinator` | Owns the `HashMap<cid, ChannelInner>`. Routes `CoordRequest` → search/transport. Handles all `TransportEvent`. Drives reconnect on disconnect. |
-| search engine | `client/search.rs::run_search_engine` | UDP socket, AIMD send budget, per-server RTT estimator, penalty box, optional TCP nameserver fan-out. |
+| search engine | `client/search.rs::run_search_engine` | UDP socket, 30-bucket search ring with beacon fast-tick, penalty box and circuit breaker, optional TCP nameserver fan-out. |
 | transport mgr | `client/transport.rs::run_transport_manager` | Maintains a TCP connection per server address. Each connection has its own read/write task pair, echo heartbeat, keepalive, send watchdog. |
 | beacon monitor | `client/beacon_monitor.rs::run_beacon_monitor` | Registers with the local CA repeater, parses incoming beacons, raises anomaly events to the coordinator. |
 
@@ -133,7 +133,7 @@ The server is built around the same Tokio task model:
    │ per-client task        │
    │ handle_client()        │
    │ ClientState (channels, │
-   │ subs, flow_control)    │
+   │ subs, event_user)      │
    └────────────────────────┘
 ```
 
@@ -144,8 +144,8 @@ The server is built around the same Tokio task model:
 | TCP listener | `server/tcp.rs::run_tcp_listener` | Accepts new clients, sets keepalive (15s/5s) on accepted sockets, spawns one `handle_client` task per connection, broadcasts `ServerConnectionEvent::Connected/Disconnected`. |
 | Per-client | `server/tcp.rs::handle_client` | Owns one client's `ClientState`. Reads framed CA messages, dispatches to per-opcode handlers, enforces inactivity timeout + max-channel/max-subs caps. |
 | UDP responder | `server/udp.rs::run_udp_search_responder` | Spawns one bound socket per interface in `EPICS_CAS_INTF_ADDR_LIST`. Replies to `CA_PROTO_SEARCH`, sends `CA_PROTO_NOT_FOUND` when `CA_DO_REPLY` is requested and PV is missing. |
-| Beacon emitter | `server/beacon.rs::run_beacon_emitter` | Sends `CA_PROTO_RSRV_IS_UP` to every destination in `EPICS_CAS_BEACON_ADDR_LIST` ∪ auto-discovered NIC broadcasts. Exponential 20ms→`EPICS_CAS_BEACON_PERIOD` ramp. Resets on accept/disconnect. |
-| Monitor sender | `server/monitor.rs::spawn_monitor_sender` | Per-subscription forwarder: drains coalesce slot first, then mpsc, encodes DBR, writes EVENT_ADD response. |
+| Beacon emitter | `server/beacon.rs::run_beacon_emitter` | Sends `CA_PROTO_RSRV_IS_UP` to every destination in `EPICS_CAS_BEACON_ADDR_LIST` ∪ auto-discovered NIC broadcasts. Exponential 20ms→`EPICS_CAS_BEACON_PERIOD` ramp. Resets only on `CaServer::trigger_beacon_anomaly`. |
+| Monitor consumer | `server/tcp.rs::run_circuit_monitors` | One per circuit, C `event_task`: drains the circuit's event queue (`EventUser::poll_next`) in post order and frames each update as an EVENT_ADD response into the outbox. |
 
 ### Per-client state (`ClientState`)
 
@@ -159,7 +159,7 @@ struct ClientState {
     acf:            Arc<Option<AccessSecurityConfig>>,
     tcp_port:       u16,
     minor:          CircuitMinor,  // read as each frame is built
-    flow_control:   Arc<FlowControlGate>,
+    event_user:     Arc<EventUser>,  // the circuit's event queue, C client->evuser
 }
 ```
 

@@ -152,21 +152,29 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 The search engine combines several layered policies:
 
-1. **Per-channel exponential backoff lanes** — each channel sits at
-   `lane_index ∈ [0, ∞)`. `lane_period(i) = base_rtte << i` clamped to
-   `EPICS_CA_MAX_SEARCH_PERIOD` (default 300s, min 60s). Lane increases
-   on every send.
-2. **AIMD send budget** — `frames_per_try` starts high (50), AIMD
-   evaluates each 1-second window (`AIMD_WINDOW`):
-   - response rate >50% → +1 frame_per_try (additive increase)
-   - response rate <10% → frame_per_try=1 (multiplicative decrease)
-3. **Per-path RTT estimator** — Jacobson/Karels (RFC 6298) per
-   destination. Used to size the lane base period. Floor at 32 ms
-   (`MIN_RTT`).
-4. **Penalty box** — after a failed TCP `CreateChannel`, the server
-   address is in penalty for `PENALTY_DURATION` (30 s). Search
-   responses from penalised servers are ignored so the channel can
-   find another server.
+1. **Bucket ring** — pending searches sit in a ring of
+   `N_SEARCH_BUCKETS` (30) buckets, after pvxs `tickSearch`. `placement`
+   puts an `Initial` or `BeaconAnomaly` search one bucket ahead of
+   `current_bucket`, a `Reconnect` in the current bucket, and a
+   `Refused` one in `Slot::Governed`, which the disconnect governor
+   releases as `Initial` every `DISCONNECT_GOVERNOR_PERIOD` (10 s,
+   `release_governed`).
+2. **Retry cadence** — each fire bumps the search's `attempt` and
+   `cascade_smoothed_next` moves it `min(attempt, 30)` buckets ahead,
+   deferring to the following bucket when the chosen one holds more
+   than 100 entries more. The tick is `normal_tick_for`:
+   `EPICS_CA_MAX_SEARCH_PERIOD / 30` (default 300 s → 10 s, floor
+   `MIN_NORMAL_TICK` 2 s). This replaces libca's per-channel RTT
+   ladder; the design note on `normal_tick_for` gives the trade.
+3. **Beacon poke** — `SearchEngineState::poke` (and a `BeaconAnomaly`
+   for an already-pending cid in `handle_request`) resets `attempt` and
+   runs one ring at `FAST_TICK` (200 ms), so every pending search
+   retries within about 6 s without moving buckets.
+4. **Penalty box and breaker** — after a failed TCP `CreateChannel`,
+   the server address is in penalty for `PENALTY_DURATION` (30 s);
+   repeated failures trip its `CircuitBreakerRegistry` entry open with
+   a doubling cooldown. `handle_search_response` ignores replies from a
+   penalised or blocking server so the channel can find another one.
 5. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
    server echoes. libca scores search RTT with the echo; this client
@@ -175,33 +183,46 @@ The search engine combines several layered policies:
 
 ### Send loop
 
-`send_due_searches` (`search.rs:627`) collects all channels whose
-`next_deadline <= now`, builds one or more UDP datagrams under
-`MAX_UDP_SEND` (1024 B), and sends to:
+`run_engine`'s tick calls `process_bucket`, which expires penalties,
+takes the cids in `buckets[current_bucket]`, reschedules each via
+`cascade_smoothed_next`, advances `current_bucket` and hands the cids
+to `fire_searches`. A new `Initial` search does not wait for its
+bucket: `handle_request` places it and `run_engine` fires it at once.
 
-- Every entry in `addr_list` (UDP)
-- Every TCP nameserver connection (one mpsc per connection,
-  forwarded to long-lived TCP task)
+`fire_searches` packs SEARCH payloads behind one VERSION header per
+datagram under `MAX_UDP_SEND` (1024 B; an oversized payload goes
+alone), bumps the cid's `CaChannel::search_attempts` counter, and
+sends each datagram to:
 
-`finalize_due_searches` advances each sent channel's `lane_index`,
-reschedules to `now + lane_period(...)` (with optional fast-rescan
-clamp during the 5-second window after a beacon anomaly).
+- Every `EPICS_CA_ADDR_LIST` destination (`SearchTransport::fanout`,
+  per-interface for the limited broadcast and multicast)
+- Every TCP nameserver connection, through a bounded mpsc per
+  connection (`ns_try_send`; a full queue drops the frame and counts
+  it in `ca_client_nameserver_queue_drops_total`)
 
 ### Nameserver connections (P4)
 
-When `EPICS_CA_NAME_SERVERS` is set, `run_search_engine` spawns one
-task per nameserver. Each task:
+When `EPICS_CA_NAME_SERVERS` is set, `run_engine` spawns one
+`run_nameserver_connection` task per entry, each with an mpsc of
+`EPICS_CA_NAMESERVER_QUEUE_DEPTH` frames (default 256, minimum 8).
+Each task:
 
-1. Opens TCP with 5 s connect timeout, exponential 1→30 s backoff on
-   failure
-2. Sends VERSION + HOST_NAME + CLIENT_NAME handshake
+1. Re-resolves the entry's hostname, dials it with
+   `transport::dial_ca`, and after a failed dial or a retired circuit
+   waits `EPICS_CA_CONN_TMO` before the next attempt, as libca
+   `tcpRecvThread::connect` does
+2. Sends the VERSION, CLIENT_NAME, HOST_NAME handshake
 3. Receives outgoing search bytes via mpsc, writes them to TCP
 4. Reads incoming bytes, forwards them via `tcp_response_tx` to the
    main search loop where the same `handle_udp_response` parser
    processes them
-5. Sends an ECHO every 60 s of idle to keep the connection warm
+5. Retires the circuit through the data circuit's
+   `transport::CircuitWatchdog`: an ECHO after `EPICS_CA_CONN_TMO` of
+   silence, and retirement if it goes unanswered for
+   `ECHO_TIMEOUT_SECS`
 
-Source: `search.rs::run_nameserver_connection`.
+Source: `search.rs::run_nameserver_connection` and
+`search.rs::serve_nameserver_circuit`.
 
 ## Transport manager (`transport.rs`)
 

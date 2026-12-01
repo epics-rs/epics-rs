@@ -25,21 +25,24 @@ contexts:
 - **IOC startup**, before any worker thread exists. Setting defaults
   via `runtime::env::set_default` happens on the main thread before
   `tokio::main` starts the runtime.
-- **The IOC shell** (`iocsh::cmd_epicsenvset`), which is a single
-  reader-writer thread interacting with the user.
+- **The IOC shell** (`epicsEnvSet`, `iocsh::commands::cmd_epics_env_set`),
+  which is a single reader-writer thread interacting with the user.
 
 Every call site:
 
-| File | Line(s) | Context |
-|------|---------|---------|
-| `epics-base-rs/src/runtime/env.rs:31` | `set_default` helper | Single-thread startup |
-| `epics-base-rs/src/runtime/net.rs:44…68` | port test helpers | `#[cfg(test)]` only |
-| `epics-base-rs/src/runtime/env.rs:60…113` | env unit tests | `#[cfg(test)]` only |
-| `epics-base-rs/src/server/iocsh/commands.rs:663` | `epicsEnvSet` | Single shell thread |
-| `epics-base-rs/src/server/iocsh/registry.rs:530…535` | registry tests | `#[cfg(test)]` only |
+| Site | What | Context |
+|------|------|---------|
+| `epics-libcom-rs/src/runtime/env.rs::set_default` | startup default helper | Single-thread startup |
+| `epics-libcom-rs/src/runtime/net.rs::tests` | port tests | `#[cfg(test)]` only |
+| `epics-libcom-rs/src/runtime/env.rs::tests` | env unit tests | `#[cfg(test)]` only |
+| `epics-libcom-rs/src/runtime/env.rs::set` | `epicsEnvSet`, called from `cmd_epics_env_set` | Single shell thread |
 
-Test code is run serially (cargo test default) so the unsafety doesn't
-materialize. Production uses are documented and fenced to startup /
+The runtime lives in `epics-libcom-rs` and is re-exported as
+`epics_base_rs::runtime`. The registry tests no longer set the
+environment.
+
+Tests that mutate the environment are `#[serial(epics_env)]`, so the
+unsafety doesn't materialize. Production uses are documented and fenced to startup /
 shell.
 
 The risk we accept: a future contributor adding a `set_var` call
@@ -50,35 +53,23 @@ new direct `std::env::set_var` calls in non-test code.
 
 ## Category 2 — Raw FD borrow for socket-option tweaks
 
-`epics-ca-rs/src/client/search.rs:262` (and analogous sites): we
-construct a `BorrowedFd` from a `tokio::net::UdpSocket`'s raw fd so we
-can pass it to `socket2::SockRef`. The unsafety is that the borrowed
-fd must not outlive the owning socket.
-
-Invariant: in every site, the borrowed fd is consumed inside a `{ … }`
-block whose scope ends well before the owning socket is dropped. The
-sites are simple enough that visual review suffices; we don't store or
-return the borrow.
+`epics-ca-rs` no longer borrows a raw fd for socket options in
+production: those sites take `socket2::SockRef::from(&socket)` through
+`AsFd`, which is safe. The remaining `BorrowedFd::borrow_raw` calls
+are `epics-libcom-rs/src/runtime/socket.rs::sys::OwnedFd::as_fd`
+(the fd stays open until the `OwnedFd` drops, which the borrow cannot
+outlive) and the Linux test helper
+`client/transport.rs::circuit_keepalive_tests::keepalive_of`, which
+issues only getsockname/getpeername/getsockopt on fds it finds in
+`/proc/self/fd`. The unsafety is that the borrowed fd must not outlive
+the owning socket; neither site stores or returns the borrow.
 
 ## Category 3 — `unsafe impl Send` + raw pointer Drop guard in record processing
 
-`epics-base-rs/src/server/record/record_instance.rs:1153–1162` defines
-a `ProcessGuard` carrying `*const AtomicBool` so a `?` early return
-still resets the per-record `processing` flag. Two distinct unsafety
-points:
-
-1. **`unsafe impl Send for ProcessGuard`**: raw pointers aren't
-   automatically `Send`, but `AtomicBool` is, and the pointer never
-   escapes the function. Documented at the impl.
-2. **`unsafe { &*self.0 }`**: dereferences the pointer in `Drop`.
-   Justified by the lifetime of the parent `RecordInstance` strictly
-   outliving the guard (the record sits inside an
-   `Arc<parking_lot::RwLock<RecordInstance>>` for the duration of the call).
-
-Both blocks have SAFETY comments since this audit. There's no easy
-way to express the lifetime relationship purely in safe Rust without
-either splitting the struct or reorganising the borrow flow; the raw
-pointer is the contained workaround.
+Gone. `ProcessGuard` lived in
+`epics-base-rs/src/server/record/record_instance.rs` and was deleted
+with `RecordInstance::process_local` (5b36da4b79); no raw-pointer
+guard remains in record processing.
 
 ## Out-of-scope third-party `unsafe`
 

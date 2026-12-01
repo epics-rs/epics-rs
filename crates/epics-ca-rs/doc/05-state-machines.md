@@ -57,59 +57,56 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 
 ### Reconnection backoff
 
-`handle_disconnect` (`client/mod.rs`):
-
-```
-sustained = (now - last_connected_at) > 30s
-if sustained:
-    reconnect_count = 0
-else:
-    reconnect_count += 1
-initial_lane = clamp(reconnect_count, 1, 8)
-SearchRequest::Schedule { ..., initial_lane }
-```
-
-The search engine uses `lane_period(lane) = base_rtte << lane`, capped
-at `EPICS_CA_MAX_SEARCH_PERIOD`. Jitter of 0..50% of the period is
-applied so a fleet of clients reconnecting after a server restart
-doesn't dogpile.
-
-This matches the C `disconnectGovernorTimer` policy.
+`handle_disconnect` (`client/mod.rs`) sends every channel of the lost
+circuit back to search through `schedule_reconnect` as
+`SearchRequest::Schedule { reason: SearchReason::Reconnect }`.
+`schedule_reconnect` still counts short-lived connections in
+`ChannelInner::reconnect_count`, but the search engine does not read
+it: `placement` puts a `Reconnect` search in the current bucket, after
+pvxs `Channel::disconnect` with no holdoff, and its retries then
+follow `cascade_smoothed_next` like any other search. Only a
+`Refused` search (a create reply with a bad native type) waits on the
+disconnect governor (`Slot::Governed`, released every
+`DISCONNECT_GOVERNOR_PERIOD`).
 
 ## Search lifecycle
 
 ```
               ┌──────────────────────┐
-              │  Schedule (initial)  │
+              │  Schedule (reason)   │
               └──────────┬───────────┘
-                         │ inserted with lane_index=initial_lane
+                         │ placement → bucket (Initial also
+                         │ fires at once via fire_searches)
                          ▼
               ┌──────────────────────┐
-              │  in deadline_set     │◀──┐
+              │  buckets[slot]       │◀──┐
               └──────────┬───────────┘   │ no response
-                         │               │ → lane_index += 1
-                         │ deadline      │ → reschedule
-                         ▼               │
+                         │               │ → attempt += 1
+                         │ tick reaches  │ → cascade_smoothed_next
+                         ▼  the bucket   │
               ┌──────────────────────┐   │
-              │  send_due_searches   │───┘
+              │  process_bucket →    │───┘
+              │  fire_searches       │
               │   (UDP+nameserver)   │
               └──────────┬───────────┘
                          │
                          │ SEARCH response
                          ▼
               ┌──────────────────────┐
-              │  remove_channel      │ → emit Found
+              │handle_search_response│ → emit Found
               └──────────────────────┘
 ```
 
 Sources:
-- Initial: `mod.rs::create_channel` →
-  `SearchRequest::Schedule { initial_lane: 0 }`
-- Reconnect: `handle_disconnect` →
-  `SearchRequest::Schedule { initial_lane: 1..8 }`
-- Beacon anomaly: `ForceRescanServer` →
-  `SearchRequest::Schedule { initial_lane: 0, reason: BeaconAnomaly }`
-  (also enables a 5-second fast-rescan window)
+- Initial: `CaClient::create_channel_expanded` →
+  `SearchRequest::Schedule { reason: Initial }`
+- Reconnect: `handle_disconnect` / `requeue_create` →
+  `schedule_reconnect` → `SearchRequest::Schedule { reason: Reconnect }`
+- Beacon anomaly: `CoordRequest::ForceRescanServer` →
+  `SearchRequest::Schedule { reason: BeaconAnomaly }` for every
+  disconnected or searching channel; this runs one ring at `FAST_TICK`
+  (`SearchEngineState::poke`), so every pending search retries within
+  about 6 s
 
 ## Connect sequence (client + server, success path)
 
@@ -201,39 +198,40 @@ ch.subscribe()
    │ if connected: TransportCommand::Subscribe
    │ else: needs_restore=true (will be sent after reconnect)
    ▼
-EVENT_ADD(sid, dbr, n, sub_id, mask) ──▶ alloc spawn_monitor_sender
-                                         pv.add_subscriber → mpsc(64)+slot
-                                         send initial snapshot
-EVENT_ADD(ECA_NORMAL, payload)     ◀──── (initial)
+EVENT_ADD(sid, dbr, n, sub_id, mask) ──▶ on_event_add
+                                         register_subscription: attach to
+                                         the circuit's EventUser, post the
+                                         initial snapshot
+EVENT_ADD(ECA_NORMAL, payload)     ◀──── (initial, run_circuit_monitors)
    │
    │ ... time passes ...                  pv.set(...) → notify_subscribers
+                                         → EventSink::post
 EVENT_ADD(ECA_NORMAL, payload)     ◀──── (per change)
 
 ch.unsubscribe (drop MonitorHandle)
    │
    ▼ CoordRequest::Unsubscribe
    ▼ TransportCommand::Unsubscribe
-EVENT_CANCEL(sid, sub_id)          ────▶ remove subscription
-EVENT_ADD(count=0)                  ◀──── (final reply per spec)
+EVENT_CANCEL(sid, sub_id)          ────▶ cancel_subscription_reply
+EVENT_ADD(empty payload)            ◀──── (stored EVENT_ADD header echoed)
 ```
 
 ### Coalescing under load
 
 If the producer (record processing) outpaces the consumer (TCP write),
-events queue in mpsc(64). When that fills, libca-style "drop-oldest,
-keep-newest" semantics kick in:
+the circuit's event ring fills. Each monitor reserves `EVENT_ENTRIES`
+slots, and once free space falls to `EVENTSPERQUE` a post replaces
+the monitor's last queued entry instead of appending:
 
 ```
-producer notify_subscribers:
-    match sub.tx.try_send(event):
-        Ok(_)  → done
-        Full(_)→ *sub.coalesced.lock() = Some(event)   // overwrites prior overflow
+producer notify_subscribers → EventSink::post:
+    if monitor has an entry queued && (flow control on || space <= EVENTSPERQUE):
+        replace that entry in place
+    else:
+        append
 
-consumer spawn_monitor_sender:
-    loop:
-        if let Some(ev) = pv.pop_coalesced(sub_id).await:
-            send(ev); continue
-        rx.recv().await | send
+consumer run_circuit_monitors (run_event_task on the blocking backend):
+    loop: EventUser::poll_next → frame → outbox
 ```
 
 This guarantees the **most recent value is always delivered**, at the
@@ -241,25 +239,20 @@ cost of intermediate values being dropped under sustained overload.
 
 ## EVENTS_OFF / EVENTS_ON (TCP-level flow control)
 
-Both client and server participate. Trigger conditions on the client:
+Both client and server participate. The client keys on OS socket-buffer
+occupancy, as libca does (`tcpiiu.cpp:543-572`): after each received
+frame `client/transport.rs::read_loop` checks for bytes still pending in
+the socket. Pending bytes raise `contig_recv_msg_count`, and reaching
+`protocol::max_contiguous_frames()` sends `EVENTS_OFF`; a clean socket
+resets the count and, if flow control is on, sends `EVENTS_ON` at once.
+Application backlog never counts.
 
-```
-flow_control[server_addr].outstanding >= FLOW_CONTROL_OFF_THRESHOLD (10)
-    → send EVENTS_OFF
-flow_control[server_addr].outstanding <= FLOW_CONTROL_ON_THRESHOLD (5)
-    → send EVENTS_ON
-```
-
-The "outstanding" count is per server, summed across all subscriptions
-on that server. Incremented when a `MonitorData` is delivered to the
-application, decremented when the user calls `MonitorHandle::recv`
-(via `CoordRequest::MonitorConsumed`).
-
-On the server, `EVENTS_OFF` calls `FlowControlGate::pause()`. While
-paused, the per-subscription `spawn_monitor_sender` task keeps
-draining its mpsc but coalesces every event into the most recent
-(`coalesce_while_paused`). On `EVENTS_ON` (`resume()`), the most
-recent value is delivered.
+On the server, `EVENTS_OFF` calls `flow_ctrl_on()` on the circuit's
+`EventUser`. While it is on, `EventUser::poll_next` suspends the
+circuit's consumer, and a post replaces its monitor's last queued
+entry when it has one. `EVENTS_ON` (`flow_ctrl_off()`) wakes the consumer, which sends
+the queued backlog, the last entry per monitor carrying the newest
+value.
 
 The combined effect: under EVENTS_OFF the server's TCP write rate goes
 to zero, but no events are lost from the perspective of "the next

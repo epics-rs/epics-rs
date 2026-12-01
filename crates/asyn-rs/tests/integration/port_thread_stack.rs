@@ -103,6 +103,10 @@ fn the_port_thread_takes_register_port_s_stack_size() {
 /// request runs on its caller there, so the probe is submitted.
 #[test]
 fn a_synchronous_port_s_stack_size_is_not_read() {
+    // glibc may serve the 1 MiB request from another test's freed 2 MiB stack.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let stack = Arc::new(AtomicUsize::new(0));
     let device = Device {
         base: PortDriverBase::new(

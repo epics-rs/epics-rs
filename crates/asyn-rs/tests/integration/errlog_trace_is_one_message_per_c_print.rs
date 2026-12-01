@@ -8,6 +8,11 @@ use epics_libcom_rs::runtime::log::{DEFAULT_MAX_MSG_SIZE, ErrlogCapture, eltc};
 
 #[test]
 fn an_errlog_trace_is_one_errlog_message_per_c_print() {
+    // eltc is the process's, and the capture hears every errlog message of
+    // the process while it must hold exactly this test's.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     eltc(false);
     let errlog = ErrlogCapture::start();
 

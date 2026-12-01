@@ -6888,6 +6888,11 @@ mod tests {
         use epics_base_rs::server::records::waveform::WaveformRecord;
         use epics_base_rs::types::DbFieldType;
 
+        // The errlog buffer is the process's, and a full one drops this
+        // test's line.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
@@ -6928,6 +6933,11 @@ mod tests {
         use epics_base_rs::server::records::waveform::WaveformRecord;
         use epics_base_rs::types::DbFieldType;
 
+        // The errlog buffer is the process's, and a full one drops this
+        // test's lines.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();

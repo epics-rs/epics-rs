@@ -9,6 +9,11 @@ use epics_libcom_rs::runtime::log::{
 
 #[test]
 fn a_non_utf8_device_byte_reaches_the_errlog_console_unchanged() {
+    // The errlog console and eltc are the process's: another test moving
+    // either between the set and the flush sends this test's lines elsewhere.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("errlog-console-{}", std::process::id()));
     errlog_set_console(std::fs::File::create(&path).unwrap());

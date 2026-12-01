@@ -46,7 +46,7 @@ use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessChannel,
-    InProcessEvents, InProcessSubscription, IssuedGet, PutCompletion, PvDatabase,
+    InProcessEvents, IssuedGet, PutCompletion, PvDatabase,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -571,8 +571,14 @@ impl Network {
 struct InProcess {
     chan: InProcessChannel,
     ctx: CaClientContext,
-    monitor: Mutex<Option<InProcessSubscription>>,
+    monitor: Mutex<Option<HeldSubscription>>,
 }
+
+/// An `InProcessSubscription`, held only for its drop. Erased so that a
+/// `Program`'s `Send`/`Sync`, which reaches it through every `PvVar`, stops
+/// here instead of walking the event queue's types past rustc's recursion
+/// limit.
+type HeldSubscription = Box<dyn Send>;
 
 impl InProcess {
     /// `dbChannelIO::subscribe` for monitor `m`, kept unless a monitor-off
@@ -587,9 +593,9 @@ impl InProcess {
             .subscribe(type_to_ca(ty), count, mask, move |snapshot| {
                 m.deliver(&handler, &snapshot)
             });
-        let unused = match sub {
-            Ok(sub) if shared.state.lock().monitor == monid => slot.replace(sub),
-            Ok(sub) => Some(sub),
+        let unused: Option<HeldSubscription> = match sub {
+            Ok(sub) if shared.state.lock().monitor == monid => slot.replace(Box::new(sub)),
+            Ok(sub) => Some(Box::new(sub)),
             Err(e) => {
                 subscribe_refused(shared, monid, &e);
                 None
@@ -1133,6 +1139,8 @@ pub fn pv_time_get_current_double() -> f64 {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
+
+    use epics_base_rs::server::database::InProcessSubscription;
 
     use super::*;
     use crate::own_errlog::OwnErrlog;

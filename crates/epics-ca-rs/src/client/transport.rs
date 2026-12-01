@@ -1517,8 +1517,7 @@ fn recv_queue_probe_for<S>(_sock: &S) -> OsRecvQueueProbe {
 /// C `cac.cpp:188-194` parses CONN_TMO as `double`. At R7.0.10 it
 /// falls back to the default (30 s) only when the fetch itself fails;
 /// the `<= 0.0` and non-finite arms are `a8180003e`, after the tag,
-/// and they are what this port matches (see
-/// [`resolve_connection_timeout`]). Pre-fix Rust used
+/// and they are what this port matches. Pre-fix Rust used
 /// `.max(1.0) as u64` which (a) rounded
 /// any positive sub-second value up to 1 s (`0.5` → 1) instead of
 /// honouring it verbatim, (b) truncated fractional seconds via
@@ -1532,25 +1531,11 @@ fn recv_queue_probe_for<S>(_sock: &S) -> OsRecvQueueProbe {
 /// failure, and the conversion is the saturating one — a huge finite
 /// value is `FAR_FUTURE`, not a panic.
 ///
-/// Resolved once per process and read only by the engines' entry points
-/// (`run_transport_manager`, `search::run_search_engine`), which hand it to
-/// every circuit they open as `conn_tmo`, as C's circuits read
-/// `cac::connTMO` (`cac.cpp:188-194`) rather than `getenv`.
-/// [`prime_connection_timeout`] does the resolution at client construction,
-/// where C does it.
-pub(crate) fn connection_timeout() -> Duration {
-    static RESOLVED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(resolve_connection_timeout)
-}
-
-/// Resolve `EPICS_CA_CONN_TMO` now, so its diagnostic lands at context
-/// creation (C `cac.cpp:188-194`) rather than on the first circuit.
-pub(crate) fn prime_connection_timeout() {
-    let _ = connection_timeout();
-}
-
-/// The uncached resolution behind [`connection_timeout`].
-fn resolve_connection_timeout() -> Duration {
+/// Resolved once per client, by `CaClient::new_with_config`, which hands it
+/// to both engines (`run_transport_manager`, `search::run_search_engine`) and
+/// through them to every circuit as `conn_tmo` — C's `cac::cac` reads it into
+/// the context's `connTMO` (`cac.cpp:188-194`), and its circuits read that.
+pub(crate) fn resolve_connection_timeout() -> Duration {
     use epics_base_rs::runtime::env_table::EPICS_CA_CONN_TMO;
     // C `CA_CONN_VERIFY_PERIOD` (`cac.cpp:190`) is a hand-copy of the table's
     // "30.0"; here the number has one home.
@@ -1596,16 +1581,13 @@ pub(super) const TEST_CONN_TMO: Duration = Duration::from_secs(30);
 /// Cap on the client-side TLS handshake, `EPICS_CA_TLS_HANDSHAKE_TMO`
 /// (port-specific; libca has no TLS). Floored at 1 s, default 10 s.
 ///
-/// Resolved once per process, like every other env-derived duration here.
+/// Resolved once per client, with [`resolve_connection_timeout`].
 #[cfg(feature = "experimental-rust-tls")]
-fn tls_handshake_timeout() -> Duration {
-    static RESOLVED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(|| {
-        crate::estdlib::env_double("EPICS_CA_TLS_HANDSHAKE_TMO")
-            .ok()
-            .map(|v| crate::estdlib::duration_from_secs(v.max(1.0)))
-            .unwrap_or(Duration::from_secs(10))
-    })
+pub(crate) fn resolve_tls_handshake_timeout() -> Duration {
+    crate::estdlib::env_double("EPICS_CA_TLS_HANDSHAKE_TMO")
+        .ok()
+        .map(|v| crate::estdlib::duration_from_secs(v.max(1.0)))
+        .unwrap_or(Duration::from_secs(10))
 }
 
 struct ServerConnection {
@@ -1905,8 +1887,10 @@ pub(crate) async fn run_transport_manager(
     // peer; falls back to tls_server_name (the global override), then
     // the IP literal.
     #[cfg(feature = "experimental-rust-tls")] sni_overrides: std::sync::Arc<super::SniOverrides>,
+    // The client's `EPICS_CA_CONN_TMO`, from [`resolve_connection_timeout`].
+    conn_tmo: Duration,
+    #[cfg(feature = "experimental-rust-tls")] tls_handshake_tmo: Duration,
 ) {
-    let conn_tmo = connection_timeout();
     // circuits are keyed by `(SocketAddr, priority)`, so two
     // channels to the same IOC at different priorities own independent
     // TCP circuits (libca `caServerID`).
@@ -2037,6 +2021,7 @@ pub(crate) async fn run_transport_manager(
                                 conn_tmo,
                                 tls_clone.as_ref(),
                                 sni.as_deref(),
+                                tls_handshake_tmo,
                             );
                             #[cfg(not(feature = "experimental-rust-tls"))]
                             let dial = connect_server(
@@ -2615,6 +2600,7 @@ async fn connect_server(
     conn_tmo: Duration,
     #[cfg(feature = "experimental-rust-tls")] tls: Option<&ClientTlsConfig>,
     #[cfg(feature = "experimental-rust-tls")] tls_server_name: Option<&str>,
+    #[cfg(feature = "experimental-rust-tls")] tls_handshake_tmo: Duration,
 ) -> Option<DialedCircuit> {
     let circuit: CircuitKey = (server_addr, priority);
     tracing::debug!(server = %server_addr, "establishing TCP virtual circuit");
@@ -2693,7 +2679,6 @@ async fn connect_server(
         // forever. Pairs with the existing TCP-connect timeout above.
         // 10s default — long enough for a normal cert exchange, short
         // enough to fall through to the next NAME_SERVER candidate.
-        let hs_timeout = tls_handshake_timeout();
         let tls_stream =
             // Seam, for the same reason as the two pumps below: this is on the
             // circuit path, and a tokio timer there panics on a target with no
@@ -2701,7 +2686,7 @@ async fn connect_server(
             // off there), but leaving one tokio timer on the circuit path is
             // what re-opens the family.
             match epics_base_rs::runtime::task::timeout(
-                hs_timeout,
+                tls_handshake_tmo,
                 connector.connect(server_name, stream),
             )
             .await
@@ -2713,7 +2698,7 @@ async fn connect_server(
                 }
                 Err(_) => {
                     tracing::warn!(server = %server_addr,
-                    timeout = ?hs_timeout, "TLS handshake timed out");
+                    timeout = ?tls_handshake_tmo, "TLS handshake timed out");
                     return None;
                 }
             };
@@ -7057,6 +7042,8 @@ mod connect_deadline_tests {
             None,
             #[cfg(feature = "experimental-rust-tls")]
             None,
+            #[cfg(feature = "experimental-rust-tls")]
+            Duration::from_secs(10),
         );
 
         let outcome = tokio::time::timeout(Duration::from_secs(600), connect).await;
@@ -7582,6 +7569,7 @@ mod priority_circuit_tests {
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
             identity,
+            TEST_CONN_TMO,
         ));
         #[cfg(feature = "experimental-rust-tls")]
         tokio::spawn(run_transport_manager(
@@ -7595,6 +7583,8 @@ mod priority_circuit_tests {
             None,
             None,
             std::sync::Arc::new(crate::client::SniOverrides::default()),
+            TEST_CONN_TMO,
+            Duration::from_secs(10),
         ));
         (cmd_tx, event_rx)
     }
@@ -7944,6 +7934,7 @@ mod circuit_retirement_tests {
             in_flight,
             crate::client::types::CaExceptionSlot::default(),
             identity,
+            TEST_CONN_TMO,
         ));
         #[cfg(feature = "experimental-rust-tls")]
         reactor.spawn(run_transport_manager(
@@ -7956,6 +7947,8 @@ mod circuit_retirement_tests {
             None,
             None,
             std::sync::Arc::new(crate::client::SniOverrides::default()),
+            TEST_CONN_TMO,
+            Duration::from_secs(10),
         ));
         (cmd_tx, event_rx)
     }

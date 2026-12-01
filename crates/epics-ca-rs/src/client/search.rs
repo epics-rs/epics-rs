@@ -958,9 +958,9 @@ pub(crate) async fn run_search_engine(
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
+    conn_tmo: Duration,
 ) {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
-    let conn_tmo = super::transport::connection_timeout();
     let Some(transport) = SearchTransport::bind_udp(addr_list) else {
         return;
     };

@@ -218,3 +218,51 @@ async fn a_minor_2_circuit_outlives_its_unanswered_probe() {
     // C sends a READ_SYNC at the idle expiry and each echo window after it.
     assert!(probes >= 3, "READ_SYNC probes sent: {probes}");
 }
+
+/// A client runs on the `EPICS_CA_CONN_TMO` its own construction read, as each
+/// C context reads its own `connTMO` (`cac.cpp:189`), not on an earlier one's.
+#[epics_macros_rs::epics_test]
+async fn a_later_client_probes_on_its_own_conn_tmo() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_ADDR_LIST", None),
+        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
+        ("EPICS_CA_CONN_TMO", None),
+        ("EPICS_CA_NAME_SERVERS", None),
+    ]) {
+        return;
+    }
+    let first = CaClient::new().await.expect("CA client");
+    first.shutdown().await;
+    drop(first);
+    let mock = Mock::start();
+    // SAFETY: the first client's tasks are aborted, the second client is not
+    // built yet, and the mock's threads read no environment.
+    unsafe {
+        own_process::set_in_own_process(
+            "EPICS_CA_ADDR_LIST",
+            format!("127.0.0.1:{}", mock.search_port),
+        );
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
+        own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1");
+    }
+    let client = CaClient::new().await.expect("CA client");
+    let ch = client.create_channel("LEGACY:V42");
+    let connected = ch.wait_connected(Duration::from_secs(5)).await;
+    // The first probe is due 1 s after the claim reply; on the first client's
+    // 30 s it would be 30 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while mock.read_syncs.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+    }
+    let probes = mock.read_syncs.load(Ordering::SeqCst);
+
+    drop(ch);
+    client.shutdown().await;
+    mock.stop();
+
+    connected.expect("the minor-2 channel connects on its CREATE_CHAN reply");
+    assert!(
+        probes >= 1,
+        "the later client never probed within 10 s of EPICS_CA_CONN_TMO=1"
+    );
+}

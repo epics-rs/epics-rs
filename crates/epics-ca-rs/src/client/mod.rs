@@ -686,7 +686,9 @@ impl CaClient {
         // startup even when no circuit ever forms. Resolve it here for the
         // same reason — lazily resolving on the first circuit would swallow
         // the diagnostic for a client that never connects to anything.
-        transport::prime_connection_timeout();
+        let conn_tmo = transport::resolve_connection_timeout();
+        #[cfg(feature = "experimental-rust-tls")]
+        let tls_handshake_tmo = transport::resolve_tls_handshake_timeout();
 
         // The one mint on the client side. `new_with_config` is `async`, so
         // the caller has already entered the runtime whose reactor every task
@@ -856,6 +858,7 @@ impl CaClient {
             search_rx,
             search_resp_tx,
             search_attempts.clone(),
+            conn_tmo,
         ));
 
         // Wire each discovery backend's live-update stream into the
@@ -955,6 +958,8 @@ impl CaClient {
                     tls_arc,
                     config.tls_server_name.clone(),
                     sni_overrides,
+                    conn_tmo,
+                    tls_handshake_tmo,
                 ))
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
@@ -966,6 +971,7 @@ impl CaClient {
                     in_flight.clone(),
                     exception_slot.clone(),
                     client_identity.clone(),
+                    conn_tmo,
                 ))
             }
         };

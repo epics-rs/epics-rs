@@ -49,9 +49,9 @@ fn low_overflows() -> u64 {
 /// Hold the low band's one worker, then take its one ring slot with ad-hoc
 /// requests until one is refused.
 fn fill_low_band() -> FullBand {
-    let gate = Gate::default();
+    let band = FullBand(Gate::default());
     let (running_tx, running_rx) = std::sync::mpsc::channel();
-    let holder = gate.clone();
+    let holder = band.0.clone();
     drop(spawn_blocking_background(
         CallbackPriority::Low,
         move |_| {
@@ -62,13 +62,13 @@ fn fill_low_band() -> FullBand {
     running_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
     let refused = low_overflows() + 1;
     for _ in 0..64 {
-        let filler = gate.clone();
+        let filler = band.0.clone();
         drop(spawn_blocking_background(
             CallbackPriority::Low,
             move |_| filler.wait(),
         ));
         if low_overflows() == refused {
-            return FullBand(gate);
+            return band;
         }
     }
     panic!("the low band never filled");

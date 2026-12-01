@@ -75,6 +75,10 @@ impl AsynMotor for Parked {
 /// as the mcb4b-ioc boot that lost acs:m0's status ordered them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_initialised_during_the_startup_pass_reads_its_post() {
+    // The IOC's state is the process's, as C's file-static iocState is.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_controller_port(&open_owner(), "INITLK", 2, ()).unwrap();
     let (entered0_tx, entered0) = mpsc::channel();
     let (release0, release0_rx) = mpsc::channel();

@@ -82,6 +82,10 @@ fn errlog_of(db: &Arc<PvDatabase>, line: &str) -> String {
 
 #[epics_base_rs::epics_test]
 async fn alldone_moving_and_allstop_follow_the_motors() {
+    // The IOC's state and motorUtil's are the process's, as C's file statics are.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (land, axis1) = held("MU1");
     let (_, axis2) = held("MU2");
     let (name, factory) = motor_rs::motor_record_factory();

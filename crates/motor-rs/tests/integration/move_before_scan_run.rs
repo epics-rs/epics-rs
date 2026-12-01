@@ -22,6 +22,10 @@ async fn wait_done(db: &PvDatabase, rec: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pini_move_completes_before_scan_run() {
+    // The IOC's state is the process's, as C's file-static iocState is.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_controller_port(&open_owner(), "PINIM", 1, ()).unwrap();
     let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> =
         Arc::new(Mutex::new(motor_rs::sim_motor::SimMotor::new()));

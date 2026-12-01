@@ -530,6 +530,10 @@ async fn status_callback_and_update_values_print_under_traceio_device() {
         device_support_factory, devices, register_axis, register_controller_port,
     };
 
+    // The IOC's state is the process's, as C's file-static iocState is.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let port = "traceLinesIoDevice";
     // The controller's own user connects device 0 when the port is created
     // (asynPortDriver.cpp:4099), so the record's lines take device 0's

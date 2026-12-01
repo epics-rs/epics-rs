@@ -15,6 +15,9 @@ use epics_ca_rs::server::CaServer;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_siml_is_one_connected_ca_link() {
+    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+        return;
+    }
     let remote = CaServer::builder()
         .port(0)
         .db_string(r#"record(bo, "RSM") { field(VAL, "1") }"#, &HashMap::new())
@@ -23,12 +26,11 @@ async fn a_remote_siml_is_one_connected_ca_link() {
         .await
         .unwrap();
     let port = remote.udp_port();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and nothing else runs yet.
+    // SAFETY: before either server runs and the CA link resolver starts, the
+    // only readers of these variables.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     let _remote = tokio::spawn(async move { remote.run().await });
 

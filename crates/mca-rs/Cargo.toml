@@ -25,3 +25,4 @@ asyn-rs = { workspace = true }
 epics-ca-rs = { workspace = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+own-process = { path = "../own-process" }

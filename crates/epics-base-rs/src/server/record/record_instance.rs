@@ -6718,6 +6718,8 @@ impl FieldMetaSource for OwnView<'_> {
 /// lock set, read as absent. `meta` is the record's [`RecordDesc::meta`];
 /// `string_view` and `backing` are
 /// [`RecordInstance::channel_snapshot_for_field`]'s.
+// Out of line: inlined, it kept `read_link_backed`'s closure from inlining.
+#[inline(never)]
 fn own_field_snapshot(
     own: crate::server::record::OwnRecord<'_>,
     meta: &'static MetaFields,
@@ -6741,6 +6743,19 @@ fn own_field_snapshot(
     let mut snap = common_snapshot(own.common(), value);
     view.finish_metadata(field, backing, &mut snap);
     Some(snap)
+}
+
+/// [`FieldReader::source_render_of`] of the record `own`, out of line for the
+/// same reason as [`own_field_snapshot`].
+#[inline(never)]
+fn own_source_render_of(
+    own: crate::server::record::OwnRecord<'_>,
+    meta: &'static MetaFields,
+    field: &str,
+    value: &EpicsValue,
+    backing: LinkBacking<'_>,
+) -> SourceRender {
+    OwnView { own, meta }.source_render_of(field, value, backing)
 }
 
 /// A record's own link fields as its instance keeps them: the slots of the
@@ -6792,18 +6807,6 @@ impl<'a> RecordLinks<'a> {
             _ => None,
         }
     }
-
-    /// The link field `record`'s rset answers `field`'s metadata from (C
-    /// `get_linkNumber`), and the link stored there.
-    pub(crate) fn metadata_link(
-        self,
-        record: &dyn Record,
-        field: &str,
-    ) -> Option<(String, Option<&'a Arc<ParsedLink>>)> {
-        let link_field = record.link_backed_metadata_field(&upper_field(field))?;
-        let link = self.stored(&link_field);
-        Some((link_field, link))
-    }
 }
 
 /// A record its cycle holds for writing, split from its link caches
@@ -6845,15 +6848,24 @@ pub(crate) enum FieldReader<'a> {
 }
 
 impl FieldReader<'_> {
-    /// The link field behind `field`'s metadata, with the link it stores;
-    /// `None` when no link backs `field`.
+    /// The link field `field`'s metadata comes from (C `get_linkNumber`),
+    /// with the link it stores; `None` when no link backs `field`.
+    #[inline(always)]
     pub(crate) fn link_backing(self, field: &str) -> Option<(String, Option<Arc<ParsedLink>>)> {
-        let (record, links) = match self {
-            Self::Held(inst) => (&*inst.record, inst.record_links()),
-            Self::Own(own, _) => (own.record(), own.record_links()),
+        let (record, cold) = match self {
+            Self::Held(inst) => (&*inst.record, &*inst.cold),
+            Self::Own(own, _) => (own.record(), own.cold()),
         };
-        let (link_field, link) = links.metadata_link(record, field)?;
-        Some((link_field, link.cloned()))
+        if cold.link_backed_metadata_links.is_empty() {
+            return None;
+        }
+        let link_field = record.link_backed_metadata_field(&upper_field(field))?;
+        let links = match self {
+            Self::Held(inst) => inst.record_links(),
+            Self::Own(own, _) => own.record_links(),
+        };
+        let link = links.stored(&link_field).cloned();
+        Some((link_field, link))
     }
 
     /// [`RecordInstance::channel_snapshot_for_field`].
@@ -6878,7 +6890,7 @@ impl FieldReader<'_> {
     ) -> SourceRender {
         match self {
             Self::Held(inst) => inst.source_render_of(field, value, backing),
-            Self::Own(own, meta) => OwnView { own, meta }.source_render_of(field, value, backing),
+            Self::Own(own, meta) => own_source_render_of(own, meta, field, value, backing),
         }
     }
 }
@@ -7165,7 +7177,7 @@ impl RecordInstance {
 
     /// The link fields whose target metadata this record's rset serves — the
     /// work list [`PvDatabase::resolve_link_backed_metadata`] resolves for a
-    /// batch post, and the set [`RecordLinks::metadata_link`] answers one
+    /// batch post, and the set `FieldReader::link_backing` answers one
     /// field out of.
     ///
     /// [`PvDatabase::resolve_link_backed_metadata`]: crate::server::database::PvDatabase
@@ -13921,6 +13933,13 @@ mod metadata_tests {
     /// A type whose `VAL` metadata comes from `INP`, a link it does not slot.
     struct InpMetaRecord;
 
+    static INP_META_FIELDS: &[crate::server::record::FieldDesc] =
+        &[crate::server::record::FieldDesc::new(
+            "VAL",
+            crate::types::DbFieldType::Double,
+            false,
+        )];
+
     impl Record for InpMetaRecord {
         fn record_type(&self) -> &'static str {
             "inp_meta"
@@ -13930,6 +13949,9 @@ mod metadata_tests {
         }
         fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
             Err(CaError::FieldNotFound(name.to_string()))
+        }
+        fn declared_fields(&self) -> &'static [crate::server::record::FieldDesc] {
+            INP_META_FIELDS
         }
         fn link_backed_metadata_field(&self, field: &str) -> Option<String> {
             (field == "VAL").then(|| "INP".into())

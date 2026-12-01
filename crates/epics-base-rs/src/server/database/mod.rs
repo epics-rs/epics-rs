@@ -3168,55 +3168,47 @@ impl PvDatabase {
         policy: ReadPolicy<'_>,
         f: impl Fn(FieldReader<'_>, LinkBacking<'_>) -> Option<R>,
     ) -> Option<R> {
-        if let Some(own) = policy.own(record) {
-            let reader = FieldReader::Own(own, record.rdes().meta);
-            let resolved = self.resolve_link_backing(reader.link_backing(field), visited, policy);
-            return f(reader, LinkBacking::resolved(&resolved));
-        }
-        // 1. Under a short read lock: is this field link-backed at all, and if
-        //    so what does its link field currently say. Nothing is resolved
-        //    here — resolving needs the target's lock.
-        // A field no link backs is served under that same lock.
-        let link = match policy.read(record, |inst| {
-            let reader = FieldReader::Held(inst);
-            match reader.link_backing(field) {
-                None => std::ops::ControlFlow::Break(f(reader, LinkBacking::none())),
-                Some(link) => std::ops::ControlFlow::Continue(link),
-            }
-        })? {
-            std::ops::ControlFlow::Continue(link) => Some(link),
-            std::ops::ControlFlow::Break(served) => return served,
+        let own = policy
+            .own(record)
+            .map(|own| FieldReader::Own(own, record.rdes().meta));
+        let link = match own {
+            Some(reader) => reader.link_backing(field),
+            // 1. Under a short read lock: is this field link-backed at all,
+            //    and if so what does its link field currently say. Nothing is
+            //    resolved here — resolving needs the target's lock.
+            // A field no link backs is served under that same lock.
+            None => match policy.read(record, |inst| {
+                let reader = FieldReader::Held(inst);
+                match reader.link_backing(field) {
+                    None => std::ops::ControlFlow::Break(f(reader, LinkBacking::none())),
+                    Some(link) => std::ops::ControlFlow::Continue(link),
+                }
+            })? {
+                std::ops::ControlFlow::Continue(link) => Some(link),
+                std::ops::ControlFlow::Break(served) => return served,
+            },
         };
 
-        // 2. No record lock held.
-        let resolved = self.resolve_link_backing(link, visited, policy);
-
-        // 3. Re-lock and build with what was just resolved. The borrow ends
-        //    with this call, so there is nowhere to keep it.
-        policy
-            .read(record, |inst| {
-                f(FieldReader::Held(inst), LinkBacking::resolved(&resolved))
-            })
-            .flatten()
-    }
-
-    /// What [`FieldReader::link_backing`]'s link resolved to, keyed by its
-    /// link field. A link that resolves to nothing — CONSTANT, an
-    /// unresolvable target, or one the visited guard refused — leaves the map
-    /// empty, which serves each slot's C seed.
-    fn resolve_link_backing(
-        &self,
-        backing: Option<(String, Option<Arc<crate::server::record::ParsedLink>>)>,
-        visited: &mut std::collections::HashSet<RecordName>,
-        policy: ReadPolicy<'_>,
-    ) -> HashMap<String, LinkMetadata> {
+        // 2. No record lock held. A link that resolves to nothing — CONSTANT,
+        //    an unresolvable target, or one the visited guard refused — leaves
+        //    the map empty, which serves each slot's C seed.
         let mut resolved = HashMap::new();
-        if let Some((link_field, Some(parsed))) = backing
+        if let Some((link_field, Some(parsed))) = link
             && let Some(meta) = self.link_metadata_through(&parsed, visited, policy)
         {
             resolved.insert(link_field, meta);
         }
-        resolved
+
+        // 3. Re-lock and build with what was just resolved. The borrow ends
+        //    with this call, so there is nowhere to keep it.
+        match own {
+            Some(reader) => f(reader, LinkBacking::resolved(&resolved)),
+            None => policy
+                .read(record, |inst| {
+                    f(FieldReader::Held(inst), LinkBacking::resolved(&resolved))
+                })
+                .flatten(),
+        }
     }
 
     /// Every link-backed field's metadata for one record, resolved once with

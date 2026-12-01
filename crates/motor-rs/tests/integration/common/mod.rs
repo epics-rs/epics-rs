@@ -30,6 +30,7 @@ use motor_rs::device_support::MotorDeviceSupport;
 use motor_rs::flags::MstaFlags;
 
 pub mod held_move;
+pub mod own;
 
 /// Reports every commanded position as reached, with the status bits a test
 /// raises.

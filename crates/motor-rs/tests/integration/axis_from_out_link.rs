@@ -29,6 +29,8 @@ use motor_rs::devices::{
 use motor_rs::trace::TraceUser;
 use tokio::sync::mpsc;
 
+use crate::common::own::OwnProcess;
+
 static MODEL1: DevSup = model1_device("devTestModel1", "TestModel1");
 static SIM: DevSup = motor_interface_device("devTestSim", "TestSim");
 
@@ -185,9 +187,10 @@ fn field(db: &PvDatabase, pv: &str) -> EpicsValue {
 
 /// The errlog lines `body` produces.
 async fn errlog_of<F: std::future::Future<Output = Arc<PvDatabase>>>(
+    own: &OwnProcess,
     body: F,
 ) -> (Arc<PvDatabase>, Vec<String>) {
-    let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+    let errlog = own.errlog();
     let db = body.await;
     let lines = errlog
         .finish()
@@ -238,13 +241,19 @@ record(motor, "B:m") { field(DTYP, "TestModel1") field(OUT, "#C1 S2 @") field(MR
 /// signal; it has no in-use check, so two records open one axis.
 #[tokio::test]
 async fn a_motor_interface_out_reaches_the_axis_of_the_driver_its_parm_names() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(sim(4, 1), 50.0);
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "H:m0") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") field(MRES, "1") }
 record(motor, "H:m1") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") field(MRES, "1") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert!(!lines.iter().any(|l| l.contains("PV: H:m")), "{lines:?}");
     for pv in ["H:m0", "H:m1"] {
@@ -258,6 +267,9 @@ record(motor, "H:m1") { field(DTYP, "TestSim") field(OUT, "#C4 S1 @testSim") fie
 /// and an axis the driver lacks fails init.
 #[tokio::test]
 async fn a_motor_interface_record_opens_its_axis_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let opens = Arc::new(Mutex::new(Vec::new()));
     let log = opens.clone();
     register_motor_interface_driver("testOpen", move |card, signal| {
@@ -278,13 +290,16 @@ async fn a_motor_interface_record_opens_its_axis_at_init() {
         });
         register_axis(unpolled(user, subscribers)).is_ok()
     });
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "O:m0") { field(DTYP, "TestSim") field(OUT, "#C6 S0 @testOpen") field(MRES, "1") }
 record(motor, "O:m1") { field(DTYP, "TestSim") field(OUT, "#C6 S0 @testOpen") field(MRES, "1") }
 record(motor, "O:m2") { field(DTYP, "TestSim") field(OUT, "#C6 S4 @testOpen") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert_eq!(*opens.lock().unwrap(), [(6, 0), (6, 4)]);
     for pv in ["O:m0", "O:m1"] {
@@ -300,14 +315,20 @@ record(motor, "O:m2") { field(DTYP, "TestSim") field(OUT, "#C6 S4 @testOpen") }
 /// leaves I:m2 an empty VME_IO link, whose parm names no driver table.
 #[tokio::test]
 async fn a_motor_interface_record_reports_each_devmotorsim_refusal() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(sim(5, 0), 0.0);
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "I:m0") { field(DTYP, "TestSim") field(OUT, "#C5 S0 @noSuchDriver") }
 record(motor, "I:m1") { field(DTYP, "TestSim") field(OUT, "#C5 S3 @testSim") }
 record(motor, "I:m2") { field(DTYP, "TestSim") field(OUT, "@asyn(X,0)") }
 "##,
-    ))
+        ),
+    )
     .await;
     for (pv, why) in [
         (
@@ -386,13 +407,19 @@ record(motor, "C:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(NEVER_CREATED,
 /// the errlog with its `errorMessage`.
 #[tokio::test]
 async fn an_asyn_record_with_a_bad_link_says_so_and_dies_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let ((db, lines), trace) = global_trace_of(
         "badlink",
-        errlog_of(boot(
-            r##"
+        errlog_of(
+            &own,
+            boot(
+                r##"
 record(motor, "D:m") { field(DTYP, "asynMotor") field(OUT, "@NEVER_CREATED") }
 "##,
-        )),
+            ),
+        ),
     )
     .await;
     assert!(
@@ -409,11 +436,17 @@ record(motor, "D:m") { field(DTYP, "asynMotor") field(OUT, "@NEVER_CREATED") }
 /// readback, and CARD -1. The record is not left active.
 #[tokio::test]
 async fn a_model1_record_whose_card_was_never_configured_fails_init() {
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "E:m") { field(DTYP, "TestModel1") field(OUT, "#C7 S0 @") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert!(
         lines.iter().any(|l| l
@@ -683,6 +716,9 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(MLSTA,0)") fie
 /// record on a signal already in use.
 #[tokio::test]
 async fn a_model1_signal_must_exist_and_serve_one_record() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     axis(
         TraceUser::Model1 {
             device: MODEL1.choice,
@@ -691,13 +727,16 @@ async fn a_model1_signal_must_exist_and_serve_one_record() {
         },
         0.0,
     );
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "F:m0") { field(DTYP, "TestModel1") field(OUT, "#C3 S0 @") }
 record(motor, "F:m1") { field(DTYP, "TestModel1") field(OUT, "#C3 S0 @") }
 record(motor, "F:m2") { field(DTYP, "TestModel1") field(OUT, "#C3 S4 @") }
 "##,
-    ))
+        ),
+    )
     .await;
     let refused = |pv: &str, why: &str| {
         lines.iter().any(|l| {
@@ -718,11 +757,17 @@ record(motor, "F:m2") { field(DTYP, "TestModel1") field(OUT, "#C3 S4 @") }
 /// and leaves `#C0 S0 @`, so init_record finds card 0, which does not exist.
 #[tokio::test]
 async fn a_model1_record_with_an_inst_io_out_is_an_illegal_bus() {
-    let (db, lines) = errlog_of(boot(
-        r##"
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (db, lines) = errlog_of(
+        &own,
+        boot(
+            r##"
 record(motor, "G:m") { field(DTYP, "TestModel1") field(OUT, "@asyn(X,0)") }
 "##,
-    ))
+        ),
+    )
     .await;
     assert_eq!(
         lines,

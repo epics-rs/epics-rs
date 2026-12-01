@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asyn_rs::registry::open_owner;
-use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::{BlockingBridge, set_thread_ok_to_block};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -22,6 +21,7 @@ use motor_rs::devices::{device_support_factory, devices, register_axis, register
 use motor_rs::trace::TraceUser;
 
 use crate::common::held_move::HeldMove;
+use crate::common::own::OwnProcess;
 
 /// An axis on `port` whose move lands only on the returned flag.
 fn held(port: &str) -> (Arc<AtomicBool>, Arc<Mutex<HeldMove>>) {
@@ -74,8 +74,8 @@ fn diff(s: &str) -> EpicsValue {
 }
 
 /// What `line` sends to errlog.
-fn errlog_of(db: &Arc<PvDatabase>, line: &str) -> String {
-    let errlog = ErrlogCapture::start();
+fn errlog_of(own: &OwnProcess, db: &Arc<PvDatabase>, line: &str) -> String {
+    let errlog = own.errlog();
     iocsh(db, line);
     errlog.finish().concat()
 }
@@ -83,9 +83,9 @@ fn errlog_of(db: &Arc<PvDatabase>, line: &str) -> String {
 #[epics_base_rs::epics_test]
 async fn alldone_moving_and_allstop_follow_the_motors() {
     // The IOC's state and motorUtil's are the process's, as C's file statics are.
-    if own_process::rerun_with_env::<&str>(&[]) {
+    let Some(own) = OwnProcess::rerun() else {
         return;
-    }
+    };
     let (land, axis1) = held("MU1");
     let (_, axis2) = held("MU2");
     let (name, factory) = motor_rs::motor_record_factory();
@@ -133,10 +133,10 @@ alias("MU:m1", "MU:m1a")
     until(&db, "MU:moving", EpicsValue::Long(2)).await;
     until(&db, "MU:movingDiff", diff("+MU:m2")).await;
     assert_eq!(
-        errlog_of(&db, "listMovingMotors"),
+        errlog_of(&own, &db, "listMovingMotors"),
         "\nThe following motors are moving:\nMU:m1, index = 0\nMU:m2, index = 1\n"
     );
-    let chids = errlog_of(&db, "printChIDlist");
+    let chids = errlog_of(&own, &db, "printChIDlist");
     let lines: Vec<&str> = chids.lines().collect();
     assert_eq!(lines.len(), 5, "{chids}");
     for (i, (m, l)) in ["MU:m1", "MU:m2"].iter().zip(&lines).enumerate() {
@@ -197,7 +197,7 @@ alias("MU:m1", "MU:m1a")
     let at = db.get_pv("MU:m1.DRBV").unwrap().to_f64().unwrap();
     assert!((at - to).abs() < 0.001, "{at} {to}");
     assert_eq!(
-        errlog_of(&db, "listMovingMotors"),
+        errlog_of(&own, &db, "listMovingMotors"),
         "\nThe following motors are moving:\n"
     );
 }

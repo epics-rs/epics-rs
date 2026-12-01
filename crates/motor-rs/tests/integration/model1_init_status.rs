@@ -22,6 +22,8 @@ use motor_rs::devices::{
 use motor_rs::flags::{MotorCommand, MstaFlags};
 use motor_rs::trace::TraceUser;
 
+use crate::common::own::OwnProcess;
+
 static MODEL1: DevSup = model1_device("devTestInitStatus", "TestInitStatus");
 
 /// Counts its polls, each reading `reads` or failing on None, and keeps
@@ -187,9 +189,10 @@ record(motor, "V:i{card}") {{ field(DTYP, "TestInitStatus") field(OUT, "#C{card}
 
 /// The errlog lines `boot` printed and how long it took.
 async fn logged(
+    own: &OwnProcess,
     boot: impl std::future::Future<Output = Booted>,
 ) -> (Booted, Vec<String>, Duration) {
-    let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+    let errlog = own.errlog();
     let start = Instant::now();
     let booted = boot.await;
     let took = start.elapsed();
@@ -322,7 +325,10 @@ async fn a_gain_support_card_is_read_again_by_the_init_round() {
 /// answered round goes on at once, short of MAX_TIMEOUT and its dev_NoInit.
 #[tokio::test]
 async fn an_answered_init_round_does_not_wait_out_the_timeout() {
-    let (booted, lines, took) = logged(boot(10, gains_at_14(), "")).await;
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (booted, lines, took) = logged(&own, boot(10, gains_at_14(), "")).await;
     assert_eq!(booted.polls, 1, "one GET_INFO");
     // A round that waited out MAX_TIMEOUT (5 s) takes at least that.
     assert!(took < Duration::from_secs(5), "{took:?}");
@@ -334,7 +340,14 @@ async fn an_answered_init_round_does_not_wait_out_the_timeout() {
 /// readback (motordevCom.cc:379-393).
 #[tokio::test]
 async fn an_unanswered_init_round_starts_from_the_init_read() {
-    let (booted, lines, _) = logged(boot_card(5, Card::new(gains_at_14()), "", false, None)).await;
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
+    let (booted, lines, _) = logged(
+        &own,
+        boot_card(5, Card::new(gains_at_14()), "", false, None),
+    )
+    .await;
     assert_eq!(
         lines,
         [

@@ -1226,22 +1226,13 @@ mod tests {
         }
     }
 
-    /// A fixed-port beacon listener binds and reports that port, on either
-    /// arm — the property the PVA client's optional beacon socket needs, and
-    /// the one the exec arm's hand-rolled `SO_REUSEPORT` bind exists for.
+    /// A fixed-port beacon listener binds and reports that port while a
+    /// server's fanout socket holds it, on either arm — the property the PVA
+    /// client's optional beacon socket needs, and the one the exec arm's
+    /// hand-rolled `SO_REUSEPORT` bind exists for.
     #[epics_macros_rs::epics_test]
     async fn beacon_binds_the_port_it_was_given() {
-        // Ephemeral first, only to learn a port nothing else on this machine
-        // holds; dropped before the beacon claims it.
-        let port = {
-            let probe = bind();
-            probe
-                .local_addrs()
-                .iter()
-                .find(|a| a.is_ipv4())
-                .expect("an IPv4 SEARCH address")
-                .port()
-        };
+        let (_server, port) = crate::net::fanout::held_fanout_port();
         let beacon = BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
             .expect("beacon bind");
         assert!(

@@ -1528,19 +1528,12 @@ mod tests {
     }
 
     /// The configured-port half of the same rule: rsrv binds the broadcast
-    /// RX socket at `EPICS_CA_SERVER_PORT` (`caservertask.c:671-709`).
+    /// RX socket at `EPICS_CA_SERVER_PORT` (`caservertask.c:671-709`), with
+    /// datagram fanout (`caservertask.c:698`), beside whoever holds it.
     #[tokio::test]
     async fn a_configured_port_bundle_receives_a_subnet_broadcast() {
-        // A number free now; another process may take it before the bind.
-        let bundle = (0..5)
-            .find_map(|_| {
-                let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-                    .and_then(|s| s.local_addr())
-                    .expect("probe")
-                    .port();
-                AsyncUdpV4::bind(port, PortUse::Exclusive, true).ok()
-            })
-            .expect("a configured-port bundle on a free number");
+        let (_holder, port) = crate::net::fanout::held_fanout_port();
+        let bundle = AsyncUdpV4::bind(port, PortUse::Shared, true).expect("configured-port bundle");
         receives_subnet_broadcasts(&bundle).await;
     }
 

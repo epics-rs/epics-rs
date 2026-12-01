@@ -1748,6 +1748,9 @@ mod tests {
     /// `ellCount(&mutexList) 21` / `PI is enabled` / 21 `epicsMutexId` rows.
     #[test]
     fn epics_mutex_show_all_prints_the_count_the_protocol_and_the_rows() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(
@@ -1778,6 +1781,9 @@ mod tests {
     /// C's `unsigned int` conversion means a negative argument selects it too.
     #[test]
     fn a_level_above_zero_adds_the_osd_line_under_every_row() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(
@@ -1810,6 +1816,9 @@ mod tests {
     /// lines and nothing else, which is the state this asserts first.
     #[test]
     fn only_locked_filters_the_rows_but_not_the_count() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let gate: crate::runtime::sync::PriorityInheritanceMutex<()> =
             crate::runtime::sync::PriorityInheritanceMutex::new(

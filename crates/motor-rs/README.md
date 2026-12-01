@@ -112,7 +112,6 @@ NTM), and simulated motor behaviour.
 ## Dependencies
 
 - epics-base-rs — Record trait, DeviceSupport trait
-- epics-ca-rs — the iocsh side of `simMotorCreate`
 - epics-libcom-rs — `cfmt::CFloat`, C's float formatting
 - asyn-rs — AsynMotor interface, async runtime facade
 - bitflags — MipFlags, MstaFlags

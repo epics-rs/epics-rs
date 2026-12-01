@@ -35,7 +35,7 @@ use epics_base_rs::server::record::{
 use epics_base_rs::types::{DbfLinkClass, EpicsValue, RecordName};
 
 use super::config::{LinkDirection, PvaLinkConfig, PvaLinkParseError};
-use super::link::{PvaLink, PvaLinkError, PvaLinkResult, ScanEvent, ScanOverrun};
+use super::link::{PvaLink, PvaLinkError, PvaLinkResult, ScanPass};
 use super::registry::{ChannelOpener, PvaLinkRegistry};
 
 /// Resolver wrapping a [`PvaLinkRegistry`]. Cheap to clone — every field is
@@ -82,7 +82,7 @@ pub struct PvaLinkResolver {
     /// settings to the upstream PUT, instead of building a fresh
     /// default config on every write. Populated by [`Self::open_out_link`].
     out_link_options: Arc<LinkCfgMap>,
-    /// Database handle used by the B3 scan-on-update forwarder to
+    /// Database handle used by the B3 scan-on-update pass to
     /// process owning records. `None` until [`install_pvalink_resolver`]
     /// wires it — without it, monitor events still update the cached
     /// value but cannot drive `CP`/`CPP` record processing.
@@ -94,15 +94,9 @@ pub struct PvaLinkResolver {
     /// same PV with different `Q` / `pipeline` each fan out from their
     /// own monitor.
     scan_targets: Arc<parking_lot::RwLock<std::collections::HashMap<MonitorKey, ScanFanout>>>,
-    /// B3: monitor variants whose notification forwarder task is already
-    /// running, so [`Self::open_link`] spawns it at most once per
-    /// variant. Keyed by [`MonitorKey`] so distinct `Q` / `pipeline`
-    /// variants of one PV each get their own forwarder draining their
-    /// own monitor receiver.
-    forwarders: Arc<parking_lot::Mutex<std::collections::HashSet<MonitorKey>>>,
     /// pvxs `linkGlobal_t::worker` (`pvxs/ioc/pvalink_channel.cpp:39-76`):
-    /// the forwarders' scan passes take blocking record locks, so they run
-    /// here and never on the client's reactor. Started by the first forwarder.
+    /// the links' scan passes take blocking record locks, so they run here
+    /// and never on the client's reactor. Started by the first bind.
     link_worker:
         Arc<parking_lot::Mutex<Option<epics_base_rs::runtime::background::DedicatedExecutor>>>,
     /// The link each record field carries — pvxs's `pvaLink` on its
@@ -122,13 +116,11 @@ pub struct PvaLinkResolver {
 /// pvxs `channels_key_t = (channelName, pvRequest)` where the pvRequest
 /// encodes `pipeline` / `queueSize` (`pvxs/ioc/pvalink.h:116-120`).
 ///
-/// Scan fan-out and forwarder dedup key on this rather than the bare PV
-/// name so a `Q=1` record's CP/CPP scans are driven by its own monitor,
-/// not whichever variant opened first. Two
-/// links that differ only in `field` / `sevr` share one `MonitorKey`:
-/// the registry already folds them onto one subscription, so one
-/// forwarder correctly drives both (their per-`field` change tracking
-/// is independent inside `run_notify_forwarder`).
+/// Scan fan-out keys on this rather than the bare PV name so a `Q=1`
+/// record's CP/CPP scans are driven by its own monitor, not whichever
+/// variant opened first. Two links that differ only in `field` / `sevr`
+/// share one `MonitorKey`: the registry already folds them onto one
+/// subscription, so one scan pass drives both.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MonitorKey {
     pv_name: String,
@@ -239,14 +231,13 @@ impl PvaLinkResolver {
             out_link_options: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             db,
             scan_targets: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
-            forwarders: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             link_worker: Arc::new(parking_lot::Mutex::new(None)),
             holders: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             next_attach: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    /// Attach the database handle the B3 scan-on-update forwarder
+    /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
     /// [`install_pvalink_resolver`].
     pub fn attach_database(&self, db: PvDatabase) {
@@ -351,8 +342,8 @@ impl PvaLinkResolver {
     }
 
     /// Register an INP link's options under `options_key`, bind an
-    /// optional scan-on-update `record`, open/cache the link, and spawn
-    /// its monitor-notification forwarder. The single owner shared by
+    /// optional scan-on-update `record`, open/cache the link, and bind
+    /// its scan pass. The single owner shared by
     /// the convenience-URI path ([`Self::open_link_inner`], keyed by the
     /// full link string) and the pvxs-parity JSON path
     /// ([`Self::open_json_link_for_record`], keyed by the per-link
@@ -389,7 +380,7 @@ impl PvaLinkResolver {
         if let Some((holder, id)) = attached {
             self.finish_inp_attach(holder, &cfg, id, &link).await;
         } else {
-            self.spawn_notify_forwarder(MonitorKey::from_config(&cfg), &link);
+            self.bind_scan_pass(MonitorKey::from_config(&cfg), &link);
         }
         Ok(link)
     }
@@ -458,13 +449,8 @@ impl PvaLinkResolver {
     /// under the `holders` lock.
     fn unregister(&self, holder: &Holder, attached: &Attached) {
         let cfg = &*attached.cfg;
-        if self
-            .registry
-            .detach_link(cfg, &holder.record, &holder.field)
-        {
-            // The forwarder ends with the channel; a reopen spawns its own.
-            self.forwarders.lock().remove(&MonitorKey::from_config(cfg));
-        }
+        self.registry
+            .detach_link(cfg, &holder.record, &holder.field);
         if let Some(fanout) = self
             .scan_targets
             .write()
@@ -481,8 +467,8 @@ impl PvaLinkResolver {
         self.holders.lock().get(holder).is_some_and(|a| a.id == id)
     }
 
-    /// The rest of an INP attach once its channel is open: the variant's
-    /// forwarder, then the attach-time scan
+    /// The rest of an INP attach once its channel is open: the link's scan
+    /// pass, then the attach-time scan
     /// (`pvxs/ioc/pvalink_lset.cpp:148-167`, `scanOnce(plink->precord)`):
     /// when the shared channel is ALREADY connected at attach, fire one
     /// immediate scan of just this holder. A freshly-opened monitor
@@ -495,7 +481,7 @@ impl PvaLinkResolver {
         id: u64,
         link: &Arc<PvaLink>,
     ) {
-        self.spawn_notify_forwarder(MonitorKey::from_config(cfg), link);
+        self.bind_scan_pass(MonitorKey::from_config(cfg), link);
         if holder.scans_on_update(cfg) && link.is_connected() && self.is_attached(holder, id) {
             self.scan_attached_record(&holder.record, cfg.scan_on_passive);
         }
@@ -513,19 +499,10 @@ impl PvaLinkResolver {
         }
     }
 
-    /// B3: spawn the monitor-notification forwarder, at most once per
-    /// monitor variant. The task drains that variant's notify receiver
-    /// and, for every event, processes the records registered as
-    /// scan-on-update targets for the same variant (`monorder`-sorted;
-    /// `always` links also process on no-op updates).
-    fn spawn_notify_forwarder(&self, key: MonitorKey, link: &Arc<PvaLink>) {
-        {
-            let mut started = self.forwarders.lock();
-            if started.contains(&key) {
-                return;
-            }
-            started.insert(key.clone());
-        }
+    /// B3: bind `link`'s scan pass on the pvxlink thread, so each scan its
+    /// monitor owes processes the records registered as scan targets of
+    /// `key`.
+    fn bind_scan_pass(&self, key: MonitorKey, link: &PvaLink) {
         let worker = {
             let mut slot = self.link_worker.lock();
             match &*slot {
@@ -540,30 +517,17 @@ impl PvaLinkResolver {
                         epics_base_rs::runtime::log::errlog_vprintf(format_args!(
                             "pvalink: cannot start pvxlink thread: {e}\n"
                         ));
-                        self.forwarders.lock().remove(&key);
                         return;
                     }
                 },
             }
         };
-        let Some(rx) = link.take_notify_rx() else {
-            // A test link built without a monitor, or a receiver taken.
-            self.forwarders.lock().remove(&key);
-            return;
-        };
-        let scan_targets = self.scan_targets.clone();
-        let db = self.db.clone();
-        // The link's coalescing overrun accounting: the monitor task arms
-        // it on a full queue, the forwarder drains the owed scan, so no
-        // CP/CPP scan is silently lost under a saturated queue.
-        let scan_overrun = link.scan_overrun();
-        // field is now per-ScanTarget (not shared across all
-        // targets). `run_notify_forwarder` reads each target's own field.
-        epics_base_rs::runtime::background::spawn_future(
-            &worker,
-            epics_base_rs::runtime::background::CallbackPriority::Medium,
-            run_notify_forwarder(key, rx, scan_targets, db, scan_overrun),
-        );
+        link.bind_scan_pass(scan_pass(
+            worker,
+            key,
+            self.scan_targets.clone(),
+            self.db.clone(),
+        ));
     }
 
     /// The attach-time scan pvxs runs when the shared channel is already
@@ -795,7 +759,7 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
             .expect("install_pvalink_resolver is awaited on the IOC's reactor"),
     );
     // B3: give the resolver the DB handle so the scan-on-update
-    // forwarder can process owning records.
+    // pass can process owning records.
     resolver.attach_database((**db).clone());
     // pvxs `linkGlobal_t::alloc` builds the link client's Context here, at
     // `initHookAfterCaLinkInit` (`ioc/iochooks.cpp:338-341`).
@@ -897,71 +861,20 @@ pub async fn install_pvalink_resolver(db: &Arc<PvDatabase>) -> PvaLinkResolver {
 
 type ScanTargetMap = Arc<parking_lot::RwLock<std::collections::HashMap<MonitorKey, ScanFanout>>>;
 
-/// B3 monitor-notification forwarder loop.
-///
-/// Drains `rx` (fed by the link's monitor task) and, for every event,
-/// processes the records registered as scan-on-update targets for this
-/// monitor variant.
-///
-/// pvxs scans every CP target and every eligible CPP target on EVERY
-/// monitor event — and on disconnect — with no value-difference
-/// comparison: the `always` option is parsed but ignored at scan time
-/// (`pvxs/documentation/pvalink.rst:102`;
-/// `pvxs/ioc/pvalink_channel.cpp:389-431` rebuilds and scans the
-/// atomic/non-atomic target lists unconditionally after both the
-/// value-update branch and the `catch(client::Disconnect&)` branch,
-/// `:335-373`). A `Value` and a `Disconnected` event therefore drive
-/// the identical scan loop — there is no no-op suppression and no
-/// per-field change tracking.
-///
-/// Ordering (B4): `atomic` targets scan first as one contiguous group
-/// under a single multi-record lock, then the non-atomic targets;
-/// within each group `monorder` (low → high) decides the order. A `CPP`
-/// (`passive_only`) target is skipped only when its owning record's
-/// SCAN is not Passive. The loop ends when every sender is dropped
-/// (i.e. the link is closed).
-async fn run_notify_forwarder(
+/// B3: the scan pass a link's owed scans run on the pvxlink thread, over
+/// the records registered as scan-on-update targets of `monitor_key`.
+fn scan_pass(
+    worker: epics_base_rs::runtime::background::CallbackHandle,
     monitor_key: MonitorKey,
-    mut rx: tokio::sync::mpsc::Receiver<ScanEvent>,
     scan_targets: ScanTargetMap,
     db: Arc<parking_lot::RwLock<Option<PvDatabase>>>,
-    scan_overrun: Arc<ScanOverrun>,
-) {
-    // Every event — `Value` or `Disconnected` — drives the same scan
-    // pass. The event payload is intentionally unused: pvxs does not
-    // value-diff before scanning (see the doc comment above), and the
-    // cached value itself is updated by the monitor task, not here.
-    //
-    // After each pass, drain any coalesced overruns: when the bounded
-    // queue filled, the monitor task armed `scan_overrun` instead of
-    // dropping the event (EPICS `db_queue_event_log`,
-    // `dbEvent.c:812-827`) — each armed flag owes one more scan with the
-    // latest cached value, so a saturated queue never silently skips a
-    // CP/CPP process. The queue was full when the flag was set, so the
-    // backlog `recv` already woke this task (no lost wakeup), matching
-    // EPICS skipping the re-signal because "the event task has already
-    // been notified" (`dbEvent.c:823`). A channel-close (`recv` => None)
-    // still drains a final owed scan before exiting.
-    loop {
-        let event = rx.recv().await;
-        if event.is_some() {
-            scan_once(&monitor_key, &scan_targets, &db).await;
-        }
-        while scan_overrun.take_pending() {
-            scan_once(&monitor_key, &scan_targets, &db).await;
-        }
-        if event.is_none() {
-            break;
-        }
+) -> ScanPass {
+    ScanPass {
+        worker,
+        scan: Box::new(move || scan_once(&monitor_key, &scan_targets, &db)),
     }
 }
 
-/// Run one CP/CPP scan pass for `monitor_key`'s registered targets.
-/// Atomic targets scan first as one contiguous group under a single
-/// multi-record lock, then non-atomic targets; `monorder` orders within
-/// each group. The scan trigger carries no value — each target reads the
-/// link's `latest` cache through its own INP read (see
-/// [`run_notify_forwarder`]).
 /// CPP passive gate + PACT pre-check for one scan target, evaluated
 /// under the target's write lock — pvxs `ScanTrack::scan`
 /// (`pvxs/ioc/pvalink_channel.cpp:313-323`). A target is gated out when:
@@ -1009,7 +922,24 @@ fn scan_target_already_locked(db_handle: &PvDatabase, record: &[u8], passive_onl
     let _ = db_handle.process_record_with_links_already_locked(record, &mut visited);
 }
 
-async fn scan_once(
+/// Run one CP/CPP scan pass for `monitor_key`'s registered targets.
+///
+/// pvxs scans every CP target and every eligible CPP target on EVERY
+/// monitor event — and on disconnect — with no value-difference
+/// comparison: the `always` option is parsed but ignored at scan time
+/// (`pvxs/documentation/pvalink.rst:102`;
+/// `pvxs/ioc/pvalink_channel.cpp:389-431` rebuilds and scans the
+/// atomic/non-atomic target lists unconditionally after both the
+/// value-update branch and the `catch(client::Disconnect&)` branch,
+/// `:335-373`). The pass carries no value: each target reads the link's
+/// `latest` cache through its own INP read.
+///
+/// Ordering (B4): `atomic` targets scan first as one contiguous group
+/// under a single multi-record lock, then the non-atomic targets;
+/// within each group `monorder` (low → high) decides the order. A `CPP`
+/// (`passive_only`) target is skipped only when its owning record's
+/// SCAN is not Passive.
+fn scan_once(
     monitor_key: &MonitorKey,
     scan_targets: &ScanTargetMap,
     db: &Arc<parking_lot::RwLock<Option<PvDatabase>>>,
@@ -1064,17 +994,9 @@ async fn scan_once(
     // atomic→non-atomic boundary, not at the end of the batch.
     //
     // The two phases are two loops over the same `atomic`-first sorted
-    // `targets`, and the split is structural rather than tidiness: the
-    // epoch guard is a blocking `!Send` `ManyRecordWriteGuard`, so putting
-    // its scope in a block that contains no `.await` is what makes
-    // "the epoch is released before any suspension" a fact the compiler
-    // checks. The previous shape — one loop, the epoch in a `mut Option`
-    // cleared at the boundary — carried the same runtime invariant but
-    // could only assert it in a comment, and the borrow checker sees the
-    // `Option` as live across the non-atomic `.await` regardless.
+    // `targets`; the epoch's scope is the atomic block, so it is released
+    // before the first non-atomic target locks.
     {
-        // Atomic phase. Zero `.await`s below this line while the epoch is
-        // held.
         let _atomic_epoch = if atomic_records.is_empty() {
             None
         } else {
@@ -2452,9 +2374,27 @@ mod tests {
         MonitorKey::from_config(&default_inp_cfg(pv))
     }
 
+    /// Bind [`scan_pass`] for `monitor_key` to `link` on a pvxlink worker
+    /// and return once every scan `link` owes has run: a dropped executor
+    /// drains its queue before its worker exits.
+    fn run_owed_scans(
+        link: &PvaLink,
+        monitor_key: MonitorKey,
+        scan_targets: ScanTargetMap,
+        db: Arc<parking_lot::RwLock<Option<PvDatabase>>>,
+    ) {
+        let worker = epics_base_rs::runtime::background::DedicatedExecutor::new(
+            "pvxlink-test",
+            epics_base_rs::runtime::task::ThreadPriority::Medium,
+            1,
+        )
+        .unwrap();
+        link.bind_scan_pass(scan_pass(worker.handle(), monitor_key, scan_targets, db));
+        drop(worker);
+    }
+
     /// A minimal record whose `process()` bumps a shared counter, so
-    /// a test can observe how many times the B3 forwarder processed
-    /// it.
+    /// a test can observe how many times a scan pass processed it.
     struct CountingRecord {
         count: Arc<std::sync::atomic::AtomicU32>,
     }
@@ -2484,8 +2424,8 @@ mod tests {
         }
     }
 
-    /// B3: a monitor event delivered on the forwarder channel
-    /// processes the registered owning record.
+    /// B3: each scan a monitor event owes processes the registered owning
+    /// record.
     #[tokio::test]
     async fn b3_forwarder_processes_owning_record_on_update() {
         let db = PvDatabase::new();
@@ -2514,20 +2454,12 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
 
         // Two distinct values → two scans.
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        tx.send(ScanEvent::Value(nt_scalar(2.0))).await.unwrap();
-        drop(tx); // close channel so the forwarder loop ends
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -2572,18 +2504,10 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
 
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         // The async target was NOT re-processed by the CP scan ...
         assert_eq!(
@@ -2648,7 +2572,7 @@ mod tests {
                 }
             })
         };
-        scan_once(&mk("SRC"), &scan_targets, &db_slot).await;
+        scan_once(&mk("SRC"), &scan_targets, &db_slot);
         drop(armed);
 
         assert_eq!(
@@ -2668,8 +2592,7 @@ mod tests {
     /// record to an ALREADY-connected, reused monitor variant fires one
     /// immediate scan, so the record does not stay unprocessed until the
     /// next upstream update. Reuse is simulated by seeding the registry
-    /// with a connected link and marking its forwarder already started
-    /// (so `spawn_notify_forwarder` takes the early-return reuse path).
+    /// with a connected link that owes no scan.
     /// Pre-fix no attach scan fired and the record processed zero times.
     #[tokio::test]
     async fn attach_time_scan_fires_on_reused_connected_monitor() {
@@ -2696,12 +2619,6 @@ mod tests {
         let (link, connected) = PvaLink::for_test_with_monitor_flag(cfg.clone(), None);
         connected.up();
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
-        // Mark the forwarder already started → reuse path (no fresh
-        // first-event scan is wired for the newly attached record).
-        resolver
-            .forwarders
-            .lock()
-            .insert(MonitorKey::from_config(&cfg));
 
         resolver
             .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
@@ -2750,10 +2667,6 @@ mod tests {
         // Connection flag left FALSE → not connected at attach.
         let (link, _connected) = PvaLink::for_test_with_monitor_flag(cfg.clone(), None);
         resolver.registry.insert_for_test(&cfg, Arc::new(link));
-        resolver
-            .forwarders
-            .lock()
-            .insert(MonitorKey::from_config(&cfg));
 
         resolver
             .open_inp_cfg(cfg, "SRC".to_string(), Some(inp("DEST").into()))
@@ -2769,14 +2682,12 @@ mod tests {
         );
     }
 
-    /// Scan-trigger overrun, consumer half: with `Q=1` and a saturated
-    /// scan-trigger queue, two monitor events must NOT collapse into one
-    /// silent missing CP/CPP process. The first event sits in the full
-    /// `Q=1` channel; the second overran and coalesced into an overrun
-    /// marker (`ScanOverrun::mark`, as `enqueue_scan_trigger` does on a
-    /// full queue). The forwarder drains BOTH — the queued event and the
-    /// coalesced owed scan — so the owning record processes twice, with
-    /// the overrun explicitly counted, never silently dropped.
+    /// Scan-trigger overrun: with `Q=1` and a saturated scan-trigger
+    /// queue, two monitor events must NOT collapse into one silent missing
+    /// CP/CPP process. The first event fills the `Q=1` queue; the second
+    /// overruns and coalesces into one owed scan. The pass runs BOTH, so
+    /// the owning record processes twice, with the overrun explicitly
+    /// counted, never silently dropped.
     #[tokio::test]
     async fn br69_full_queue_overrun_still_scans_no_silent_loss() {
         let db = PvDatabase::new();
@@ -2804,26 +2715,18 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        // Q=1: the queue holds exactly one trigger.
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(1);
-        let overrun = Arc::new(ScanOverrun::default());
-
-        // First monitor event fills the Q=1 queue.
-        tx.try_send(ScanEvent::Value(nt_scalar(1.0))).unwrap();
-        // Second monitor event finds the queue full → coalesces to the
-        // latest cache + overrun marker instead of a silent drop. This is
-        // exactly what `enqueue_scan_trigger` does on a full queue.
-        overrun.mark();
-
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            overrun.clone(),
-        ));
-        drop(tx); // close so the forwarder loop ends after draining
-        forwarder.await.unwrap();
+        // Q=1: the first event is queued, the second finds it full and
+        // coalesces.
+        let link = PvaLink::for_test(
+            PvaLinkConfig {
+                queue_size: 1,
+                ..default_inp_cfg("SRC")
+            },
+            None,
+        );
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         // Two events delivered to the callback → two record processes
         // (one queued, one coalesced), NOT one silent miss.
@@ -2833,7 +2736,7 @@ mod tests {
             "the overrun-coalesced event must still drive a CP scan"
         );
         assert_eq!(
-            overrun.count(),
+            link.monitor_overrun_count(),
             1,
             "the overrun is explicitly counted, not silently dropped"
         );
@@ -2874,21 +2777,13 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
 
         // Three identical values — pvxs processes all three.
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         assert_eq!(
             count.load(std::sync::atomic::Ordering::SeqCst),
@@ -2955,21 +2850,13 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), Some(nt_scalar(1.0)));
 
         // One value (each target scans once), then a disconnect with no
         // trailing value (each target must scan again).
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        tx.send(ScanEvent::Disconnected).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        link.disconnect_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         assert_eq!(
             cp_count.load(std::sync::atomic::Ordering::SeqCst),
@@ -3032,18 +2919,10 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
 
-        tx.send(ScanEvent::Value(nt_scalar(5.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         // DEST processed once, and its FLNK fanned out to DOWNSTREAM.
         assert_eq!(dest_count.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -3245,17 +3124,9 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(4);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
 
         // atomic group first (B by monorder 0, then A by 5), then
         // non-atomic (D by -1, then C by 1).
@@ -3293,19 +3164,11 @@ mod tests {
                 (mk("SRC"), fanout),
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db)));
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(4);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
         // Two identical values: both scan (pvxs does no value-diff).
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -4247,14 +4110,7 @@ mod tests {
             ])));
         let db_slot = Arc::new(parking_lot::RwLock::new(Some(db.clone())));
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(4);
-        let forwarder = tokio::spawn(run_notify_forwarder(
-            mk("SRC"),
-            rx,
-            scan_targets,
-            db_slot,
-            Arc::new(ScanOverrun::default()),
-        ));
+        let link = PvaLink::for_test(default_inp_cfg("SRC"), None);
 
         // Competing party: contends for an epoch over an atomic
         // target record (AT:B). It waits until the forwarder is
@@ -4269,9 +4125,8 @@ mod tests {
             competitor_log.lock().push("EXTERNAL".to_string());
         });
 
-        tx.send(ScanEvent::Value(nt_scalar(1.0))).await.unwrap();
-        drop(tx);
-        forwarder.await.unwrap();
+        link.owe_scan_for_test();
+        run_owed_scans(&link, mk("SRC"), scan_targets, db_slot);
         competitor.await.unwrap();
 
         // The atomic group {A, B} scans as one epoch; the competing

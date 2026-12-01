@@ -6,11 +6,12 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::client::PvaClient;
 use crate::client_native::ops_v2::{
@@ -19,6 +20,9 @@ use crate::client_native::ops_v2::{
 use crate::error::{PvaError, PvaResult};
 use crate::pv_request::PvRequestExpr;
 use crate::pvdata::{PvField, PvStructure, ScalarValue};
+use epics_base_rs::runtime::background::{
+    CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
+};
 use epics_base_rs::runtime::task::{self, TaskAbortHandle};
 
 use super::config::{ProcMode, PvaLinkConfig};
@@ -41,98 +45,105 @@ pub enum PvaLinkError {
 
 pub type PvaLinkResult<T> = Result<T, PvaLinkError>;
 
-/// A lifecycle-aware event delivered to the scan-on-update forwarder
-/// for an INP+monitor link.
+/// The CP/CPP scans a link's monitor owes its targets: the work pvxs's
+/// `pvaLinkChannel` queues on `linkGlobal_t::worker`
+/// (`pvxs/ioc/pvalink_channel.cpp:39-76`, `:329-441`), as a cell on the
+/// pvxlink thread, so owing a scan allocates nothing and the scan pass,
+/// which takes blocking record locks, never runs on the reactor.
 ///
-/// pvxs `pvaLinkChannel::run()` scans every CP / eligible-CPP target
-/// after BOTH the monitor value-update branch AND the
-/// `catch(client::Disconnect&)` branch — the same
-/// `atomic_records` / `nonatomic_records` scan loop runs with no
-/// value comparison (`pvxs/ioc/pvalink_channel.cpp:360-373` sets
-/// `connected=false` + `onDisconnect()`, then `:422-432` scans). A
-/// value-only channel can only fire the forwarder on `Value`, so a
-/// disconnect with no trailing value was silently missed and the CP
-/// record never observed LINK_ALARM/INVALID. `Disconnected` carries
-/// that lifecycle transition so the forwarder runs the scan path
-/// even when no new `PvField` arrives.
+/// A value update and a disconnect owe the same scan: pvxs scans every CP
+/// and eligible CPP target after both, with no value comparison
+/// (`pvxs/ioc/pvalink_channel.cpp:360-373`, `:422-432`). The pass reads the
+/// link's `latest`, so a trigger carries nothing.
 ///
-/// Reconnect needs no separate variant: the re-subscribe loop's first
-/// post-reconnect monitor callback delivers a `Value`, which already
-/// drives the scan (matching pvxs's reconnect/`onTypeChange` scan at
-/// `:342-352`).
-#[derive(Debug, Clone)]
-pub enum ScanEvent {
-    /// A fresh monitor value arrived; drives per-field change detection.
-    Value(PvField),
-    /// The live monitor subscription ended (IOC restart / transient
-    /// I/O). Carries no value; the forwarder scans CP/CPP targets
-    /// unconditionally so the owning record processes the disconnect.
-    Disconnected,
-}
-
-/// Overrun accounting for the INP-monitor scan-trigger queue.
-///
-/// The bounded `mpsc` between the monitor task and the scan forwarder
-/// holds up to the link's `Q` triggers. When it is full, the surplus
-/// monitor event is NOT dropped: its value has already coalesced into
-/// the link's `latest` cache (the forwarder reads `latest`, never the
-/// event payload), and this records that ONE more CP/CPP scan is owed
-/// plus increments an overrun counter — so the owning record still
-/// processes the newest value and the loss-of-intermediate-events is
-/// explicit, never silent.
-///
-/// This mirrors EPICS `db_queue_event_log`'s replace-last-on-full
-/// coalescing (`modules/database/src/ioc/db/dbEvent.c:812-827`): on a
-/// full event ring it replaces the last queued event for the monitor
-/// (latest-wins), bumps `evSubscrip::nreplace`, and skips re-signalling
-/// the event task because "the event task has already been notified"
-/// (`dbEvent.c:823`) — exactly the no-extra-wakeup property relied on
-/// here (a full queue means a backlog `recv` will wake the forwarder).
-#[derive(Debug, Default)]
-pub(crate) struct ScanOverrun {
-    /// A coalesced scan trigger is owed: the forwarder must run one more
-    /// scan pass against the `latest` cache. Set by the monitor task on
-    /// a full queue, cleared by the forwarder when it runs the pass.
-    pending: AtomicBool,
-    /// Total monitor events that overran the queue and coalesced — the
-    /// EPICS `evSubscrip::nreplace` overrun marker, surfaced for
-    /// diagnostics/tests.
+/// Up to the link's `Q` triggers queue; one past them coalesces into one
+/// further scan and is counted, as EPICS `db_queue_event_log` replaces the
+/// last event of a full queue and bumps `nreplace` (`dbEvent.c:812-827`).
+pub(crate) struct OwedScans {
+    /// Queued triggers in `COUNT`, a coalesced one in `COALESCED`, and
+    /// `BOUND` once the pass is. One word, so a trigger and the bind each
+    /// see the other and the later of them requests the run.
+    word: AtomicUsize,
+    /// `Q`.
+    depth: usize,
+    /// Triggers that coalesced: EPICS `evSubscrip::nreplace`.
     replaced: AtomicU64,
+    pass: OnceLock<ScanPass>,
 }
 
-impl ScanOverrun {
-    /// Record a coalesced overrun: arm the owed scan and bump the
-    /// overrun counter. Called by [`enqueue_scan_trigger`] when the
-    /// scan-trigger queue is full.
-    pub(crate) fn mark(&self) {
-        self.replaced.fetch_add(1, Ordering::Relaxed);
-        // Release so the forwarder's `Acquire` swap observes the arm
-        // together with the `latest` write that preceded it.
-        self.pending.store(true, Ordering::Release);
+/// Where a link's [`OwedScans`] run, and what each one runs.
+pub(crate) struct ScanPass {
+    pub(crate) worker: CallbackHandle,
+    pub(crate) scan: Box<dyn Fn() + Send + Sync>,
+}
+
+const COUNT: usize = usize::MAX >> 2;
+const COALESCED: usize = 1 << (usize::BITS - 2);
+const BOUND: usize = 1 << (usize::BITS - 1);
+const OWED: usize = COUNT | COALESCED;
+
+impl OwedScans {
+    fn cell(queue_size: usize) -> Arc<CallbackCell<Self>> {
+        CallbackCell::new(Self {
+            word: AtomicUsize::new(0),
+            depth: queue_size.clamp(1, COUNT),
+            replaced: AtomicU64::new(0),
+            pass: OnceLock::new(),
+        })
     }
 
-    /// Forwarder side: take the owed scan trigger (`true` => run one more
-    /// scan pass). Idempotent — clears the flag.
-    pub(crate) fn take_pending(&self) -> bool {
-        self.pending.swap(false, Ordering::AcqRel)
-    }
-
-    /// Total coalesced overruns observed since the link opened.
-    pub(crate) fn count(&self) -> u64 {
-        self.replaced.load(Ordering::Relaxed)
+    fn take(&self) -> bool {
+        self.word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                if w & COUNT != 0 {
+                    Some(w - 1)
+                } else if w & COALESCED != 0 {
+                    Some(w & !COALESCED)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
     }
 }
 
-/// Enqueue one scan trigger onto the bounded forwarder channel,
-/// coalescing on a full queue instead of dropping. This is the single
-/// owner of the "deliver a scan trigger, never lose one" rule: both the
-/// value path and the disconnect path of the monitor task route through
-/// it, so a saturated queue coalesces to the latest cache + overrun
-/// marker uniformly (EPICS `db_queue_event_log`, `dbEvent.c:812-827`),
-/// never a silent best-effort drop.
-fn enqueue_scan_trigger(tx: &mpsc::Sender<ScanEvent>, overrun: &ScanOverrun, event: ScanEvent) {
-    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event) {
-        overrun.mark();
+impl CallbackBody for OwedScans {
+    fn run(&self) {
+        let Some(pass) = self.pass.get() else {
+            return;
+        };
+        while self.take() {
+            (pass.scan)();
+        }
+    }
+}
+
+/// Owe one scan. Only the trigger that finds nothing owed requests the run:
+/// whatever was owed already has one pending, which takes this one too.
+fn owe_scan(scans: &Arc<CallbackCell<OwedScans>>) {
+    let owed = scans.body();
+    let (Ok(prev) | Err(prev)) = owed
+        .word
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+            Some(if w & COUNT < owed.depth {
+                w + 1
+            } else {
+                w | COALESCED
+            })
+        });
+    if prev & COUNT >= owed.depth {
+        owed.replaced.fetch_add(1, Ordering::Relaxed);
+    }
+    if prev & (BOUND | OWED) == BOUND {
+        request_scans(scans);
+    }
+}
+
+fn request_scans(scans: &Arc<CallbackCell<OwedScans>>) {
+    if let Some(pass) = scans.body().pass.get() {
+        // `Err` is only `NotInit`, which a `DedicatedExecutor` never is; one
+        // that has shut down drops the request, as C's `callbackStop` does.
+        let _ = pass.worker.request_cell(CallbackPriority::Medium, scans);
     }
 }
 
@@ -473,8 +484,7 @@ fn spawn_put(
 fn inp_disconnect_scan(
     connected: &Connection,
     snaps: &Mutex<Snaps>,
-    tx: &mpsc::Sender<ScanEvent>,
-    overrun: &ScanOverrun,
+    scans: &Arc<CallbackCell<OwedScans>>,
 ) {
     if !connected.down() {
         return;
@@ -487,16 +497,9 @@ fn inp_disconnect_scan(
             .lock()
             .disconnect((dur.as_secs() as i64, dur.subsec_nanos() as i32));
     }
-    // Notify the scan forwarder of the lifecycle transition so CP /
-    // passive-CPP targets process and expose LINK_ALARM/INVALID even
-    // though no value follows the disconnect. pvxs scans the
-    // atomic/non-atomic target lists after the `catch(client::Disconnect&)`
-    // branch (`pvxs/ioc/pvalink_channel.cpp:360-373` + `:422-432`). Same coalescing
-    // rule as the value path: if the channel is saturated, mark an owed
-    // scan instead of dropping the disconnect trigger. The owed scan is
-    // payload-less, so the forwarder still reads `is_connected() == false`
-    // and raises LINK_ALARM/INVALID on the CP/CPP targets.
-    enqueue_scan_trigger(tx, overrun, ScanEvent::Disconnected);
+    // CP / passive-CPP targets process the disconnect and raise
+    // LINK_ALARM/INVALID though no value follows it.
+    owe_scan(scans);
 }
 
 /// pvxs `pvaLink`'s `snap_severity` / `snap_message` / `snap_time` /
@@ -584,27 +587,9 @@ pub struct PvaLink {
     /// restart is reflected as a disconnect instead of serving the stale
     /// cached value forever.
     channel: Arc<Connection>,
-    /// Receiver half of the INP-monitor record-notification channel.
-    ///
-    /// B3: every monitor event for an INP+monitor link pushes the new
-    /// [`PvField`] onto this channel (the sender lives inside the
-    /// spawned monitor task). [`Self::take_notify_rx`] hands the
-    /// receiver to the resolver, which forwards events into
-    /// `scan_on_update` / CP processing of the owning record. Wrapped
-    /// in a `Mutex<Option<..>>` because the receiver is single-consumer
-    /// and is moved out exactly once.
-    ///
-    /// Carries [`ScanEvent`], not a bare `PvField`: the monitor task
-    /// also pushes a `Disconnected` lifecycle event when a live
-    /// subscription ends, so the forwarder can scan CP/CPP targets on
-    /// the disconnect even though no value accompanies it.
-    notify_rx: Mutex<Option<mpsc::Receiver<ScanEvent>>>,
-    /// Coalescing overrun accounting for the scan-trigger queue. Shared
-    /// with the monitor task (producer, marks on a full queue) and the
-    /// scan forwarder (consumer, drains the owed scan), so a full local
-    /// queue coalesces to `latest` + an overrun marker rather than
-    /// silently dropping a CP/CPP scan. `Arc` because it is shared.
-    scan_overrun: Arc<ScanOverrun>,
+    /// The CP/CPP scans the monitor task owes, run once the resolver binds
+    /// their pass ([`Self::bind_scan_pass`]).
+    scans: Arc<CallbackCell<OwedScans>>,
     /// What the last value read latched. Shared with the monitor task,
     /// whose disconnect writes the time.
     snaps: Arc<Mutex<Snaps>>,
@@ -696,22 +681,12 @@ impl PvaLink {
             .expect("PvaLink::open is awaited on the IOC's reactor");
         let latest = Arc::new(Mutex::new(None));
         let snaps: Arc<Mutex<Snaps>> = Arc::default();
-        let scan_overrun = Arc::new(ScanOverrun::default());
+        let scans = OwedScans::cell(config.queue_size);
         // pvxs `pvaLinkChannel::open` (`pvxs/ioc/pvalink_channel.cpp:101-122`):
         // every channel runs this one monitor, whichever links attach to it.
         // Its connection is what an output link's put waits for and what
         // gates a non-retry write (`valid()`), so an output link needs it as
         // much as an input link needs the value.
-        //
-        // B3 / B4-Q: the channel buffer is sized to the link's
-        // `Q` (monitor queue depth). When it fills, the monitor
-        // task does NOT silently drop the event — it coalesces to
-        // the `latest` cache and arms an overrun marker via
-        // `enqueue_scan_trigger`, so the forwarder still runs one
-        // CP/CPP scan with the newest value (EPICS
-        // `db_queue_event_log` replace-last-on-full,
-        // `dbEvent.c:812-827`).
-        let (tx, rx) = mpsc::channel::<ScanEvent>(config.queue_size.max(1));
 
         let pv_name = config.pv_name.clone();
         let latest_clone = latest.clone();
@@ -719,7 +694,7 @@ impl PvaLink {
         let connected = Arc::new(Connection::default());
         let connected_for_task = connected.clone();
         let snaps_task = snaps.clone();
-        let scan_overrun_task = scan_overrun.clone();
+        let scans_task = scans.clone();
         // B4-pipeline / B4-Q: when the link asks for pipeline
         // flow-control or a non-default queue depth, build a
         // pvRequest carrying `record[pipeline=...,queueSize=N]`
@@ -742,13 +717,10 @@ impl PvaLink {
             let mut backoff = Duration::from_millis(250);
             let max_backoff = Duration::from_secs(30);
             loop {
-                let tx_inner = tx.clone();
-                let tx_disc = tx.clone();
                 let latest_inner = latest_clone.clone();
                 let connected_inner = connected_for_task.clone();
                 let connected_disc = connected_for_task.clone();
-                let overrun_inner = scan_overrun_task.clone();
-                let overrun_disc = scan_overrun_task.clone();
+                let scans_ev = scans_task.clone();
                 let snaps_ev = snaps_task.clone();
                 let release = release.clone();
                 // pvxs's pvalink channel is driven by the monitor's
@@ -777,13 +749,8 @@ impl PvaLink {
                         if let Some(sending) = connected_inner.up() {
                             release(sending);
                         }
-                        *latest_inner.lock() = Some(Arc::new(value.clone()));
-                        // The value is now cached in `latest`; enqueue a
-                        // scan trigger, coalescing to the cache + overrun
-                        // marker if the queue is full rather than dropping
-                        // the CP/CPP scan (EPICS `db_queue_event_log`,
-                        // `dbEvent.c:812-827`).
-                        enqueue_scan_trigger(&tx_inner, &overrun_inner, ScanEvent::Value(value));
+                        *latest_inner.lock() = Some(Arc::new(value));
+                        owe_scan(&scans_ev);
                     }
                     // A clean end-of-stream is as much a loss of the
                     // live value as a dropped circuit: pvxs pushes
@@ -791,7 +758,7 @@ impl PvaLink {
                     // `Disconnect` lands in, and `pvaLinkChannel`
                     // stops being `connected` either way.
                     MonitorEvent::Disconnected | MonitorEvent::Finished => {
-                        inp_disconnect_scan(&connected_disc, &snaps_ev, &tx_disc, &overrun_disc);
+                        inp_disconnect_scan(&connected_disc, &snaps_ev, &scans_ev);
                     }
                 };
                 let result = client_clone
@@ -812,7 +779,7 @@ impl PvaLink {
                 // because it is gated on the prior `connected` state,
                 // so a `Disconnected` event already handled above does
                 // not scan twice here.
-                inp_disconnect_scan(&connected_for_task, &snaps_task, &tx, &scan_overrun_task);
+                inp_disconnect_scan(&connected_for_task, &snaps_task, &scans_task);
                 match &result {
                     Ok(()) => tracing::debug!(
                         pv = %pv_name,
@@ -836,18 +803,10 @@ impl PvaLink {
             client,
             latest,
             channel: connected,
-            notify_rx: Mutex::new(Some(rx)),
+            scans,
             snaps,
-            scan_overrun,
             _monitor_abort: Some(monitor_abort),
         })
-    }
-
-    /// The shared scan-trigger overrun accounting for this link's INP
-    /// monitor. Handed to the scan forwarder so a full-queue coalesce
-    /// still drives one CP/CPP scan, and read by diagnostics/tests.
-    pub(crate) fn scan_overrun(&self) -> Arc<ScanOverrun> {
-        self.scan_overrun.clone()
     }
 
     /// Total monitor events that overran the bounded scan-trigger queue
@@ -857,16 +816,20 @@ impl PvaLink {
     /// record still scanned. Surfaced for diagnostics and regression
     /// tests.
     pub fn monitor_overrun_count(&self) -> u64 {
-        self.scan_overrun.count()
+        self.scans.body().replaced.load(Ordering::Relaxed)
     }
 
-    /// Take the INP-monitor notification receiver (B3). Returns the
-    /// channel exactly once; subsequent calls return `None`. The
-    /// resolver calls this right after `open` to spawn the
-    /// scan-on-update forwarder. `None` for a test link built without a
-    /// monitor, or after the receiver has already been claimed.
-    pub fn take_notify_rx(&self) -> Option<mpsc::Receiver<ScanEvent>> {
-        self.notify_rx.lock().take()
+    /// Bind the pass this link's owed scans run. The first bind holds; a
+    /// later one is dropped, so a link's scans run one pass however often
+    /// its records attach.
+    pub(crate) fn bind_scan_pass(&self, pass: ScanPass) {
+        let owed = self.scans.body();
+        if owed.pass.set(pass).is_err() {
+            return;
+        }
+        if owed.word.fetch_or(BOUND, Ordering::AcqRel) & OWED != 0 {
+            request_scans(&self.scans);
+        }
     }
 
     pub fn config(&self) -> &PvaLinkConfig {
@@ -1745,13 +1708,12 @@ impl PvaLink {
         let flag = Arc::new(Connection::default());
         let link = Self {
             _monitor_abort: None,
+            scans: OwedScans::cell(config.queue_size),
             config,
             client,
             latest: Arc::new(Mutex::new(cached.map(Arc::new))),
             channel: flag.clone(),
-            notify_rx: Mutex::new(None),
             snaps: Arc::default(),
-            scan_overrun: Arc::new(ScanOverrun::default()),
         };
         (link, flag)
     }
@@ -1780,6 +1742,18 @@ impl PvaLink {
     #[cfg(test)]
     pub(crate) fn set_latest_for_test(&self, value: PvField) {
         *self.latest.lock() = Some(Arc::new(value));
+    }
+
+    /// Test-only: the scan a monitor update owes.
+    #[cfg(test)]
+    pub(crate) fn owe_scan_for_test(&self) {
+        owe_scan(&self.scans);
+    }
+
+    /// Test-only: the monitor task seeing its subscription end.
+    #[cfg(test)]
+    pub(crate) fn disconnect_for_test(&self) {
+        inp_disconnect_scan(&self.channel, &self.snaps, &self.scans);
     }
 }
 
@@ -2218,55 +2192,70 @@ mod tests {
         assert_eq!(scalar_as_f64(&s("abc")), None);
     }
 
-    /// Scan-trigger overrun, producer half: a full scan-trigger queue
-    /// does NOT silently drop the monitor event. `enqueue_scan_trigger`
-    /// coalesces to the `latest` cache (already updated by the caller)
-    /// and marks an overrun (EPICS `db_queue_event_log` replace-last,
-    /// `dbEvent.c:812-827`), so the forwarder still owes one CP/CPP scan.
-    #[tokio::test]
-    async fn enqueue_scan_trigger_coalesces_on_full_queue() {
-        let val = PvField::Scalar(ScalarValue::Double(1.0));
-        let (tx, mut rx) = mpsc::channel::<ScanEvent>(1);
-        let overrun = ScanOverrun::default();
-
-        // First trigger fits the Q=1 queue — no overrun.
-        enqueue_scan_trigger(&tx, &overrun, ScanEvent::Value(val.clone()));
-        assert_eq!(overrun.count(), 0, "first send must not overrun");
-        assert!(!overrun.take_pending(), "no owed scan after a fitting send");
-
-        // Re-fill the (now empty after take? no — we didn't recv) queue.
-        // The queue still holds the first event, so the next send finds
-        // it full and must coalesce, not drop.
-        enqueue_scan_trigger(&tx, &overrun, ScanEvent::Value(val.clone()));
-        assert_eq!(overrun.count(), 1, "second send onto a full queue overruns");
-        assert!(
-            overrun.take_pending(),
-            "a full-queue overrun owes exactly one more scan (no silent loss)"
-        );
-        // Idempotent: the owed scan is consumed exactly once.
-        assert!(!overrun.take_pending(), "owed scan is taken only once");
-
-        // The single queued event is still deliverable (the surplus
-        // coalesced into the overrun marker, it did not evict the queued
-        // one).
-        assert!(matches!(rx.try_recv(), Ok(ScanEvent::Value(_))));
-        assert!(rx.try_recv().is_err(), "exactly one event was queued");
+    /// A pvxlink worker and a pass on it running `scan`.
+    fn pvxlink_pass(
+        scan: impl Fn() + Send + Sync + 'static,
+    ) -> (
+        epics_base_rs::runtime::background::DedicatedExecutor,
+        ScanPass,
+    ) {
+        let worker = epics_base_rs::runtime::background::DedicatedExecutor::new(
+            "pvxlink-test",
+            epics_base_rs::runtime::task::ThreadPriority::Medium,
+            1,
+        )
+        .unwrap();
+        let pass = ScanPass {
+            worker: worker.handle(),
+            scan: Box::new(scan),
+        };
+        (worker, pass)
     }
 
-    /// Scan-trigger overrun, producer half, disconnect path: the same
-    /// coalescing rule covers a `Disconnected` trigger — a full queue
-    /// marks an owed (payload-less) scan instead of dropping it.
-    #[tokio::test]
-    async fn enqueue_scan_trigger_coalesces_disconnect_on_full_queue() {
-        let (tx, _rx) = mpsc::channel::<ScanEvent>(1);
-        let overrun = ScanOverrun::default();
-        enqueue_scan_trigger(&tx, &overrun, ScanEvent::Disconnected); // fills Q=1
-        enqueue_scan_trigger(&tx, &overrun, ScanEvent::Disconnected); // full → coalesce
-        assert_eq!(overrun.count(), 1);
-        assert!(
-            overrun.take_pending(),
-            "a dropped disconnect still owes a scan"
+    /// A pvxlink worker and a pass on it that reports each scan it runs.
+    fn reported_pass() -> (
+        epics_base_rs::runtime::background::DedicatedExecutor,
+        ScanPass,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (ran, runs) = std::sync::mpsc::channel();
+        let (worker, pass) = pvxlink_pass(move || {
+            let _ = ran.send(());
+        });
+        (worker, pass, runs)
+    }
+
+    /// `Q` triggers queue and the ones past them coalesce into one scan,
+    /// counted (EPICS `db_queue_event_log`, `dbEvent.c:812-827`); what was
+    /// owed before the bind runs on it, a trigger after it runs too, and a
+    /// second bind is dropped.
+    #[test]
+    fn owed_scans_queue_to_q_coalesce_past_it_and_run_on_the_first_bind() {
+        let link = PvaLink::for_test(
+            PvaLinkConfig {
+                queue_size: 2,
+                ..inp_cfg(SevrMode::Nms)
+            },
+            None,
         );
+        for _ in 0..4 {
+            link.owe_scan_for_test();
+        }
+        assert_eq!(link.monitor_overrun_count(), 2);
+
+        let (worker, pass, runs) = reported_pass();
+        link.bind_scan_pass(pass);
+        let (_rebound_worker, rebound, rebound_runs) = reported_pass();
+        link.bind_scan_pass(rebound);
+        let wait = || runs.recv_timeout(Duration::from_secs(10)).unwrap();
+        for _ in 0..3 {
+            wait();
+        }
+        link.owe_scan_for_test();
+        wait();
+        drop(worker);
+        assert!(runs.try_recv().is_err(), "each owed scan runs once");
+        assert!(rebound_runs.try_recv().is_err(), "a second bind is dropped");
     }
 
     #[test]
@@ -3587,15 +3576,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn b3_take_notify_rx_only_once() {
-        // A link built via for_test has no monitor, so take_notify_rx
-        // is None. The live-channel path is covered by the
-        // integration-side forwarder test.
-        let link = PvaLink::for_test(inp_cfg(SevrMode::Nms), None);
-        assert!(link.take_notify_rx().is_none());
-    }
-
     // ---- B-pvalink-restart: INP monitor disconnect reflection ----
 
     /// BUG 2 regression: `is_connected()` for an INP+monitor link is
@@ -4361,33 +4341,25 @@ mod tests {
             ..PvaLinkConfig::defaults_for("DISC:PV", LinkDirection::Inp)
         };
         let link = PvaLink::open(cfg, client).await.expect("link opens");
-        let mut rx = link
-            .take_notify_rx()
-            .expect("an INP+monitor link has a channel");
+        let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
+        let (_worker, pass) = pvxlink_pass(move || {
+            let _ = ran.send(());
+        });
+        link.bind_scan_pass(pass);
 
-        let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        tokio::time::timeout(Duration::from_secs(10), runs.recv())
             .await
-            .expect("the initial monitor update must arrive")
-            .expect("the monitor channel must stay open");
-        assert!(
-            matches!(first, ScanEvent::Value(_)),
-            "the first trigger is the initial value, got {first:?}"
-        );
+            .expect("the initial monitor update must scan");
         assert!(link.is_connected(), "a live subscription reports connected");
 
         drop(server);
 
-        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        tokio::time::timeout(Duration::from_secs(10), runs.recv())
             .await
             .expect(
-                "a dead upstream must enqueue a disconnect scan trigger; the monitor \
+                "a dead upstream must owe a disconnect scan; the monitor \
                  future does not return — it re-subscribes internally",
-            )
-            .expect("the monitor channel must stay open");
-        assert!(
-            matches!(ev, ScanEvent::Disconnected),
-            "the trigger after the upstream dies must be Disconnected, got {ev:?}"
-        );
+            );
         assert!(
             !link.is_connected(),
             "a dead upstream must not keep reporting connected"

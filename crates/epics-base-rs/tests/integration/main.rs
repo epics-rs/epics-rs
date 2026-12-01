@@ -21,7 +21,7 @@ mod module_records;
 mod probe_rows;
 mod seeded;
 
-mod a_band_blocks_on_the_programs_runtime;
+mod a_band_blocks_on_the_seams_own_runtime;
 mod a_bare_ca_link_reads_only_the_ca_link_set;
 mod a_bare_ioc_s_banner_follows_the_thread_stdout;
 mod a_bare_shell_ioc_init_runs_scan_init;

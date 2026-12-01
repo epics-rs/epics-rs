@@ -2939,7 +2939,6 @@ impl IocApplication {
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = CaResult<()>> + Send + 'static,
     {
-        crate::runtime::task::adopt_current_runtime();
         super::shutdown_signal::set_application_owns();
         let result = self.run_to_completion(protocol_runner).await;
         crate::runtime::exit::call_at_exits();

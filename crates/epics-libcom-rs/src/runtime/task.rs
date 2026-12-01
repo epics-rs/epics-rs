@@ -460,10 +460,7 @@ pub fn test_block_on<F: Future>(fut: F) -> F::Output {
         .enable_all()
         .build()
         .expect("failed to build tokio test runtime")
-        .block_on(async {
-            adopt_current_runtime();
-            fut.await
-        })
+        .block_on(fut)
 }
 
 /// `exec_backend` twin of [`test_block_on`]: see the `tokio_backend` copy for
@@ -1074,8 +1071,8 @@ impl Future for YieldNow {
 /// **Not the reactor capability.** What this needs is a pool of threads that
 /// may block, not the I/O and time drivers. On a hosted build that is the
 /// blocking pool of the runtime entered on this thread, or, from a thread with
-/// none (a callback band, a plain thread), of the runtime
-/// [`adopt_current_runtime`] last named; on `exec_backend` it is
+/// none (a callback band, a plain thread), of the seam's own `blockingRt`;
+/// on `exec_backend` it is
 /// [`offload::BLOCKING`]. Neither needs the caller to be on a runtime. A site
 /// that already holds a [`Reactor`] uses [`Reactor::spawn_blocking`] and says
 /// so in its signature.
@@ -1087,22 +1084,9 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    blocking_runtime().spawn_blocking(f)
-}
-
-/// The runtime [`spawn_blocking`] uses from a thread with none entered.
-#[cfg(tokio_backend)]
-static BLOCKING_RUNTIME: std::sync::Mutex<Option<RuntimeHandle>> = std::sync::Mutex::new(None);
-
-/// Name the runtime entered on this thread as the one whose blocking pool
-/// [`spawn_blocking`] uses from threads with none: called where a runtime
-/// starts (`#[epics_main]`, [`test_block_on`], the IOC's `run`). The latest
-/// call wins. A no-op with no runtime entered, and on `exec_backend`, whose
-/// blocking pool needs no runtime.
-pub fn adopt_current_runtime() {
-    #[cfg(tokio_backend)]
-    if let Ok(handle) = RuntimeHandle::try_current() {
-        *BLOCKING_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    match RuntimeHandle::try_current() {
+        Ok(current) => current.spawn_blocking(f),
+        Err(_) => blocking_runtime().spawn_blocking(f),
     }
 }
 
@@ -1124,32 +1108,19 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
     builder
 }
 
-/// The current runtime; else the adopted one; else, when nothing has adopted
-/// one, the first runtime a call was made on; else a runtime of this crate's
-/// own, kept for blocking work only, so the seam never panics.
+/// The runtime [`spawn_blocking`] uses from a thread with none entered, never
+/// one another owner can drop: tokio cancels the jobs still queued on a
+/// runtime when it is dropped, and the thread that queued them outlives it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> RuntimeHandle {
-    let current = RuntimeHandle::try_current().ok();
-    let mut adopted = BLOCKING_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(current) = current {
-        adopted.get_or_insert_with(|| current.clone());
-        return current;
-    }
-    adopted
-        .get_or_insert_with(|| {
-            static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-            OWN.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .thread_name("blockingRt")
-                    .enable_all()
-                    .build()
-                    .expect("the blocking-work runtime starts")
-            })
-            .handle()
-            .clone()
-        })
-        .clone()
+fn blocking_runtime() -> &'static tokio::runtime::Runtime {
+    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        ioc_runtime_builder()
+            .worker_threads(1)
+            .thread_name("blockingRt")
+            .build()
+            .expect("the blocking-work runtime starts")
+    })
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no
@@ -4864,18 +4835,14 @@ mod tests {
 
     /// reviewer3's probe: a cbMedium future awaiting the blocking seam. On a
     /// hosted build that thread has no runtime entered, where
-    /// `tokio::task::spawn_blocking` panics; the job lands on the runtime the
-    /// test driver adopted, not one of the seam's own.
+    /// `tokio::task::spawn_blocking` panics; the job lands on the seam's own
+    /// runtime, not on the test driver's, which ends with the test.
     #[epics_macros_rs::epics_test]
     async fn spawn_blocking_awaited_from_a_band_future() {
         let ran = spawn_background(CallbackPriority::Medium, async {
             spawn_blocking(|| {
                 #[cfg(tokio_backend)]
-                assert_eq!(
-                    RuntimeHandle::current().runtime_flavor(),
-                    RuntimeFlavor::CurrentThread,
-                    "the job ran on a runtime other than the adopted one"
-                );
+                assert_eq!(std::thread::current().name(), Some("blockingRt"));
                 5
             })
             .await

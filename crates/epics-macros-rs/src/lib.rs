@@ -214,10 +214,7 @@ pub fn epics_main(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #workers
                 .build()
                 .expect("failed to build tokio runtime")
-                .block_on(async move {
-                    #base::runtime::task::adopt_current_runtime();
-                    #body
-                })
+                .block_on(async move #body)
         }
     }
     .into()

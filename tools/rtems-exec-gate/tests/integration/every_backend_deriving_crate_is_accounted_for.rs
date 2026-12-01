@@ -157,7 +157,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("asyn-rs", "tests/integration/process_gate_tests.rs"),
     (
         "epics-base-rs",
-        "tests/integration/a_band_blocks_on_the_programs_runtime.rs",
+        "tests/integration/a_band_blocks_on_the_seams_own_runtime.rs",
     ),
     ("epics-base-rs", "tests/integration/client_server.rs"),
     (

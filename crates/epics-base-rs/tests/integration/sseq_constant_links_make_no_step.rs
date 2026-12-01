@@ -110,13 +110,13 @@ struct BusyBand(Shared);
 
 impl BusyBand {
     fn take() -> Self {
-        let shared = Shared::default();
+        let band = BusyBand(Shared::default());
         request_cell(
             CallbackPriority::Low,
-            &CallbackCell::new(Holder(shared.clone())),
+            &CallbackCell::new(Holder(band.0.clone())),
         )
         .unwrap();
-        let (hold, cv) = &*shared;
+        let (hold, cv) = &*band.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -124,7 +124,7 @@ impl BusyBand {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the low band never took the holder");
-        BusyBand(shared)
+        band
     }
 }
 

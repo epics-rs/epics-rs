@@ -94,21 +94,21 @@ struct Busy(Shared);
 impl Busy {
     /// The band's one worker.
     fn band(band: CallbackPriority) -> Self {
-        let shared = Shared::default();
-        request_cell(band, &CallbackCell::new(Holder(shared.clone()))).unwrap();
-        Self::taken(shared)
+        let busy = Busy(Shared::default());
+        request_cell(band, &CallbackCell::new(Holder(busy.0.clone()))).unwrap();
+        busy.taken()
     }
 
     /// The `scanOnce` thread.
     fn scan_once() -> Self {
-        let shared = Shared::default();
-        let held = shared.clone();
+        let busy = Busy(Shared::default());
+        let held = busy.0.clone();
         background_scan_once("HOLD", Box::new(move || hold(&held))).unwrap();
-        Self::taken(shared)
+        busy.taken()
     }
 
-    fn taken(shared: Shared) -> Self {
-        let (hold, cv) = &*shared;
+    fn taken(self) -> Self {
+        let (hold, cv) = &*self.0;
         let (held, wait) = cv
             .wait_timeout_while(hold.lock().unwrap(), fact_budget::FACT_BUDGET, |h| {
                 !h.running
@@ -116,7 +116,7 @@ impl Busy {
             .unwrap();
         drop(held);
         assert!(!wait.timed_out(), "the worker never took the holder");
-        Busy(shared)
+        self
     }
 }
 

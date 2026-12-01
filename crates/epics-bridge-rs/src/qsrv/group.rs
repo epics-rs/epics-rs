@@ -683,13 +683,30 @@ enum MemberPutAction {
     Skip,
 }
 
+/// pvxs `Field::findIn(value).isMarked(true, true)` on a group PUT value,
+/// which carries exactly the client's marked leaves. `findIn` returns the
+/// value itself for the root path `""` (field.cpp:55-56), so the root is
+/// marked when anything is — the same test as `value.isMarked(true, true)`.
+fn client_marked(value: &PvStructure, field_name: &str) -> bool {
+    if field_name.is_empty() {
+        !value.fields.is_empty()
+    } else {
+        get_nested_field(value, field_name).is_some()
+    }
+}
+
+/// pvxs `marked = leafNode.isMarked(true,true) && field.value`: a
+/// Structure/Const member has no dbChannel, so it is never marked whatever
+/// the client sent.
+fn member_marked(m: &GroupMember, value: &PvStructure) -> bool {
+    !m.channel.is_empty() && client_marked(value, &m.field_name)
+}
+
 /// The one classifier. Both PUT loops (atomic and non-atomic) and the
 /// per-member ACF pass ask it; none of them re-derives "is this member
 /// writable / marked / participating" on its own.
 fn member_put_action(m: &GroupMember, value: &PvStructure) -> MemberPutAction {
-    // `field.value` — a Structure/Const member has no dbChannel, so pvxs's
-    // `marked` is false for it whatever the client sent.
-    let marked = !m.channel.is_empty() && get_nested_field(value, &m.field_name).is_some();
+    let marked = member_marked(m, value);
     let putable = m.put_order.is_some();
     let changing = marked && putable;
 
@@ -1643,11 +1660,14 @@ impl GroupChannel {
         // `marked` false): Structure and Const members, whose `channel` is
         // empty here.
         for m in &self.def.members {
-            if m.put_order.is_none()
-                && !m.channel.is_empty()
-                && get_nested_field(value, &m.field_name).is_some()
-            {
-                log.warn(format!("{}: no putorder, ignore write", m.field_name));
+            if m.put_order.is_none() && member_marked(m, value) {
+                // pvxs prints the root `FieldName` as "/" (fieldname.cpp:89-90).
+                let name = if m.field_name.is_empty() {
+                    "/"
+                } else {
+                    m.field_name.as_str()
+                };
+                log.warn(format!("{name}: no putorder, ignore write"));
             }
         }
 
@@ -2052,23 +2072,14 @@ impl GroupChannel {
             }
         }
 
-        // pvxs returns a remote error "No fields changed" when the
-        // client marked fields but nothing was actually written
-        // (groupsource.cpp:656-659, `!didSomething && value.isMarked`).
-        // Approximate `value.isMarked` by "the client supplied at least one
-        // group-member field in the incoming value": if so and nothing
-        // fired, reject. A genuinely empty PUT (no member field present)
-        // stays a silent no-op, matching pvxs (`value.isMarked` false).
-        if !did_something {
-            let client_supplied_field = self.def.members.iter().any(|m| {
-                !m.field_name.is_empty() && get_nested_field(value, &m.field_name).is_some()
-            });
-            if client_supplied_field {
-                return Err(super::put_status::no_fields_changed(&format!(
-                    "group {} PUT",
-                    self.def.name
-                )));
-            }
+        // pvxs `!didSomething && value.isMarked(true, true)`
+        // (groupsource.cpp:656-659): any client mark counts, including one
+        // that no member maps (`alarm.*`, `record._options.*`).
+        if !did_something && client_marked(value, "") {
+            return Err(super::put_status::no_fields_changed(&format!(
+                "group {} PUT",
+                self.def.name
+            )));
         }
 
         Ok(())
@@ -4404,6 +4415,60 @@ mod tests {
             !has_processed(&db, "META2:rec").await,
             "a member without +putorder is not putable, so it never post-processes"
         );
+    }
+
+    /// pvxs fails a group PUT "No fields changed" on
+    /// `!didSomething && value.isMarked(true, true)` (groupsource.cpp:656-659):
+    /// a mark no member maps (`alarm.*` on a root meta member without
+    /// `+putorder`, `record._options.*`) changes nothing and must not succeed.
+    #[tokio::test]
+    async fn group_put_marking_no_member_fails_no_fields_changed() {
+        use super::super::put_status::wire_message;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("NOCHG:a", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let cfg = r#"{ "NOCHG:GRP": {
+            "": { "+type": "meta", "+channel": "NOCHG:a.VAL" },
+            "a": { "+type": "plain", "+channel": "NOCHG:a.VAL", "+putorder": 0 }
+        } }"#;
+        let mut defs = super::super::group_config::parse_group_config(cfg).unwrap();
+        let channel = GroupChannel::new(db.clone(), defs.pop().unwrap());
+
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm.set("severity", PvField::Scalar(ScalarValue::Int(1)));
+        let mut alarm_only = PvStructure::new("structure");
+        alarm_only.set("alarm", PvField::Structure(alarm));
+
+        let mut opts = PvStructure::new("structure");
+        opts.set("atomic", PvField::Scalar(ScalarValue::Boolean(false)));
+        let mut record = PvStructure::new("structure");
+        record.set("_options", PvField::Structure(opts));
+        let mut options_only = PvStructure::new("structure");
+        options_only.set("record", PvField::Structure(record));
+
+        for (what, value) in [("alarm", &alarm_only), ("record._options", &options_only)] {
+            let err = channel
+                .put(value)
+                .await
+                .expect_err("a put marking no group member must fail");
+            assert_eq!(wire_message(&err), "No fields changed", "{what}-only put");
+        }
+
+        let mut member = PvStructure::new("structure");
+        member.set("a", PvField::Scalar(ScalarValue::Double(5.0)));
+        channel
+            .put(&member)
+            .await
+            .expect("a put marking a putorder member must succeed");
+        match db.get_pv("NOCHG:a.VAL").unwrap() {
+            EpicsValue::Double(v) => assert!((v - 5.0).abs() < 1e-9, "VAL={v}"),
+            other => panic!("unexpected VAL type: {other:?}"),
+        }
     }
 
     /// A group member

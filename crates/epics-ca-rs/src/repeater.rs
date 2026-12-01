@@ -564,15 +564,16 @@ mod tests {
     /// away first is this one, so a helper left over there is stranded with no
     /// caller at all.
     ///
-    /// Gated once, on the tests module. `capture_streams` dups and swaps this
+    /// Gated once, on the tests module. `capture_streams` redirects this
     /// process's fds 1 and 2, so it is unix-only, and every test here goes
     /// through it. Carrying the `#[cfg]` on the function instead left the
     /// module inhabited on Windows and an ungated `use` of a name that was
     /// configured out (E0432); carrying it per item left the module's
     /// `use super::*` with nothing to feed there.
     mod stream_capture {
-        /// Run `f` with fd 1 and fd 2 redirected to pipes, and return what each
-        /// received.
+        /// Run `f` with fd 1 and fd 2 sent to files, and return what each
+        /// received. The caller runs in a process of its own
+        /// ([`own_process::rerun_with_env`]): the fds are the process's.
         ///
         /// WHICH stream a `repeater.cpp` diagnostic takes is half of what this
         /// module got wrong: `debugPrintf` is `::printf` (stdout) wherever the
@@ -581,54 +582,11 @@ mod tests {
         /// on stderr. Asserting the bytes alone would not have caught that, so
         /// the tests assert the stream too. The other half was WHETHER it takes
         /// one at all; `repeater_is_silent_at_debug_zero` covers that.
-        ///
-        /// Only in a process of its own: fds 1 and 2 are every thread's, and
-        /// a child another test spawns meanwhile inherits the pipes' write
-        /// ends, so the reads below would wait out that child.
         pub(crate) fn capture_streams<F: FnOnce() -> R, R>(f: F) -> (R, String, String) {
-            use std::io::{Read, Write};
-            use std::os::fd::FromRawFd;
-
-            own_process::assert_alone("capture_streams");
-            // SAFETY: plain fd bookkeeping on this process's own fds 1 and 2,
-            // which runs only the calling test.
-            let (saved_out, saved_err, mut out_r, mut err_r) = unsafe {
-                let saved_out = libc::dup(1);
-                let saved_err = libc::dup(2);
-                let mut op = [0i32; 2];
-                let mut ep = [0i32; 2];
-                assert_eq!(libc::pipe(op.as_mut_ptr()), 0, "stdout pipe");
-                assert_eq!(libc::pipe(ep.as_mut_ptr()), 0, "stderr pipe");
-                libc::dup2(op[1], 1);
-                libc::dup2(ep[1], 2);
-                libc::close(op[1]);
-                libc::close(ep[1]);
-                (
-                    saved_out,
-                    saved_err,
-                    std::fs::File::from_raw_fd(op[0]),
-                    std::fs::File::from_raw_fd(ep[0]),
-                )
-            };
-
+            let out = own_process::FdCapture::new(1);
+            let err = own_process::FdCapture::new(2);
             let value = f();
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-
-            // SAFETY: restores the two fds saved above and releases the
-            // duplicates; dropping the pipes' write ends is what ends the reads.
-            unsafe {
-                libc::dup2(saved_out, 1);
-                libc::dup2(saved_err, 2);
-                libc::close(saved_out);
-                libc::close(saved_err);
-            }
-
-            let mut out = String::new();
-            let mut err = String::new();
-            out_r.read_to_string(&mut out).expect("captured stdout");
-            err_r.read_to_string(&mut err).expect("captured stderr");
-            (value, out, err)
+            (value, out.finish(), err.finish())
         }
     }
 
@@ -649,7 +607,7 @@ mod tests {
         // Hold the port so the daemon's exclusive bind must fail.
         let held = StdUdpSocket::bind("0.0.0.0:0").expect("hold bind");
         let port = held.local_addr().expect("hold addr").port();
-        // SAFETY: before the test starts a thread.
+        // SAFETY: nothing that reads the environment has started yet.
         unsafe { own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string()) };
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -729,7 +687,8 @@ mod tests {
             // `run_repeater_with_debug` binds `repeater_port()`, C
             // `envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT, …)`, so this
             // is the only way to keep the test off a host repeater on 5065.
-            // SAFETY: every task of the previous attempt has returned.
+            // SAFETY: no task runs on `rt` between attempts, so nothing reads
+            // the environment meanwhile.
             unsafe {
                 own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", free_port.to_string())
             };

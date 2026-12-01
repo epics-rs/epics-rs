@@ -1804,8 +1804,8 @@ impl ControllerParams for ControllerWrites {
 fn a_write_at_an_address_with_no_axis_runs_the_driver_s_code_first() {
     let params = ControllerWrites::default();
     let seen = params.seen.clone();
-    let port = register_controller_port(&open_owner(), "CPNOAXIS", 2, params).unwrap();
-    let _ax = axis("CPNOAXIS", 0);
+    let port = register_controller_port(&open_owner(), "CPNOAXISDRV", 2, params).unwrap();
+    let _ax = axis("CPNOAXISDRV", 0);
     let (reset, refused, gain) = (
         BASE_PARAMS.len(),
         BASE_PARAMS.len() + 1,

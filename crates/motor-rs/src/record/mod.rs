@@ -1072,6 +1072,7 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
+        field_access::check_loadpos(self, field)?;
         if ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"]
             .iter()
             .any(|f| field.eq_ignore_ascii_case(f))

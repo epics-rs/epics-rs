@@ -663,9 +663,9 @@ fn a_set_redefinition_to_a_non_finite_offset_is_refused() {
 }
 
 /// Special OFF (2786-2791) takes a NaN or infinite offset in C, and VAL,
-/// RBV and the user limits follow it; the put is dropped instead.
+/// RBV and the user limits follow it; the put is refused instead.
 #[test]
-fn an_offset_put_that_is_not_finite_is_dropped() {
+fn an_offset_put_that_is_not_finite_is_refused() {
     for bad in [f64::NAN, f64::NEG_INFINITY] {
         let mut rec = MotorRecord::new();
         rec.init_record(1).unwrap();
@@ -676,7 +676,7 @@ fn an_offset_put_that_is_not_finite_is_dropped() {
         rec.pos.drbv = 5.0;
         rec.put_field("OFF", EpicsValue::Double(1.0)).unwrap();
         assert_eq!((rec.pos.val, rec.pos.rbv), (6.0, 6.0));
-        rec.put_field("OFF", EpicsValue::Double(bad)).unwrap();
+        rec.put_field("OFF", EpicsValue::Double(bad)).unwrap_err();
         assert_eq!(rec.pos.off, 1.0, "OFF {bad}");
         assert_eq!((rec.pos.val, rec.pos.rbv), (6.0, 6.0), "OFF {bad}");
         assert_eq!((rec.limits.hlm, rec.limits.llm), (11.0, -9.0), "OFF {bad}");
@@ -719,12 +719,12 @@ fn holding_a_nan(field: &str, paused: bool, foff: FreezeOffset) -> MotorRecord {
 
 /// Special DIR derives the FOFF=Variable offset from the VAL and DVAL the
 /// record holds (C 2777), so a held NaN leaves OFF, RBV and the user limits
-/// NaN in C. The DIR put is dropped instead.
+/// NaN in C. The DIR put is refused instead.
 #[test]
-fn a_dir_put_over_a_held_target_that_is_not_finite_is_dropped() {
+fn a_dir_put_over_a_held_target_that_is_not_finite_is_refused() {
     for (field, paused) in [("VAL", false), ("DVAL", false), ("VAL", true)] {
         let mut rec = holding_a_nan(field, paused, FreezeOffset::VARIABLE);
-        rec.put_field("DIR", EpicsValue::Short(1)).unwrap();
+        rec.put_field("DIR", EpicsValue::Short(1)).unwrap_err();
         let case = format!("{field} paused={paused}");
         assert_eq!(rec.conv.dir, MotorDir::POS, "{case}: DIR kept");
         assert_eq!((rec.pos.off, rec.pos.rbv), (1.0, 6.0), "{case}");
@@ -7446,15 +7446,22 @@ fn test_loadpos_block_refuses_set_mode_redefinition() {
     // FOFF=Frozen: the VAL redefinition propagates to DVAL and needs
     // the controller LOAD_POS (C 3812) — refused under the block.
     let mut rec = MotorRecord::new();
+    rec.init_record(1).unwrap();
     rec.conv.mres = 0.01;
     rec.conv.set = 1;
     rec.conv.foff = FreezeOffset::FROZEN;
     rec.conv.loadpos_blocked = true;
     rec.pos.dval = 5.0;
     rec.pos.off = 0.0;
+    rec.pos.val = 5.0;
 
-    // SET-mode VAL write would normally redefine DVAL — must be refused.
-    rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap();
+    // SET-mode VAL write would normally redefine DVAL — must be refused,
+    // in special() pass 0 before the DMOV blink, and by the store.
+    rec.stat.dmov = 1;
+    rec.special("VAL", false, &Default::default()).unwrap_err();
+    assert_eq!(rec.stat.dmov, 1, "no DMOV blink for a refused put");
+    rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap_err();
+    assert_eq!(rec.pos.val, 5.0); // not stored
     assert_eq!(rec.pos.dval, 5.0); // unchanged
     assert_eq!(rec.pos.off, 0.0); // unchanged — DVAL/OFF stay consistent
 }
@@ -8624,6 +8631,30 @@ fn test_runtime_eres_zero_put_maps_to_mres() {
     assert_eq!(rec.conv.eres, 0.25);
 }
 
+/// C special MRES (2834-2842) stores a runtime 0 and derives UREV and VELO
+/// 0 from it. Rust keeps MRES nonzero (has_step), so the put is refused
+/// and the client is told, not answered with success.
+#[test]
+fn a_runtime_mres_put_of_zero_fails_and_changes_nothing() {
+    let mut rec = MotorRecord::new();
+    rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
+    rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap();
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    let state = |r: &MotorRecord| {
+        (
+            r.conv.mres,
+            r.conv.urev,
+            r.vel().velo,
+            r.internal.res_reanchor,
+        )
+    };
+    let before = state(&rec);
+    let err = rec.put_field("MRES", EpicsValue::Double(0.0)).unwrap_err();
+    assert!(err.to_string().contains("MRES"), "{err}");
+    assert_eq!(state(&rec), before);
+}
+
 #[test]
 fn test_resolution_init_zero_mres_forced_to_one() {
     // C 3917-3921: an explicitly loaded MRES of 0 lands raw and init
@@ -8646,7 +8677,7 @@ fn test_resolution_init_zero_mres_forced_to_one() {
 }
 
 #[test]
-fn a_resolution_put_that_is_not_finite_is_dropped() {
+fn a_resolution_put_that_is_not_finite_is_refused() {
     // The C oracle on motorSim applies each: MRES nan leaves UREV, VELO,
     // VBAS, BVEL, the limits, RBV and DRBV NaN and RMP -2147483648; UREV
     // inf makes MRES inf; ERES keeps the NaN or inf; RRES keeps it, and
@@ -8687,13 +8718,13 @@ fn a_resolution_put_that_is_not_finite_is_dropped() {
             )
         };
         let before = state(&rec);
-        rec.put_field(field, EpicsValue::Double(v)).unwrap();
+        rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
         assert_eq!(state(&rec), before, "{field} {v}");
     }
 }
 
 #[test]
-fn a_resolution_put_whose_mres_underflows_is_dropped() {
+fn a_resolution_put_whose_mres_underflows_is_refused() {
     // The C oracle on motorSim (a calcout link put, a binary double as a
     // CA client sends) applies each and leaves MRES 0: UREV 1e-322 at
     // SREV 200, and SREV 2147483647 at a UREV of 1e-315. The dial and user
@@ -8723,13 +8754,13 @@ fn a_resolution_put_whose_mres_underflows_is_dropped() {
             )
         };
         let before = state(&rec);
-        rec.put_field(field, v.clone()).unwrap();
+        rec.put_field(field, v.clone()).unwrap_err();
         assert_eq!(state(&rec), before, "{field} {v:?}");
     }
 }
 
 #[test]
-fn a_resolution_put_that_overflows_a_speed_or_limit_is_dropped() {
+fn a_resolution_put_that_overflows_a_speed_or_limit_is_refused() {
     // The C oracle on motorSim (VELO 1, DHLM 100, DLLM -100 at MRES 0.001)
     // applies each: UREV 1e308 makes VELO infinite, MRES 1e305 DHLM, and
     // MRES 1e303 at OFF 1e308 HLM. One case per value: the speeds (no
@@ -8761,7 +8792,7 @@ fn a_resolution_put_that_overflows_a_speed_or_limit_is_dropped() {
             )
         };
         let before = state(&rec);
-        rec.put_field(field, EpicsValue::Double(v)).unwrap();
+        rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
         assert_eq!(state(&rec), before, "{field} {v}");
     }
 }
@@ -8840,14 +8871,14 @@ fn velocity_record(mres: f64, vmax: f64) -> MotorRecord {
 }
 
 #[test]
-fn a_velocity_put_that_is_not_finite_is_dropped() {
+fn a_velocity_put_that_is_not_finite_is_refused() {
     // C special() stores each and derives from it: a NaN, or an infinity
     // no VMAX ceiling clamps, lands in the field or its partner.
     for field in VELOCITY_FIELDS {
         for (vmax, v) in [(0.0, f64::NAN), (0.0, f64::INFINITY), (10.0, f64::NAN)] {
             let mut rec = velocity_record(0.01, vmax);
             let before = velocity_state(&rec);
-            rec.put_field(field, EpicsValue::Double(v)).unwrap();
+            rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
             assert_eq!(velocity_state(&rec), before, "{field} {v} VMAX {vmax}");
         }
     }
@@ -8873,7 +8904,7 @@ fn a_velocity_put_that_a_clamp_makes_finite_applies() {
 }
 
 #[test]
-fn a_velocity_put_whose_derivation_overflows_is_dropped() {
+fn a_velocity_put_whose_derivation_overflows_is_refused() {
     // |UREV|·S (2704, and SBAS/SMAX/SBAK alike) at a UREV of 1e300, the
     // VELO/ACCL quotient (515, 503) at an ACCL or ACCS of 1e-320, and the
     // JAR fallback JVEL/0.1 (3074-3078) at a JVEL of 1e308.
@@ -8892,7 +8923,7 @@ fn a_velocity_put_whose_derivation_overflows_is_dropped() {
             assert_eq!(rec.vel().jvel, jvel);
         }
         let before = velocity_state(&rec);
-        rec.put_field(field, EpicsValue::Double(v)).unwrap();
+        rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
         assert_eq!(velocity_state(&rec), before, "{field} {v}");
     }
 }
@@ -11744,14 +11775,15 @@ mod jvel_live_retune {
         assert_eq!(sent(&mut rx), [], "no jog active, no retune");
     }
 
-    // A dropped JVEL put leaves the jog at the JVEL it runs at.
+    // A refused JVEL put leaves the jog at the JVEL it runs at.
     #[test]
-    fn a_dropped_jvel_write_during_a_jog_sends_nothing() {
+    fn a_refused_jvel_write_during_a_jog_sends_nothing() {
         let mut rec = jogging_after_init(true);
         let mut rx = capture(&mut rec);
-        rec.put_field("JVEL", EpicsValue::Double(f64::NAN)).unwrap();
+        rec.put_field("JVEL", EpicsValue::Double(f64::NAN))
+            .unwrap_err();
         assert_eq!(rec.vel().jvel, 1.0);
-        assert_eq!(sent(&mut rx), [], "no retune at a dropped JVEL");
+        assert_eq!(sent(&mut rx), [], "no retune at a refused JVEL");
     }
 
     // C 3074-3078: a non-positive JAR put is replaced by JVEL / 0.1 at

@@ -184,6 +184,7 @@ pub(crate) fn motor_put_field(
     if !rec.internal.init_invariants_synced {
         return motor_store_field(rec, name, value);
     }
+    check_loadpos(rec, name)?;
     match name {
         // Position writes store the field raw, like C's special() (2595-2607,
         // a DMOV blink only); the do_work collection (2187-2235) and the
@@ -195,13 +196,6 @@ pub(crate) fn motor_put_field(
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
             if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
-                // #231: LOAD_POS blocked — refuse the Frozen-leg
-                // redefinition, which needs the controller write
-                // (C load_pos sends LOAD_POS unconditionally, 3812),
-                // so DVAL/OFF stay consistent with the controller.
-                if rec.conv.loadpos_blocked {
-                    return Ok(());
-                }
                 rec.pos.val = v;
                 rec.last_write = Some(CommandSource::Set);
             } else {
@@ -216,10 +210,6 @@ pub(crate) fn motor_put_field(
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
             if rec.conv.set != 0 && rec.conv.igset == 0 {
-                // #231: LOAD_POS blocked — refuse SET-mode redefinition.
-                if rec.conv.loadpos_blocked {
-                    return Ok(());
-                }
                 rec.pos.dval = v;
                 rec.last_write = Some(CommandSource::Set);
             } else {
@@ -234,10 +224,6 @@ pub(crate) fn motor_put_field(
             // never reads RVAL (1994): the put stays inert, and is not a
             // SET-mode redefinition either.
             if rec.conv.set != 0 && rec.conv.igset == 0 && !rec.closed_loop_dol_collection() {
-                // #231: LOAD_POS blocked — refuse SET-mode redefinition.
-                if rec.conv.loadpos_blocked {
-                    return Ok(());
-                }
                 rec.pos.rval = v;
                 rec.last_write = Some(CommandSource::Set);
             } else {
@@ -260,9 +246,9 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => {
                     // Rust guard, not C: special OFF (2786-2793) accepts a
                     // NaN or infinite put and VAL, RBV and the user limits
-                    // follow it; an offset that is not finite is dropped.
+                    // follow it; an offset that is not finite is refused.
                     if !v.is_finite() {
-                        return Ok(());
+                        return Err(refused(name, "offset is not finite"));
                     }
                     rec.pos.off = v;
                     // Recalculate user coords from dial
@@ -294,11 +280,11 @@ pub(crate) fn motor_put_field(
                         // A C defect not copied: C 2777 derives it from
                         // the VAL or DVAL a Pause or a disabled record
                         // holds unprocessed, so a NaN one leaves OFF, RBV
-                        // and the user limits NaN. The DIR put is dropped
+                        // and the user limits NaN. The DIR put is refused
                         // like a non-finite OFF put.
                         let Some(off) = coordinate::calc_offset(rec.pos.val, rec.pos.dval, dir)
                         else {
-                            return Ok(());
+                            return Err(refused(name, "offset is not finite"));
                         };
                         rec.pos.off = off;
                         rec.mark(m::OFF);
@@ -359,7 +345,7 @@ pub(crate) fn motor_put_field(
                 // C special MRES (2837-2842): make UREV agree.
                 let urev = v * rec.conv.srev as f64;
                 let Some(rescale) = rescale(rec, v, urev) else {
-                    return Ok(());
+                    return Err(refused(name, NO_STEP));
                 };
                 if rec.conv.urev != urev {
                     rec.mark(m::UREV);
@@ -377,9 +363,9 @@ pub(crate) fn motor_put_field(
             EpicsValue::Double(v) => {
                 // A C defect not copied: special ERES (2927-2930) applies
                 // a NaN or infinite put, which the encoder readback and
-                // ratio then carry. The put is dropped, as for MRES.
+                // ratio then carry. The put is refused, as for MRES.
                 if !v.is_finite() {
-                    return Ok(());
+                    return Err(refused(name, "not finite"));
                 }
                 // C special ERES (2927-2929): don't allow ERES = 0.
                 rec.conv.eres = if v == 0.0 { rec.conv.mres } else { v };
@@ -392,9 +378,9 @@ pub(crate) fn motor_put_field(
         },
         // A C defect not copied: RRES has no special() at all, so C stores
         // a NaN or infinite put, and NINT then reads RRBV and DRBV as 0
-        // whatever RDBL holds (3701, 4437). The put is dropped, as for MRES.
+        // whatever RDBL holds (3701, 4437). The put is refused, as for MRES.
         "RRES" => match value {
-            EpicsValue::Double(v) if !v.is_finite() => Ok(()),
+            EpicsValue::Double(v) if !v.is_finite() => Err(refused(name, "not finite")),
             _ => motor_store_field(rec, name, value),
         },
         "SREV" => match value {
@@ -410,7 +396,7 @@ pub(crate) fn motor_put_field(
                 // speeds already agree).
                 let mres = rec.conv.urev / v as f64;
                 if !has_step(mres, rec.conv.urev) {
-                    return Ok(());
+                    return Err(refused(name, NO_STEP));
                 }
                 if clamped {
                     rec.mark(m::SREV);
@@ -432,7 +418,7 @@ pub(crate) fn motor_put_field(
             EpicsValue::Double(v) => {
                 // C special UREV (2849-2853): make MRES agree.
                 let Some(rescale) = rescale(rec, v / rec.conv.srev as f64, v) else {
-                    return Ok(());
+                    return Err(refused(name, NO_STEP));
                 };
                 let old_mres = rec.conv.mres;
                 apply_mres_cascade(rec, rescale);
@@ -498,25 +484,24 @@ pub(crate) fn motor_put_field(
         // dbLoadRecords each field() lands raw (C writes the struct
         // directly); `motor_sync_speed_at_init` reconciles them once all
         // fields are applied.
-        "VELO" => put_velocity(rec, name, value, VelocityChange::velo).map(drop),
-        "VBAS" => put_velocity(rec, name, value, VelocityChange::vbas).map(drop),
-        "VMAX" => put_velocity(rec, name, value, VelocityChange::vmax).map(drop),
-        "S" => put_velocity(rec, name, value, VelocityChange::s).map(drop),
-        "SBAS" => put_velocity(rec, name, value, VelocityChange::sbas).map(drop),
-        "SMAX" => put_velocity(rec, name, value, VelocityChange::smax).map(drop),
-        "ACCL" => put_velocity(rec, name, value, VelocityChange::accl).map(drop),
-        "ACCS" => put_velocity(rec, name, value, VelocityChange::accs).map(drop),
-        "BVEL" => put_velocity(rec, name, value, VelocityChange::bvel).map(drop),
-        "BACC" => put_velocity(rec, name, value, VelocityChange::bacc).map(drop),
-        "HVEL" => put_velocity(rec, name, value, VelocityChange::hvel).map(drop),
+        "VELO" => put_velocity(rec, name, value, VelocityChange::velo),
+        "VBAS" => put_velocity(rec, name, value, VelocityChange::vbas),
+        "VMAX" => put_velocity(rec, name, value, VelocityChange::vmax),
+        "S" => put_velocity(rec, name, value, VelocityChange::s),
+        "SBAS" => put_velocity(rec, name, value, VelocityChange::sbas),
+        "SMAX" => put_velocity(rec, name, value, VelocityChange::smax),
+        "ACCL" => put_velocity(rec, name, value, VelocityChange::accl),
+        "ACCS" => put_velocity(rec, name, value, VelocityChange::accs),
+        "BVEL" => put_velocity(rec, name, value, VelocityChange::bvel),
+        "BACC" => put_velocity(rec, name, value, VelocityChange::bacc),
+        "HVEL" => put_velocity(rec, name, value, VelocityChange::hvel),
         "JVEL" => {
             // C motorRecord.cc:3059-3072: a JVEL write landing on an active
             // jog retunes it in place. Direction comes from the JOGR field,
             // not the MIP bit (3064), folded to the dial frame as emit_jog
             // does.
-            if put_velocity(rec, name, value, VelocityChange::jvel)?
-                && rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR)
-            {
+            put_velocity(rec, name, value, VelocityChange::jvel)?;
+            if rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR) {
                 let forward = rec.ctrl.jogr == 0;
                 let dial_forward = forward == (rec.conv.dir == MotorDir::POS);
                 let jog = MotorCommand::JogVelocity {
@@ -532,8 +517,8 @@ pub(crate) fn motor_put_field(
             }
             Ok(())
         }
-        "JAR" => put_velocity(rec, name, value, VelocityChange::jar).map(drop),
-        "SBAK" => put_velocity(rec, name, value, VelocityChange::sbak).map(drop),
+        "JAR" => put_velocity(rec, name, value, VelocityChange::jar),
+        "SBAK" => put_velocity(rec, name, value, VelocityChange::sbak),
         // Retry
         "BDST" => match value {
             EpicsValue::Double(v) => {
@@ -1521,29 +1506,55 @@ fn put_link_string(value: EpicsValue, slot: &mut PvString, name: &str) -> CaResu
 }
 
 /// A runtime velocity-field put: `special` on a copy of the velocity
-/// fields, stored only when every one it leaves is finite. Returns whether
-/// it was; a put that is not is dropped, as for MRES.
+/// fields, stored only when every one it leaves is finite; a put that is
+/// not is refused, as for MRES.
 fn put_velocity(
     rec: &mut MotorRecord,
     name: &str,
     value: EpicsValue,
     special: fn(&mut VelocityChange, f64),
-) -> CaResult<bool> {
+) -> CaResult<()> {
     let EpicsValue::Double(v) = value else {
         return Err(CaError::TypeMismatch(name.into()));
     };
     let mut change = VelocityChange::new(rec, rec.vel.clone(), rec.conv.urev);
     special(&mut change, v);
     let Some(finite) = change.admit() else {
-        return Ok(false);
+        return Err(refused(name, "leaves a speed that is not finite"));
     };
     finite.commit(rec);
-    Ok(true)
+    Ok(())
+}
+
+/// A runtime put a Rust guard refuses where C stores it: nothing is
+/// stored and the client sees the failure, as a special() pass-0 refusal.
+pub(super) fn refused(name: &str, why: &str) -> CaError {
+    CaError::InvalidValue(format!("{name}: {why}"))
+}
+
+const NO_STEP: &str = "leaves no motor step, or a speed or limit that is not finite";
+
+/// The #231 LOAD_POS block: a SET-mode redefinition that needs the
+/// controller LOAD_POS (C load_pos sends it unconditionally, 3812) is
+/// refused. FOFF=Variable VAL only moves OFF, and RVAL under a closed-loop
+/// DB DOL is never read (1994). special() pass 0 refuses it first, so a
+/// database put neither blinks DMOV nor stores.
+pub(super) fn check_loadpos(rec: &MotorRecord, field: &str) -> CaResult<()> {
+    let redefines = match field {
+        "VAL" => rec.conv.foff.is_frozen(),
+        "DVAL" => true,
+        "RVAL" => !rec.closed_loop_dol_collection(),
+        _ => false,
+    };
+    if redefines && rec.conv.loadpos_blocked && rec.conv.set != 0 && rec.conv.igset == 0 {
+        return Err(refused(field, "LOAD_POS is blocked"));
+    }
+    Ok(())
 }
 
 /// Whether a runtime MRES, UREV or SREV put leaves the record a step:
 /// MRES finite and nonzero, UREV finite. The Rust division sites (raw
-/// conversions, RDBD-in-steps) need one, so a put without one is dropped.
+/// conversions, RDBD-in-steps) need one, so a put without one is refused.
 /// Rust guard, not C: special() (2834-2853, 2913-2924) stores a zero MRES
 /// and lets the record degenerate. A C defect not copied: it stores a NaN
 /// or infinite factor, or a UREV that overflows, and the speeds, limits

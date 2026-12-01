@@ -8,7 +8,7 @@
 //! NaN or infinite speed or acceleration unchecked, and the products and
 //! quotients they derive (|UREV|·S 2704, 3958; VELO/|UREV| 2693; ACCL
 //! 515; JAR 4061) overflow a finite one; the move and jog then send the
-//! non-finite rate. A put is dropped and a load takes the defaults.
+//! non-finite rate. A put is refused and a load takes the defaults.
 
 use crate::fields::{VelocityFields, m};
 use crate::flags::AccsUsed;

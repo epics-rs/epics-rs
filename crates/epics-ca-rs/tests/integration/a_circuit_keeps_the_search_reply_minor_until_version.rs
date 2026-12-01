@@ -15,7 +15,6 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSock
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::EpicsValue;
@@ -120,37 +119,35 @@ impl Served {
 
         // Relay searches, pointing each SEARCH reply's TCP port (its
         // `data_type`) at the proxy so the circuit comes through it. The
-        // reply's payload, the server's minor, passes untouched.
+        // reply's payload, the server's minor, passes untouched. A datagram
+        // from the server's responder is a reply, for the client that sent
+        // the last search; any other is a search to forward.
         let halt = stop.clone();
         threads.push(thread::spawn(move || {
-            udp.set_read_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
-            let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind upstream UDP");
-            upstream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            let mut client = None;
             let mut buf = [0u8; 4096];
-            while !halt.load(Ordering::SeqCst) {
-                let Ok((n, client)) = udp.recv_from(&mut buf) else {
-                    continue;
-                };
-                if upstream.send_to(&buf[..n], search).is_err() {
+            loop {
+                let got = udp.recv_from(&mut buf);
+                if halt.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok((n, from)) = got else { continue };
+                if from != search {
+                    client = Some(from);
+                    let _ = udp.send_to(&buf[..n], search);
                     continue;
                 }
-                let mut reply = [0u8; 4096];
-                let Ok((rn, _)) = upstream.recv_from(&mut reply) else {
-                    continue;
-                };
+                let Some(client) = client else { continue };
                 let mut off = 0usize;
-                while off + CaHeader::SIZE <= rn {
-                    let cmmd = u16::from_be_bytes([reply[off], reply[off + 1]]);
-                    let postsize = u16::from_be_bytes([reply[off + 2], reply[off + 3]]) as usize;
+                while off + CaHeader::SIZE <= n {
+                    let cmmd = u16::from_be_bytes([buf[off], buf[off + 1]]);
+                    let postsize = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
                     if cmmd == CA_PROTO_SEARCH {
-                        reply[off + 4..off + 6].copy_from_slice(&circuit_port.to_be_bytes());
+                        buf[off + 4..off + 6].copy_from_slice(&circuit_port.to_be_bytes());
                     }
                     off += CaHeader::SIZE + postsize;
                 }
-                let _ = udp.send_to(&reply[..rn], client);
+                let _ = udp.send_to(&buf[..n], client);
             }
         }));
 
@@ -189,8 +186,12 @@ impl Served {
 
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the proxy's accept so it sees the stop.
+        // Wake the proxy's accept and its search relay so they see the stop.
         let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.circuit_port));
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind the relay's waker")
+            .send_to(&[], (Ipv4Addr::LOCALHOST, self.search_port))
+            .expect("wake the search relay");
         self.server.shutdown();
         for t in self.threads {
             t.join().expect("a server or proxy thread panicked");

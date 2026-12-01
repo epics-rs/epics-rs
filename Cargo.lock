@@ -2769,7 +2769,6 @@ dependencies = [
  "own-process",
  "record-seam-gate",
  "tokio",
- "tracing",
 ]
 
 [[package]]

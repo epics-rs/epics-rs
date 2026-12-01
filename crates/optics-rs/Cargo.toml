@@ -13,7 +13,6 @@ epics-libcom-rs = { workspace = true }
 epics-seq-rs = { workspace = true, features = ["runtime"] }
 asyn-rs = { workspace = true }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
-tracing = "0.1"
 
 [build-dependencies]
 epics-seq-rs = { workspace = true, features = ["snc"] }

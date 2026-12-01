@@ -31,9 +31,6 @@ pub(crate) const PUT_NOT_PERMITTED: &str = "Put not permitted";
 pub(crate) const LINKS_NOT_SUPPORTED: &str = "Links not supported for put";
 /// `groupsource.cpp:658` — client marked fields but nothing was written.
 pub(crate) const NO_FIELDS_CHANGED: &str = "No fields changed";
-/// `iocsource.cpp:368` — record `DISP=1`.
-pub(crate) const UNABLE_PUT_DISABLED: &str =
-    "Unable to put value: Field Disabled: S_db_putDisabled";
 
 /// `IOCSource::doPreProcessing` (`iocsource.cpp:362-375`), which pvxs runs on
 /// every QSRV put — single record (`singlesource.cpp:356`) and each group
@@ -49,13 +46,7 @@ pub(crate) async fn check_preconditions(
     db.check_external_put_preconditions(record_name, field_name)
         .await
         .map_err(|e| {
-            let msg = match &e {
-                CaError::PutDisabled(_) => UNABLE_PUT_DISABLED.to_string(),
-                // `check_external_put_preconditions` raises only that one;
-                // any future precondition keeps pvxs's `"Unable to put
-                // value: <detail>"` shape rather than inventing a new one.
-                other => format!("Unable to put value: {other}"),
-            };
+            let msg = e.db_put_message().into_owned();
             tracing::debug!(
                 "QSRV PUT rejected on {}.{field_name}: {msg} ({e})",
                 String::from_utf8_lossy(record_name)

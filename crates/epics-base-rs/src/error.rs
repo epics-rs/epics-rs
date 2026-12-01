@@ -193,10 +193,12 @@ impl CaError {
     /// `errSymLookup(status)` (`iocsource.cpp:455-467`). A
     /// [`Self::ReadOnlyField`] reads as `S_db_noMod`, the status `dbPut`
     /// refuses a no-modify field with; an error with no C status keeps its
-    /// own text.
+    /// own text. [`Self::PutDisabled`] is pvxs's `doPreProcessing` DISP
+    /// refusal (`iocsource.cpp:367-368`), which pvxs raises before the put.
     pub fn db_put_message(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::ReadOnlyField(_) => DbStatus::NO_MOD.text(),
+            Self::PutDisabled(_) => "Unable to put value: Field Disabled: S_db_putDisabled".into(),
             other => other.to_string().into(),
         }
     }
@@ -988,6 +990,10 @@ mod db_status_tests {
         assert_eq!(
             CaError::ReadOnlyField("AFVL".into()).db_put_message(),
             "Attempt to modify noMod field"
+        );
+        assert_eq!(
+            CaError::PutDisabled("VAL".into()).db_put_message(),
+            "Unable to put value: Field Disabled: S_db_putDisabled"
         );
         let other = CaError::InvalidValue("x".into());
         assert_eq!(other.db_put_message(), other.to_string());

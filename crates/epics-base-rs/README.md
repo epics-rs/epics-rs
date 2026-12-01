@@ -312,7 +312,7 @@ Test coverage: record processing, alarm evaluation, deadband filtering, link cha
 - thiserror — error types
 - parking_lot, arc-swap — record and registry locking
 - serde_json — `.db`/JSON conversion and the status PVs
-- clap, hostname, async-trait, tracing
+- hostname, async-trait, tracing
 
 ## Requirements
 

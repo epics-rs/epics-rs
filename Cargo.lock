@@ -1044,7 +1044,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "clap",
  "criterion",
  "epics-ca-rs",
  "epics-libcom-rs",

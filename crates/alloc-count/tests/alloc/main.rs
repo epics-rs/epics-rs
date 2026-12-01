@@ -204,6 +204,48 @@ fn any_counts_an_unnamed_thread() {
     assert!(any >= 2, "{any}");
 }
 
+#[test]
+fn a_thread_freeing_its_own_handle_as_it_exits_counts_by_its_name() {
+    static EXITING: AtomicU8 = AtomicU8::new(IDLE);
+    struct Exit;
+    impl Drop for Exit {
+        // Runs after the thread's last heap call of its own and before std
+        // drops its handle, which this test holds the last reference to.
+        fn drop(&mut self) {
+            EXITING.store(DONE, Ordering::Release);
+            while EXITING.load(Ordering::Acquire) != EXIT {
+                std::thread::yield_now();
+            }
+        }
+    }
+    thread_local! {
+        static AT_EXIT: Exit = const { Exit };
+    }
+    let handle = std::thread::Builder::new()
+        .name("ac-exiting".to_owned())
+        .spawn(|| AT_EXIT.with(|_| ()))
+        .unwrap();
+    while EXITING.load(Ordering::Acquire) != DONE {
+        std::thread::yield_now();
+    }
+    let window = named::open(&[Name::Exact("ac-exiting")]);
+    drop(handle);
+    EXITING.store(EXIT, Ordering::Release);
+    while window.counts()[0].frees == 0 {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        window.close()[0],
+        Counts {
+            allocs: 0,
+            frees: 1,
+            deallocs: 1,
+            largest: 0
+        },
+        "the free of its name"
+    );
+}
+
 const LONG: &str = "ac-long-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789";
 /// `LONG`'s first 64 bytes, all a thread keeps of it.
 const KEPT: &str = "ac-long-0123456789-0123456789-0123456789-0123456789-0123456789-0";

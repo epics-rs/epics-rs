@@ -60,9 +60,7 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 `handle_disconnect` (`client/mod.rs`) sends every channel of the lost
 circuit back to search through `schedule_reconnect` as
 `SearchRequest::Schedule { reason: SearchReason::Reconnect }`.
-`schedule_reconnect` still counts short-lived connections in
-`ChannelInner::reconnect_count`, but the search engine does not read
-it: `placement` puts a `Reconnect` search in the current bucket, after
+`placement` puts a `Reconnect` search in the current bucket, after
 pvxs `Channel::disconnect` with no holdoff, and its retries then
 follow `cascade_smoothed_next` like any other search. Only a
 `Refused` search (a create reply with a bad native type) waits on the

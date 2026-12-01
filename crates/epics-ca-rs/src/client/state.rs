@@ -145,8 +145,6 @@ pub(crate) struct ChannelInner {
     pub access_rights: AccessRights,
     /// Connection event broadcaster
     pub conn_tx: ConnEvents,
-    /// Consecutive short-lived disconnects (for reconnection backoff)
-    pub reconnect_count: u32,
     /// When the last successful connection was established
     pub last_connected_at: Option<Instant>,
 }
@@ -418,7 +416,6 @@ mod announce_tests {
             server_addr: Some("127.0.0.1:5064".parse().unwrap()),
             access_rights,
             conn_tx: ConnEvents::new(4).0,
-            reconnect_count: 0,
             last_connected_at: None,
         }
     }

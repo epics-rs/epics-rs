@@ -3480,7 +3480,6 @@ async fn run_coordinator(
                             server_addr: None,
                             access_rights: AccessRights::from_u32(0),
                             conn_tx,
-                            reconnect_count: 0,
                             last_connected_at: None,
                         });
                         // Process any Found response that arrived before registration.
@@ -3862,7 +3861,7 @@ async fn run_coordinator(
                             if circuit.is_open() {
                                 ch.link = Link::Connecting(circuit);
                             } else {
-                                requeue_create(ch, &search_tx, std::time::Instant::now());
+                                requeue_create(ch, &search_tx);
                             }
                         }
                     }
@@ -4566,36 +4565,19 @@ fn handle_server_disconnect(
 /// Back to search with no callback, as C's `tcpiiu::disconnectAllChannels`
 /// hands a channel still waiting on its create reply to
 /// `installDisconnectedChannel` alone (`tcpiiu.cpp:1822-1833`).
-fn requeue_create(
-    ch: &mut ChannelInner,
-    search_tx: &mpsc::UnboundedSender<SearchRequest>,
-    now: std::time::Instant,
-) {
+fn requeue_create(ch: &mut ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
     ch.link = if ch.last_connected_at.is_some() {
         Link::Disconnected
     } else {
         Link::Searching
     };
-    schedule_reconnect(ch, search_tx, now);
+    schedule_reconnect(ch, search_tx);
 }
 
-fn schedule_reconnect(
-    ch: &mut ChannelInner,
-    search_tx: &mpsc::UnboundedSender<SearchRequest>,
-    now: std::time::Instant,
-) {
-    let sustained = ch
-        .last_connected_at
-        .map(|t| now.duration_since(t).as_secs() > 30)
-        .unwrap_or(false);
-    if sustained {
-        ch.reconnect_count = 0;
-    } else {
-        ch.reconnect_count = ch.reconnect_count.saturating_add(1);
-    }
-    // `reconnect_count` paces nothing: `placement` puts a `Reconnect` in
-    // the current bucket of the search engine's 30-bucket ring, sent on
-    // the next tick, and `cascade_smoothed_next` spreads its retries.
+fn schedule_reconnect(ch: &ChannelInner, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+    // `placement` puts a `Reconnect` in the current bucket of the search
+    // engine's 30-bucket ring, sent on the next tick, and
+    // `cascade_smoothed_next` spreads its retries.
     let _ = search_tx.send(SearchRequest::Schedule {
         cid: ch.cid,
         pv_name: ch.pv_name.clone(),
@@ -4615,7 +4597,6 @@ fn handle_disconnect(
     exception_slot: &types::CaExceptionSlot,
 ) {
     let (server_addr, priority) = circuit;
-    let now = std::time::Instant::now();
 
     // Only this circuit's channels are touched, as `destroyIIU` takes only
     // the dying iiu's: a channel rides a circuit from the CreateChannel
@@ -4647,7 +4628,7 @@ fn handle_disconnect(
 
     for ch in channels.values_mut() {
         if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
-            requeue_create(ch, search_tx, now);
+            requeue_create(ch, search_tx);
         }
     }
     let affected_cids = disconnect_channels(
@@ -4656,7 +4637,7 @@ fn handle_disconnect(
         snapshots,
         DisconnectKind::CircuitGone,
         |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
-        |ch| schedule_reconnect(ch, search_tx, now),
+        |ch| schedule_reconnect(ch, search_tx),
     );
     if !affected_cids.is_empty() {
         diag.disconnections.fetch_add(1, Ordering::Relaxed);
@@ -6451,7 +6432,6 @@ mod disconnect_transition_tests {
                 write: true,
             },
             conn_tx,
-            reconnect_count: 0,
             last_connected_at: None,
         };
         (ch, conn_rx)

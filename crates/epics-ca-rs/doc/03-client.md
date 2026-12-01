@@ -124,9 +124,6 @@ each circuit's close owner, the transport manager, emits exactly once:
    takes only the dying iiu's channels):
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
-   - Count short-lived connections in `reconnect_count` (incremented
-     when the previous connection lasted <30 s, reset otherwise);
-     nothing reads it
    - Send `SearchRequest::Schedule { reason: Reconnect }`; the search
      engine puts it in the current bucket, sent on the next tick (see
      `05-state-machines.md`, "Reconnection backoff")
@@ -385,7 +382,6 @@ pub(crate) struct ChannelInner {
     pub server_addr: Option<SocketAddr>,
     pub access_rights: AccessRights,
     pub conn_tx: ConnEvents,   // event broadcast + wait_connected callers
-    pub reconnect_count: u32,
     pub last_connected_at: Option<Instant>,
 }
 ```

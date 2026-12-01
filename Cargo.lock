@@ -1220,6 +1220,7 @@ dependencies = [
  "epics-pva-rs",
  "named-port",
  "optics-rs",
+ "own-process",
  "scaler-rs",
  "serde",
  "serde_json",

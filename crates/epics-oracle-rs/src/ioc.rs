@@ -280,6 +280,10 @@ fn ephemeral_range_clear_of_oracle_ports() -> Result<(), BootError> {
 ///
 /// A candidate that is claimed elsewhere, or that something already holds on
 /// either protocol, is skipped.
+///
+/// The probe's sockets stay bound for a moment in any child another thread of
+/// this process is spawning, so a bind of the port that follows at once can
+/// fail with `AddrInUse`: a lost port, like any other.
 pub fn claim_port() -> Result<PortClaim, BootError> {
     ephemeral_range_clear_of_oracle_ports()?;
     let dir = claim_dir();
@@ -2245,6 +2249,9 @@ time.sleep(60)
     /// the claim; each abandoned attempt must have collided.
     #[test]
     fn a_port_taken_after_the_probe_is_replaced_on_the_next_attempt() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = crate::runner::workdir(None).expect("workdir");
         let evidence = dir.join("binds");
         let mut calls = Vec::new();
@@ -2293,6 +2300,9 @@ time.sleep(60)
     /// the attempts and the last port.
     #[test]
     fn exhausted_attempts_name_the_last_port() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut calls = Vec::new();
         let mut held = Vec::new();
         let result = boot_on_free_port(
@@ -2323,6 +2333,9 @@ time.sleep(60)
     /// kind, softIocPVX's says `UDP`.
     #[test]
     fn each_boot_keeps_its_own_collision_wording() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for (names, kind, expect_prefix) in [
             (&BootNames::C_SOFTIOC, "port", ""),
             (&BootNames::SOFTIOC_PVX, "UDP", "UDP "),
@@ -2549,6 +2562,9 @@ time.sleep(60)
     /// on 127.0.0.1 and the IOC on 127.0.0.2.
     #[test]
     fn a_refused_claim_takes_the_next_port_and_the_claim_ends_on_the_iocs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut claims = Vec::new();
         let mut bound: Option<TcpListener> = None;
         let mut booted = boot_on_free_port_claiming(
@@ -2600,6 +2616,9 @@ time.sleep(60)
 
     #[test]
     fn a_claimed_port_is_in_the_oracle_range_and_free_on_both_protocols() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let c = claim_port().expect("claim");
         let p = c.port();
         assert!(ORACLE_PORTS.contains(&p), "{p}");
@@ -2614,6 +2633,9 @@ time.sleep(60)
     /// process or another -- returns the same number; dropping it frees it.
     #[test]
     fn a_held_claim_is_never_handed_out_twice() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let held: Vec<PortClaim> = (0..200).map(|_| claim_port().unwrap()).collect();
         let mut ports: Vec<u16> = held.iter().map(PortClaim::port).collect();
         ports.sort_unstable();

@@ -169,6 +169,9 @@ fn post(ioc: &PvDatabase, pv: &str, v: EpicsValue) {
 /// 35.000000", then E x1.01 drives th to 9.89998).
 #[epics_base_rs::epics_test]
 async fn an_e_put_queued_after_auto_mode_moves() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     let e = f64_of(&ioc, "M:ml_monoE").await;
@@ -210,6 +213,9 @@ async fn theta_driven_to(ioc: &PvDatabase, want: f64) {
 /// state set stays put and the E put that follows drives theta as in C.
 #[epics_base_rs::epics_test]
 async fn an_oper_ack_0_leaves_the_e_put_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     let e = f64_of(&ioc, "M:ml_monoE").await;
@@ -228,6 +234,9 @@ async fn an_oper_ack_0_leaves_the_e_put_after_it() {
 /// within limits" and the sequence runs on to its yOffset pass.
 #[epics_base_rs::epics_test]
 async fn a_theta_readback_of_0_holds_init_in_chk_motor_limits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([0.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "Theta Readback of 0 not reasonable").await;
     // Two chkMotorLimits rounds: msg2 reads "Modify Motor Positions/Limits"
@@ -279,36 +288,57 @@ async fn y_offset_is(y_off: &str, want: f64) {
 
 #[epics_base_rs::epics_test]
 async fn a_y_off_below_1_is_35() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("0.5", 35.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_y_off_of_1_is_kept() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("1", 1.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_y_off_of_60_is_kept() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("60", 60.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_y_off_above_60_is_35() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("100", 35.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn y_off_is_read_by_atof() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("40mm", 40.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn y_off_atof_skips_a_leading_space() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is(" 4e1", 40.0).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_y_off_with_no_number_is_35() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_offset_is("mm", 35.0).await;
 }
 
@@ -329,6 +359,9 @@ fn post_y_rbv(ioc: &PvDatabase, rbv: f64) {
 /// would put the readback again.
 #[epics_base_rs::epics_test]
 async fn a_y_readback_is_put_over_the_previous_ones_event() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([0.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "Theta Readback of 0 not reasonable").await;
     // The boot's own yOffset puts and their events land first.
@@ -345,6 +378,9 @@ async fn a_y_readback_is_put_over_the_previous_ones_event() {
 /// next enter, after the post's yOffset arm, would put the readback again.
 #[epics_base_rs::epics_test]
 async fn a_y_offset_post_during_the_enter_leaves_the_readback() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -375,6 +411,9 @@ async fn two_d(ioc: &PvDatabase) -> f64 {
 /// values while thChanged recomputes both for the standing theta.
 #[epics_base_rs::epics_test]
 async fn a_lattice_change_past_the_drive_limits_recomputes_e_and_lambda_for_theta() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -395,6 +434,9 @@ async fn a_lattice_change_past_the_drive_limits_recomputes_e_and_lambda_for_thet
 /// ThetaSet.
 #[epics_base_rs::epics_test]
 async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -412,6 +454,9 @@ async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
 /// the one for ThetaSet.
 #[epics_base_rs::epics_test]
 async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -428,6 +473,9 @@ async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
 /// (ml_monoCtl.st:1), which initSequence names in `{P}ml_monoTheta2Pv`.
 #[epics_base_rs::epics_test]
 async fn the_theta2_motor_defaults_to_m12() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot_with([10.0, 10.0, 35.0, 100.0], "P=M:, M_THETA=th, M_Y=y, M_Z=z").await;
     for _ in 0..100 {
         if string_of(&ioc, "M:ml_monoTheta2Pv").await == "M:m12" {
@@ -481,6 +529,9 @@ async fn e_move_speeds(presets: &[(&str, f64)], want: impl Fn(f64, f64) -> [f64;
 /// infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
 async fn a_zero_theta_speed_takes_no_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let speeds = [("M:th.VELO", 0.0), ("M:th2.VELO", 0.0), ("M:z.VELO", 3.0)];
     e_move_speeds(&speeds, |th, z| {
         let th = th / (z / 3.0);
@@ -494,6 +545,9 @@ async fn a_zero_theta_speed_takes_no_time() {
 /// infinite zTime and put 0 into theta's VELO.
 #[epics_base_rs::epics_test]
 async fn a_zero_z_speed_takes_no_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let speeds = [("M:th.VELO", 0.5), ("M:th2.VELO", 0.5), ("M:z.VELO", 0.0)];
     e_move_speeds(&speeds, |th, z| [0.5, 0.5, z / (th / 0.5)]).await;
 }
@@ -504,6 +558,9 @@ async fn a_zero_z_speed_takes_no_time() {
 /// pass took that thTime >= zTime branch.
 #[epics_base_rs::epics_test]
 async fn a_put_with_nothing_to_do_keeps_the_motor_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let z = 35.0 / (2.0 * 10.0 / 57.2958_f64).tan();
     let speeds = [("M:th.VELO", 0.5), ("M:th2.VELO", 0.5), ("M:z.VELO", 3.0)];
     let (ioc, _scan) = boot_seq([10.0, 10.0, 35.0, z], &speeds, MACROS).await;
@@ -548,6 +605,9 @@ async fn put_process(ioc: &PvDatabase, pv: &str, v: f64) {
 /// th2.SET 0 then takes UseSet, and through it th and z, back to Use.
 #[epics_base_rs::epics_test]
 async fn use_set_and_the_motor_set_fields_follow_each_other() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 0.0, 100.0]).await;
     put_process(&ioc, "M:ml_monoUseSet", 1.0).await;
     let mut flags = [0.0; 4];
@@ -624,6 +684,9 @@ async fn move_at_speeds() -> (Arc<PvDatabase>, ScanOwner) {
 /// their old speeds back (C defect, ml_monoCtl.st:363-373).
 #[epics_base_rs::epics_test]
 async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = move_at_speeds().await;
     // Z's VAL is the move's last motor put.
     wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
@@ -637,6 +700,9 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
 /// in gets its own speeds (C defect, ml_monoCtl.st:363-373).
 #[epics_base_rs::epics_test]
 async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = move_at_speeds().await;
     wait_near(&ioc, "M:th.VELO", th_speed(20.0)).await;
     // Done once the move's speed echo is in, as a real move would be.
@@ -669,6 +735,9 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 /// echo is in only after its restore (C defect, ml_monoCtl.st:979-985).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = move_at_speeds().await;
     let mut vel = DbSubscription::subscribe(&ioc, "M:ml_monoThetaVel")
         .await
@@ -716,6 +785,9 @@ async fn use_set_and_flags_reach(ioc: &PvDatabase, use_set: f64, flags: [f64; 4]
 /// (C defect, ml_monoCtl.st:426-440).
 #[epics_base_rs::epics_test]
 async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     use_set_and_flags_reach(&ioc, 0.0, [0.0; 4]).await;
@@ -732,6 +804,9 @@ async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
 /// (C defect, ml_monoCtl.st:426-440).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     use_set_and_flags_reach(&ioc, 0.0, [0.0; 4]).await;
@@ -746,6 +821,9 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 /// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1364-1368).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     use_set_and_flags_reach(&ioc, 0.0, [0.0; 4]).await;
@@ -763,6 +841,9 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 /// (C defect, ml_monoCtl.st:1364-1368).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     use_set_and_flags_reach(&ioc, 0.0, [0.0; 4]).await;
@@ -791,6 +872,9 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
 /// Desired echoes are in only after it (C defect, ml_monoCtl.st:259-263).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -808,6 +892,9 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
 /// calculated, where C took the edit (C defect, ml_monoCtl.st:259-263).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_put_is_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -843,6 +930,9 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
 /// kept it, so the next tweak starts from it (`ml_monoCtl.st:632-637`).
 #[epics_base_rs::epics_test]
 async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
     settled(&ioc, "y offset changed to 35.000000").await;
     post_after_enter(&ioc, |db| {

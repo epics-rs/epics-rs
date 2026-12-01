@@ -119,6 +119,9 @@ fn post(db: &PvDatabase, pv: &str, v: EpicsValue) {
 /// though E is taken before Mode.
 #[epics_base_rs::epics_test]
 async fn an_e_put_queued_after_auto_mode_moves() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     let e = f64_of(&ioc, "H:HR1_EAO").await;
@@ -157,6 +160,9 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
 /// Use derives them again from the motor HLM/LLM.
 #[epics_base_rs::epics_test]
 async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     let put = |pv: &'static str, v: EpicsValue| {
@@ -193,6 +199,9 @@ async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
 /// oracle: "Wavelength > 2d spacing of crystal 1.", E back from theta1).
 #[epics_base_rs::epics_test]
 async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     // The oracle's limits, which leave ELo negative.
@@ -226,6 +235,9 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
 /// command pass (hrCtl.st:1518-1540).
 #[epics_base_rs::epics_test]
 async fn the_cmd_and_dmov_echoes_follow_the_motor_monitors() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     post(&db, "H:p1", EpicsValue::Double(300_000.0));
@@ -277,6 +289,9 @@ async fn moved_to(ioc: &PvDatabase, theta1: f64) {
 /// echo lands inside that pass (C defect, hrCtl.st:337-345).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_put_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
@@ -298,6 +313,9 @@ async fn a_late_desired_echo_leaves_the_move_at_the_put_pass() {
 /// moved to, in C as here.
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_put_is_recalculated() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
@@ -312,6 +330,9 @@ async fn a_desired_edit_before_put_is_recalculated() {
 /// the pass calculated, where C took the edit (C defect, hrCtl.st:337-345).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_inside_the_put_pass_is_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (ioc, _scan) = boot().await;
     let db = PvDatabase::clone(&ioc);
     idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;

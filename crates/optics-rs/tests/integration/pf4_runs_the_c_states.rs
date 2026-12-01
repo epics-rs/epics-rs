@@ -126,6 +126,9 @@ fn bank() -> ([f64; 16], SeqVar<[i16; 16]>) {
 /// (`trans`) → 1, each step taken from the `bankctl` post of the one before.
 #[epics_base_rs::epics_test]
 async fn switching_the_bank_on_runs_3_2_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot().await;
     assert_eq!(f64_of(&f.ioc, "PF:pf:bankA").await, 1.0);
     assert_eq!(string_of(&f.ioc, "PF:pf:fPosA.ZRST").await, "1.000e+00");
@@ -144,6 +147,9 @@ async fn switching_the_bank_on_runs_3_2_1() {
 /// is set from `bankA`'s forward link there.
 #[epics_base_rs::epics_test]
 async fn a_hardware_bit_sets_display_bit_and_fpos() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot_with(KICK_A2).await;
     let (xmit, bits) = bank();
     let pos = numInArray(16, &bits, 2) as usize;
@@ -184,6 +190,9 @@ record(calcout, "PF:kick") {
 /// C defect fixed: C read `bits[16]`/`xmit[16]` and put `1 << 16`.
 #[epics_base_rs::epics_test]
 async fn an_fpos_past_15_selects_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot().await;
     put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(16)).await;
     settle().await;
@@ -218,6 +227,9 @@ async fn blades(ioc: &PvDatabase) -> i16 {
 /// position still moves the blades.
 #[epics_base_rs::epics_test]
 async fn an_fpos_past_15_during_the_sleep_leaves_the_pass_whole() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot().await;
     let (_, bits) = bank();
     let p1 = numInArray(16, &bits, 3);
@@ -243,6 +255,9 @@ async fn an_fpos_past_15_during_the_sleep_leaves_the_pass_whole() {
 /// [`a_repost_of_the_current_position_no_longer_reputs_the_blades`]).
 #[epics_base_rs::epics_test]
 async fn other_show_fills_at_most_the_300_entry_arrays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot_with(r#"record(waveform, "PF:pf:E") { field(NELM, "400") }"#).await;
     put(&f.ioc, "PF:pf:OtherShow", EpicsValue::String("Cu".into())).await;
     settle().await;
@@ -289,6 +304,9 @@ async fn bit_puts(ioc: &PvDatabase) -> [f64; 4] {
 /// through 3 again, whose label writes restore `FFST`.
 #[epics_base_rs::epics_test]
 async fn a_new_position_puts_every_bit_and_recalculates() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot_with(COUNT_BITS).await;
     let (xmit, bits) = bank();
     let pos = numInArray(16, &bits, 1);
@@ -314,6 +332,9 @@ async fn a_new_position_puts_every_bit_and_recalculates() {
 /// bank through 3, whose label writes posted `fPos` again, without end.
 #[epics_base_rs::epics_test]
 async fn a_repost_of_the_current_position_no_longer_reputs_the_blades() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot_with(COUNT_BITS).await;
     let before = bit_puts(&f.ioc).await;
     put(&f.ioc, "PF:pf:fPosA.ZRST", EpicsValue::String("x".into())).await;
@@ -328,6 +349,9 @@ async fn a_repost_of_the_current_position_no_longer_reputs_the_blades() {
 /// read back, and the hardware bit stays where it was.
 #[epics_base_rs::epics_test]
 async fn a_display_bit_put_leaves_the_hardware_bit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let f = boot().await;
     put(&f.ioc, "PF:pf:displayBit1A", EpicsValue::Enum(1)).await;
     settle().await;
@@ -345,6 +369,9 @@ async fn a_display_bit_put_leaves_the_hardware_bit() {
 /// send `idle` on to `filterBits`.
 #[epics_base_rs::epics_test]
 async fn filter_pos_waits_for_a_bit_put_before_its_display_bit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let hw = r#"
 record(busy, "PF:A1") {}
 record(bo, "PF:A2") { field(VAL, "0") field(PINI, "YES") }

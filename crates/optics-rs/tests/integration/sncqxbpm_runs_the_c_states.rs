@@ -195,6 +195,9 @@ async fn expect_commands(ioc: &Ioc, want: &[&str]) {
 /// disabled; enabling runs init's asyn setup and BPM reset, then reads.
 #[epics_base_rs::epics_test]
 async fn enabling_runs_init_and_reads() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot().await;
     wait_for(&ioc, "T:init.RVAL", 1.0).await;
     wait_for(&ioc, "T:current:low.RVAL", 1.0).await;
@@ -239,6 +242,9 @@ async fn enabling_runs_init_and_reads() {
 /// trim, and the next reads use the gain-0 trims.
 #[epics_base_rs::epics_test]
 async fn set_defaults_writes_the_trims_the_reads_use() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     ioc.bpm.clear_seen();
     put(&ioc, "T:set_defaults", EpicsValue::Double(1.0)).await;
@@ -280,6 +286,9 @@ async fn set_defaults_writes_the_trims_the_reads_use() {
 /// one compared as a signed number.
 #[epics_base_rs::epics_test]
 async fn the_threshold_sets_low_and_ok() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     for (threshold, low, ok) in [
         (-1, 0.0, 1.0),
@@ -298,6 +307,9 @@ async fn the_threshold_sets_low_and_ok() {
 /// they were; gain 3 sends range 4 and reads with its trims.
 #[epics_base_rs::epics_test]
 async fn an_out_of_range_gain_sends_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_with_defaults().await;
     ioc.bpm.clear_seen();
     put(&ioc, "T:gain", EpicsValue::Enum(9)).await;
@@ -319,6 +331,9 @@ async fn an_out_of_range_gain_sends_nothing() {
 /// and period to its own.
 #[epics_base_rs::epics_test]
 async fn buflen_and_period_are_clamped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     for (pv, v, buflen, sent) in [
         ("T:mode", EpicsValue::Enum(1), 1.0, ":CONF0:AVGCURR 1"),
@@ -342,6 +357,9 @@ async fn buflen_and_period_are_clamped() {
 /// clears it.
 #[epics_base_rs::epics_test]
 async fn a_comm_error_holds_until_init_reads_again() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     ioc.bpm.set_silent(true);
     wait_for(&ioc, "T:error.RVAL", 2.0).await;
@@ -376,6 +394,9 @@ async fn a_comm_error_holds_until_init_reads_again() {
 /// the reading as it was and raises no error; a full one updates it.
 #[epics_base_rs::epics_test]
 async fn a_short_reply_leaves_the_reading() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_with_defaults().await;
     for reply in [">5 6", "", ">"] {
         ioc.bpm.set_reply(Some(reply));
@@ -403,6 +424,9 @@ async fn a_short_reply_leaves_the_reading() {
 /// the reading and puts the gain back.
 #[epics_base_rs::epics_test]
 async fn set_offsets_reads_each_gain_and_restores_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     // RANG follows the gain_mon event flag, so two gains put within one read
     // cycle send one RANG, as in C. macOS runners stretched a read cycle past
@@ -443,6 +467,9 @@ async fn set_offsets_reads_each_gain_and_restores_it() {
 /// Disabled, the program sends nothing; enabled again, it runs init.
 #[epics_base_rs::epics_test]
 async fn disabling_stops_the_commands_and_enabling_inits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_enabled().await;
     put(&ioc, "T:enable", EpicsValue::Double(0.0)).await;
     task::sleep(Duration::from_secs(1)).await;

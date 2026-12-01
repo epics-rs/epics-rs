@@ -202,6 +202,9 @@ async fn state_mismatch(
 /// yOffset pass recomputes Y/Z for it: nothing is rolled back.
 #[epics_base_rs::epics_test]
 async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     settled(&ioc, "y offset changed to 17.500000").await;
     assert_state(
@@ -229,6 +232,9 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 /// which it already reads: only the readback pass posts ThetaSet.
 #[epics_base_rs::epics_test]
 async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     let db = PvDatabase::clone(&ioc);
     let mut set = DbSubscription::subscribe(&db, "K:KohzuThetaSetAO")
@@ -246,6 +252,9 @@ async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
 /// limit; the yOffset pass is rolled back the same way.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([0.5, -17.501, 200.0]).await;
     settled(&ioc, "Z will exceed soft limits").await;
     // The readback pass rolls back first; wait out the yOffset pass.
@@ -274,6 +283,9 @@ async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
 /// and the first pass's KohzuMoving stays raised.
 #[epics_base_rs::epics_test]
 async fn a_zero_readback_holds_init_in_chk_motor_limits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([0.0, 0.0, 0.0]).await;
     settled(&ioc, "Theta Readback of 0 not reasonable").await;
     // Past two of chkMotorLimits' 2 s rounds and initSeq=3's 1 s delay.
@@ -311,6 +323,9 @@ async fn a_zero_readback_holds_init_in_chk_motor_limits() {
 /// raised by the setpoint puts.
 #[epics_base_rs::epics_test]
 async fn a_lattice_change_recomputes_e_and_lambda_for_the_standing_theta() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     // The OperAck pass blanks SeqMsg2, so the pass's own is the one read.
     ready(&ioc, "y offset changed to 17.500000").await;
@@ -359,6 +374,9 @@ async fn a_lattice_change_recomputes_e_and_lambda_for_the_standing_theta() {
 /// values while thChanged recomputes both for the standing theta.
 #[epics_base_rs::epics_test]
 async fn a_lattice_change_past_the_drive_limits_recomputes_e_and_lambda_for_theta() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
@@ -392,6 +410,9 @@ async fn a_lattice_change_past_the_drive_limits_recomputes_e_and_lambda_for_thet
 /// PVs follow the motors while init holds in chkMotorLimits.
 #[epics_base_rs::epics_test]
 async fn the_echo_pvs_follow_the_motors_while_init_holds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([0.0, 0.0, 0.0]).await;
     shown(&ioc, "Theta Readback of 0 not reasonable").await;
     let db = PvDatabase::clone(&ioc);
@@ -408,6 +429,9 @@ async fn the_echo_pvs_follow_the_motors_while_init_holds() {
 /// runs one "Only Theta Motor Moved" pass per move (C kohzuIoc oracle).
 #[epics_base_rs::epics_test]
 async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
@@ -473,6 +497,9 @@ async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {
 /// oracle: th.SET=Set before seq gives all Use).
 #[epics_base_rs::epics_test]
 async fn use_set_puts_back_a_preset_motor_set_at_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_with([10.0, -17.77, 100.78], &[("K:th.SET", 1.0)]).await;
     sets_reach(&ioc, [0.0; 4]).await;
 }
@@ -481,6 +508,9 @@ async fn use_set_puts_back_a_preset_motor_set_at_connect() {
 /// all Set).
 #[epics_base_rs::epics_test]
 async fn a_preset_use_set_drives_the_motor_sets_at_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_with([10.0, -17.77, 100.78], &[("K:KohzuUseSetBO", 1.0)]).await;
     sets_reach(&ioc, [1.0; 4]).await;
 }
@@ -499,6 +529,9 @@ async fn sets_reach(ioc: &PvDatabase, want: [f64; 4]) {
 /// (C kohzuIoc oracle: y.SET=Set leaves all four Set).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_drives_use_set_and_the_other_motors() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // updateSet's connect-time UseSet pass puts back a motor SET put before
     // it: the preset th.SET it resets shows that pass has run.
     let ioc = boot_with([10.0, -17.77, 100.78], &[("K:th.SET", 1.0)]).await;
@@ -555,11 +588,17 @@ async fn a_tweak_past_the_limit_moves_to_the_standing_setpoint(
 
 #[epics_base_rs::epics_test]
 async fn an_e_tweak_past_the_limit_moves_to_the_standing_setpoint() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_tweak_past_the_limit_moves_to_the_standing_setpoint("K:BraggETweakAI", "K:BraggEIncBO").await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_lambda_tweak_past_the_limit_moves_to_the_standing_setpoint() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_tweak_past_the_limit_moves_to_the_standing_setpoint(
         "K:BraggLambdaTweakAI",
         "K:BraggLambdaIncBO",
@@ -569,6 +608,9 @@ async fn a_lambda_tweak_past_the_limit_moves_to_the_standing_setpoint() {
 
 #[epics_base_rs::epics_test]
 async fn a_theta_tweak_past_the_limit_moves_to_the_standing_setpoint() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_tweak_past_the_limit_moves_to_the_standing_setpoint(
         "K:BraggThetaTweakAI",
         "K:BraggThetaIncBO",
@@ -637,6 +679,9 @@ fn post(db: &PvDatabase, pv: &str, v: EpicsValue) {
 /// back from where it was driven, though E is taken before Mode.
 #[epics_base_rs::epics_test]
 async fn an_e_put_queued_after_auto_mode_moves() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     shown(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
@@ -662,6 +707,9 @@ async fn an_e_put_queued_after_auto_mode_moves() {
 /// BraggThetaAO 20, DRVH 85, "Theta Motor Soft Limits Changed", Done).
 #[epics_base_rs::epics_test]
 async fn a_setpoint_put_during_a_move_is_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
@@ -719,6 +767,9 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
 /// stays only if the pass took that thTime = 0 branch.
 #[epics_base_rs::epics_test]
 async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let theta = 10.0 / RAD_CONV;
     let rbv = [10.0, -17.5 / theta.cos(), 17.5 / theta.sin()];
     let speeds = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
@@ -740,6 +791,9 @@ async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
 /// Z's time. C took an infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
 async fn a_zero_theta_speed_takes_no_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let speeds = [("K:th.VELO", 0.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
     let ioc = boot_with([10.0, -17.77, 100.78], &speeds).await;
     ready(&ioc, "y offset changed to 17.500000").await;
@@ -812,6 +866,9 @@ async fn boot_speeds() -> Kohzu {
 /// old speeds back (C defect, kohzuCtl.st:410-420).
 #[epics_base_rs::epics_test]
 async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_speeds().await;
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
     // Z's VAL is Move's last motor put.
@@ -826,6 +883,9 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
 /// in gets its own speeds (C defect, kohzuCtl.st:410-420).
 #[epics_base_rs::epics_test]
 async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_speeds().await;
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
@@ -859,6 +919,9 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 /// echo is in only after its restore (C defect, kohzuCtl.st:1073-1079).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot_speeds().await;
     let mut vel = DbSubscription::subscribe(&ioc, "K:KohzuThetaVelAI")
         .await
@@ -889,6 +952,9 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
 /// (C defect, kohzuCtl.st:470-484).
 #[epics_base_rs::epics_test]
 async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     sets_reach(&ioc, [0.0; 4]).await;
@@ -905,6 +971,9 @@ async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
 /// (C defect, kohzuCtl.st:470-484).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     sets_reach(&ioc, [0.0; 4]).await;
@@ -919,6 +988,9 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 /// the late echoes are not mirrored back (C defect, kohzuCtl.st:1492-1496).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     sets_reach(&ioc, [0.0; 4]).await;
@@ -936,6 +1008,9 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 /// (C defect, kohzuCtl.st:1492-1496).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     sets_reach(&ioc, [0.0; 4]).await;
@@ -964,6 +1039,9 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
 /// Desired echoes are in only after it (C defect, kohzuCtl.st:307-311).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
@@ -980,6 +1058,9 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
 /// calculated, where C took the edit (C defect, kohzuCtl.st:307-311).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_move_is_dropped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
@@ -1045,6 +1126,9 @@ async fn a_request_dropped_during_a_move_is_the_tweak_base(
 
 #[epics_base_rs::epics_test]
 async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_request_dropped_during_a_move_is_the_tweak_base(
         "K:BraggThetaAO",
         30.0,
@@ -1057,6 +1141,9 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
 
 #[epics_base_rs::epics_test]
 async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_request_dropped_during_a_move_is_the_tweak_base(
         "K:BraggEAO",
         11.955,
@@ -1069,6 +1156,9 @@ async fn an_e_request_dropped_during_a_move_is_the_tweak_base() {
 
 #[epics_base_rs::epics_test]
 async fn a_lambda_request_dropped_during_a_move_is_the_tweak_base() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     a_request_dropped_during_a_move_is_the_tweak_base(
         "K:BraggLambdaAO",
         1.2,
@@ -1167,6 +1257,9 @@ async fn debug_prints_c_lines() {
 /// (`kohzuCtl.st:598-616`) and publishes the names.
 #[epics_base_rs::epics_test]
 async fn init_names_the_motors_from_p_and_their_macros() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot([10.0, -17.77, 100.78]).await;
     eventually(|| async {
         let mut got = Vec::new();
@@ -1206,11 +1299,17 @@ async fn y_drive_limits(macro_def: &str, geom: i16, rbv: [f64; 3]) -> Kohzu {
 /// geom is 2 only for a GEOM whose first character is '2'.
 #[epics_base_rs::epics_test]
 async fn no_geom_macro_is_the_programs_geometry_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     y_drive_limits(SEQ_MACROS, 1, [10.0, -17.77, 100.78]).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn geom_02_is_geometry_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let macro_def = format!("{SEQ_MACROS},GEOM=02");
     y_drive_limits(&macro_def, 1, [10.0, -17.77, 100.78]).await;
 }
@@ -1218,6 +1317,9 @@ async fn geom_02_is_geometry_1() {
 /// seqMacParse stores an empty value, so the first character is the NUL.
 #[epics_base_rs::epics_test]
 async fn an_empty_geom_is_geometry_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let macro_def = format!("{SEQ_MACROS},GEOM=");
     y_drive_limits(&macro_def, 1, [10.0, -17.77, 100.78]).await;
 }
@@ -1227,6 +1329,9 @@ async fn an_empty_geom_is_geometry_1() {
 /// (`kohzuCtl.st:1031-1032`; values from that formula, not a C IOC run).
 #[epics_base_rs::epics_test]
 async fn geom_2_0_moves_y_and_z_by_geometry_2() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let theta = 10.0 / RAD_CONV;
     let (y, z) = (1.0 / (2.0 * theta.cos()), 1.0 / (2.0 * theta.sin()));
     let macro_def = format!("{SEQ_MACROS},GEOM=2.0");

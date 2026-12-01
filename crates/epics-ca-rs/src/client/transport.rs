@@ -7898,6 +7898,18 @@ mod circuit_retirement_tests {
         (listener, addr)
     }
 
+    /// An address that refuses every connect while the socket lives: bound,
+    /// never listening. A dropped listener's port is free for another test in
+    /// the process to listen on, and the dial then connects to that test.
+    fn refusing_addr() -> (socket2::Socket, std::net::SocketAddr) {
+        use socket2::{Domain, Socket, Type};
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
+        sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("bind");
+        let addr = sock.local_addr().expect("local_addr").as_socket().unwrap();
+        (sock, addr)
+    }
+
     /// Wait until create `cid` is queued on its circuit's dial.
     async fn queued(event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>, cid: u32) {
         loop {
@@ -8246,7 +8258,7 @@ mod circuit_retirement_tests {
     /// A refused dial closes its circuit once, before its creates fail on it.
     #[epics_macros_rs::epics_test]
     async fn a_refused_dial_closes_its_circuit_once_before_failing_its_creates() {
-        let addr = std_listener().1; // the listener drops: nothing accepts
+        let (_bound, addr) = refusing_addr();
         let start = super::dial_hold::plant(addr, super::dial_hold::At::Start);
         let (cmd_tx, mut event_rx) = spawn_manager();
         let create = |cid| TransportCommand::CreateChannel {

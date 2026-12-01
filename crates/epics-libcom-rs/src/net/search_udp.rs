@@ -830,10 +830,10 @@ mod sys {
         /// The join must not wait out the pump's read timeout: a client drops
         /// its engine's sockets on the callback band every client shares, so
         /// each wait there stalls every other client's work. `shutdown(SHUT_RD)`
-        /// dislodges the blocked receive at once on Linux and on libbsd
-        /// (`soshutdown` still runs `sorflush` for an unconnected datagram
-        /// socket) while returning `ENOTCONN`; where a stack ignores it,
-        /// [`PUMP_WAKE_INTERVAL`] still bounds the wait.
+        /// on the socket connected to itself dislodges the blocked receive at
+        /// once on Linux, libbsd and XNU; where the connect fails (a second
+        /// socket on the same shared port connected to the same peer at the
+        /// same moment), [`PUMP_WAKE_INTERVAL`] still bounds the wait.
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             dislodge_reader(&self.socket);
@@ -1150,7 +1150,18 @@ mod sys {
 
     #[cfg(unix)]
     fn dislodge_reader(socket: &UdpSocket) {
+        use std::net::{IpAddr, Ipv6Addr};
         use std::os::fd::AsRawFd;
+        // XNU's shutdown() does nothing on an unconnected socket, so the
+        // socket is first connected to itself.
+        if let Ok(local) = socket.local_addr() {
+            let peer = match local.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
+                IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
+                ip => (ip, local.port()),
+            };
+            let _ = socket.connect(SocketAddr::from(peer));
+        }
         // SAFETY: the fd is owned by `socket` and outlives the call.
         unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
     }
@@ -1248,7 +1259,7 @@ mod tests {
 
     /// Dropping a socket dislodges its pump instead of waiting out the read
     /// timeout, for a beacon on a shared port as for an ephemeral socket.
-    #[cfg(all(exec_backend, any(target_os = "linux", target_os = "rtems")))]
+    #[cfg(all(exec_backend, unix))]
     #[epics_macros_rs::epics_test]
     async fn a_dropped_socket_does_not_wait_out_its_pump() {
         let (_server, port) = crate::net::fanout::held_fanout_port();

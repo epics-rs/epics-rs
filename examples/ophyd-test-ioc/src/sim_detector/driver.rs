@@ -101,6 +101,11 @@ impl PortDriver for MovingDotDetector {
                 .get_int32_param(acquire_idx, 0)
                 .unwrap_or(0);
             if value != 0 && acquiring == 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquiring data",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Start);
             } else if value == 0 && acquiring != 0 {
@@ -247,6 +252,26 @@ pub fn create_moving_dot_with_config(
 mod tests {
     use super::*;
     use ad_core_rs::plugin::channel::NDArrayOutput;
+
+    /// simDetector's writeInt32 sets only the message on a start
+    /// (simDetector.cpp:903-905); AcquireBusy follows the Acquire store and
+    /// simTask posts the Acquire status.
+    #[test]
+    fn a_start_leaves_the_status_to_the_task() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = MovingDotDetector::new("OPHYD_STARTED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        let status = det.ad.port_base.get_int32_param(p.status, 0).unwrap();
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        let base = &det.ad.port_base;
+        assert_eq!(base.get_int32_param(p.status, 0).unwrap(), status);
+        assert_eq!(base.get_int32_param(p.acquire_busy, 0).unwrap(), 1);
+        assert_eq!(
+            base.get_string_param(p.status_message, 0).unwrap(),
+            b"Acquiring data"
+        );
+    }
 
     /// A base-class parameter reaches ADDriver::writeInt32, whose pool branch
     /// clears the PreAllocBuffers busy command (asynNDArrayDriver.cpp:686-688).

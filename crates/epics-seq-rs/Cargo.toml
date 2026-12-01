@@ -50,6 +50,5 @@ libc = "0.2"
 own-process = { path = "../own-process" }
 # Reads the corpus check's compiler-artifact and compiler-message lines.
 serde_json = { workspace = true }
-serial_test = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }

@@ -11,7 +11,6 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
 use epics_seq_rs::pv::{PvEvent, PvEventType, PvSystem, PvVar};
 use epics_seq_rs::{PvSevr, PvStat, PvType};
-use serial_test::serial;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,16 +93,18 @@ fn create(sys: &PvSystem, name: &str, events: &Events, tag: &'static str) -> PvV
 const NORMAL: &str = "Normal successful completion";
 
 /// Run `db_text` through iocInit with the `ca` link set installed and the
-/// CA address list at `addr_list`, then hand the database to `body`.
+/// CA address list at `addr_list`, then hand the database to `body`. The IOC
+/// state is the process's, as C's `iocState` is: the test runs in a process
+/// of its own.
 async fn with_ioc<F, Fut>(db_text: &str, addr_list: String, body: F)
 where
     F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart.
+    // SAFETY: the test's own process, before its IOC starts.
     unsafe {
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_ADDR_LIST", addr_list);
+        own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
     }
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("seq.db");
@@ -136,8 +137,10 @@ where
 /// completes with the processing it started, monitors, and requests libca
 /// refuses before queueing.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_served_name_is_an_in_process_channel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"2\") field(DRVH, \"9\") }\n\
          record(calcout, \"SEQ:CO\") { field(CALC, \"A\") field(ODLY, \"0.4\") }\n\
@@ -273,8 +276,10 @@ async fn a_served_name_is_an_in_process_channel() {
 /// `dbChannelIO::initiateConnect` connects an in-process channel inside
 /// `ca_create_channel`.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn an_in_process_channel_is_connected_when_created() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     with_ioc(
         "record(ao, \"SEQ:AO\") {}\n",
         "192.0.2.1".into(),
@@ -300,8 +305,10 @@ async fn an_in_process_channel_is_connected_when_created() {
 /// the callback of a get, or of a put whose processing ends at once, has
 /// run.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn an_in_process_request_completes_in_the_caller() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"9.95\") field(DRVH, \"226\") field(DRVL, \"-229\") }\n",
         "192.0.2.1".into(),
@@ -365,8 +372,10 @@ async fn an_in_process_request_completes_in_the_caller() {
 /// 0xffff is DBR_SHORT -1, and a char of either sign is the byte
 /// `dbChannel_put` stores as DBR_UCHAR.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_put_sends_the_variables_bits_as_its_put_type() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     with_ioc(
         "record(ao, \"SEQ:AO\") {}\n\
          record(waveform, \"SEQ:WF\") { field(FTVL, \"SHORT\") field(NELM, \"4\") }\n",
@@ -423,8 +432,10 @@ async fn a_put_sends_the_variables_bits_as_its_put_type() {
 /// hears of it, and a request made while disconnected is refused.
 #[cfg(tokio_backend)]
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::records::ai::AiRecord;
     use epics_ca_rs::server::CaServer;
 
@@ -458,9 +469,9 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
         rt.shutdown_timeout(Duration::from_secs(1));
     });
     let port = port_rx.recv().expect("server port");
-    // SAFETY: `#[serial(epics_env)]`.
+    // SAFETY: the test's own process, before its IOC starts.
     unsafe {
-        std::env::set_var("EPICS_CA_SERVER_PORT", port.to_string());
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
     }
     with_ioc(
         "record(ao, \"SEQ:LOCAL\") {}\n",
@@ -545,8 +556,4 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
     )
     .await;
     serving.join().unwrap();
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-    }
 }

@@ -1316,7 +1316,6 @@ dependencies = [
  "parking_lot",
  "record-seam-gate",
  "serde_json",
- "serial_test",
  "tempfile",
  "tokio",
 ]

@@ -7,32 +7,18 @@
 //!
 //! # Typical shape
 //!
+//! A detector runs C simDetector's `simTask` as
+//! [`AcquireTask::run`](crate::driver::acquire_task::AcquireTask::run) on a
+//! thread of its own, with the image from its
+//! [`FrameSource`](crate::driver::acquire_task::FrameSource):
+//!
 //! ```ignore
+//! use ad_core_rs::driver::acquire_task::AcquireTask;
 //! use ad_core_rs::runtime as rt;
 //!
-//! pub enum AcqCommand { Start, Stop }
-//!
-//! pub struct AcquisitionContext {
-//!     pub cmd_rx: rt::CommandReceiver<AcqCommand>,
-//!     // ...
-//! }
-//!
-//! pub fn spawn_task(ctx: AcquisitionContext) -> std::thread::JoinHandle<()> {
+//! pub fn spawn_task(task: AcquireTask, frames: MyFrames) -> std::thread::JoinHandle<()> {
 //!     let (band, stack) = (rt::ThreadPriority::Medium, rt::StackSizeClass::Medium);
-//!     rt::run_thread_named("MyDetTask", band, stack, move || async move {
-//!         acquisition_loop(ctx).await;
-//!     })
-//! }
-//!
-//! async fn acquisition_loop(mut ctx: AcquisitionContext) {
-//!     loop {
-//!         match rt::timeout(std::time::Duration::from_millis(100), ctx.cmd_rx.recv()).await {
-//!             Ok(Some(AcqCommand::Start)) => { /* ... */ }
-//!             Ok(Some(AcqCommand::Stop)) => break,
-//!             Ok(None) => break,       // channel closed
-//!             Err(_elapsed) => {}      // timeout
-//!         }
-//!     }
+//!     rt::run_thread_named("MyDetTask", band, stack, move || task.run(frames))
 //! }
 //! ```
 

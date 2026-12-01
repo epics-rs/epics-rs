@@ -75,13 +75,13 @@
 //!
 //! A task is always held by what will run or end it, as tokio's owned task
 //! list holds every task: its run-queue entry while `SCHEDULED`, its worker
-//! while `RUNNING`, and from its first park its band's [`OwnedTasks`]. A task
+//! while `RUNNING`, and from its first park its band's `OwnedTasks`. A task
 //! parked with no waker anywhere is therefore kept until it completes, its
 //! handle aborts it, or the band shuts down. `Task::finish` is the only way
 //! out, run once by whoever claims `DONE`: the poll that produced
 //! `Ready`/cancel/panic or whose park the shut-down band refused, the queued
 //! entry dropped without ever running, or the band's shutdown
-//! ([`OwnedTasks::close`]). It takes the task off the list and publishes the
+//! (`OwnedTasks::close`). It takes the task off the list and publishes the
 //! outcome. A [`JoinFuture`] therefore never strands.
 //!
 //! ## Panic isolation

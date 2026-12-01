@@ -127,6 +127,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link R")
 /// the C IOC's two lines, INVALID/CALC and the link as it was.
 #[test]
 fn a_link_put_refused_under_the_lock_fails_the_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H7", "@instio"));
     test_block_on(async {
         let db = ioc(r#"
@@ -148,6 +151,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link R")
 /// the record still takes INVALID/CALC, as the C IOC's does.
 #[test]
 fn a_mismatch_handler_runs_after_a_refused_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H8", "@instio"));
     test_block_on(async {
         let db = ioc(r#"
@@ -210,6 +216,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_links R"
 /// The second of two link puts refused: the first stays, the input fails.
 #[test]
 fn the_second_link_put_in_a_line_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("HB", "t2 @instio"));
     test_block_on(async {
         let db = ioc(r#"
@@ -238,6 +247,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_links R"
 /// other.
 #[test]
 fn a_link_put_against_a_holder_of_its_new_target() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H7", "tb"));
     test_block_on(async {
         let db = ioc(&format!(
@@ -274,6 +286,9 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
 /// made by then, stays, and its status finds no run to take on.
 #[test]
 fn a_reload_during_the_link_put_keeps_the_put_and_drops_the_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H9", "tb 5"));
     test_block_on(async {
         let db = ioc(&format!(
@@ -336,6 +351,9 @@ record(ai, "il") { field(DTYP, "stream") field(INP, "@redirect.proto intr_link R
 /// the run on: an asynchronous connect, which belongs to no run.
 #[test]
 fn an_entry_during_the_link_put_goes_in_after_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H7", "tb"));
     test_block_on(async {
         let db = ioc(&format!(

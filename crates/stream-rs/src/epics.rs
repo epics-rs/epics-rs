@@ -2989,6 +2989,9 @@ mod tests {
     /// complain.
     #[test]
     fn a_start_after_the_fire_revokes_its_expiry() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::runtime::task::spawn_background;
         let budget = fact_budget::FACT_BUDGET;
         let capture = crate::error::capture_process_stderr();

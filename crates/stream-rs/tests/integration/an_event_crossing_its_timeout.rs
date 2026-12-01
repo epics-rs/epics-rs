@@ -37,6 +37,9 @@ impl PortDriver for Dev {
 
 #[test]
 fn the_event_completes_and_its_timeout_finds_the_cancel() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     stream_rs::asyn::register();
     let budget = fact_budget::FACT_BUDGET;

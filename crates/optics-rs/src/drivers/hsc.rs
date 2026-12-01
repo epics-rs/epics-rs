@@ -522,6 +522,10 @@ impl asyn_rs::port::PortDriver for HscDriver {
         let (reason, addr) = (user.reason, user.addr);
         match self.params.axis_of(reason) {
             Some(ax) => {
+                // A write that changes no setpoint moves nothing (`xiahsc.st:875-884`).
+                if value == self.base.get_float64_param(reason, addr)? {
+                    return Ok(());
+                }
                 let sp = self.axis_setpoints(&ax, reason, addr, value)?;
                 if !sp.within_limits() {
                     // Repost the unchanged setpoint so its record reverts, as
@@ -1035,6 +1039,22 @@ mod tests {
         driver.poll().unwrap();
         //                          width h0   height v0   l    r    t    b
         assert_eq!(setpoints(&driver), [4.0, 0.0, 4.0, 1.0, 2.0, 2.0, 3.0, 1.0]);
+    }
+
+    /// A write equal to the setpoint it replaces moves no blade
+    /// (`xiahsc.st:875-884`); a different value does.
+    #[test]
+    fn test_hsc_driver_unchanged_setpoint_moves_nothing() {
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let mut driver = registered("test_hsc_same", sim.clone());
+        let p = driver.params;
+
+        for reason in [p.h_gap, p.h_center, p.left, p.right] {
+            write(&mut driver, reason, 0.0).unwrap();
+            assert!(!sim.lock().unwrap().is_moving(), "write 0 to {reason}");
+        }
+        write(&mut driver, p.left, 1.0).unwrap();
+        assert!(sim.lock().unwrap().is_moving());
     }
 
     #[test]

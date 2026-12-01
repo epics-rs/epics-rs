@@ -887,10 +887,14 @@ mod ctime {
 mod tests {
     use super::*;
 
+    /// `own_process::rerun_with_env` in the zone the times below are in,
+    /// which libc reads from TZ.
+    #[must_use]
+    fn ran_in_cet() -> bool {
+        own_process::rerun_with_env(&[("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")])
+    }
+
     fn scan_today(now: libc::time_t, info: &[u8], input: &[u8]) -> f64 {
-        // SAFETY: this test binary's only time zone is set here, before
-        // any libc time function runs in this test.
-        unsafe { std::env::set_var("TZ", "CET-1CEST,M3.5.0,M10.5.0/3") };
         let info = [info, &[0]].concat();
         let input = [input, &[0]].concat();
         let fmt = StreamFormat {
@@ -906,6 +910,9 @@ mod tests {
     /// DST.
     #[test]
     fn a_time_alone_is_today() {
+        if ran_in_cet() {
+            return;
+        }
         // 2023-11-14 23:13:20 CET -> 2023-11-14 12:30 CET
         assert_eq!(scan_today(1700000000, b"%H:%M", b"12:30"), 1699961400.0);
         // 2023-07-14 14:00 CEST -> 2023-07-14 12:30 CEST
@@ -919,8 +926,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn standard_west_is_timezone_all_year() {
-        // SAFETY: as in scan_today.
-        unsafe { std::env::set_var("TZ", "CET-1CEST,M3.5.0,M10.5.0/3") };
+        if ran_in_cet() {
+            return;
+        }
         let west = ctime::timezone();
         assert_eq!(west, -3600);
         for day in 0..366 {

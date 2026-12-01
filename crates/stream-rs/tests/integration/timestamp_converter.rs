@@ -4,9 +4,6 @@
 //! must print the same line as `timestamp.out`.
 
 use std::fmt::Write;
-use std::sync::Once;
-
-use parking_lot::{Mutex, MutexGuard};
 
 use stream_rs::StreamBuffer;
 use stream_rs::converter::{find, parse_format};
@@ -23,25 +20,20 @@ use stream_rs::timestamp_converter::scan_double_at;
 /// format leaves out from, 2023-11-14 23:13:20 CET.
 const ORACLE_NOW: libc::time_t = 1700000000;
 
-/// `run-c.sh`'s zone, and the time functions to this test alone until the
-/// guard drops: glibc's mktime picks the side of a repeated DST hour from
-/// what earlier calls left process-wide, which in `oracle.cc` are the
-/// previous lines only. Every test calls this before any time function
-/// runs.
-fn zone() -> MutexGuard<'static, ()> {
-    static TIME: Mutex<()> = Mutex::new(());
-    let time = TIME.lock();
-    static ZONE: Once = Once::new();
-    ZONE.call_once(|| {
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and a test of this file waits here before it reads the
-        // environment or calls a libc time function.
-        unsafe { std::env::set_var("TZ", "CET-1CEST,M3.5.0,M10.5.0/3") };
-        set_stream_debug_colored(false);
-        set_stream_msg_time_stamped(0);
-        set_get_thread_name_function(None);
-    });
-    time
+/// `own_process::rerun_with_env` in `run-c.sh`'s zone: libc reads it from
+/// TZ, and glibc's mktime picks the side of a repeated DST hour from what
+/// earlier calls left process-wide, which in `oracle.cc` are the previous
+/// lines only. The test returns when this is true, its body having run in
+/// the child.
+#[must_use]
+fn ran_in_own_zone() -> bool {
+    if own_process::rerun_with_env(&[("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")]) {
+        return true;
+    }
+    set_stream_debug_colored(false);
+    set_stream_msg_time_stamped(0);
+    set_get_thread_name_function(None);
+    false
 }
 
 fn hex(b: &[u8]) -> String {
@@ -113,7 +105,6 @@ fn run(case: &str) -> String {
 
 /// The `timestamp.in` lines `keep` selects, each with C's line cut by `cut`.
 fn check(keep: impl Fn(&str) -> bool, cut: impl Fn(&str) -> String) {
-    let _time = zone();
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/conv/");
     let cases = std::fs::read_to_string(format!("{dir}timestamp.in")).unwrap();
     let expected = std::fs::read_to_string(format!("{dir}timestamp.out")).unwrap();
@@ -234,6 +225,9 @@ fn parse_part(line: &str) -> String {
 
 #[test]
 fn parse_builds_cs_info_string() {
+    if ran_in_own_zone() {
+        return;
+    }
     check(|_| true, parse_part);
 }
 
@@ -309,6 +303,9 @@ fn out_text(line: &str) -> String {
 
 #[test]
 fn print_double_matches_c() {
+    if ran_in_own_zone() {
+        return;
+    }
     check(
         |case| case.starts_with("pd\t") && print_bug(case).is_none(),
         |line| line.to_string(),
@@ -317,7 +314,9 @@ fn print_double_matches_c() {
 
 #[test]
 fn print_double_leaves_out_cs_bugs() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/conv/");
     let cases = std::fs::read_to_string(format!("{dir}timestamp.in")).unwrap();
     let expected = std::fs::read_to_string(format!("{dir}timestamp.out")).unwrap();
@@ -343,7 +342,9 @@ fn print_double_leaves_out_cs_bugs() {
 /// C's `strchr(fracbuffer, '.') + 1` is NULL + 1 for `%0f`.
 #[test]
 fn a_zero_digit_fraction_prints_nothing() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     assert_eq!(out_text(&run("pd\t%T(%S.%0f)\t1700000000.5")), "20.");
 }
 
@@ -447,6 +448,9 @@ fn same(a: f64, b: f64) -> bool {
 
 #[test]
 fn scan_double_matches_c() {
+    if ran_in_own_zone() {
+        return;
+    }
     check(
         |case| case.starts_with("sd\t") && scan_bug(case).is_none(),
         |line| line.to_string(),
@@ -455,7 +459,9 @@ fn scan_double_matches_c() {
 
 #[test]
 fn scan_double_leaves_out_cs_bugs() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/conv/");
     let cases = std::fs::read_to_string(format!("{dir}timestamp.in")).unwrap();
     let expected = std::fs::read_to_string(format!("{dir}timestamp.out")).unwrap();
@@ -482,7 +488,9 @@ fn scan_double_leaves_out_cs_bugs() {
 /// fraction, so there is no oracle line.
 #[test]
 fn an_all_zero_fraction_scans() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     let line = run(&format!("sd\t%T(%s.%3f)\t{}", hex(b"1700000000.000")));
     assert_eq!(scanned(&line), 1700000000.0, "{line}");
     let line = run(&format!("sd\t%T(%s.%f)\t{}", hex(b"0.000")));
@@ -492,7 +500,9 @@ fn an_all_zero_fraction_scans() {
 /// A rounded fraction carries through every field of the time.
 #[test]
 fn a_rounded_fraction_carries_into_the_second() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     // 2023-12-31 23:59:59.9996 CET
     let line = run("pd\t%T(%Y-%m-%d %H:%M:%S.%3f)\t1704063599.9996");
     assert_eq!(out_text(&line), "2024-01-01 00:00:00.000");
@@ -514,7 +524,9 @@ fn a_rounded_fraction_carries_into_the_second() {
 /// More than 12 fraction digits overflow C's buffer; rs prints 12.
 #[test]
 fn fraction_digits_stop_at_12() {
-    let _time = zone();
+    if ran_in_own_zone() {
+        return;
+    }
     let line = run("pd\t%T(%13f)\t1700000000.5");
     assert_eq!(out_text(&line), "500000000000");
     let line = run("pd\t%T(%2147483647f|%S)\t1700000000.5");

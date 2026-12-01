@@ -1147,10 +1147,14 @@ impl PortDriver for DrvAsynSerialPort {
                 message: "invalid device path (contains NUL)".into(),
             })?;
 
+        // O_CLOEXEC at open, not C's fcntl(F_SETFD) after it
+        // (drvAsynSerialPort.c:713-722): a fork+exec on another thread in
+        // between would inherit the fd and hold the device open. RTEMS has
+        // no exec (cpukit/posix/src/_execve.c:54) and its open ignores the bit.
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_RDWR | platform::O_NOCTTY | libc::O_NONBLOCK,
+                libc::O_RDWR | platform::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -1165,67 +1169,40 @@ impl PortDriver for DrvAsynSerialPort {
         }
         self.io.fd = Some(fd);
 
-        // Steps 2-3 configure the just-opened fd. Any failure here must
-        // close the fd: `base.connected` is still false, so the `Drop`
-        // impl would skip `disconnect()` and leak the descriptor.
-        let setup = (|| -> AsynResult<()> {
-            // C parity (drvAsynSerialPort.c:713-722): set close-on-exec right
-            // after open so the serial fd is not inherited by child processes
-            // (e.g. an iocsh `system` call), which would otherwise hold the
-            // device open after this driver closes it.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(AsynError::Status {
-                    status: AsynStatus::Error,
-                    message: format!(
-                        "Can't set {} close-on-exec flag: {}",
-                        self.device,
-                        strerror(&std::io::Error::last_os_error())
-                    ),
-                });
-            }
+        // 2. Configure: push the cached termios — C `connectIt` calls
+        // `applyOptions(pasynUser, tty)` (drvAsynSerialPort.c:723), which
+        // tcsetattr's `tty->termios` verbatim. The cache carries every
+        // option set since configure, including ones set while the port
+        // was down, so they take effect on this connect instead of being
+        // rebuilt away.
+        // C ignores applyOptions' status here: a refused tcsetattr
+        // still connects.
+        let _ = self.apply_options();
 
-            // 2. Configure: push the cached termios — C `connectIt` calls
-            // `applyOptions(pasynUser, tty)` (drvAsynSerialPort.c:723), which
-            // tcsetattr's `tty->termios` verbatim. The cache carries every
-            // option set since configure, including ones set while the port
-            // was down, so they take effect on this connect instead of being
-            // rebuilt away.
-            // C ignores applyOptions' status here: a refused tcsetattr
-            // still connects.
-            let _ = self.apply_options();
+        // C parity (drvAsynSerialPort.c:729): discard any bytes that
+        // accumulated in the kernel input/output buffers before the port
+        // was configured, so the first read/write starts from a clean
+        // device state.
+        unsafe { platform::tcflush(fd, platform::FLUSH_IO) };
 
-            // C parity (drvAsynSerialPort.c:729): discard any bytes that
-            // accumulated in the kernel input/output buffers before the port
-            // was configured, so the first read/write starts from a clean
-            // device state.
-            unsafe { platform::tcflush(fd, platform::FLUSH_IO) };
-
-            // 3. The fd STAYS non-blocking, for its whole life.
-            //
-            // C turns blocking back on here (drvAsynSerialPort.c:731-739),
-            // because its reads are bounded by termios VMIN/VTIME and its
-            // writes by an epicsTimer that fires tcflush(TCOFLUSH) at a stuck
-            // one. This driver has neither: every read and every write is
-            // gated by `poll` with the caller's deadline (see `OctetNext for
-            // SerialIoState`), which is the deviation `seed_termios` already
-            // documents. Under that model blocking mode buys nothing — a
-            // `read` only ever runs after `poll` reported POLLIN, and EAGAIN
-            // is already a retry — while a blocking `write` would sit past
-            // the deadline with no timer to break it.
-            //
-            // So the state is uniform rather than toggled: `write` used to
-            // flip the fd non-blocking and back on every call, which meant
-            // the fd's mode depended on where you looked from. One mode for
-            // the fd's whole life removes that, and with it the per-call
-            // `fcntl(F_GETFL)`. One rule, no platform branch.
-            Ok(())
-        })();
-        if let Err(e) = setup {
-            if let Some(fd) = self.io.fd.take() {
-                unsafe { libc::close(fd) };
-            }
-            return Err(e);
-        }
+        // 3. The fd STAYS non-blocking, for its whole life.
+        //
+        // C turns blocking back on here (drvAsynSerialPort.c:731-739),
+        // because its reads are bounded by termios VMIN/VTIME and its
+        // writes by an epicsTimer that fires tcflush(TCOFLUSH) at a stuck
+        // one. This driver has neither: every read and every write is
+        // gated by `poll` with the caller's deadline (see `OctetNext for
+        // SerialIoState`), which is the deviation `seed_termios` already
+        // documents. Under that model blocking mode buys nothing — a
+        // `read` only ever runs after `poll` reported POLLIN, and EAGAIN
+        // is already a retry — while a blocking `write` would sit past
+        // the deadline with no timer to break it.
+        //
+        // So the state is uniform rather than toggled: `write` used to
+        // flip the fd non-blocking and back on every call, which meant
+        // the fd's mode depended on where you looked from. One mode for
+        // the fd's whole life removes that, and with it the per-call
+        // `fcntl(F_GETFL)`. One rule, no platform branch.
 
         user.print(
             TraceMask::FLOW,
@@ -3743,8 +3720,8 @@ mod tests {
         drv.disconnect(&AsynUser::default()).ok();
     }
 
-    /// DRV-41: C connectIt (drvAsynSerialPort.c:713-722) sets FD_CLOEXEC on the
-    /// serial fd right after open so it is not inherited across exec.
+    /// DRV-41: the serial fd is close-on-exec so it is not inherited across
+    /// exec; `connect` opens it with O_CLOEXEC.
     #[test]
     fn pty_connect_sets_cloexec() {
         let (master, slave, slave_name) = create_pty_pair();
@@ -3759,7 +3736,7 @@ mod tests {
         assert!(flags >= 0, "F_GETFD failed");
         assert!(
             flags & libc::FD_CLOEXEC != 0,
-            "FD_CLOEXEC must be set after connect (C parity)"
+            "FD_CLOEXEC must be set after connect"
         );
     }
 

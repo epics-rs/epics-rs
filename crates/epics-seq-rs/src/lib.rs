@@ -16,6 +16,8 @@ mod ca;
 mod cmd;
 #[cfg(feature = "runtime")]
 mod mac;
+#[cfg(all(test, feature = "runtime"))]
+mod own_errlog;
 #[cfg(feature = "runtime")]
 mod prog;
 #[cfg(feature = "runtime")]

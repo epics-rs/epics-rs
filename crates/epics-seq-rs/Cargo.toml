@@ -47,6 +47,7 @@ epics-macros-rs = { workspace = true }
 # Dev-only, path-only: the one budget a test puts on a fact.
 fact-budget = { path = "../fact-budget" }
 libc = "0.2"
+own-process = { path = "../own-process" }
 # Reads the corpus check's compiler-artifact and compiler-message lines.
 serde_json = { workspace = true }
 serial_test = "3"

@@ -1135,6 +1135,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::own_errlog::OwnErrlog;
 
     /// A var whose dispatcher is the returned receiver, never connected.
     fn var() -> (PvVar, mpsc::UnboundedReceiver<Request>) {
@@ -1701,18 +1702,10 @@ mod tests {
         }
     }
 
-    /// The errlog lines containing `needle` that `f` logs.
-    fn logged(needle: &str, f: impl FnOnce()) -> Vec<String> {
-        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        f();
-        let mut seen = errlog.finish();
-        seen.retain(|m| m.contains(needle));
-        seen
-    }
-
     /// Run what `var` queued, then `cmds`, against a [`Refusing`] channel,
     /// connected.
     fn serve_refused(
+        errlog: &OwnErrlog,
         var: &PvVar,
         mut rx: mpsc::UnboundedReceiver<Request>,
         cmds: Vec<ChanCmd>,
@@ -1735,7 +1728,7 @@ mod tests {
             var.shared.clone(),
             Arc::new(|_| {}),
         );
-        logged("refused", || {
+        errlog.logged("refused", || {
             epics_base_rs::runtime::task::test_block_on(async {
                 while let Ok((key, cmd)) = rx.try_recv() {
                     d.handle(key, cmd).await;
@@ -1746,10 +1739,13 @@ mod tests {
 
     #[test]
     fn a_failed_subscribe_leaves_the_monitor_off_for_the_next_monitor_on() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let (var, rx) = var();
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
         assert_eq!(
-            serve_refused(&var, rx, Vec::new()),
+            serve_refused(&errlog, &var, rx, Vec::new()),
             [format!("sevr=minor {MONITOR_EXPR}: refused")]
         );
         assert!(!var.monitor_is_on());
@@ -1759,13 +1755,16 @@ mod tests {
 
     #[test]
     fn a_refused_put_logs_the_libca_call() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let (var, rx) = var();
         let put = ChanCmd::Put {
             id: None,
             value: EpicsValue::Double(1.0),
         };
         assert_eq!(
-            serve_refused(&var, rx, vec![put]),
+            serve_refused(&errlog, &var, rx, vec![put]),
             ["sevr=minor ca_array_put(typeToCA(type), count, var->chid, value): refused"]
         );
     }
@@ -1853,8 +1852,11 @@ mod tests {
 
     #[test]
     fn a_create_failure_logs_the_libca_call() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
         let sys = PvSystem::create(&PvDatabase::new());
-        let lines = logged("ca_create_channel", || {
+        let lines = errlog.logged("ca_create_channel", || {
             assert!(PvVar::create(&sys, "SEQ:X", |_| {}).is_err());
         });
         assert_eq!(

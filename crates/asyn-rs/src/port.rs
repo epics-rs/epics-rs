@@ -3159,7 +3159,6 @@ fn write_array_not_implemented() -> AsynError {
     }
 }
 
-/// C's `readArray` template default (asynPortDriver.cpp:1812-1818).
 /// What C `paramList::callCallbacks` fires for one changed parameter
 /// (asynPortDriver.cpp:841-866): nothing for an undefined one (:845), and
 /// nothing for an array or generic pointer, which its switch has no arm for.
@@ -3199,6 +3198,7 @@ fn scalar_callback(
     }))
 }
 
+/// C's `readArray` template default (asynPortDriver.cpp:1812-1818).
 fn read_array_not_implemented() -> AsynError {
     AsynError::Status {
         status: AsynStatus::Error,

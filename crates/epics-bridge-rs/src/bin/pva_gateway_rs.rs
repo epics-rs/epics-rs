@@ -843,15 +843,13 @@ mod tests {
         // The defect this guards: flag mode used to build the config with
         // `..PvaGatewayConfig::default()`, so the documented EPICS_PVA_GW_*
         // knobs (incl. EPICS_PVA_GW_READONLY -> ReadOnlyLayer) had no effect.
-        //
-        // SAFETY: nextest runs each test in its own process; within this bin
-        // test binary no sibling test reads/writes EPICS_PVA_GW_*, so these
-        // mutations cannot race another test. We restore them before return.
-        unsafe {
-            std::env::set_var("EPICS_PVA_GW_READONLY", "YES");
-            std::env::set_var("EPICS_PVA_GW_MAX_SUBSCRIBERS", "7");
-            std::env::set_var("EPICS_PVA_GW_MAX_CACHE_ENTRIES", "13");
-            std::env::set_var("EPICS_PVA_GW_CLEANUP_INTERVAL", "11");
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_GW_READONLY", Some("YES")),
+            ("EPICS_PVA_GW_MAX_SUBSCRIBERS", Some("7")),
+            ("EPICS_PVA_GW_MAX_CACHE_ENTRIES", Some("13")),
+            ("EPICS_PVA_GW_CLEANUP_INTERVAL", Some("11")),
+        ]) {
+            return;
         }
 
         // No --cleanup-interval-secs flag: env value applies.
@@ -882,13 +880,6 @@ mod tests {
             Duration::from_secs(9),
             "explicit --connect-timeout-secs overrides EPICS_PVA_GW_CONNECT_TMO"
         );
-
-        unsafe {
-            std::env::remove_var("EPICS_PVA_GW_READONLY");
-            std::env::remove_var("EPICS_PVA_GW_MAX_SUBSCRIBERS");
-            std::env::remove_var("EPICS_PVA_GW_MAX_CACHE_ENTRIES");
-            std::env::remove_var("EPICS_PVA_GW_CLEANUP_INTERVAL");
-        }
     }
 
     /// The cleanup period feeds `runtime::task::interval`, which panics on

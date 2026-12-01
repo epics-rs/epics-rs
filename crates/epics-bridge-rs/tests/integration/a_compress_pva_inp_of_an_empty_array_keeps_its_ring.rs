@@ -82,6 +82,12 @@ fn state(inpn: i64, val: &[f64], (sevr, stat): (AlarmSeverity, u16)) -> State {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_pva_source_is_refused_before_the_ring() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     let (remote, _) = IocBuilder::new()
         .db_string(REMOTE, &HashMap::new())
         .unwrap()
@@ -103,12 +109,10 @@ async fn an_empty_pva_source_is_refused_before_the_ring() {
         PvaServerConfig::isolated(),
     )
     .expect("source PVA server starts");
-    // SAFETY: before the reader IOC builds its PVA client; under nextest, the
-    // repo's runner, each test runs in its own process.
+    // SAFETY: the one test of its process, before the reader IOC builds its
+    // PVA client.
     unsafe {
-        std::env::set_var("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
+        own_process::set_in_own_process("EPICS_PVA_NAME_SERVERS", server.tcp_addr().to_string());
     }
 
     let (db, _) = IocBuilder::new()

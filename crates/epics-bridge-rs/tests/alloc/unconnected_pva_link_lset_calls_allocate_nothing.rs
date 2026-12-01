@@ -12,7 +12,6 @@ use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriori
 use epics_base_rs::server::database::{LinkForward, LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::record::{JlinkValue, OpenLatch, pvajson_identity_key};
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
-use serial_test::serial;
 
 const CALLS: usize = 100;
 
@@ -46,20 +45,22 @@ fn unconnected_calls(lset: &dyn LinkSet, name: LinkRef<'_>, forward: &dyn LinkFo
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
 // build (EPICS_RS_BUILD_EXEC_BACKEND=thread); the runtime only drives setup.
 #[test]
-#[serial(epics_env)]
 fn unconnected_pva_link_lset_calls_allocate_nothing() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_ADDR_LIST", Some("")),
+        ("EPICS_PVA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
     let closed = named_port::HeldPort::closed_tcp();
-    // SAFETY: every test of this binary that sets the PVA env is
-    // `#[serial(epics_env)]`, and this one sets it before its runtime exists.
+    // SAFETY: the one test of its process, before its runtime exists.
     // Nothing listens on `closed.port`, and the hold keeps a stranger from
     // binding it until the test ends.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_PVA_NAME_SERVERS",
             format!("127.0.0.1:{}", closed.port),
         );
-        std::env::set_var("EPICS_PVA_ADDR_LIST", "");
-        std::env::set_var("EPICS_PVA_AUTO_ADDR_LIST", "NO");
     }
 
     let worker = MandatoryThread::new("scan-1", ThreadPriority::ScanLow, StackSizeClass::Big)

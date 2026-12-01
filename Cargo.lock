@@ -1092,7 +1092,6 @@ dependencies = [
  "rtems-exec-gate",
  "serde",
  "serde_json",
- "serial_test",
  "source-guard",
  "tempfile",
  "thiserror 2.0.18",

@@ -6158,7 +6158,7 @@ mod tests {
         let link = parse_asyn_link("@asyn(myPort, 0, 1.0) TEMPERATURE").unwrap();
         assert_eq!(link.port_name, "myPort");
         assert_eq!(link.addr, 0);
-        assert_eq!(link.timeout, Some(Duration::from_secs_f64(1.0)));
+        assert_eq!(link.timeout, Some(Duration::from_secs(1)));
         assert_eq!(link.drv_info, "TEMPERATURE");
     }
 
@@ -6182,7 +6182,7 @@ mod tests {
     #[test]
     fn test_parse_fractional_timeout() {
         let link = parse_asyn_link("@asyn(dev, 1, 0.5) CMD").unwrap();
-        assert_eq!(link.timeout, Some(Duration::from_secs_f64(0.5)));
+        assert_eq!(link.timeout, Some(Duration::from_millis(500)));
     }
 
     #[test]
@@ -6272,7 +6272,7 @@ mod tests {
         let link = parse_asyn_link("@asyn(PORT1 2 1.5) PARAM").unwrap();
         assert_eq!(link.port_name, "PORT1");
         assert_eq!(link.addr, 2);
-        assert_eq!(link.timeout, Some(Duration::from_secs_f64(1.5)));
+        assert_eq!(link.timeout, Some(Duration::from_millis(1500)));
         assert_eq!(link.drv_info, "PARAM");
     }
 
@@ -6309,7 +6309,7 @@ mod tests {
         assert_eq!(link.port_name, "port1");
         assert_eq!(link.addr, 0);
         assert_eq!(link.mask, 0xFF);
-        assert_eq!(link.timeout, Some(Duration::from_secs_f64(2.0)));
+        assert_eq!(link.timeout, Some(Duration::from_secs(2)));
         assert_eq!(link.drv_info, "BITS");
     }
 

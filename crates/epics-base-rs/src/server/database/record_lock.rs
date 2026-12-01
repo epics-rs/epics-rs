@@ -4374,6 +4374,9 @@ mod tests {
     /// single hold, not re-acquire its set.
     #[test]
     fn an_in_frame_watchdog_arm_reads_under_the_frame_s_single_hold() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::error::CaResult;
         use crate::server::record::{FieldDesc, ProcessAction, ProcessOutcome, Record, RecordCell};
         use crate::types::EpicsValue;

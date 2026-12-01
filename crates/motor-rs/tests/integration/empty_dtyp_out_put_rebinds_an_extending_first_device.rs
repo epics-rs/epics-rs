@@ -1,9 +1,8 @@
 //! [`empty_dtyp_out_put_keeps_the_first_device`]'s put where row 0's dset
 //! extends with a dsxt of its own: `dbPutFieldLink` runs that dsxt's
 //! `add_record` (`dbAccess.c:1196`), so a record with no DTYP gets row 0's
-//! device for its new link as one naming the choice does. The device menu is
-//! process-wide and row 0 differs from that test's; under nextest, the repo's
-//! runner, each test runs in its own process.
+//! device for its new link as one naming the choice does. Its row 0 differs
+//! from that test's.
 //!
 //! [`empty_dtyp_out_put_keeps_the_first_device`]: ./empty_dtyp_out_put_keeps_the_first_device.rs
 
@@ -40,6 +39,10 @@ impl DeviceSupport for ProbeDevice {
 
 #[epics_base_rs::epics_test]
 async fn an_out_put_rebinds_the_row_0_device_of_an_empty_dtyp() {
+    // Row 0 is the first motor device the process registers.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let made = Arc::new(AtomicUsize::new(0));
     let counted = made.clone();
     let (name, factory) = motor_rs::motor_record_factory();

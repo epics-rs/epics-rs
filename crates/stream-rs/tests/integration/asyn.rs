@@ -2716,7 +2716,8 @@ fn a_port_without_octet_interrupts_refuses_async_input() {
 
 /// A record whose eventCallback marks its begin and end, dropping `bus`
 /// and waiting for `hold` in between. Its timer expiries and holds take
-/// one lock, as StreamCoreLock's take the core.
+/// one lock, as StreamCoreLock's take the core; a hold that finds the lock
+/// taken marks so before it waits.
 struct Expiring {
     core: parking_lot::ReentrantMutex<()>,
     marks: Mutex<Sender<&'static str>>,
@@ -2741,7 +2742,10 @@ impl Client for Expiring {
         expire.run();
     }
     fn hold(&self, f: &mut dyn FnMut()) {
-        let _core = self.core.lock();
+        let _core = self.core.try_lock().unwrap_or_else(|| {
+            let _ = self.marks.lock().unwrap().send("held off");
+            self.core.lock()
+        });
         f();
     }
     fn lock_callback(&self, _status: StreamIoStatus) {}
@@ -2794,15 +2798,16 @@ fn a_drop_waits_out_a_timer_expiry_in_progress() {
         drop(bus);
         let _ = marks.send("dropped");
     });
-    // Only a drop that does not wait can mark within the hold.
-    let early = marked.recv_timeout(Duration::from_millis(200));
+    // Held off, the drop's cancel cannot return before the expiry does.
+    fact_budget::barrier::until(
+        "a drop while the expiry held",
+        |m| *m == "dropped",
+        |m| *m == "held off",
+        |remaining| marked.recv_timeout(remaining).ok(),
+    );
     release.send(()).unwrap();
     dropper.join().unwrap();
     let rest: Vec<_> = marked.try_iter().collect();
-    assert!(
-        early.is_err(),
-        "{early:?} while the expiry held, then {rest:?}"
-    );
     assert_eq!(rest, ["ended", "dropped"]);
 }
 
@@ -2868,7 +2873,8 @@ fn b83_a_drop_waits_out_an_event_interrupt_in_progress() {
         drop(bus);
         let _ = marks.send("dropped");
     });
-    // Only a drop that does not wait can mark within the hold.
+    // absence-window: only a drop that does not wait can mark within the
+    // hold; it waits in asyn-rs's SyncCallback, which no client mark reaches.
     let early = marked.recv_timeout(Duration::from_millis(200));
     release.send(()).unwrap();
     dropper.join().unwrap();

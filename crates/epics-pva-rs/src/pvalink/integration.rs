@@ -100,6 +100,11 @@ pub struct PvaLinkResolver {
     /// variants of one PV each get their own forwarder draining their
     /// own monitor receiver.
     forwarders: Arc<parking_lot::Mutex<std::collections::HashSet<MonitorKey>>>,
+    /// pvxs `linkGlobal_t::worker` (`pvxs/ioc/pvalink_channel.cpp:39-76`):
+    /// the forwarders' scan passes take blocking record locks, so they run
+    /// here and never on the client's reactor. Started by the first forwarder.
+    link_worker:
+        Arc<parking_lot::Mutex<Option<epics_base_rs::runtime::background::DedicatedExecutor>>>,
     /// The link each record field carries — pvxs's `pvaLink` on its
     /// channel's `links`. The one owner of a holder's back-index entry and
     /// CP/CPP scan target: [`Self::attach`] replaces whatever the holder
@@ -235,6 +240,7 @@ impl PvaLinkResolver {
             db,
             scan_targets: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             forwarders: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            link_worker: Arc::new(parking_lot::Mutex::new(None)),
             holders: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             next_attach: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -520,6 +526,26 @@ impl PvaLinkResolver {
             }
             started.insert(key.clone());
         }
+        let worker = {
+            let mut slot = self.link_worker.lock();
+            match &*slot {
+                Some(exec) => exec.handle(),
+                None => match epics_base_rs::runtime::background::DedicatedExecutor::new(
+                    "pvxlink",
+                    epics_base_rs::runtime::task::ThreadPriority::Medium,
+                    1,
+                ) {
+                    Ok(exec) => slot.insert(exec).handle(),
+                    Err(e) => {
+                        epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                            "pvalink: cannot start pvxlink thread: {e}\n"
+                        ));
+                        self.forwarders.lock().remove(&key);
+                        return;
+                    }
+                },
+            }
+        };
         let Some(rx) = link.take_notify_rx() else {
             // A test link built without a monitor, or a receiver taken.
             self.forwarders.lock().remove(&key);
@@ -533,13 +559,11 @@ impl PvaLinkResolver {
         let scan_overrun = link.scan_overrun();
         // field is now per-ScanTarget (not shared across all
         // targets). `run_notify_forwarder` reads each target's own field.
-        self.reactor.spawn(run_notify_forwarder(
-            key,
-            rx,
-            scan_targets,
-            db,
-            scan_overrun,
-        ));
+        epics_base_rs::runtime::background::spawn_future(
+            &worker,
+            epics_base_rs::runtime::background::CallbackPriority::Medium,
+            run_notify_forwarder(key, rx, scan_targets, db, scan_overrun),
+        );
     }
 
     /// The attach-time scan pvxs runs when the shared channel is already

@@ -55,6 +55,7 @@ fn an_empty_trace_reports_sim_tasks_start_values() {
 fn a_negative_max_points_is_an_empty_trace() {
     let sim = scope_ioc::driver::ScopeSimulator::new(
         "scopeNegPts",
+        scope_ioc::driver::DEFAULT_MAX_POINTS,
         std::sync::Arc::new(epics_libcom_rs::runtime::sync::EpicsEvent::new()),
     );
     let idx = sim.param_indices();

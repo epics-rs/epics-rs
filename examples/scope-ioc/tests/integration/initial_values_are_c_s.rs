@@ -5,11 +5,15 @@
 use std::sync::Arc;
 
 use epics_libcom_rs::runtime::sync::EpicsEvent;
-use scope_ioc::driver::ScopeSimulator;
+use scope_ioc::driver::{DEFAULT_MAX_POINTS, ScopeSimulator};
 
 #[test]
 fn the_constructor_sets_c_s_values() {
-    let driver = ScopeSimulator::new("scopeInitial", Arc::new(EpicsEvent::new()));
+    let driver = ScopeSimulator::new(
+        "scopeInitial",
+        DEFAULT_MAX_POINTS,
+        Arc::new(EpicsEvent::new()),
+    );
     let base = &driver.base;
     assert_eq!(
         base.get_int32_param(driver.p_vert_gain_select, 0).unwrap(),

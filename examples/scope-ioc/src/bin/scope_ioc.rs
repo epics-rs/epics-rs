@@ -51,12 +51,18 @@ impl CommandHandler for ConfigHandler {
             ArgValue::String(s) => s.to_str()?.to_owned(),
             _ => return Err("portName required".into()),
         };
+        // An omitted C int is 0, which C's constructor makes 100; omitted
+        // here keeps the 1000 this command had before it took the argument.
+        let max_points = match args.get(1) {
+            Some(ArgValue::Int(n)) => *n as i32,
+            _ => DEFAULT_MAX_POINTS,
+        };
 
         println!("scopeSimulatorConfig: port={port_name}");
 
         let claim = asyn_rs::manager::claim_port_driver(&port_name).map_err(|e| e.to_string())?;
         let notify = Arc::new(EpicsEvent::new());
-        let driver = ScopeSimulator::new(&port_name, notify.clone());
+        let driver = ScopeSimulator::new(&port_name, max_points, notify.clone());
         let indices = driver.param_indices();
 
         // Create the port runtime (actor thread + PortHandle)
@@ -184,11 +190,17 @@ async fn main() -> CaResult<()> {
 
     app = app.register_startup_command(CommandDef::new(
         "scopeSimulatorConfig",
-        vec![ArgDesc {
-            name: "portName",
-            arg_type: ArgType::String,
-        }],
-        "scopeSimulatorConfig portName - Configure scope simulator driver",
+        vec![
+            ArgDesc {
+                name: "portName",
+                arg_type: ArgType::String,
+            },
+            ArgDesc {
+                name: "max points",
+                arg_type: ArgType::Int,
+            },
+        ],
+        "scopeSimulatorConfig portName [maxPoints] - Configure scope simulator driver",
         ConfigHandler {
             holder: holder_for_config,
         },

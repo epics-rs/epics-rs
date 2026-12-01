@@ -79,7 +79,10 @@ pub struct ScopeSimulator {
 }
 
 impl ScopeSimulator {
-    pub fn new(port_name: &str, notify: Arc<EpicsEvent>) -> Self {
+    /// C's constructor: `max_points` below 1 becomes 100
+    /// (testAsynPortDriver.cpp:62-63).
+    pub fn new(port_name: &str, max_points: i32, notify: Arc<EpicsEvent>) -> Self {
+        let max_points = if max_points < 1 { 100 } else { max_points };
         // testAsynPortDriver registers with ASYN_DESTRUCTIBLE alone: it never
         // blocks (testAsynPortDriver.cpp:54).
         let mut base = PortDriverBase::new(
@@ -149,8 +152,7 @@ impl ScopeSimulator {
             .unwrap();
 
         base.set_int32_param(p_run, 0, 0).unwrap();
-        base.set_int32_param(p_max_points, 0, DEFAULT_MAX_POINTS)
-            .unwrap();
+        base.set_int32_param(p_max_points, 0, max_points).unwrap();
         base.set_float64_param(p_update_time, 0, DEFAULT_UPDATE_TIME)
             .unwrap();
         base.set_float64_param(p_volt_offset, 0, 0.0).unwrap();
@@ -161,8 +163,8 @@ impl ScopeSimulator {
 
         // A driver array, not a param, so no callback ever posts it
         // (testAsynPortDriver.cpp:71, served by readFloat64Array :360).
-        let time_base = (0..DEFAULT_MAX_POINTS)
-            .map(|i| i as f64 / (DEFAULT_MAX_POINTS - 1) as f64 * NUM_DIVISIONS)
+        let time_base = (0..max_points)
+            .map(|i| i as f64 / (max_points - 1) as f64 * NUM_DIVISIONS)
             .collect();
 
         base.set_float64_param(p_min_value, 0, 0.0).unwrap();
@@ -170,7 +172,7 @@ impl ScopeSimulator {
         base.set_float64_param(p_mean_value, 0, 0.0).unwrap();
         // C's calloc'd pData_, served before the first run (:63, :356).
         base.params
-            .set_float64_array(p_waveform, 0, vec![0.0; DEFAULT_MAX_POINTS as usize])
+            .set_float64_array(p_waveform, 0, vec![0.0; max_points as usize])
             .unwrap();
 
         let mut driver = Self {
@@ -570,7 +572,7 @@ mod tests {
 
     /// A scope whose interrupts are open, its constructor posts made.
     fn open_scope(name: &str) -> ScopeSimulator {
-        let mut driver = ScopeSimulator::new(name, Arc::new(EpicsEvent::new()));
+        let mut driver = ScopeSimulator::new(name, DEFAULT_MAX_POINTS, Arc::new(EpicsEvent::new()));
         driver.base.own_interrupts(InterruptGate::opened());
         driver.base.call_param_callbacks(0).unwrap();
         driver
@@ -600,6 +602,20 @@ mod tests {
             min_val: 1.0,
             max_val: 2.0,
             mean_val: 1.5,
+        }
+    }
+
+    /// C sizes MaxPoints and both arrays from the constructor's maxPoints,
+    /// 100 when it is below 1 (testAsynPortDriver.cpp:62-71, :101).
+    #[test]
+    fn max_points_sizes_both_arrays() {
+        for (arg, n) in [(500, 500), (1000, 1000), (0, 100), (-3, 100)] {
+            let driver = ScopeSimulator::new("scopeMaxPtsArg", arg, Arc::new(EpicsEvent::new()));
+            let p = driver.base.get_int32_param(driver.p_max_points, 0);
+            assert_eq!(p.unwrap(), n, "maxPoints {arg}");
+            assert_eq!(driver.time_base.len(), n as usize, "maxPoints {arg}");
+            let trace = driver.base.params.get_float64_array(driver.p_waveform, 0);
+            assert_eq!(trace.unwrap().len(), n as usize, "maxPoints {arg}");
         }
     }
 
@@ -678,7 +694,11 @@ mod tests {
     /// testAsynPortDriver.cpp:52-53; asynPortDriver adds Common itself.
     #[test]
     fn port_carries_the_c_interface_and_interrupt_masks() {
-        let driver = ScopeSimulator::new("scopeMasks", Arc::new(EpicsEvent::new()));
+        let driver = ScopeSimulator::new(
+            "scopeMasks",
+            DEFAULT_MAX_POINTS,
+            Arc::new(EpicsEvent::new()),
+        );
         let interrupts = InterfaceMask::INT32
             | InterfaceMask::FLOAT64
             | InterfaceMask::FLOAT64_ARRAY

@@ -12,8 +12,8 @@ epicsEnvSet("PREFIX", "SCOPE:")
 epicsEnvSet("PORT",   "scopeSim")
 
 # Create the scope simulator driver
-# scopeSimulatorConfig(portName)
-scopeSimulatorConfig("$(PORT)")
+# scopeSimulatorConfig(portName, maxPoints)
+scopeSimulatorConfig("$(PORT)", 1000)
 
 # Load the scope database
 dbLoadRecords("$(SCOPE_IOC)/db/scopeSimulator.db", "P=$(PREFIX),R=$(PORT):,PORT=$(PORT),ADDR=0,TIMEOUT=1,NPOINTS=1000")

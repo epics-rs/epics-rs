@@ -22,7 +22,7 @@ async fn main() {
     // 1. Claim the name, then create the event + Driver
     let claim = asyn_rs::asyn_record::claim_port("scopeSim").expect("the port name is free");
     let notify = Arc::new(EpicsEvent::new());
-    let driver = ScopeSimulator::new("scopeSim", notify.clone());
+    let driver = ScopeSimulator::new("scopeSim", DEFAULT_MAX_POINTS, notify.clone());
     let indices = driver.param_indices();
 
     // 2. Create port runtime (driver moves into actor thread)

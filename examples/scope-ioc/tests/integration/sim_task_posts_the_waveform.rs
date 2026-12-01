@@ -10,12 +10,12 @@ use asyn_rs::param::ParamValue;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
 use epics_libcom_rs::runtime::sync::EpicsEvent;
-use scope_ioc::driver::{ScopeSimulator, sim_task, start_sim_task};
+use scope_ioc::driver::{DEFAULT_MAX_POINTS, ScopeSimulator, sim_task, start_sim_task};
 
 #[epics_base_rs::epics_test]
 async fn a_running_simulation_posts_the_waveform() {
     let notify = Arc::new(EpicsEvent::new());
-    let driver = ScopeSimulator::new("scopePost", notify.clone());
+    let driver = ScopeSimulator::new("scopePost", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopePost").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -73,7 +73,7 @@ async fn a_running_simulation_posts_the_waveform() {
 #[epics_base_rs::epics_test]
 async fn the_time_base_is_fixed_at_construction() {
     let notify = Arc::new(EpicsEvent::new());
-    let driver = ScopeSimulator::new("scopeTimeBase", notify.clone());
+    let driver = ScopeSimulator::new("scopeTimeBase", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeTimeBase").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -127,7 +127,7 @@ async fn the_time_base_is_fixed_at_construction() {
 #[epics_base_rs::epics_test]
 async fn the_statistics_are_posted_before_the_waveform() {
     let notify = Arc::new(EpicsEvent::new());
-    let driver = ScopeSimulator::new("scopeOrder", notify.clone());
+    let driver = ScopeSimulator::new("scopeOrder", DEFAULT_MAX_POINTS, notify.clone());
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeOrder").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -176,7 +176,7 @@ async fn the_statistics_are_posted_before_the_waveform() {
 #[epics_base_rs::epics_test]
 async fn sim_task_posts_the_statistics_before_the_waveform() {
     let notify = Arc::new(EpicsEvent::new());
-    let mut driver = ScopeSimulator::new("scopeOrderMutex", notify.clone());
+    let mut driver = ScopeSimulator::new("scopeOrderMutex", DEFAULT_MAX_POINTS, notify.clone());
     driver.base.own_interrupts(asyn_rs::registry::open_owner());
     let idx = driver.param_indices();
     let mut rx = driver.base.interrupts.subscribe_async(256, 1 << 16);

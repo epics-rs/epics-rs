@@ -41,63 +41,34 @@ use std::task::Poll;
 
 use crate::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 
-/// Where a thread stands with respect to [`contain`]: inside no boundary,
-/// inside one, or unwinding to the innermost one. That unwind runs its
-/// destructors, and a panic escaping one of them aborts the process.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Boundary {
-    None,
-    Open,
-    Claimed,
-}
-
 thread_local! {
-    /// The innermost [`contain`] boundary on this thread. Written only by
-    /// [`contain`] and [`panic_is_contained`]. `const` and without a
-    /// destructor, so it is a plain thread-local static, readable from a panic
-    /// hook.
-    static INNERMOST: Cell<Boundary> = const { Cell::new(Boundary::None) };
-
-    /// The last tokio task on this thread whose panic [`task_catches`]
-    /// claimed. Task ids are never reused, so a stale one claims nothing.
-    #[cfg(tokio_backend)]
-    static CLAIMED_TASK: Cell<Option<tokio::task::Id>> = const { Cell::new(None) };
+    /// Whether this thread is inside a [`contain`]. Written only by
+    /// [`contain`]. `const` and without a destructor, so it is a plain
+    /// thread-local static, readable from a panic hook.
+    static INSIDE_CONTAIN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Will the panic now being raised on this thread stop at a boundary on this
-/// thread? Called once per panic before its unwind: by the panic hook, or by
-/// [`resume`] for a panic raised again, which runs no hook. A contained panic
-/// claims its boundary, so a second panic raised while it unwinds is not
-/// contained: that one comes from a destructor, and the process aborts.
+/// thread? Asked once per panic before its unwind: by the panic hook, or by
+/// [`resume`] for a panic raised again, which runs no hook.
+///
+/// Every panic inside a boundary is contained, a second one included. A panic
+/// raised while an earlier one unwinds aborts the process, which `std`
+/// announces; one raised after a bare `catch_unwind` nested in the boundary
+/// caught the earlier one is caught by the boundary. On stable the hook
+/// cannot tell those two apart, so no panic reserves the boundary for itself.
 ///
 /// Under `panic = "abort"` no boundary catches, so the answer is no.
 pub(crate) fn panic_is_contained() -> bool {
-    if !cfg!(panic = "unwind") {
-        return false;
-    }
-    match INNERMOST.get() {
-        Boundary::Open => {
-            INNERMOST.set(Boundary::Claimed);
-            true
-        }
-        Boundary::Claimed => false,
-        Boundary::None => task_catches(),
-    }
+    cfg!(panic = "unwind") && (INSIDE_CONTAIN.get() || task_catches())
 }
 
 /// Outside every [`contain`], a tokio task's poll or drop is the boundary:
 /// tokio's harness catches its panic and hands it to the task's join handle,
-/// and the worker thread runs the next task. Claimed per task, as [`contain`]
-/// is per boundary.
+/// and the worker thread runs the next task.
 #[cfg(tokio_backend)]
 fn task_catches() -> bool {
-    match tokio::task::try_id() {
-        Some(task) if CLAIMED_TASK.get() != Some(task) => {
-            CLAIMED_TASK.set(Some(task));
-            true
-        }
-        _ => false,
-    }
+    tokio::task::try_id().is_some()
 }
 
 /// No tokio task polls on this backend: its executor's polls are [`contain`]s.
@@ -112,12 +83,11 @@ fn task_catches() -> bool {
 /// For a boundary whose thread goes on after the catch. A catch that ends
 /// its thread anyway, as `run_facility_loop`'s does, uses `catch_unwind`.
 pub fn contain<R>(f: impl FnOnce() -> R + UnwindSafe) -> std::thread::Result<R> {
-    let outer = INNERMOST.replace(Boundary::Open);
+    let outer = INSIDE_CONTAIN.replace(true);
     // No guard: `catch_unwind` returns from every unwind, or the process aborts.
     #[expect(clippy::disallowed_methods, reason = "contain is the boundary")]
     let caught = catch_unwind(f);
-    // Releases this boundary's claim with it.
-    INNERMOST.set(outer);
+    INSIDE_CONTAIN.set(outer);
     caught
 }
 
@@ -135,8 +105,8 @@ pub async fn contain_future<F: Future + UnwindSafe>(fut: F) -> std::thread::Resu
 }
 
 /// `resume_unwind` that the panic hook's line goes with: a panic another
-/// thread caught, raised again here, claims this thread's boundary as a raised
-/// one does, and is announced as contained or as the loss of this thread.
+/// thread caught, raised again here, is announced as contained or as the loss
+/// of this thread, as a raised one is.
 #[track_caller]
 pub fn resume(payload: Box<dyn Any + Send>) -> ! {
     let contained = panic_is_contained();
@@ -401,6 +371,20 @@ mod tests {
             let _ = contain(|| panic!("after"));
         });
         assert_eq!(seen, [true, true, true]);
+    }
+
+    /// Boundary: a bare `catch_unwind` nested in `contain` catches the first
+    /// panic, and the next one, which `contain` catches, is contained too.
+    #[test]
+    #[serial_test::serial(errlog)]
+    fn a_bare_catch_inside_contain_leaves_the_next_panic_contained() {
+        let seen = contained_at_the_hook(|| {
+            let _ = contain(|| {
+                let _ = catch_unwind(|| panic!("caught by the bare catch"));
+                panic!("caught by contain");
+            });
+        });
+        assert_eq!(seen, [true, true]);
     }
 
     /// Boundary: the hook runs before the unwind, inside `contain` and inside

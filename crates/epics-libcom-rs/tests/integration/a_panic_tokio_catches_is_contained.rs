@@ -115,10 +115,10 @@ fn a_panic_tokio_catches_is_contained() {
     );
 }
 
-/// A task's panic claims its task: a destructor that panics while it unwinds
-/// aborts the process, so that panic is not contained.
+/// A destructor that panics while a task's panic unwinds aborts the process,
+/// and both panics reach the console first.
 #[test]
-fn a_destructor_panic_during_a_task_unwind_is_not_contained() {
+fn a_destructor_panic_during_a_task_unwind_is_announced() {
     const CHILD: &str = "TOKIO_NESTED_CHILD";
     if std::env::var_os(CHILD).is_some() {
         install_panic_hook();
@@ -146,7 +146,7 @@ fn a_destructor_panic_during_a_task_unwind_is_not_contained() {
     }
     let out = child(
         CHILD,
-        "a_destructor_panic_during_a_task_unwind_is_not_contained",
+        "a_destructor_panic_during_a_task_unwind_is_announced",
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "the child did not abort: {stderr}");
@@ -160,8 +160,62 @@ fn a_destructor_panic_during_a_task_unwind_is_not_contained() {
         line("tokio first probe").starts_with("sevr=major"),
         "{stderr}"
     );
+    line("tokio nested probe");
+}
+
+/// A bare `catch_unwind` in a task catches its first panic; the next one,
+/// which tokio's harness catches, is contained too.
+#[test]
+fn a_panic_after_a_bare_catch_in_a_task_is_contained() {
+    const CHILD: &str = "TOKIO_BARE_CATCH_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        install_panic_hook();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        errlog_add_listener(move |line| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line.to_string())
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let panicked = rt.block_on(async {
+            Reactor::current()
+                .unwrap()
+                .spawn(async {
+                    #[expect(clippy::disallowed_methods, reason = "the catch under test")]
+                    let _ = std::panic::catch_unwind(|| panic!("tokio bare-catch inner probe"));
+                    panic!("tokio bare-catch outer probe");
+                })
+                .await
+                .is_err()
+        });
+        errlog_flush();
+        // No assert! in the child: a panic there would run the hook under test.
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let outer = lines.iter().find(|l| l.contains("outer probe"));
+        let fail = if !panicked {
+            Some("the task did not panic")
+        } else if outer.is_none() {
+            Some("the outer panic was not announced")
+        } else if !outer.is_some_and(|l| l.starts_with("sevr=major") && l.contains("-- contained"))
+        {
+            Some("a panic tokio caught was announced as a lost thread")
+        } else {
+            None
+        };
+        if let Some(why) = fail {
+            epics_libcom_rs::stderr_println!("{why}: {lines:?}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    let out = child(CHILD, "a_panic_after_a_bare_catch_in_a_task_is_contained");
     assert!(
-        line("tokio nested probe").starts_with("sevr=fatal"),
-        "{stderr}"
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

@@ -5,6 +5,7 @@
 
 mod a_panic_tokio_catches_is_contained;
 mod b107_parked_task_is_kept;
+mod b113_catch_inside_a_boundary;
 mod b70_caught_panic_is_not_a_lost_thread;
 mod console_lines_survive_a_concurrent_stdout;
 mod errlog_console_strips_ansi_unless_a_terminal;

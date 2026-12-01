@@ -142,14 +142,30 @@ pub(super) struct SelectBackend {
     sets: Mutex<Box<Sets>>,
 }
 
+/// Close-on-exec, as C `epicsSocketCreate` makes every descriptor it opens,
+/// so a child another thread spawns does not inherit the poller's pipe.
+#[cfg(not(target_os = "rtems"))]
+fn wake_pipe() -> io::Result<[RawFd; 2]> {
+    use std::os::fd::IntoRawFd;
+    let (read, write) = io::pipe()?;
+    Ok([read.into_raw_fd(), write.into_raw_fd()])
+}
+
+/// RTEMS has no `exec`, so there is no close-on-exec to ask for.
+#[cfg(target_os = "rtems")]
+fn wake_pipe() -> io::Result<[RawFd; 2]> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe` writes exactly two `int`s through the pointer, which
+    // `fds` provides for the duration of the call.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fds)
+}
+
 impl SelectBackend {
     pub(super) fn new() -> io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe` writes exactly two `int`s through the pointer, which
-        // `fds` provides for the duration of the call.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let fds = wake_pipe()?;
         for fd in fds {
             if (fd as usize) >= FD_CAPACITY {
                 // SAFETY: both fds are ours and open.

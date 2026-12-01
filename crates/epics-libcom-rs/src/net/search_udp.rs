@@ -942,15 +942,13 @@ mod sys {
     /// socket is already receiving, and the engine would see every reply twice.
     #[cfg(unix)]
     fn bind_v6(port: u16, share: bool) -> io::Result<UdpSocket> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: `socket()` returns a fresh owned fd or -1.
-        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Owned immediately, so every early return below closes it via `Drop`.
-        // SAFETY: `fd` is a valid, exclusively-owned socket fd just returned.
-        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::from(crate::runtime::socket::os_socket(
+            libc::AF_INET6,
+            libc::SOCK_DGRAM,
+            libc::IPPROTO_UDP,
+        )?);
+        let fd = socket.as_raw_fd();
         set_int_opt(&socket, sockopt::IPPROTO_IPV6, sockopt::IPV6_V6ONLY, 1)?;
         // Zeroed rather than field-by-field: `sin6_len` exists on the BSD
         // targets and not on Linux, and all-zero is valid for both.
@@ -1105,15 +1103,13 @@ mod sys {
     /// `std::net::UdpSocket::bind` binds as it constructs.
     #[cfg(unix)]
     fn bind_shared_port(port: u16) -> io::Result<UdpSocket> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: `socket()` returns a fresh owned fd or -1.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Owned immediately, so every early return below closes it via `Drop`.
-        // SAFETY: `fd` is a valid, exclusively-owned socket fd just returned.
-        let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::from(crate::runtime::socket::os_socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM,
+            libc::IPPROTO_UDP,
+        )?);
+        let fd = socket.as_raw_fd();
         // Zeroed rather than field-by-field: `sin_len` exists on the BSD
         // targets and not on Linux, and all-zero is valid for both.
         // SAFETY: `sockaddr_in` is plain-old-data.

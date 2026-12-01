@@ -1345,15 +1345,13 @@ fn set_reuse_opt(fd: std::os::fd::RawFd, opt: libc::c_int) -> io::Result<()> {
 
 #[cfg(unix)]
 fn bind_udp_search_socket(addr: SocketAddrV4) -> io::Result<UdpSocket> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: `socket()` returns a fresh owned fd or -1.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Take ownership immediately so every early return closes the fd via Drop.
-    // SAFETY: `fd` is a valid, exclusively-owned socket fd just returned above.
-    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    use std::os::fd::AsRawFd;
+    let socket = UdpSocket::from(epics_base_rs::runtime::socket::os_socket(
+        libc::AF_INET,
+        libc::SOCK_DGRAM,
+        libc::IPPROTO_UDP,
+    )?);
+    let fd = socket.as_raw_fd();
     // The wildcard socket is the ORIGIN_TAG channel: it takes only the group it
     // joins, from the first datagram on.
     #[cfg(not(epics_embedded_target))]

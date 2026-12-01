@@ -19,4 +19,5 @@ disallowed-methods = [
     { path = "std::panic::catch_unwind", reason = "use facility::contain: the panic hook reports what it catches as contained" },
     { path = "futures_util::future::FutureExt::catch_unwind", reason = "use facility::contain_future: the panic hook reports what it catches as contained" },
     { path = "std::panic::resume_unwind", reason = "use facility::resume: the panic hook never sees a resumed panic" },
+    { path = "libc::socket", reason = "use runtime::socket::os_socket: close-on-exec, as C epicsSocketCreate" },
 ]

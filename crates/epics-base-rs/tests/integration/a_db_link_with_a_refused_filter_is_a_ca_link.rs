@@ -1,5 +1,5 @@
 //! A local DB link whose filter chain `dbChannelCreate` refuses becomes a CA
-//! link (`dbDbLink.c:89-102`, `dbLink.c:118-130`), and the refusal prints
+//! link (`dbDbLink.c:89-102`, `dbLink.c:118-128`), and the refusal prints
 //! twice: once from `dbDbInitLink`, once when the CA link creates its
 //! channel. softIoc R7.0.10-146-g8f5015b66 on the DB below:
 //!

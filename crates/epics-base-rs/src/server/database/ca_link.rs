@@ -146,9 +146,9 @@ impl CaLinks {
     }
 
     /// `link` is, or on open would be, a local link: `dbChannelTest`
-    /// (`dbLink.c:125`) until the open has decided it. A link to a name the
-    /// database does not serve is decided here, once, as C decides it once
-    /// per link.
+    /// (`dbLink.c:128` at `ef4829829`) until the open has decided it. A link
+    /// to a name the database does not serve is decided here, once, as C
+    /// decides it once per link.
     fn serves(&self, link: LinkRef<'_>) -> bool {
         if let Some(local) = self.settled_local(link) {
             return local;

@@ -106,7 +106,7 @@ async fn a_numeric_link_read_of_an_attribute_raises_link_invalid() {
 }
 
 /// A link whose name no field or attribute answers at `iocInit` is a CA
-/// link in C (`dbLink.c:118-130`), and rsrv's search re-runs
+/// link in C (`dbLink.c:118-128`), and rsrv's search re-runs
 /// `dbGetAttributePart` (`camessage.c:2221`, `dbChannel.c:326`), so the
 /// link reads an attribute `dbPutAttribute` adds later.
 #[epics_macros_rs::epics_test]

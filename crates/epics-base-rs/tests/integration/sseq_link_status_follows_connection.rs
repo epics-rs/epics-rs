@@ -332,7 +332,7 @@ async fn a_link_put_sets_werr_after_half_a_second() {
 }
 
 /// A DB-syntax link naming no record here is the `CA_LINK` C's `dbInitLink`
-/// falls through to (`dbLink.c:118-130`), so `checkLinks` rechecks it.
+/// falls through to (`dbLink.c:118-128`), so `checkLinks` rechecks it.
 #[epics_macros_rs::epics_test]
 async fn a_plain_link_to_a_name_not_here_is_rechecked_as_ca() {
     if own_process::rerun_with_env::<&str>(&[]) {

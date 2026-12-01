@@ -1,4 +1,4 @@
-//! A link with no scheme that is not a DB link is a CA link (`dbLink.c:118-130`):
+//! A link with no scheme that is not a DB link is a CA link (`dbLink.c:118-128`):
 //! its value, alarm and time come from the `ca` link set alone, never from
 //! another installed lset. Two sets registered once raced in map order, and a
 //! CP holder read the `pva` set's later monitor: one event behind its source.

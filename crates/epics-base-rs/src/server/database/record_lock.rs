@@ -2324,7 +2324,7 @@ impl PvDatabase {
     ///
     /// Only a link that resolved to a LOCAL record merges: C reaches
     /// `dbLockSetMerge` from `dbDbInitLink`, and a target this IOC does not
-    /// have falls through to `dbCaAddLink` instead (`dbLink.c:118-130`), which
+    /// have falls through to `dbCaAddLink` instead (`dbLink.c:118-128`), which
     /// merges nothing. `record_link_fields` has already applied that same
     /// locality rule, so a CA link to a local record is a `Ca` link here
     /// and does not widen the set.

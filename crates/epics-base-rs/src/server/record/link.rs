@@ -1497,7 +1497,7 @@ pub(crate) enum DbLinkAnswer {
         chain: Option<std::sync::Arc<FilterChain>>,
     },
     /// Not served here: C `dbInitLink` hands it to `dbCaAddLink`
-    /// (`dbLink.c:118-130`), and so is settled like an address.
+    /// (`dbLink.c:118-128`), and so is settled like an address.
     External,
 }
 
@@ -1921,7 +1921,7 @@ impl DbLink {
     }
 
     /// [`Self::pvname`] as an external link: C `dbInitLink` makes a target
-    /// this IOC does not hold a CA link (`dbLink.c:118-130`).
+    /// this IOC does not hold a CA link (`dbLink.c:118-128`).
     pub fn external(&self) -> ExternalRef<'_> {
         ExternalRef {
             lset: LinkSetTarget::Ca,
@@ -2542,7 +2542,7 @@ impl ParsedLink {
     }
 
     /// C `plink->type == CONSTANT`. `dbInitLink` neither makes nor unmakes a
-    /// `CONSTANT` (`dbLink.c:92-130`), so the parse answers it before and
+    /// `CONSTANT` (`dbLink.c:92-128`), so the parse answers it before and
     /// after locality. Not `dbLinkIsConstant`, which is also true of a
     /// `{const:…}` link and a removed one
     /// ([`is_constant`](crate::server::recgbl::simm::is_constant)).
@@ -2550,7 +2550,7 @@ impl ParsedLink {
         self.db_link_type() == DbLinkType::Constant
     }
 
-    /// C `plink->type` after `dbInitLink` (`dbLink.c:92-130`) and after every
+    /// C `plink->type` after `dbInitLink` (`dbLink.c:92-128`) and after every
     /// `dbAddLink` (`:146-191`): the one value every `plink->type` test and
     /// `dbpr`'s type word (`dbTest.c:1205-1224`) read.
     ///

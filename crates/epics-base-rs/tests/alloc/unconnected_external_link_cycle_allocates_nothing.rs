@@ -3,7 +3,7 @@
 //! `!pca->isConnected` (`dbCa.c:430-435`) and `dbCaPutLinkCallback` refuses
 //! at `dbCa.c:529-532`: the `caLink` was built and its `CA_CONNECT` staged
 //! once, at `dbCaAddLink` (`dbCa.c:373-401`) — for a DB link naming no local
-//! record too, which `dbInitLink` makes a CA link (`dbLink.c:118-130`).
+//! record too, which `dbInitLink` makes a CA link (`dbLink.c:118-128`).
 //! Counted on a primed IOC thread with the alloc binary's allocator.
 
 use std::collections::HashMap;

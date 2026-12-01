@@ -1157,7 +1157,7 @@ impl MultiOutDispatch {
 }
 
 /// **The one answer to "is this link target a record in this IOC?"** — the
-/// locality question C's `dbInitLink` asks once (`dbLink.c:118-130`), together
+/// locality question C's `dbInitLink` asks once (`dbLink.c:118-128`), together
 /// with the handle that answer implies, taken in the SAME lookup.
 ///
 /// Asking `has_name_no_resolve` and then `get_record` hashes one name twice,
@@ -1404,7 +1404,7 @@ impl PvDatabase {
     /// ([`ParsedLink::link_type_after_init`](crate::server::record::ParsedLink::link_type_after_init)),
     /// or a lnkCalc child DB link whose target this IOC does not serve, the
     /// child being its own `dbInitLink` that no relink pass sees
-    /// (`dbLink.c:118-130`).
+    /// (`dbLink.c:118-128`).
     fn reads_through_db_ca(&self, link: &crate::server::record::ParsedLink) -> bool {
         match link {
             crate::server::record::ParsedLink::Db(db) => {
@@ -2945,7 +2945,7 @@ impl PvDatabase {
     ) -> (Option<EpicsValue>, Option<SourceAlarm>) {
         match link {
             crate::server::record::ParsedLink::Db(db) => {
-                // C `dbInitLink` locality (`dbLink.c:118-130`): a target
+                // C `dbInitLink` locality (`dbLink.c:118-128`): a target
                 // record present in this IOC is a DB link read from the
                 // local database; a non-local target is a CA link, so its
                 // value and raw remote alarm come from the external
@@ -3344,7 +3344,7 @@ impl PvDatabase {
     }
 
     /// The target-side half of [`Self::db_link_metadata`], with C
-    /// `dbInitLink`'s locality dispatch (`dbLink.c:118-130`): a target that
+    /// `dbInitLink`'s locality dispatch (`dbLink.c:118-128`): a target that
     /// is not in this IOC never gets `dbDb_lset` at all — it is made a CA
     /// link, so its metadata comes from the `dbCa` lset. Mirrors the same
     /// split [`Self::read_link_value_and_alarm`] makes for the value path.
@@ -3752,7 +3752,7 @@ impl PvDatabase {
     /// frame. What the rest of `dbDbPutValue` needs comes back owned.
     ///
     /// A target record not present in this IOC is a CA link (`dbInitLink`
-    /// locality, `dbLink.c:118-130`): its write goes to the external put
+    /// locality, `dbLink.c:118-128`): its write goes to the external put
     /// path (`dbCaPutLink`), which performs none of the inherit / PUTF /
     /// `processTarget` body, so it comes back with no target.
     pub(crate) fn write_db_link_value_in(
@@ -5838,7 +5838,7 @@ impl PvDatabase {
 
     /// Why `dbDbInitLink`/`dbDbAddLink`'s `dbChannelCreate` refuses a local
     /// DB link's filter chain, sending it on to `dbCaAddLink`
-    /// (`dbDbLink.c:89-102`, `dbLink.c:118-130`).
+    /// (`dbDbLink.c:89-102`, `dbLink.c:118-128`).
     fn db_link_filter_refusal(
         db: &crate::server::record::DbLink,
     ) -> Option<crate::server::database::filters::ChannelCreateError> {
@@ -5923,7 +5923,7 @@ impl PvDatabase {
 
     /// C `dbInitLink` for `rec`'s forward links: a DB link naming a local
     /// record is bound to it, any other is the CA link `dbDbInitLink`'s
-    /// failure falls through to (`dbLink.c:118-130`). After it no forward is
+    /// failure falls through to (`dbLink.c:118-128`). After it no forward is
     /// left a DB link without a target. A record added after `iocInit` runs
     /// it for its own links only; a link already made CA stays CA and
     /// reaches a later record through CA, as C's would. An external link is

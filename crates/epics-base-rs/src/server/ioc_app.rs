@@ -2026,7 +2026,7 @@ pub(crate) async fn init_links(db: &PvDatabase) {
     // C `dbInitLink`'s locality decision, committed once for the whole
     // database now that every record has loaded: a `Db` link naming a
     // record this IOC does not have becomes a `Ca` link
-    // (`dbLink.c:118-130` falling through `dbDbInitLink`'s
+    // (`dbLink.c:118-128` falling through `dbDbInitLink`'s
     // `S_db_notFound`, `dbDbLink.c:94-96`). Runs BEFORE `setup_cp_links`
     // for C's reason — `initPVLinks` initialises links before anything
     // consumes them — and it is a one-shot: C guards re-entry with
@@ -2036,7 +2036,7 @@ pub(crate) async fn init_links(db: &PvDatabase) {
     db.setup_cp_links().await;
     // Open the rest of the external links at init, as C does. Every
     // non-local `PV_LINK` reaches `dbCaAddLink` from `dbInitLink`
-    // (`dbLink.c:118-130`) regardless of direction or CP/CPP policy, so a
+    // (`dbLink.c:118-128`) regardless of direction or CP/CPP policy, so a
     // C IOC's first scan finds an already-connecting channel.
     // `setup_cp_links` above covers only the CP/CPP subset; without this
     // pass every other external `INP`/`OUT`/`DOL`/`TSEL`/`SDIS`/`INPA..`

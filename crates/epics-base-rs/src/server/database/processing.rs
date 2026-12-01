@@ -5961,7 +5961,7 @@ impl PvDatabase {
     }
 
     /// The locality half of [`Self::db_get_time_stamp_tag`], shared by every
-    /// link class that names a record: `dbInitLink` (`dbLink.c:115-130`)
+    /// link class that names a record: `dbInitLink` (`dbLink.c:115-128`)
     /// makes a DB-style link naming a record this IOC does not hold a CA
     /// link, so its timestamp comes from the CA lset's cached monitor and
     /// carries no userTag. `open` is that CA link's: the one the record

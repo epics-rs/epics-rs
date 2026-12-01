@@ -2082,7 +2082,7 @@ async fn test_sim_mode_output() {
 /// A SIMM-mode **input** record whose SIOL points at a NON-LOCAL record
 /// must read the simulated value through the external CA path, not a
 /// local lookup. C `readValue` reads SIOL via `dbGetLink`, and
-/// `dbInitLink` (dbLink.c:118-130) made the non-local SIOL a CA link, so
+/// `dbInitLink` (dbLink.c:118-128) made the non-local SIOL a CA link, so
 /// the read is `dbCaGetLink`. The pre-fix port special-cased only a
 /// local `ParsedLink::Db` SIOL, so a non-local SIOL read nothing yet
 /// still returned `Simulated` — the record froze with no value. This is
@@ -7132,7 +7132,7 @@ async fn test_tsel_ca_time_link_copies_source_time() {
 #[epics_macros_rs::epics_test]
 async fn test_tsel_nonlocal_db_time_link_copies_remote_time() {
     // A bare TSEL `.TIME` link (no CP/CPP/CA modifier) whose
-    // target record is NOT local. C `dbInitLink` (dbLink.c:115-130) sets
+    // target record is NOT local. C `dbInitLink` (dbLink.c:115-128) sets
     // `TSELisTIME` and strips `.TIME` BEFORE the DB-vs-CA decision, then
     // `dbDbInitLink` fails for the non-local target so the link becomes a
     // CA link — `dbGetTimeStampTag` reads the remote `.TIME`. The pre-fix

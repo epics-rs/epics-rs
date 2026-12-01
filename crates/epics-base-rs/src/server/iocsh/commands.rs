@@ -12697,7 +12697,7 @@ record(ai, "P:FL")      { field(FLNK, "L:B") }
 
     /// A link field prints C's `plink->type` in front of its text
     /// (`dbTest.c:1205-1224`) — one case per branch of `dbInitLink`
-    /// (`dbLink.c:92-130`), not per narrative.
+    /// (`dbLink.c:92-128`), not per narrative.
     ///
     /// Every expectation below is `bin/linux-x86_64/softIoc` (EPICS 7.0.10)
     /// answering `dbpr <rec> 1` on this same `.db` after `iocInit`.

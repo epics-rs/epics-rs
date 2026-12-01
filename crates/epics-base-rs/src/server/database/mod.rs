@@ -2225,7 +2225,7 @@ impl PvDatabase {
     /// link is mapped through `db_init_link_locality`, so a
     /// `Db` link naming a record this IOC does not have is reported as the
     /// `Ca` link C's `dbDbInitLink` → `dbCaAddLink` fallthrough makes it
-    /// (`dbLink.c:118-130`, `dbDbLink.c:94-96`). Every consumer — the CP
+    /// (`dbLink.c:118-128`, `dbDbLink.c:94-96`). Every consumer — the CP
     /// setup, the init open pass, `dbcaxr`, the pvalink install scan — then
     /// sees one consistent answer to "is this link local or external"
     /// instead of each re-deriving it. `link_string` is still the verbatim
@@ -2312,7 +2312,7 @@ impl PvDatabase {
     /// addressed to
     /// ([`ExternalRef::lset`](crate::server::record::ExternalRef::lset)). No
     /// other lset is asked — C picks one lset per link and never searches
-    /// across them (`dbLink.c:107-130`).
+    /// across them (`dbLink.c:107-128`).
     ///
     /// # Cached read, then a staged open — C `dbCaGetLink`
     ///
@@ -2474,8 +2474,9 @@ impl PvDatabase {
             return false;
         }
         // C `dbInitLink` adds a local CA link with `DBCA_CALLBACK_INIT_START`
-        // (`dbLink.c:127-129`), which `dbCaRun` waits for. Registered as the
-        // open is queued, so nothing the open does can report it first.
+        // (`dbLink.c:128-130` at `ef4829829`), which `dbCaRun` waits for.
+        // Registered as the open is queued, so nothing the open does can
+        // report it first.
         //
         // Deviation: C's `dbChannelTest` passes a local name whose filter
         // chain `dbChannelCreate` refuses, and `dbCaRun` then waits forever

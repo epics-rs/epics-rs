@@ -4,8 +4,9 @@
 //! C reference. `dbInitLink` tests the `CA`/`CP`/`CPP` modifier BEFORE
 //! locality and short-circuits `dbDbInitLink` when one is present
 //! (`dbLink.c:118-122`), so every CP link — including one naming a record in
-//! this very IOC — is a CA link; the `isLocal` at `dbLink.c:128` is computed
-//! only to choose the init-callback hint. That CA subscription is taken with
+//! this very IOC — is a CA link; the `isLocal` that `ef4829829` adds at
+//! `dbLink.c:128`, after the pin, only chooses the init-callback hint. That
+//! CA subscription is taken with
 //! `DBE_VALUE | DBE_ALARM` (`dbCa.c:1225-1229` → `cadef.h:2010-2011`), and
 //! `CA_DBPROCESS` is added only from its `eventCallback` (`dbCa.c:955-963`),
 //! run as a bare `db_process` by the worker (`dbCa.c:1249-1256`). A source

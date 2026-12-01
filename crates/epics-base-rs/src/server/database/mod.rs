@@ -3158,17 +3158,29 @@ impl PvDatabase {
                 string_view,
             );
         }
+        self.read_link_backed(record, field, visited, policy, |inst, backing| {
+            inst.channel_snapshot_for_field(field, string_view, backing)
+        })
+    }
+
+    /// `f` on `record` with what the link backing `field`'s metadata resolved
+    /// to — the resolve a served snapshot and a `DBR_STRING` render of one
+    /// field share, so the two cannot answer from different links.
+    pub(crate) fn read_link_backed<R>(
+        &self,
+        record: &Arc<RecordCell>,
+        field: &str,
+        visited: &mut std::collections::HashSet<RecordName>,
+        policy: ReadPolicy<'_>,
+        f: impl Fn(&crate::server::record::RecordInstance, LinkBacking<'_>) -> Option<R>,
+    ) -> Option<R> {
         // 1. Under a short read lock: is this field link-backed at all, and if
         //    so what does its link field currently say. Nothing is resolved
         //    here — resolving needs the target's lock.
         // A field no link backs is served under that same lock.
         let link = match policy.read(record, |inst| {
             match inst.link_backed_metadata_field_of(field) {
-                None => std::ops::ControlFlow::Break(inst.channel_snapshot_for_field(
-                    field,
-                    string_view,
-                    LinkBacking::none(),
-                )),
+                None => std::ops::ControlFlow::Break(f(inst, LinkBacking::none())),
                 Some(link_field) => std::ops::ControlFlow::Continue(
                     inst.stored_link_shared(&link_field)
                         .cloned()
@@ -3193,13 +3205,7 @@ impl PvDatabase {
         // 3. Re-lock and build with what was just resolved. The borrow ends
         //    with this call, so there is nowhere to keep it.
         policy
-            .read(record, |inst| {
-                inst.channel_snapshot_for_field(
-                    field,
-                    string_view,
-                    LinkBacking::resolved(&resolved),
-                )
-            })
+            .read(record, |inst| f(inst, LinkBacking::resolved(&resolved)))
             .flatten()
     }
 

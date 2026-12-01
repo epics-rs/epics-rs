@@ -14510,12 +14510,17 @@ fn dbr_string_at(
         );
     }
     let addr = crate::server::record::record_instance::FieldAddr::resolve_in(cell, field);
-    policy
-        .read(cell, |inst| {
+    db.read_link_backed(
+        cell,
+        field,
+        &mut std::collections::HashSet::new(),
+        policy,
+        |inst, backing| {
             let value = db.read_field_at(inst, field, addr)?;
-            inst.source_render_of(field, &value).dbr_string(value)
-        })
-        .flatten()
+            inst.source_render_of(field, &value, backing)
+                .dbr_string(value)
+        },
+    )
 }
 
 /// `dbGet` of `get` through `field`'s `$` address or attribute text.

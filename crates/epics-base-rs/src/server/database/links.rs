@@ -1196,11 +1196,30 @@ pub(super) enum LinkTarget {
 #[cold]
 #[inline(never)]
 fn link_source_render(
+    db: &PvDatabase,
     instance: &crate::server::record::RecordInstance,
     field: &str,
     v: &EpicsValue,
 ) -> crate::server::record::record_instance::SourceRender {
-    instance.source_render_of(field, v)
+    let mut resolved = std::collections::HashMap::new();
+    if let Some(link_field) = instance.link_backed_metadata_field_of(field) {
+        // Resolved under the read's hold, as C's `dbGetPrecision` runs inside
+        // `dbGet` under the lock set (`dbDbLink.c:252-256`): the backing
+        // link's target is in that set. `Served` neither waits nor reads a
+        // record this thread holds for writing, which answers as an
+        // unresolved link.
+        let meta = instance.stored_link_shared(&link_field).and_then(|link| {
+            db.link_metadata_through(
+                link,
+                &mut HashSet::new(),
+                super::ReadPolicy::Served { own: None },
+            )
+        });
+        if let Some(meta) = meta {
+            resolved.insert(link_field, meta);
+        }
+    }
+    instance.source_render_of(field, v, super::LinkBacking::resolved(&resolved))
 }
 
 impl PvDatabase {
@@ -1508,7 +1527,7 @@ impl PvDatabase {
                         && !target.string_view
                         && !matches!(v, EpicsValue::String(_) | EpicsValue::StringArray(_)) =>
                 {
-                    Some(link_source_render(&instance, &target.field, v))
+                    Some(link_source_render(self, &instance, &target.field, v))
                 }
                 _ => None,
             };

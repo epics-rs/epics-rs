@@ -2403,10 +2403,16 @@ impl PvDatabase {
     ) -> PvString {
         let (base, field) = super::parse_pv_name(name);
         match self.get_record(base) {
-            Some(rec) => rec
-                .read()
-                .source_render_of(field, live)
-                .dbr_string(live.clone()),
+            Some(rec) => self.read_link_backed(
+                &rec,
+                field,
+                &mut std::collections::HashSet::new(),
+                super::ReadPolicy::Wait,
+                |inst, backing| {
+                    inst.source_render_of(field, live, backing)
+                        .dbr_string(live.clone())
+                },
+            ),
             None => crate::server::record::record_instance::value_as_dbr_string(live),
         }
         .unwrap_or_default()

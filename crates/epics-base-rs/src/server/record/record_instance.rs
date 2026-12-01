@@ -5525,7 +5525,14 @@ pub(crate) trait FieldMetaSource {
     /// field is `DBF_STRING` to C's `cvt_dbaddr`, not an array. The label goes
     /// through [`Self::enum_string_form`], the owner the CA/PVA encoders
     /// use, so a link read and a `caget -t` of one field cannot disagree.
-    fn source_render_of(&self, field: &str, value: &EpicsValue) -> SourceRender {
+    /// `backing` is what the link behind `field` resolved to for this read, as
+    /// [`Self::route_field_metadata`] takes it.
+    fn source_render_of(
+        &self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> SourceRender {
         // Only an array value reads the flag, so a scalar pays no lookup.
         let long_string = value.is_array() && self.rec().field_is_long_string(field);
         let mut render = SourceRender {
@@ -5540,7 +5547,7 @@ pub(crate) trait FieldMetaSource {
         };
         match head.as_ref().unwrap_or(value) {
             EpicsValue::Double(_) | EpicsValue::Float(_) => {
-                render.precision = Some(self.dbr_string_precision(field, value));
+                render.precision = Some(self.dbr_string_precision(field, value, backing));
             }
             // A `DBF_ENUM` index, and a `DBF_MENU` index (stored as a short),
             // render through the field's string source. A short field that is
@@ -5583,8 +5590,15 @@ pub(crate) trait FieldMetaSource {
     }
 
     /// C `getDoubleString`'s precision for `field` holding `value`, from the
-    /// same [`Self::rset_precision`] a served snapshot carries.
-    fn dbr_string_precision(&self, field: &str, value: &EpicsValue) -> u16 {
+    /// same [`Self::rset_precision`] a served snapshot carries — the link arm
+    /// included, `dbGetPrecision` on the backing link (`dbLink.c:375-383`,
+    /// `dbDbLink.c:316-329`) answering from `backing`.
+    fn dbr_string_precision(
+        &self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> u16 {
         let support = self
             .meta()
             .slots
@@ -5594,14 +5608,12 @@ pub(crate) trait FieldMetaSource {
                 .rec()
                 .field_metadata_override(field)
                 .and_then(|ov| ov.precision);
-            // The backing link is not resolved under the read's hold, so it
-            // answers as an unresolved one: C's `dbGetPrecision` on a live DB
-            // link would supply the target's precision here.
-            let link_backed = self
-                .rec()
-                .link_backed_metadata_field(&upper_field(field))
-                .is_some();
-            self.rset_precision(field, literal, link_backed, None)
+            let link_backed = self.rec().link_backed_metadata_field(&upper_field(field));
+            let link_precision = link_backed
+                .as_ref()
+                .and_then(|lf| backing.metadata(lf))
+                .and_then(|m| m.precision);
+            self.rset_precision(field, literal, link_backed.is_some(), link_precision)
         });
         crate::types::codec::dbr_string_precision(written.flatten())
     }
@@ -6740,7 +6752,7 @@ pub(crate) fn own_field_as_dbr_string(
 ) -> Option<PvString> {
     let value = own.resolve_field(field)?;
     OwnView { own, meta }
-        .source_render_of(field, &value)
+        .source_render_of(field, &value, LinkBacking::none())
         .dbr_string(value)
 }
 
@@ -9458,7 +9470,8 @@ impl RecordInstance {
     /// never disagree about its string.
     pub(crate) fn field_as_dbr_string(&self, field: &str) -> Option<PvString> {
         let value = self.resolve_field(field)?;
-        self.source_render_of(field, &value).dbr_string(value)
+        self.source_render_of(field, &value, LinkBacking::none())
+            .dbr_string(value)
     }
 
     /// The field's declaration — its `dbFldDes`, in C's terms.

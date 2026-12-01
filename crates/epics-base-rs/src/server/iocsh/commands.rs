@@ -13855,6 +13855,39 @@ record(ai, "SIM:C") { field(VAL, "1") }
         );
     }
 
+    /// `calc.A` behind a live `INPA` takes its `DBR_STRING` precision from
+    /// the link target (`calcRecord.c:184-203` → `dbGetPrecision`,
+    /// `dbLink.c:375-383`, `dbDbLink.c:316-329`), not the calc's own `PREC`,
+    /// whether a DB link, `dbGetField` or `dbGet` reads it.
+    #[test]
+    fn dbr_string_of_a_link_backed_field_takes_its_link_targets_precision() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"1.5\") field(PREC, \"5\") } \
+             record(calc, \"R:CALC\") { field(INPA, \"R:SRC\") field(CALC, \"A\") \
+             field(PREC, \"1\") } \
+             record(stringin, \"R:S\") { field(INP, \"R:CALC.A\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+        run_cmd(&ctx, "dbpf", &["R:CALC.PROC", "1"]);
+        run_cmd(&ctx, "dbpf", &["R:S.PROC", "1"]);
+
+        assert_eq!(
+            run_cmd(&ctx, "dbgf", &["R:S"]),
+            "DBF_STRING:         \"1.50000\"  \n"
+        );
+        let live = db.get_pv("R:CALC.A").unwrap();
+        assert_eq!(db.pv_dbr_string("R:CALC.A", &live).to_string(), "1.50000");
+        assert_eq!(
+            db.async_handle()
+                .get_dbr_string("R:CALC.A", None)
+                .map(|s| s.to_string()),
+            Some("1.50000".to_string())
+        );
+    }
+
     /// `tpn` is the put-only sibling: both arguments are required, the
     /// completion line is `doneCallback`'s (`db_test.c:206-211`) and it
     /// names the RECORD, and a channel that will not resolve is

@@ -7,12 +7,16 @@
 # Macros: P, HSC, PORT
 
 # --- Gap/center setpoints (writing either moves both blades of that axis) ---
+#
+# A write to any setpoint of an axis rewrites the other pair of that axis
+# (xiahsc.st:893-897); asyn:READBACK carries the rewrite to these records.
 
 record(ao, "$(P)$(HSC)width") {
     field(DTYP, "asynFloat64")
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)widthRB") {
@@ -28,6 +32,7 @@ record(ao, "$(P)$(HSC)h0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)h0RB") {
@@ -43,6 +48,7 @@ record(ao, "$(P)$(HSC)height") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)heightRB") {
@@ -58,6 +64,7 @@ record(ao, "$(P)$(HSC)v0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)v0RB") {
@@ -75,6 +82,7 @@ record(ao, "$(P)$(HSC)t") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))TOP")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)tRB") {
@@ -90,6 +98,7 @@ record(ao, "$(P)$(HSC)b") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))BOTTOM")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)bRB") {
@@ -105,6 +114,7 @@ record(ao, "$(P)$(HSC)l") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))LEFT")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)lRB") {
@@ -120,6 +130,7 @@ record(ao, "$(P)$(HSC)r") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))RIGHT")
     field(PREC, "4")
     field(EGU,  "mm")
+    info(asyn:READBACK, "1")
 }
 
 record(ai, "$(P)$(HSC)rRB") {

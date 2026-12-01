@@ -109,6 +109,74 @@ impl HscParams {
             poll: base.create_param("POLL", ParamType::Int32)?,
         })
     }
+
+    /// The axis whose setpoint `reason` is, if it is one.
+    fn axis_of(&self, reason: usize) -> Option<AxisParams> {
+        let h = AxisParams {
+            axis: Axis::H,
+            gap: self.h_gap,
+            center: self.h_center,
+            minus: self.left,
+            plus: self.right,
+        };
+        let v = AxisParams {
+            axis: Axis::V,
+            gap: self.v_gap,
+            center: self.v_center,
+            minus: self.bottom,
+            plus: self.top,
+        };
+        [h, v]
+            .into_iter()
+            .find(|a| [a.gap, a.center, a.minus, a.plus].contains(&reason))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    H,
+    V,
+}
+
+/// The four setpoint params of one axis. Its blade pair and its gap/center
+/// pair are one position in two coordinates, so a write to any of the four
+/// rewrites the other pair (`xiahsc.st:893-897`, `:936-940`).
+#[derive(Debug, Clone, Copy)]
+struct AxisParams {
+    axis: Axis,
+    gap: usize,
+    center: usize,
+    /// The blade a positive center moves away from: left, or bottom.
+    minus: usize,
+    plus: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AxisSetpoints {
+    gap: f64,
+    center: f64,
+    minus: f64,
+    plus: f64,
+}
+
+impl AxisSetpoints {
+    fn from_blades(minus: f64, plus: f64) -> Self {
+        Self {
+            gap: minus + plus,
+            center: (plus - minus) / 2.0,
+            minus,
+            plus,
+        }
+    }
+
+    fn from_gap_center(gap: f64, center: f64) -> Self {
+        Self {
+            gap,
+            center,
+            minus: gap / 2.0 - center,
+            plus: gap / 2.0 + center,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +266,15 @@ impl SimHsc {
         self.bottom.move_to(bottom);
         self.left.move_to(left);
         self.right.move_to(right);
+    }
+
+    fn move_axis(&mut self, axis: Axis, minus: f64, plus: f64) {
+        let (minus_blade, plus_blade) = match axis {
+            Axis::H => (&mut self.left, &mut self.right),
+            Axis::V => (&mut self.bottom, &mut self.top),
+        };
+        minus_blade.move_to(minus);
+        plus_blade.move_to(plus);
     }
 
     /// Move horizontal blades based on gap and center.
@@ -354,53 +431,25 @@ impl HscDriver {
         Ok(())
     }
 
-    /// Handle a write to a Float64 parameter.
-    fn handle_float64_write(&mut self, reason: usize, value: f64) -> AsynResult<()> {
-        let p = &self.params;
-
-        if reason == p.h_gap {
-            let center = self.base.get_float64_param(p.h_center, 0).unwrap_or(0.0);
-            let mut sim = self.sim.lock().unwrap();
-            sim.move_h_gap_center(value, center);
-        } else if reason == p.h_center {
-            let gap = self.base.get_float64_param(p.h_gap, 0).unwrap_or(0.0);
-            let mut sim = self.sim.lock().unwrap();
-            sim.move_h_gap_center(gap, value);
-        } else if reason == p.v_gap {
-            let center = self.base.get_float64_param(p.v_center, 0).unwrap_or(0.0);
-            let mut sim = self.sim.lock().unwrap();
-            sim.move_v_gap_center(value, center);
-        } else if reason == p.v_center {
-            let gap = self.base.get_float64_param(p.v_gap, 0).unwrap_or(0.0);
-            let mut sim = self.sim.lock().unwrap();
-            sim.move_v_gap_center(gap, value);
-        } else if reason == p.top || reason == p.bottom || reason == p.left || reason == p.right {
-            // Individual blade write: read all four targets
-            let top_val = if reason == p.top {
-                value
-            } else {
-                self.base.get_float64_param(p.top, 0).unwrap_or(0.0)
-            };
-            let bottom_val = if reason == p.bottom {
-                value
-            } else {
-                self.base.get_float64_param(p.bottom, 0).unwrap_or(0.0)
-            };
-            let left_val = if reason == p.left {
-                value
-            } else {
-                self.base.get_float64_param(p.left, 0).unwrap_or(0.0)
-            };
-            let right_val = if reason == p.right {
-                value
-            } else {
-                self.base.get_float64_param(p.right, 0).unwrap_or(0.0)
-            };
-            let mut sim = self.sim.lock().unwrap();
-            sim.move_blades(top_val, bottom_val, left_val, right_val);
-        }
-
-        Ok(())
+    /// The setpoints a write of `value` to `reason` asks of its axis: the
+    /// written pair as given, the other pair derived from it.
+    fn axis_setpoints(
+        &self,
+        ax: &AxisParams,
+        reason: usize,
+        addr: i32,
+        value: f64,
+    ) -> AsynResult<AxisSetpoints> {
+        let get = |index| self.base.get_float64_param(index, addr);
+        Ok(if reason == ax.gap {
+            AxisSetpoints::from_gap_center(value, get(ax.center)?)
+        } else if reason == ax.center {
+            AxisSetpoints::from_gap_center(get(ax.gap)?, value)
+        } else if reason == ax.minus {
+            AxisSetpoints::from_blades(value, get(ax.plus)?)
+        } else {
+            AxisSetpoints::from_blades(get(ax.minus)?, value)
+        })
     }
 }
 
@@ -415,11 +464,26 @@ impl asyn_rs::port::PortDriver for HscDriver {
 
     fn write_float64(&mut self, user: &mut AsynUser, value: f64) -> AsynResult<()> {
         self.base().check_ready()?;
-        let reason = user.reason;
-        self.base_mut()
-            .set_float64_param(reason, user.addr, value)?;
-        self.handle_float64_write(reason, value)?;
-        self.base_mut().call_param_callbacks(user.addr)
+        let (reason, addr) = (user.reason, user.addr);
+        match self.params.axis_of(reason) {
+            Some(ax) => {
+                let sp = self.axis_setpoints(&ax, reason, addr, value)?;
+                for (index, v) in [
+                    (ax.gap, sp.gap),
+                    (ax.center, sp.center),
+                    (ax.minus, sp.minus),
+                    (ax.plus, sp.plus),
+                ] {
+                    self.base.set_float64_param(index, addr, v)?;
+                }
+                self.sim
+                    .lock()
+                    .unwrap()
+                    .move_axis(ax.axis, sp.minus, sp.plus);
+            }
+            None => self.base.set_float64_param(reason, addr, value)?,
+        }
+        self.base.call_param_callbacks(addr)
     }
 
     fn write_int32(&mut self, user: &mut AsynUser, value: i32) -> AsynResult<()> {
@@ -807,13 +871,48 @@ mod tests {
         let mut user = AsynUser::new(p.right);
         driver.write_float64(&mut user, 4.0).unwrap();
 
-        {
-            let s = sim.lock().unwrap();
-            assert!((s.top.target - 1.0).abs() < 1e-9);
-            assert!((s.bottom.target - 2.0).abs() < 1e-9);
-            assert!((s.left.target - 3.0).abs() < 1e-9);
-            assert!((s.right.target - 4.0).abs() < 1e-9);
-        }
+        let s = sim.lock().unwrap();
+        assert_eq!((s.left.target, s.right.target), (3.0, 4.0));
+        // A blade moves only its own axis (`xiahsc.st:889-890`).
+        assert_eq!((s.top.target, s.bottom.target), (0.0, 0.0));
+    }
+
+    fn write(driver: &mut HscDriver, reason: usize, value: f64) -> AsynResult<()> {
+        driver.write_float64(&mut AsynUser::new(reason), value)
+    }
+
+    fn setpoints(driver: &HscDriver) -> [f64; 8] {
+        let p = driver.params;
+        [
+            p.h_gap, p.h_center, p.v_gap, p.v_center, p.left, p.right, p.top, p.bottom,
+        ]
+        .map(|i| driver.base.get_float64_param(i, 0).unwrap())
+    }
+
+    /// Each axis's blade pair and gap/center pair stay one position: a write
+    /// to either pair rewrites the other (`xiahsc.st:893-897`, `:936-940`),
+    /// and the next write on the axis starts from it.
+    #[test]
+    fn test_hsc_driver_setpoint_pairs_follow_each_other() {
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let mut driver = registered("test_hsc_coupling", sim.clone());
+        let p = driver.params;
+
+        write(&mut driver, p.h_gap, 4.0).unwrap();
+        write(&mut driver, p.h_center, 0.5).unwrap();
+        write(&mut driver, p.v_gap, 3.0).unwrap();
+        //                          width h0   height v0   l    r    t    b
+        assert_eq!(setpoints(&driver), [4.0, 0.5, 3.0, 0.0, 1.5, 2.5, 1.5, 1.5]);
+
+        write(&mut driver, p.top, 2.0).unwrap();
+        assert_eq!(
+            setpoints(&driver),
+            [4.0, 0.5, 3.5, 0.25, 1.5, 2.5, 2.0, 1.5]
+        );
+
+        let s = sim.lock().unwrap();
+        assert_eq!((s.left.target, s.right.target), (1.5, 2.5));
+        assert_eq!((s.top.target, s.bottom.target), (2.0, 1.5));
     }
 
     #[test]

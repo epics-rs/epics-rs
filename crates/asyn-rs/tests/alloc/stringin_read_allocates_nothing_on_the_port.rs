@@ -22,18 +22,36 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 
-const PORT: &str = "OCTREAD";
+/// One test's port, and what its driver saw.
+struct Case {
+    port: &'static str,
+    /// The port's actor.
+    threads: [Name; 1],
+    /// Every read times out after its bytes, as on a partial line.
+    fail: bool,
+    reads: AtomicUsize,
+    /// Reads handed a buffer other than `MAX_STRING_SIZE` zeros.
+    dirty: AtomicUsize,
+}
 
-static THREADS: [Name; 1] = [Name::Exact(PORT)];
+impl Case {
+    const fn new(port: &'static str, fail: bool) -> Self {
+        Self {
+            port,
+            threads: [Name::Exact(port)],
+            fail,
+            reads: AtomicUsize::new(0),
+            dirty: AtomicUsize::new(0),
+        }
+    }
+}
 
-static READS: AtomicUsize = AtomicUsize::new(0);
-/// Reads handed a buffer other than `MAX_STRING_SIZE` zeros.
-static DIRTY: AtomicUsize = AtomicUsize::new(0);
+static READ: Case = Case::new("OCTREAD", false);
+static FAILED_READ: Case = Case::new("OCTREADFAIL", true);
 
 struct Device {
     base: PortDriverBase,
-    /// Every read times out after its bytes, as on a partial line.
-    fail: bool,
+    case: &'static Case,
 }
 
 impl PortDriver for Device {
@@ -45,12 +63,12 @@ impl PortDriver for Device {
     }
     fn read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         if buf.len() != 40 || buf.iter().any(|&b| b != 0) {
-            DIRTY.fetch_add(1, Ordering::SeqCst);
+            self.case.dirty.fetch_add(1, Ordering::SeqCst);
         }
         buf[..2].copy_from_slice(b"ok");
-        READS.fetch_add(1, Ordering::SeqCst);
+        self.case.reads.fetch_add(1, Ordering::SeqCst);
         let read = OctetReadResult::ok(2, EomReason::empty());
-        if !self.fail {
+        if !self.case.fail {
             return read;
         }
         OctetReadResult {
@@ -64,12 +82,14 @@ impl PortDriver for Device {
 }
 
 /// One put to PROC, waited out: the read ran and the re-entry left.
-async fn cycle(db: &PvDatabase, n: usize) {
+async fn cycle(db: &PvDatabase, case: &Case, n: usize) {
     db.put_record_field_from_ca_no_notify("SI", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-    while READS.load(Ordering::SeqCst) < n || db.get_record("SI").unwrap().read().is_processing() {
+    while case.reads.load(Ordering::SeqCst) < n
+        || db.get_record("SI").unwrap().read().is_processing()
+    {
         assert!(Instant::now() < deadline, "cycle {n} never completed");
         std::thread::yield_now();
     }
@@ -77,9 +97,9 @@ async fn cycle(db: &PvDatabase, n: usize) {
 
 /// The port actor's allocations over 20 reads of a stringin, after the
 /// first sized its buffer.
-async fn port_allocs(fail: bool) -> u64 {
+async fn port_allocs(case: &'static Case) -> u64 {
     let mut base = PortDriverBase::new(
-        PORT,
+        case.port,
         1,
         PortFlags {
             can_block: true,
@@ -90,10 +110,10 @@ async fn port_allocs(fail: bool) -> u64 {
     );
     base.create_param("MSG", ParamType::Octet).unwrap();
     let (rt, _jh) =
-        create_port_runtime_unclaimed(Device { base, fail }, RuntimeConfig::default()).unwrap();
+        create_port_runtime_unclaimed(Device { base, case }, RuntimeConfig::default()).unwrap();
     let db = Arc::new(PvDatabase::new());
     asyn_rs::registry::register_port(
-        PORT,
+        case.port,
         rt.port_handle().clone(),
         db.scan_control().interrupt_gate(),
     )
@@ -101,8 +121,11 @@ async fn port_allocs(fail: bool) -> u64 {
     let (db, _) = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new())
         .with_database(db)
         .db_string(
-            "record(stringin, \"SI\") { field(DTYP, \"asynOctetRead\") \
-             field(INP, \"@asyn(OCTREAD,0,1)MSG\") }\n",
+            &format!(
+                "record(stringin, \"SI\") {{ field(DTYP, \"asynOctetRead\") \
+                 field(INP, \"@asyn({},0,1)MSG\") }}\n",
+                case.port
+            ),
             &HashMap::new(),
         )
         .unwrap()
@@ -111,11 +134,11 @@ async fn port_allocs(fail: bool) -> u64 {
         .unwrap();
 
     for n in 1..=3 {
-        cycle(&db, n).await;
+        cycle(&db, case, n).await;
     }
-    let window = named::open(&THREADS);
+    let window = named::open(&case.threads);
     for n in 4..24 {
-        cycle(&db, n).await;
+        cycle(&db, case, n).await;
     }
     let [actor] = window.close().map(|c| c.allocs);
     assert_eq!(
@@ -129,7 +152,7 @@ async fn port_allocs(fail: bool) -> u64 {
 #[epics_base_rs::epics_test]
 async fn a_stringin_read_allocates_nothing_on_the_port() {
     assert_eq!(
-        (port_allocs(false).await, DIRTY.load(Ordering::SeqCst)),
+        (port_allocs(&READ).await, READ.dirty.load(Ordering::SeqCst)),
         (0, 0),
         "20 stringin reads allocated on the port's actor; reads lent a dirty buffer"
     );
@@ -140,7 +163,10 @@ async fn a_stringin_read_allocates_nothing_on_the_port() {
 #[epics_base_rs::epics_test]
 async fn a_failed_stringin_read_allocates_nothing_on_the_port() {
     assert_eq!(
-        (port_allocs(true).await, DIRTY.load(Ordering::SeqCst)),
+        (
+            port_allocs(&FAILED_READ).await,
+            FAILED_READ.dirty.load(Ordering::SeqCst)
+        ),
         (0, 0),
         "20 failed stringin reads allocated on the port's actor; reads lent a dirty buffer"
     );

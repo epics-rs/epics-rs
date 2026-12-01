@@ -1904,6 +1904,25 @@ mod tests {
         STEPS.1.add_permits(1);
     }
 
+    /// A retry wait that ends when the test calls [`Self::release`], once its
+    /// broker listens, instead of on paho's 3 s grid. Process-wide per `N`, so
+    /// one `N` per test.
+    struct ReleasedTimer<const N: usize>;
+
+    static RELEASES: [Notify; 4] = [const { Notify::const_new() }; 4];
+
+    impl<const N: usize> ReleasedTimer<N> {
+        fn release() {
+            RELEASES[N].notify_one();
+        }
+    }
+
+    impl<const N: usize> RetryTimer for ReleasedTimer<N> {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            RELEASES[N].notified()
+        }
+    }
+
     /// Counts the requests `publish_task` has queued. Process-wide, so one
     /// test only.
     struct QueueCount;
@@ -2083,7 +2102,7 @@ mod tests {
         let addr = port.addr;
         let (reader, writer) = std::io::pipe().unwrap();
         let mut filler = writer.try_clone().unwrap();
-        let (runtime, ev, _) = spawn_traced_loop::<RuntimeTimer, NoProbe>(
+        let (runtime, ev, _) = spawn_traced_loop::<ReleasedTimer<0>, NoProbe>(
             "MQHOLD",
             addr,
             std::os::fd::OwnedFd::from(writer).into(),
@@ -2093,6 +2112,7 @@ mod tests {
         // retry prints both lines.
         let (reader, boot) = read_through(reader, "Operation error").await;
         let listener = port.listen();
+        ReleasedTimer::<0>::release();
         let mut sock = accept_connect(&listener).await;
         assert_eq!(unread(&reader), 0, "a line after {boot:?}");
 
@@ -2224,7 +2244,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<ReleasedTimer<2>, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2240,6 +2260,7 @@ mod tests {
             .await;
         });
         start.notify_one();
+        ReleasedTimer::<2>::release();
 
         let log = || std::fs::read_to_string(&path).unwrap();
         tokio::time::timeout(FACT_BUDGET, async {
@@ -2749,7 +2770,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<ReleasedTimer<3>, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2813,6 +2834,7 @@ mod tests {
         // The broker is back: the new session fails nothing again. A stray
         // connection queued ahead of the reconnect is not the client.
         drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        ReleasedTimer::<3>::release();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         let (kind, body) = read_packet(&mut sock).await.unwrap();
@@ -2950,7 +2972,7 @@ mod tests {
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
-        let (runtime, ev, publish) = spawn_traced_loop::<RuntimeTimer, QueueCount>(
+        let (runtime, ev, publish) = spawn_traced_loop::<ReleasedTimer<1>, QueueCount>(
             "MQKEEP",
             port.addr,
             std::fs::File::create(&path).unwrap(),
@@ -2993,6 +3015,7 @@ mod tests {
         drop((listener, sock));
 
         let listener = port.listen();
+        ReleasedTimer::<1>::release();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         for topic in ["dev/b", "dev/c"] {

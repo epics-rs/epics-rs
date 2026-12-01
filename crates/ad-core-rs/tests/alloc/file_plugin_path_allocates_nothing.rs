@@ -3,9 +3,9 @@
 //! parameter library in place and build the file name in stack buffers
 //! (NDPluginFile.cpp:201-364, :715-789).
 //!
-//! Each test counts every thread but libtest's of a process it has to
-//! itself; frames are published as `plugin_path_allocates_nothing` publishes
-//! them.
+//! Each test counts the publishing thread and, by name, the plugin's port,
+//! pool and data-loop threads, so no other test of the process counts in it;
+//! frames are published as `plugin_path_allocates_nothing` publishes them.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,8 +26,8 @@ use ad_core_rs::plugin::runtime::{
     WriteVerdict, create_plugin_runtime,
 };
 use ad_core_rs::plugin::wiring::WiringRegistry;
-use alloc_count::exempt;
 use alloc_count::named::{self, Name};
+use alloc_count::{exempt, thread};
 use asyn_rs::interrupt::InterruptFilter;
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::{InterfaceMask, PortDriverBase};
@@ -35,9 +35,16 @@ use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 use parking_lot::Mutex;
 
-/// libtest's `main`, which only waits for the test's thread, apart from
-/// every other thread.
-static THREADS: [Name; 2] = [Name::Exact("main"), Name::Any];
+/// The threads a plugin on `port` runs a frame on: its port's, its pool's
+/// `{port}_Plugin_N` and its data loop's `plugin-data-{port}`. No port of
+/// this binary begins with another's name.
+fn threads_of(port: &str) -> [Name; 2] {
+    let leak = |name: String| -> &'static str { Box::leak(name.into_boxed_str()) };
+    [
+        Name::Prefix(leak(port.to_owned())),
+        Name::Prefix(leak(format!("plugin-data-{port}"))),
+    ]
+}
 
 /// Reads its frame's ArrayCounter through a [`PortPost`], as a capture
 /// flush starts by reading it (NDPluginFile.cpp:283-287).
@@ -363,6 +370,7 @@ fn steady_allocs(
     let mut output = NDArrayOutput::new();
     output.add(plugin.array_sender().clone());
     let publisher = ArrayPublisher::new(Arc::new(parking_lot::Mutex::new(output)));
+    let threads: &'static [Name; 2] = Box::leak(Box::new(threads_of(plugin.port_name())));
 
     let mut window = None;
     for i in 0..WARM + FRAMES {
@@ -375,7 +383,7 @@ fn steady_allocs(
                     .read_int32_blocking(plugin.ndarray_params.array_counter, 0)
                     .unwrap();
             });
-            window = Some(named::open(&THREADS));
+            window = Some((named::open(threads), thread::open()));
         }
         // The driver's `pArrays[0]`, released and allocated again
         // (simDetector.cpp:625-638); its fill is not the plugin path.
@@ -407,15 +415,13 @@ fn steady_allocs(
             std::thread::yield_now();
         }
     }
-    let [_, others] = window.unwrap().close();
-    others.allocs
+    let (plugins, publishing) = window.unwrap();
+    let publishing = publishing.close();
+    publishing.allocs + plugins.close().iter().map(|c| c.allocs).sum::<u64>()
 }
 
 #[test]
 fn reading_a_frames_begin_sets_allocates_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
     let reason = Arc::new(AtomicUsize::new(usize::MAX));
     let read = Arc::new(AtomicI32::new(0));
     let plugin = plugin(
@@ -438,9 +444,6 @@ fn reading_a_frames_begin_sets_allocates_nothing() {
 
 #[test]
 fn setting_a_frames_params_allocates_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
     let write_message = Arc::new(AtomicUsize::new(usize::MAX));
     let num_captured = Arc::new(AtomicUsize::new(usize::MAX));
     let plugin = plugin(
@@ -466,9 +469,6 @@ fn setting_a_frames_params_allocates_nothing() {
 
 #[test]
 fn handing_a_frame_on_allocates_nothing() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
     let plugin = plugin("ZALLOC_HANDON", Handing { attributes: None });
     let allocs = steady_allocs(&plugin, &[], |_| true);
     assert_eq!(allocs, 0, "{FRAMES} frames after {WARM} warm-up ones");
@@ -476,9 +476,6 @@ fn handing_a_frame_on_allocates_nothing() {
 
 #[test]
 fn evaluating_a_plugins_attributes_for_its_writer_allocates_only_the_lend() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
     let num_captured = Arc::new(AtomicUsize::new(usize::MAX));
     let written = Arc::new(Mutex::new(NDAttributeList::new()));
     let plugin = plugin(
@@ -511,9 +508,6 @@ fn evaluating_a_plugins_attributes_for_its_writer_allocates_only_the_lend() {
 
 #[test]
 fn a_streamed_frame_allocates_nothing_in_the_file_plugin() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
     let bare = streamed("ZALLOC_STREAM", &[], None);
     assert_eq!(bare, 0, "{FRAMES} bare frames after {WARM} warm-up ones");
     let attributed = streamed("ZALLOC_ASTREAM", &DRIVER_ATTRIBUTES, None);

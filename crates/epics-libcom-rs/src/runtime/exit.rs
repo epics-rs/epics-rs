@@ -135,19 +135,19 @@ mod tests {
 
     use super::*;
 
-    /// The exit list is the process's, and `call_at_exits` drains all of it —
-    /// so two tests running at once would each sweep up the other's
-    /// registrations. Every test below takes this first and holds it for its
-    /// whole body, which makes each one the process's only exit-list user
-    /// while it runs.
-    static ONE_AT_A_TIME: StdMutex<()> = StdMutex::new(());
+    // The exit list is the process's, as C's is, and `call_at_exits` runs all
+    // of it: in a process other tests share it also shuts down whatever they
+    // registered, the errlog worker and the taskwd thread among them. So each
+    // test below is a process of its own.
 
     /// C runs the list from `ellLast` backwards (`epicsExit.c:88`): a
     /// subsystem registered later — and so possibly built on an earlier one —
     /// is torn down first.
     #[test]
     fn callbacks_run_in_reverse_registration_order_and_only_once() {
-        let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let log: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
 
         for name in ["first", "second", "third"] {
@@ -180,7 +180,9 @@ mod tests {
     /// shutdown it is part of.
     #[test]
     fn a_callback_may_register_another_without_deadlocking() {
-        let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         at_exit("reentrant", move || {
             at_exit("registered from inside a callback", || {});

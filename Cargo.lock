@@ -1169,6 +1169,7 @@ dependencies = [
  "fact-budget",
  "hostname",
  "libc",
+ "own-process",
  "parking_lot",
  "parking_lot_core",
  "rtems-exec-gate",

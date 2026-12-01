@@ -100,6 +100,9 @@ rtems-exec-gate = { path = "../../tools/rtems-exec-gate" }
 epics-macros-rs = { workspace = true }
 tempfile = "3"
 serial_test = "3"
+# Dev-only and path-only: a test whose subject is process-wide state runs in a
+# process of its own under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
 

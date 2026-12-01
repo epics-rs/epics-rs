@@ -20,7 +20,7 @@ SimDetector (PortDriver)
     │
     ├── params.rs        32 asyn parameters (gains, offsets, modes)
     ├── compute.rs       Pixel-level image generation per mode
-    ├── task.rs          Acquisition thread (continuous frame generation)
+    ├── task.rs          computeImage, the FrameSource the acquisition thread runs
     ├── types.rs         SimMode, SineOperation
     └── ioc_support.rs   simDetectorConfig iocsh command
 ```
@@ -37,25 +37,29 @@ Acquisition tasks are fully async. A driver author only needs three types:
 | `ad_core_rs::plugin::channel::ArrayPublisher` | Publish a generated frame to downstream plugins: `publisher.publish(frame).await` |
 | `ad_core_rs::ndarray_pool::DriverPool` | Frames plugins receive; their queued count holds ADAcquireBusy under WaitForPlugins |
 
-The acquisition loop runs inside a `current_thread` tokio runtime created by the task thread (`ad_core_rs::runtime::run_thread_named`). All I/O is async and reliable — there are no lossy or blocking APIs in the data path.
+The acquisition thread runs `ad_core_rs::driver::acquire_task::AcquireTask::run`, C simDetector's `simTask`: per frame it posts Acquire, Readout and Waiting, ends a Single or Multiple run Idle with "Waiting for acquisition", and on a stop posts Aborted (Idle in Continuous). A driver supplies the frame through `FrameSource`:
 
 ```rust
-async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
-    loop {
-        // Read config via PortHandle (async)
-        let acquire_time = ctx.port_handle.read_float64(ctx.ad.acquire_time, 0).await?;
+impl FrameSource for TaskState {
+    type Config = SimConfigSnapshot;
 
-        // Generate frame (a DriverArray from ctx.pool)...
+    // Read under one hold of the port, at the top of every frame.
+    async fn read_config(&mut self, port_handle: &PortHandle) -> AsynResult<SimConfigSnapshot> {
+        SimConfigSnapshot::read_via_handle(port_handle).await
+    }
 
-        // Batch-update params via PortHandle (async, reliable)
-        ctx.port_handle.set_params_and_notify(0, vec![...]).await?;
+    fn timing(config: &SimConfigSnapshot) -> FrameTiming { /* ImageMode, NumImages, ... */ }
 
-        // Publish frame to downstream plugins (concurrent fan-out)
-        if config.array_callbacks {
-            ctx.publisher.publish(frame).await;
+    // computeImage: the frame into pArrays[0], from io.pool.
+    async fn compute(&mut self, config: &mut SimConfigSnapshot, io: &mut FrameIo<'_>) -> Computed {
+        match self.compute_frame(io.pool, config) {
+            Some(frame) => Computed::Frame(frame),
+            None => Computed::Refused,
         }
     }
 }
+
+rt::run_thread_named("SimDetTask", priority, stack, move || task.run(TaskState::new()));
 ```
 
 ## Parameters

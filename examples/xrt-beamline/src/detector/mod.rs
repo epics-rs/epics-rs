@@ -12,6 +12,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
+use ad_core_rs::driver::acquire_task::AcquireTask;
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -22,7 +23,7 @@ use ad_core_rs::runtime as rt;
 use crate::beamline_sim::{MotorPositions, SimConfig};
 
 use params::XrtDetectorParams;
-use task::{AcqCommand, AcquisitionContext, start_acquisition_task};
+use task::{AcqCommand, start_acquisition_task};
 
 /// XRT beamline detector driver (AreaDetector).
 pub struct XrtDetector {
@@ -220,15 +221,17 @@ pub fn create_xrt_detector(
 
     let shared_output = Arc::new(parking_lot::Mutex::new(array_output));
 
-    let task_handle = start_acquisition_task(AcquisitionContext {
-        acq_rx,
-        port_handle: runtime_handle.port_handle().clone(),
-        publisher: ArrayPublisher::new(shared_output.clone()),
-        ad: ad_params,
-        xrt: xrt_params,
+    let task_handle = start_acquisition_task(
+        AcquireTask {
+            acq_rx,
+            port_handle: runtime_handle.port_handle().clone(),
+            publisher: ArrayPublisher::new(shared_output.clone()),
+            ad: ad_params,
+            pool: pool.clone(),
+        },
+        xrt_params,
         sim_config,
-        pool: pool.clone(),
-    });
+    );
 
     Ok(XrtDetectorRuntime {
         runtime_handle,

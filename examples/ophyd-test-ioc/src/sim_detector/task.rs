@@ -1,104 +1,19 @@
-use asyn_rs::param::ParamValue;
-use std::time::Duration;
-
-use epics_libcom_rs::runtime::time::duration_from_secs;
-
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+use asyn_rs::error::AsynResult;
 use asyn_rs::port_handle::PortHandle;
 
-use ad_core_rs::driver::{ADStatus, ImageMode};
+use ad_core_rs::driver::acquire_task::{AcquireTask, Computed, FrameIo, FrameSource, FrameTiming};
 use ad_core_rs::ndarray::{NDDataType, NDDataViewMut, NDDimension};
 use ad_core_rs::ndarray_pool::{DriverPool, PublishedArray};
-use ad_core_rs::params::ADBaseParams;
-use ad_core_rs::plugin::channel::ArrayPublisher;
 use ad_core_rs::runtime as rt;
-use ad_core_rs::timestamp::EpicsTimestamp;
 
 use crate::physics::{self, MovingDotImageConfig};
 
 use super::params::MovingDotConfigSnapshot;
 
-const MIN_DELAY_SECS: f64 = 1e-5;
-
-/// Commands sent from the driver to the acquisition task.
-pub enum AcqCommand {
-    Start,
-    Stop,
-}
-
-/// Bundled state for the acquisition task thread.
-pub(crate) struct AcquisitionContext {
-    pub acq_rx: rt::CommandReceiver<AcqCommand>,
-    pub port_handle: PortHandle,
-    pub publisher: ArrayPublisher,
-    pub ad: ADBaseParams,
-    pub image_config: MovingDotImageConfig,
-    pub pool: DriverPool,
-}
-
-impl AcquisitionContext {
-    /// Transition to Idle. Storing ADAcquire=0 is what clears ADAcquireBusy,
-    /// held while ADWaitForPlugins waits on the queued arrays
-    /// (asynNDArrayDriver.cpp:636-663).
-    async fn end_acquisition(&self) {
-        if let Err(e) = self
-            .port_handle
-            .set_params_and_notify(
-                0,
-                vec![
-                    asyn_rs::request::ParamSetValue::new(
-                        self.ad.status,
-                        0,
-                        ParamValue::Int32(ADStatus::Idle as i32),
-                    ),
-                    asyn_rs::request::ParamSetValue::new(self.ad.acquire, 0, ParamValue::Int32(0)),
-                ],
-            )
-            .await
-        {
-            epics_libcom_rs::stderr_println!("set_params_and_notify error (end_acquisition): {e}");
-        }
-    }
-}
-
-/// Outcome of waiting for a stop signal during an exposure/period delay.
-enum WaitOutcome {
-    /// `Stop` command received — the asyn port is still up, so finalize the
-    /// detector to Idle before breaking out of the acquisition loop.
-    Stop,
-    /// The command channel closed (IOC shutdown) — the asyn port is being torn
-    /// down, so break WITHOUT the idle writeback that would race the dead port
-    /// and log a spurious "actor channel closed" error.
-    Shutdown,
-    /// Timeout elapsed, or a stale `Start` arrived — keep acquiring.
-    Continue,
-}
-
-/// Wait up to `duration` for a stop signal, distinguishing an explicit `Stop`
-/// (finalize) from command-channel closure (IOC shutdown — skip the writeback).
-async fn wait_for_stop(
-    acq_rx: &mut rt::CommandReceiver<AcqCommand>,
-    duration: Duration,
-) -> WaitOutcome {
-    match rt::timeout(duration, acq_rx.recv()).await {
-        Ok(Some(AcqCommand::Stop)) => WaitOutcome::Stop,
-        Ok(Some(AcqCommand::Start)) => WaitOutcome::Continue,
-        Ok(None) => WaitOutcome::Shutdown, // channel closed = IOC shutdown
-        Err(_) => WaitOutcome::Continue,   // timeout
-    }
-}
-
-/// Start the acquisition task thread.
-pub(crate) fn start_acquisition_task(ctx: AcquisitionContext) -> std::thread::JoinHandle<()> {
-    rt::run_thread_named(
-        "MovingDotTask",
-        rt::ThreadPriority::Medium,
-        rt::StackSizeClass::Medium,
-        move || acquisition_loop_async(ctx),
-    )
-}
+pub use ad_core_rs::driver::acquire_task::AcqCommand;
 
 /// The image is computed into `raw`, C simDetector's pRaw_, with the slot's
 /// lock free for a port write below FIRST_AD_PARAM, which reads `pArrays[0]`
@@ -141,193 +56,74 @@ fn compute_image(
     })
 }
 
-async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
-    let mut rng = StdRng::from_os_rng();
-    let mut raw = Vec::new();
+struct DotFrames {
+    rng: StdRng,
+    raw: Vec<f64>,
+    image_config: MovingDotImageConfig,
+}
 
-    loop {
-        // Wait for Start command
-        match ctx.acq_rx.recv().await {
-            Some(AcqCommand::Start) => {}
-            Some(AcqCommand::Stop) => continue,
-            None => break,
-        }
+impl FrameSource for DotFrames {
+    type Config = MovingDotConfigSnapshot;
 
-        // Initialize counters
-        if let Err(e) = ctx
-            .port_handle
-            .set_params_and_notify(
-                0,
-                vec![
-                    asyn_rs::request::ParamSetValue::new(
-                        ctx.ad.num_images_counter,
-                        0,
-                        ParamValue::Int32(0),
-                    ),
-                    asyn_rs::request::ParamSetValue::new(
-                        ctx.ad.status,
-                        0,
-                        ParamValue::Int32(ADStatus::Acquire as i32),
-                    ),
-                    asyn_rs::request::ParamSetValue::new(
-                        ctx.ad.acquire_busy,
-                        0,
-                        ParamValue::Int32(1),
-                    ),
-                ],
-            )
-            .await
-        {
-            epics_libcom_rs::stderr_println!("set_params_and_notify error (acquire start): {e}");
-        }
+    async fn read_config(
+        &mut self,
+        port_handle: &PortHandle,
+    ) -> AsynResult<MovingDotConfigSnapshot> {
+        MovingDotConfigSnapshot::read_via_handle(port_handle).await
+    }
 
-        let mut num_counter = 0;
-        let mut array_counter = ctx
-            .port_handle
-            .read_int32(ctx.ad.base.array_counter, 0)
-            .await
-            .unwrap_or(0);
-
-        loop {
-            let start_time = std::time::Instant::now();
-
-            let config = match MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                Ok(cfg) => cfg,
-                Err(_) => break,
-            };
-
-            // Generate the image; it stays in pArrays[0] through the
-            // exposure wait.
-            let Some(frame) =
-                compute_image(&ctx.pool, &config, &mut rng, &ctx.image_config, &mut raw)
-            else {
-                continue;
-            };
-
-            // Exposure time delay with stop interruption
-            let elapsed = start_time.elapsed().as_secs_f64();
-            let delay = (config.acquire_time - elapsed).max(MIN_DELAY_SECS);
-            match wait_for_stop(&mut ctx.acq_rx, duration_from_secs(delay)).await {
-                WaitOutcome::Stop => {
-                    ctx.end_acquisition().await;
-                    break;
-                }
-                WaitOutcome::Shutdown => break, // asyn port torn down; skip writeback
-                WaitOutcome::Continue => {}
-            }
-
-            // Update counters
-            num_counter += 1;
-            array_counter += 1;
-
-            // C updateTimeStamps (asynNDArrayDriver.cpp:832-836): the frame and
-            // the callbacks after it carry the port's updated stamp.
-            let stamp: EpicsTimestamp = ctx
-                .port_handle
-                .update_time_stamp()
-                .await
-                .unwrap_or_else(|_| std::time::SystemTime::now())
-                .into();
-
-            // C `simDetector::computeImage` publishes the converted array's
-            // size beside the frame it belongs to (simDetector.cpp:709-712):
-            // `NDArraySize` from `arrayInfo.totalBytes`, `NDArraySizeX/Y` from
-            // the converted dims. Without them the detector port reports a
-            // 0x0 frame of 0 bytes for the whole run.
-            let info = frame.info();
-
-            if let Err(e) = ctx
-                .port_handle
-                .set_params_and_notify(
-                    0,
-                    vec![
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.array_counter,
-                            0,
-                            ParamValue::Int32(array_counter),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.num_images_counter,
-                            0,
-                            ParamValue::Int32(num_counter),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.array_size_x,
-                            0,
-                            ParamValue::Int32(info.x_size as i32),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.array_size_y,
-                            0,
-                            ParamValue::Int32(info.y_size as i32),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.array_size,
-                            0,
-                            ParamValue::Int32(info.total_bytes as i32),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.timestamp_rbv,
-                            0,
-                            ParamValue::Float64(stamp.as_f64()),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.epics_ts_sec,
-                            0,
-                            ParamValue::Int32(stamp.sec as i32),
-                        ),
-                        asyn_rs::request::ParamSetValue::new(
-                            ctx.ad.base.epics_ts_nsec,
-                            0,
-                            ParamValue::Int32(stamp.nsec as i32),
-                        ),
-                    ],
-                )
-                .await
-            {
-                epics_libcom_rs::stderr_println!("set_params_and_notify error (frame update): {e}");
-            }
-
-            // Stamped in place in pArrays[0] (simDetector.cpp:824-825).
-            let Ok(frame) = ctx.pool.owner().refill(0, frame, |frame| {
-                frame.set_unique_id(array_counter);
-                frame.update_time_stamps(stamp);
-            }) else {
-                continue;
-            };
-            if config.array_callbacks {
-                ctx.publisher.publish(frame).await;
-            }
-
-            // Check stop conditions
-            if config.image_mode == ImageMode::Single
-                || (config.image_mode == ImageMode::Multiple && num_counter >= config.num_images)
-            {
-                ctx.end_acquisition().await;
-                break;
-            }
-
-            // Period delay
-            let total_elapsed = start_time.elapsed().as_secs_f64();
-            let period_delay = config.acquire_period - total_elapsed;
-            if period_delay > 0.0 {
-                match wait_for_stop(&mut ctx.acq_rx, duration_from_secs(period_delay)).await {
-                    WaitOutcome::Stop => {
-                        ctx.end_acquisition().await;
-                        break;
-                    }
-                    WaitOutcome::Shutdown => break, // asyn port torn down; skip writeback
-                    WaitOutcome::Continue => {}
-                }
-            }
+    fn timing(config: &MovingDotConfigSnapshot) -> FrameTiming {
+        FrameTiming {
+            image_mode: config.image_mode,
+            num_images: config.num_images,
+            acquire_time: config.acquire_time,
+            acquire_period: config.acquire_period,
+            array_callbacks: config.array_callbacks,
         }
     }
+
+    async fn compute(
+        &mut self,
+        config: &mut MovingDotConfigSnapshot,
+        io: &mut FrameIo<'_>,
+    ) -> Computed {
+        match compute_image(
+            io.pool,
+            config,
+            &mut self.rng,
+            &self.image_config,
+            &mut self.raw,
+        ) {
+            Some(frame) => Computed::Frame(frame),
+            None => Computed::Refused,
+        }
+    }
+}
+
+/// Start the acquisition task thread.
+pub(crate) fn start_acquisition_task(
+    task: AcquireTask,
+    image_config: MovingDotImageConfig,
+) -> std::thread::JoinHandle<()> {
+    let frames = DotFrames {
+        rng: StdRng::from_os_rng(),
+        raw: Vec::new(),
+        image_config,
+    };
+    rt::run_thread_named(
+        "MovingDotTask",
+        rt::ThreadPriority::Medium,
+        rt::StackSizeClass::Medium,
+        move || task.run(frames),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad_core_rs::driver::{ADStatus, ImageMode};
     use ad_core_rs::ndarray::NDDataView;
+    use std::time::Duration;
 
     fn config(size_x: usize, size_y: usize) -> MovingDotConfigSnapshot {
         MovingDotConfigSnapshot {
@@ -440,12 +236,17 @@ mod tests {
             h.write_int32_blocking(p.acquire, 0, 1).unwrap();
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-            let waiting = |n: i32| {
-                h.read_int32_blocking(p.status, 0).unwrap() == ADStatus::Acquire as i32
-                    && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= n
+            // Exposing until the stop, or waiting out the period after a frame.
+            let (status, frames) = if acquire_time.is_finite() {
+                (ADStatus::Waiting, 1)
+            } else {
+                (ADStatus::Acquire, 0)
             };
-            let want = i32::from(acquire_time.is_finite());
-            while !waiting(want) {
+            let waiting = || {
+                h.read_int32_blocking(p.status, 0).unwrap() == status as i32
+                    && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= frames
+            };
+            while !waiting() {
                 assert!(std::time::Instant::now() < deadline, "{port}: never waited");
                 std::thread::sleep(Duration::from_millis(5));
             }

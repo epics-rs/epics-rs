@@ -9,6 +9,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
+use ad_core_rs::driver::acquire_task::AcquireTask;
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -17,7 +18,7 @@ use ad_core_rs::plugin::runtime::ASYN_NONE;
 use ad_core_rs::runtime as rt;
 
 use crate::params::SimDetectorParams;
-use crate::task::{AcqCommand, AcquisitionContext, start_acquisition_task};
+use crate::task::{AcqCommand, start_acquisition_task};
 
 pub struct SimDetector {
     pub ad: ADDriverBase,
@@ -254,7 +255,7 @@ pub fn create_sim_detector(
 
     let shared_output = Arc::new(parking_lot::Mutex::new(array_output));
 
-    let task_handle = start_acquisition_task(AcquisitionContext {
+    let task_handle = start_acquisition_task(AcquireTask {
         acq_rx,
         port_handle: runtime_handle.port_handle().clone(),
         publisher: ArrayPublisher::new(shared_output.clone()),

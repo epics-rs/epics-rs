@@ -1,3 +1,4 @@
+pub mod acquire_task;
 pub mod ad_driver;
 pub mod ndarray_driver;
 pub mod write_tail;

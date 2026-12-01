@@ -21,7 +21,7 @@ src/server/
 
 ## Top level: `CaServer`
 
-`CaServer` (`ca_server.rs:150`) bundles the runtime state for an IOC:
+`CaServer` (`server/ca_server.rs`) bundles the runtime state for an IOC:
 
 ```rust
 pub struct CaServer {
@@ -37,7 +37,7 @@ pub struct CaServer {
 
 ### Builder pattern
 
-`CaServerBuilder` (`ca_server.rs:24`) wraps an internal
+`CaServerBuilder` (`server/ca_server.rs`) wraps an internal
 `epics_base_rs::server::ioc_builder::IocBuilder` so most IOC-level
 methods (`pv`, `record`, `db_file`, `register_device_support`, etc.)
 delegate to the IOC builder. CA-specific knobs:
@@ -50,7 +50,7 @@ delegate to the IOC builder. CA-specific knobs:
 
 ### Running
 
-`CaServer::run()` (`ca_server.rs:289`) is the top-level lifecycle
+`CaServer::run()` (`server/ca_server.rs`) is the top-level lifecycle
 loop:
 
 1. Build a `ScanScheduler` (epics-base-rs) for record processing
@@ -180,7 +180,7 @@ When the read loop ends:
 
 ### Per-opcode handlers
 
-`dispatch_message` (`tcp.rs:264`) is a big `match` on `hdr.cmmd`.
+`dispatch_message` (`server/tcp.rs`) is a big `match` on `hdr.cmmd`.
 Highlights:
 
 | Opcode | Behaviour |

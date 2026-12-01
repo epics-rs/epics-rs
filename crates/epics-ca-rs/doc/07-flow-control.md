@@ -52,21 +52,20 @@ layer 2 below) is entirely separate and never reaches the wire.
 ### Server side: how do we honour it?
 
 There is no gate object of its own. The flag lives on the circuit's
-event user — `ClientState::event_user` (`server/tcp.rs:721`), C's
+event user — `ClientState::event_user` (`server/tcp.rs`), C's
 `client->evuser` — and the `EVENTS_OFF` / `EVENTS_ON` dispatch arm
-(`server/tcp.rs:3478-3483`) does nothing but call `flow_ctrl_on()` /
+in `server/tcp.rs::dispatch_message` does nothing but call `flow_ctrl_on()` /
 `flow_ctrl_off()` on it
-(`crates/epics-base-rs/src/server/event_queue.rs:742-744`,
-`:748-757`).
+(`EventUser`, `crates/epics-base-rs/src/server/event_queue.rs`).
 
 The event queue owns both rules that follow from the flag, so no
 monitor task has to test it:
 
 1. **Suspend.** `EventReader::recv`
-   (`crates/epics-base-rs/src/server/event_queue.rs:802-804`) suspends
+   (`crates/epics-base-rs/src/server/event_queue.rs`) suspends
    on exactly C's `event_read` condition — `flowCtrlMode &&
-   nDuplicates == 0`, no drain pass in flight (`may_drain`,
-   `event_queue.rs:355-357`). `spawn_monitor_sender`
+   nDuplicates == 0`, no drain pass in flight
+   (`QueInner::may_drain`). `spawn_monitor_sender`
    (`server/monitor.rs:32`) simply awaits `recv` and has no pause
    branch of its own; `flow_ctrl_off` wakes every suspended reader on
    the circuit.
@@ -91,7 +90,7 @@ coalesce slot for drop-oldest semantics.
 
 ### Client side
 
-`subscribe_with_deadband` (`client/mod.rs:758`) creates a bounded
+`subscribe_with_deadband` (`client/mod.rs`) creates a bounded
 mpsc:
 
 ```rust
@@ -200,24 +199,23 @@ long, the connection is declared dead.
 
 A separate kind of "flow control" applies to UDP search. It is not
 rate-adaptive: a fixed `N_SEARCH_BUCKETS = 30` ring
-(`client/search.rs:112`) advances one bucket per tick, and each pending
+(`client/search.rs`) advances one bucket per tick, and each pending
 cid sits in exactly one bucket, so the per-tick datagram count is
 O(N / 30) rather than O(N) — the load shaping is structural rather
-than a response-rate feedback loop (`process_bucket`,
-`client/search.rs:1990`).
+than a response-rate feedback loop (`client/search.rs::process_bucket`).
 
 The tick is derived so one full revolution equals the resolved
 `EPICS_CA_MAX_SEARCH_PERIOD`: `tick = period / N_SEARCH_BUCKETS`
-(`normal_tick_for`, `client/search.rs:333-335`), which is 10 s at the
+(`client/search.rs::normal_tick_for`), which is 10 s at the
 300 s default and never below 2 s. A beacon poke switches the ring to
-`FAST_TICK = 200 ms` (`client/search.rs:339`), fitting a whole
+`FAST_TICK = 200 ms` (`client/search.rs`), fitting a whole
 revolution in 6 s.
 
 An earlier lane-based scheduler did use AIMD (`frames_per_try` starting
 at 50, additive increase on a good response rate, collapse to 1 on a
 bad one) to dampen storms after the fact; the bucket ring replaced it
-and prevents them by construction — see the note at
-`client/search.rs:1985-1989`.
+and prevents them by construction — see the note on
+`client/search.rs::process_bucket`.
 
 ## Inactivity / liveness watchdogs
 

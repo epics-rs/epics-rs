@@ -19,7 +19,7 @@ src/client/
 
 ## Top-level: `CaClient` and `CaChannel`
 
-`CaClient::new()` (`mod.rs:274`) bootstraps four long-lived tasks and
+`CaClient::new()` (`client/mod.rs`) bootstraps four long-lived tasks and
 returns a handle to them. The returned struct holds:
 
 ```rust
@@ -38,7 +38,7 @@ pub struct CaClient {
 The `_*` join handles are kept so that dropping the `CaClient` aborts
 its tasks. Tasks communicate strictly through the named channels.
 
-`CaClient::create_channel(name)` (`mod.rs:341`) is non-blocking: it
+`CaClient::create_channel(name)` (`client/mod.rs`) is non-blocking: it
 allocates a `cid`, registers it with the coordinator, schedules an
 initial search, and returns a `CaChannel` immediately. Connection
 state lives behind `CaChannel::wait_connected(timeout)`.
@@ -62,7 +62,7 @@ which fans out `Unsubscribe` for each child subscription, then
 
 ## The coordinator
 
-`run_coordinator` (`mod.rs:858`) is the heart of the client. It owns:
+`run_coordinator` (`client/mod.rs`) is the heart of the client. It owns:
 
 ```rust
 let mut channels:        HashMap<u32, ChannelInner> = HashMap::new();
@@ -105,7 +105,7 @@ channel creating on the new one alone.
 
 ### Disconnect handling
 
-`handle_disconnect` (`mod.rs:1338`) is the centerpiece of reconnection.
+`handle_disconnect` (`client/mod.rs`) is the centerpiece of reconnection.
 On `TransportEvent::TcpClosed { server_addr, priority, circuit }`, which
 each circuit's close owner, the transport manager, emits exactly once:
 
@@ -207,7 +207,7 @@ Source: `search.rs::run_nameserver_connection`.
 
 ### `connect_server`
 
-Establishes a new TCP connection (`transport.rs:283`):
+Establishes a new TCP connection (`client/transport.rs::connect_server`):
 
 1. `TcpStream::connect` with 5 s timeout
 2. `set_nodelay(true)`
@@ -218,7 +218,7 @@ Establishes a new TCP connection (`transport.rs:283`):
 
 ### Read loop (`read_loop`)
 
-Source: `transport.rs:401`. Implements:
+Source: `client/transport.rs::read_loop`. Implements:
 
 - **30-second idle timeout** (`EPICS_CA_CONN_TMO`) → send ECHO; the
   deadline is now 5 s away

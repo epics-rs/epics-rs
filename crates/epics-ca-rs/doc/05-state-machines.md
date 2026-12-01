@@ -40,7 +40,7 @@ complements the structural docs ([`03-client.md`](03-client.md),
 ```
 
 Source: `client/state.rs::ChannelState`, plus the transitions in
-`client/mod.rs::run_coordinator` (`mod.rs:858`).
+`client/mod.rs::run_coordinator`.
 
 ### Properties
 
@@ -57,7 +57,7 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 
 ### Reconnection backoff
 
-`handle_disconnect` (`mod.rs:1338`):
+`handle_disconnect` (`client/mod.rs`):
 
 ```
 sustained = (now - last_connected_at) > 30s
@@ -326,7 +326,7 @@ Unresponsive on the kept socket with no re-search, as C
 - Fails in-flight `read_waiters` and `write_waiters` with
   `CaError::Disconnected`
 
-Code: `client/mod.rs:1338`.
+Code: `client/mod.rs::handle_disconnect`.
 
 ## Server-side connection lifecycle
 

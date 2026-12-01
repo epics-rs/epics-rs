@@ -48,7 +48,7 @@ dbr_type = family_offset + native_index
 
 `native_type_for_dbr(code)` maps any DBR code back to its
 `DbFieldType` for codec dispatch
-(`crates/epics-base-rs/src/types/dbr.rs:449`).
+(`crates/epics-base-rs/src/types/dbr.rs`).
 
 ## Wire format per family
 
@@ -219,7 +219,7 @@ substitutes 0.
 ## Codec internals
 
 ### `encode_dbr(dbr_type, snapshot)`
-(`crates/epics-base-rs/src/types/codec.rs:538`)
+(`crates/epics-base-rs/src/types/codec.rs`)
 
 The single entry point used by every server-side READ_NOTIFY /
 EVENT_ADD path. It is a thin wrapper over `encode_dbr_into` (`:565`),

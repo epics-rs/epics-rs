@@ -6,7 +6,6 @@
 #![cfg(all(feature = "pvalink", tokio_backend, unix))]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,8 @@ use epics_bridge_rs::pvalink::install_pvalink_resolver;
 use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
+
+use crate::fd_capture::FdCapture;
 
 const REMOTE: &str = r#"
 record(ai, "SRC") { field(VAL, "3") }
@@ -75,14 +76,7 @@ async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
         inst.enter_pact();
     }
 
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: fd 1 is process-global; under nextest, the repo's runner, each
-    // test runs in its own process.
-    let saved_out = unsafe {
-        let saved = libc::dup(1);
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    let stdout = FdCapture::new(1);
     remote
         .put_record_field_from_ca("SRC", "VAL", EpicsValue::Double(4.0))
         .await
@@ -91,12 +85,7 @@ async fn a_cp_update_of_an_active_record_prints_the_tpro_line() {
         assert!(Instant::now() < deadline, "the update never reached T");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_out, 1);
-        libc::close(saved_out);
-    }
-    let out = std::fs::read_to_string(out_sink.path()).expect("stdout capture");
+    let out = stdout.finish();
     let active: Vec<&str> = out
         .lines()
         .filter(|line| line.ends_with(": Active T"))

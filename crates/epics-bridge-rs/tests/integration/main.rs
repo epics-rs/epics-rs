@@ -5,6 +5,8 @@
 
 #[cfg(all(feature = "pvalink", feature = "qsrv", tokio_backend, unix))]
 mod common;
+#[cfg(all(feature = "pvalink", tokio_backend, unix))]
+mod fd_capture;
 #[cfg(all(feature = "qsrv-bin", unix))]
 mod qsrv_named_ports;
 

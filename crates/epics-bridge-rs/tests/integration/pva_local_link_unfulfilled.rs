@@ -7,7 +7,6 @@
 #![cfg(all(feature = "pvalink", tokio_backend, unix))]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,8 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
 use fact_budget::FACT_BUDGET;
+
+use crate::fd_capture::FdCapture;
 
 const DB: &str = r#"
 record(ai, "L:INP") { field(INP, {pva:{pv:"L:NOSUCH", local:true}}) }
@@ -26,32 +27,22 @@ record(calc, "L:FLNK") { field(FLNK, {pva:{pv:"L:NOSUCH", local:true}}) }
 /// What `f` prints on stderr, read once `lines` lines are in (an open run on
 /// the reactor prints after `f` returns) and a duplicate would have followed.
 async fn stderr_of<T>(lines: usize, f: impl Future<Output = T>) -> (T, String) {
-    let sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global; under nextest, the repo's runner, each
-    // test runs in its own process.
-    let saved = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let stderr = FdCapture::new(2);
     let out = f.await;
-    let read = || std::fs::read_to_string(sink.path()).expect("stderr capture");
     let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-    while read().lines().count() < lines && Instant::now() < deadline {
+    while stderr.text().lines().count() < lines && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // absence-window: a duplicate line would follow within this margin.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // SAFETY: restoring what this function replaced.
-    unsafe {
-        libc::dup2(saved, 2);
-        libc::close(saved);
-    }
-    (out, read())
+    (out, stderr.finish())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unfulfilled_local_link_opens_no_channel_and_prints_pvxs_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // Installed where every IOC installs it, at `dbCaLinkInit`, so iocInit's
     // open pass asks it.
     let installed = Arc::new(std::sync::OnceLock::new());

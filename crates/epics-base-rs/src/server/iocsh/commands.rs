@@ -13876,7 +13876,7 @@ record(ai, "SIM:C") { field(VAL, "1") }
 
         assert_eq!(
             run_cmd(&ctx, "dbgf", &["R:S"]),
-            "DBF_STRING:         \"1.50000\"  \n"
+            "DBF_STRING:         \"1.50000\" \n"
         );
         let live = db.get_pv("R:CALC.A").unwrap();
         assert_eq!(db.pv_dbr_string("R:CALC.A", &live).to_string(), "1.50000");

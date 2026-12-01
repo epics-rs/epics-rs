@@ -28,6 +28,7 @@ parking_lot = "0.12"
 [dev-dependencies]
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }
+own-process = { path = "../own-process" }
 # The C PCRE, the oracle the tests/pcre rigs hold crate::pcre to.
 stream-pcre-sys = { workspace = true }
 tempfile = "3"

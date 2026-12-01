@@ -24,6 +24,14 @@ pub fn setup() {
     });
 }
 
+/// `own_process::rerun_with_env` with no variables, for a test whose
+/// subject reads state the process has once: the test returns when this
+/// is true, its body having run in the child.
+#[must_use]
+pub fn ran_in_own_process() -> bool {
+    own_process::rerun_with_env::<&str>(&[])
+}
+
 /// How the [`MockBus`] answers, set by a test before it attaches.
 pub struct MockConfig {
     pub lock_ok: bool,

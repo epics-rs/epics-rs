@@ -1,8 +1,10 @@
 //! The asyn bus against C StreamDevice: each `tests/oracle/asyn/<case>.log`
 //! is what C's AsynDriverInterface.cc printed (its debug lines, pointers
 //! masked as `0x*`) for records on port P (see `tests/oracle/asyn/run.sh`).
-//! The port thread's lines are taken with the process-wide capture, which
-//! is clean only with one test per process: run these under nextest.
+//! Each test runs in a process of its own: its ports take the oracle's
+//! names in the process's asyn registry, the asyn timer queue is the
+//! process's, and the port thread's lines are taken with the process-wide
+//! capture.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,9 +27,6 @@ use stream_rs::error::{
     capture_process_stderr, capture_stderr, set_stream_debug, set_stream_msg_time_stamped,
     take_captured,
 };
-
-/// The debug switch and the captured stderr are process-wide.
-static SWITCHES: Mutex<()> = Mutex::new(());
 
 /// A record: what its bus calls back with goes to its [`Calls`].
 struct Rec {
@@ -359,7 +358,9 @@ fn attach(client: &Arc<dyn Client>, portname: &str) -> (Option<bus::BusInterface
 
 #[test]
 fn attaching_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     let (client, _locks) = rec("rec");
@@ -387,7 +388,9 @@ fn attaching_prints_what_c_prints() {
 /// AsynDriverInterface.cc:445-446.
 #[test]
 fn a_port_without_octet_is_refused() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = port("NOOCTET", InterfaceMask::INT32);
     let (client, _locks) = rec("rec");
@@ -405,7 +408,9 @@ fn a_port_without_octet_is_refused() {
 /// interface; C's first attach runs before the protocol is parsed.
 #[test]
 fn a_port_without_eos_support_warns_at_connect() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -421,7 +426,9 @@ fn a_port_without_eos_support_warns_at_connect() {
 /// does not wait for another user that owns the device.
 #[test]
 fn connect_asks_the_eos_while_another_user_owns_the_device() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -459,7 +466,9 @@ fn connect_asks_the_eos_while_another_user_owns_the_device() {
 /// the unlock.
 #[test]
 fn a_lock_holds_the_device_until_unlock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("LK", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -495,7 +504,9 @@ fn a_lock_holds_the_device_until_unlock() {
 /// AsynDriverInterface.cc:570-573 with asynManager.c:1739-1743's text.
 #[test]
 fn an_unlock_without_a_lock_is_refused() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("NL", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -518,7 +529,9 @@ fn an_unlock_without_a_lock_is_refused() {
 /// (asynManager.c:1549-1552) is reported once, its end once.
 #[test]
 fn a_refused_lock_is_reported_once_and_its_end_once() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("DC", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
@@ -555,7 +568,9 @@ fn a_refused_lock_is_reported_once_and_its_end_once() {
 /// lockCallback(StreamIoTimeout); the holder's unlock then frees the device.
 #[test]
 fn a_lock_waiting_past_its_timeout_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("TO", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -595,7 +610,9 @@ fn a_lock_waiting_past_its_timeout_times_out() {
 /// so the port's connect calls connectCallback.
 #[test]
 fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
@@ -621,7 +638,9 @@ fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
 /// Lock until finish() and is not called back.
 #[test]
 fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("BY", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -667,7 +686,9 @@ fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
 /// exceptionConnect can bring the port up.
 #[test]
 fn stream_reinit_takes_the_port_down_and_up_as_c_does() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -702,7 +723,9 @@ fn stream_reinit_takes_the_port_down_and_up_as_c_does() {
 /// stderr (AsynDriverInterface.cc:1504-1520).
 #[test]
 fn stream_reinit_failures_print_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let handle = port("P", InterfaceMask::OCTET_TRANSPORT);
     disconnect_for_good(&handle);
     let mut err = Vec::new();
@@ -726,7 +749,9 @@ fn stream_reinit_failures_print_what_c_prints() {
 /// refuses blockProcessCallback, and the lock ends in StreamIoFault.
 #[test]
 fn a_synchronous_port_faults_the_lock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port_with("E", InterfaceMask::OCTET_TRANSPORT, false);
     handle
@@ -750,7 +775,9 @@ fn a_synchronous_port_faults_the_lock() {
 /// request stays queued until it runs to no effect.
 #[test]
 fn dropping_an_interface_cancels_its_waiting_lock() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("CN", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -804,7 +831,9 @@ fn dropping_an_interface_cancels_its_waiting_lock() {
 /// `RequestCell`'s drop); that defect is not copied.
 #[test]
 fn dropping_an_interface_that_holds_the_lock_frees_the_port() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("DH", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -837,7 +866,9 @@ fn dropping_an_interface_that_holds_the_lock_frees_the_port() {
 /// input nor its reconnecting, while one not released on the port does.
 #[test]
 fn a_released_interface_hears_the_port_no_more() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _kept, kept, _client) =
         intr_rec_on(script_with("RL", true, false), "RL", None);
@@ -973,7 +1004,9 @@ fn of(lines: &[String], functions: &[&str]) -> Vec<String> {
 /// input is polled for, then the output written with the write timeout.
 #[test]
 fn a_write_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("WR", &device(b"", &[(b"X", b"1\r")]));
     let (bus, calls, _client) = locked("WR", None);
@@ -994,7 +1027,9 @@ fn a_write_prints_what_c_prints() {
 /// (AsynDriverInterface.cc:612-631).
 #[test]
 fn a_write_reads_away_early_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (host, _, greeted) = device_greeting(b"early\r", &[(b"X", b"1\r")]);
     let _handle = ip_port("WF", &host);
@@ -1237,7 +1272,9 @@ use asyn_rs::interpose::{EomReason, OctetReadResult};
 /// :525-539, :731-736).
 #[test]
 fn a_failed_write_is_tried_once_more() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write(
         "WE",
@@ -1263,7 +1300,9 @@ fn a_failed_write_is_tried_once_more() {
 /// The second try's success is the write's.
 #[test]
 fn a_write_that_fails_once_succeeds() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, ended, book) = scripted_write("WO", b"X", &[Err((AsynErr, "gone"))], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1274,7 +1313,9 @@ fn a_write_that_fails_once_succeeds() {
 /// (:530-537), and the retry runs.
 #[test]
 fn a_write_that_drops_the_port_reconnects_it() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, ended, book) = scripted_write("WD", b"X", &[Err((AsynErr, "gone"))], true);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1285,7 +1326,9 @@ fn a_write_that_drops_the_port_reconnects_it() {
 /// and disconnectCallback (:723-729).
 #[test]
 fn a_write_to_a_lost_device_disconnects() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, _) = scripted_write(
         "WL",
@@ -1300,7 +1343,9 @@ fn a_write_to_a_lost_device_disconnects() {
 /// :713-717 and :738-742: a timeout is not tried again.
 #[test]
 fn a_write_timeout_and_asyn_disconnected_end_the_write() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write("WT", b"X", &[Err((Timeout, "slow"))], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoTimeout));
@@ -1322,7 +1367,9 @@ fn a_write_timeout_and_asyn_disconnected_end_the_write() {
 /// both.
 #[test]
 fn a_short_write_writes_the_rest() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, ended, book) = scripted_write("WS", b"XY", &[Ok(1)], false);
     assert_eq!(ended, Ended::Write(StreamIoStatus::StreamIoSuccess));
@@ -1342,7 +1389,9 @@ fn a_short_write_writes_the_rest() {
 /// for the write and put back after (:647-689).
 #[test]
 fn a_write_with_a_protocol_terminator_suspends_asyns() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (host, heard) = device_heard(b"", &[]);
     let handle = ip_port("WEOS", &host);
@@ -1376,7 +1425,9 @@ fn a_write_with_a_protocol_terminator_suspends_asyns() {
 /// with StreamIoTimeout.
 #[test]
 fn a_write_left_queued_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("WQ", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -1474,7 +1525,9 @@ use StreamIoStatus::{
 /// of one byte, then the rest up to the terminator asyn cuts off.
 #[test]
 fn a_read_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RD", &[(b"X", b"1.5\r")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(End, b".5")]);
@@ -1484,7 +1537,9 @@ fn a_read_prints_what_c_prints() {
 /// No reply within the reply timeout (:978-1001).
 #[test]
 fn a_read_without_a_reply_reports_none() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RN", &[(b"Q", b"")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(NoReply, b"")]);
@@ -1495,7 +1550,9 @@ fn a_read_without_a_reply_reports_none() {
 /// what came (:1002-1017).
 #[test]
 fn a_read_cut_short_times_out_with_its_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RT", &[(b"X", b"12")], b"\r", 1, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(IoTimeout, b"2")]);
@@ -1506,7 +1563,9 @@ fn a_read_cut_short_times_out_with_its_input() {
 /// (:833-855), and what asyn cut is put back (:944-956).
 #[test]
 fn a_long_terminator_is_set_as_far_as_asyn_takes_it() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, eos) = read_reply("RE", &[(b"X", b"1\r\n\r")], b"\r\n\r", 2, |_| {});
     assert_eq!(reads, [read(Success, b"1"), read(Success, b"\r\n\r")]);
@@ -1519,7 +1578,9 @@ fn a_long_terminator_is_set_as_far_as_asyn_takes_it() {
 /// the restore.
 #[test]
 fn a_replaced_input_eos_of_the_same_length_is_restored() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, eos) = read_reply("RR", &[(b"X", b"1\r")], b"\r", 2, |handle| {
         handle
@@ -1545,7 +1606,9 @@ fn a_replaced_input_eos_of_the_same_length_is_restored() {
 /// (asynInterposeEos.c:201-204, AsynDriverInterface.cc:957-959).
 #[test]
 fn a_terminator_split_by_the_peek_is_taken_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RS", &[(b"X", b"\r\n")], b"\r\n", 2, |_| {});
     assert_eq!(
@@ -1560,7 +1623,9 @@ fn a_terminator_split_by_the_peek_is_taken_back() {
 /// (received -1) is the byte already delivered (:944-956).
 #[test]
 fn a_split_terminator_is_restored_from_the_buffer_start() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, reads, _) = read_reply("RP", &[(b"X", b"\n\r")], b"\r\n\r", 2, |_| {});
     assert_eq!(
@@ -1607,7 +1672,9 @@ fn scripted_read(
 /// A positive readMore is the size of the next read (:1082-1085).
 #[test]
 fn read_more_sizes_the_next_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_, got, book) = scripted_read(
         "RM",
@@ -1630,7 +1697,9 @@ fn read_more_sizes_the_next_read() {
 /// as large as the grown buffer (:1023-1039).
 #[test]
 fn an_overflow_faults_the_read_and_grows_the_next() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RO");
     book.lock()
@@ -1653,7 +1722,9 @@ fn an_overflow_faults_the_read_and_grows_the_next() {
 /// The other ends of a read (:1040-1072).
 #[test]
 fn read_errors_end_the_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (lines, got, _) = scripted_read("RX", &[Err((AsynErr, "boom", b"a"))], &[], false);
     assert_eq!(got, [read(Fault, b"a")]);
@@ -1690,7 +1761,9 @@ fn read_errors_end_the_read() {
 /// StreamIoFault.
 #[test]
 fn a_read_left_queued_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("RQ", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -1712,7 +1785,9 @@ fn a_read_left_queued_faults() {
 /// interface goes (:285).
 #[test]
 fn an_async_read_polls_until_the_interface_goes() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RA");
     let (bus, calls, _client) = locked("RA", None);
@@ -1735,7 +1810,9 @@ fn an_async_read_polls_until_the_interface_goes() {
 /// (:908-917).
 #[test]
 fn an_async_poll_ignores_its_data() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RP");
     let script_reads: [ScriptRead; 2] = [
@@ -1781,8 +1858,10 @@ fn an_async_poll_ignores_its_data() {
 /// band, held until the write has run.
 #[test]
 fn a_request_cancels_the_poll_timer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     const REPLY_MS: u64 = 200;
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
     stream_rs::asyn::register();
     let (_handle, book) = script("RW");
     let (bus, calls, _client) = locked("RW", None);
@@ -1838,7 +1917,9 @@ fn a_request_cancels_the_poll_timer() {
 /// disconnected device ends with what it got (:903).
 #[test]
 fn asyn_disconnected_in_a_read_ends_the_next_one() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("RG");
     let script_reads: [ScriptRead; 2] = [
@@ -1915,7 +1996,9 @@ const INT32_PORT: InterfaceMask = InterfaceMask::OCTET_TRANSPORT.or(InterfaceMas
 /// event in the mask ends acceptEvent (:1217-1248).
 #[test]
 fn an_event_in_the_mask_is_accepted() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -1954,7 +2037,9 @@ fn an_event_in_the_mask_is_accepted() {
 /// :1245-1246); another reason or address is no event.
 #[test]
 fn an_early_event_is_kept_for_accept_event() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         bus,
@@ -1992,7 +2077,9 @@ fn an_early_event_is_kept_for_accept_event() {
 /// No event within the reply timeout (:1228, :1297-1301).
 #[test]
 fn an_event_not_coming_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         bus,
@@ -2014,7 +2101,9 @@ fn an_event_not_coming_times_out() {
 /// Without asynInt32, asynUInt32Digital (:365-379).
 #[test]
 fn events_come_on_uint32_digital_without_int32() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -2042,7 +2131,9 @@ fn events_come_on_uint32_digital_without_int32() {
 /// reason when it has the interface but not its interrupts.
 #[test]
 fn a_port_without_event_interrupts_refuses_events() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let Evented {
         supported,
@@ -2077,7 +2168,9 @@ fn a_port_without_event_interrupts_refuses_events() {
 /// `disconnect; connect 1000;`.
 #[test]
 fn connect_and_disconnect_print_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("CD", &device(b"", &[(b"X", b"1\r")]));
     let (bus, calls, _client) = locked("CD", None);
@@ -2109,7 +2202,9 @@ fn connect_and_disconnect_print_what_c_prints() {
 /// A device already disconnected is not disconnected again (:1396).
 #[test]
 fn disconnecting_a_disconnected_device_only_calls_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script("DA");
     let (client, calls) = rec_calls("rec", None);
@@ -2132,7 +2227,9 @@ fn disconnecting_a_disconnected_device_only_calls_back() {
 /// (:1398-1404).
 #[test]
 fn a_refused_disconnect_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, book) = script("DF");
     book.lock().unwrap().disconnect_fails = Some("no");
@@ -2159,7 +2256,9 @@ fn a_refused_disconnect_faults() {
 /// A connect the port cannot make faults (:1369-1372).
 #[test]
 fn a_failed_connect_faults() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script("CF");
     disconnect_for_good(&handle);
@@ -2177,7 +2276,9 @@ fn a_failed_connect_faults() {
 /// device answers only once the connect has timed out.
 #[test]
 fn a_connect_left_queued_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (answer, answered) = channel::<()>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2229,7 +2330,9 @@ fn a_connect_left_queued_times_out() {
 /// it runs (:1413-1426, :1436-1439).
 #[test]
 fn finish_drops_a_request_left_queued() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (_handle, _book) = script("FQ");
     let (holder, _, _holder_client) = locked("FQ", None);
@@ -2324,7 +2427,9 @@ fn reads_then_timeout(calls: &Calls) -> (Vec<ReadCall>, ReadCall) {
 /// poll reads the device's greeting, which comes back to it as an interrupt.
 #[test]
 fn async_input_prints_what_c_prints() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let _handle = ip_port("IR", &device(b"1.5\r", &[]));
     let (client, calls) = rec_terminated("rec", Some(b"\r"), None);
@@ -2346,7 +2451,9 @@ fn async_input_prints_what_c_prints() {
 /// (AsynDriverInterface.cc:1110).
 #[test]
 fn input_before_interrupt_accept_is_dropped() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IA", Some(b"\r"));
     calls.accept.store(false, Ordering::Relaxed);
@@ -2363,7 +2470,9 @@ fn input_before_interrupt_accept_is_dropped() {
 /// A read that ends with END ends the input (:1199-1202).
 #[test]
 fn an_end_read_ends_the_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IE", Some(b"\r"));
     input(&handle, &book, b"12", EomReason::END);
@@ -2377,7 +2486,9 @@ fn an_end_read_ends_the_input() {
 /// has one (:1155-1170), and ends it when it has none (:1150-1154).
 #[test]
 fn a_cut_terminator_is_given_back_or_ends_the_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IC", Some(b"\r\n"));
     handle
@@ -2403,7 +2514,9 @@ fn a_cut_terminator_is_given_back_or_ends_the_input() {
 /// ends it (:1172-1194).
 #[test]
 fn a_device_terminator_is_cut_off_without_a_protocol_one() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IT", None);
     handle
@@ -2428,7 +2541,9 @@ fn a_device_terminator_is_cut_off_without_a_protocol_one() {
 /// (:1165-1177): the input goes on as it came.
 #[test]
 fn a_refused_eos_is_not_given_back() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script_with("IN", true, false);
     let (client, calls) = rec_terminated("rec", Some(b"\r\n"), None);
@@ -2449,7 +2564,9 @@ fn a_refused_eos_is_not_given_back() {
 /// not end (:1180-1199).
 #[test]
 fn a_refused_eos_is_not_cut_off() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book) = script_with("IO", true, false);
     let (client, calls) = rec_terminated("rec", None, None);
@@ -2471,7 +2588,9 @@ fn a_refused_eos_is_not_cut_off() {
 /// more.
 #[test]
 fn a_refused_device_terminator_leaves_the_input_as_read() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) =
         intr_rec_on(script_with("IR1", true, false), "IR1", Some(b"\r\n"));
@@ -2500,7 +2619,9 @@ fn a_refused_device_terminator_leaves_the_input_as_read() {
 /// (:1204-1209, :1302-1306).
 #[test]
 fn input_wanting_more_times_out() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, _bus, calls, _client) = intr_rec("IM", Some(b"\r"));
     let ((), lines) = all_threads(|| {
@@ -2530,7 +2651,9 @@ fn input_wanting_more_times_out() {
 /// has ended the read, the poll timer queues no further polls.
 #[test]
 fn input_ends_the_polling() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, bus, calls, _client) = intr_rec("IP", Some(b"\r"));
     let before = book.lock().unwrap().read_sizes.len();
@@ -2552,7 +2675,9 @@ fn input_ends_the_polling() {
 /// Dropping the interface cancels its interrupt user (:299-307).
 #[test]
 fn a_dropped_interface_takes_no_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let (handle, book, bus, calls, _client) = intr_rec("IX", Some(b"\r"));
     drop(bus);
@@ -2563,7 +2688,9 @@ fn a_dropped_interface_takes_no_input() {
 /// A port without octet interrupts refuses asynchronous input (:393-399).
 #[test]
 fn a_port_without_octet_interrupts_refuses_async_input() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port_interrupting(
         "IN",
@@ -2649,7 +2776,9 @@ impl Client for Expiring {
 /// is, ends after the reply timeout's eventCallback.
 #[test]
 fn a_drop_waits_out_a_timer_expiry_in_progress() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("EXW", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -2682,7 +2811,9 @@ fn a_drop_waits_out_a_timer_expiry_in_progress() {
 /// holds, returns.
 #[test]
 fn a_drop_from_inside_a_timer_expiry_returns() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port("EXI", InterfaceMask::OCTET_TRANSPORT);
     handle
@@ -2712,7 +2843,9 @@ fn a_drop_from_inside_a_timer_expiry_returns() {
 /// the drop ends after the event's eventCallback.
 #[test]
 fn b83_a_drop_waits_out_an_event_interrupt_in_progress() {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     stream_rs::asyn::register();
     let handle = port_interrupting(
         "EVW",
@@ -2794,7 +2927,6 @@ fn release_under_the_lock_a_callback_waits_for(
     listen: fn(&bus::BusInterface),
     start: impl FnOnce(&asyn_rs::port_handle::PortHandle) + Send + 'static,
 ) {
-    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
     stream_rs::asyn::register();
     let handle = port_interrupting(
         portname,
@@ -2837,6 +2969,9 @@ fn release_under_the_lock_a_callback_waits_for(
 
 #[test]
 fn a_release_under_the_lock_an_event_callback_waits_for_returns() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     release_under_the_lock_a_callback_waits_for(
         "EVRL",
         |bus| {
@@ -2849,6 +2984,9 @@ fn a_release_under_the_lock_an_event_callback_waits_for_returns() {
 
 #[test]
 fn a_release_under_the_lock_a_connect_callback_waits_for_returns() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     // No request is in progress, so the connect is announced to the client.
     release_under_the_lock_a_callback_waits_for(
         "CNRL",

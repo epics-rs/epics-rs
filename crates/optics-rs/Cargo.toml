@@ -9,7 +9,6 @@ repository.workspace = true
 
 [dependencies]
 epics-base-rs = { workspace = true }
-epics-ca-rs = { workspace = true }
 epics-libcom-rs = { workspace = true }
 epics-seq-rs = { workspace = true, features = ["runtime"] }
 asyn-rs = { workspace = true }
@@ -23,6 +22,7 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 
 [dev-dependencies]
 record-seam-gate = { path = "../../tools/record-seam-gate" }
+epics-ca-rs = { workspace = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 motor-rs = { workspace = true }
 # Dev-only, path-only: the re-run that gives a test of what a process holds

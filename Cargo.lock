@@ -1086,6 +1086,7 @@ dependencies = [
  "fact-budget",
  "libc",
  "named-port",
+ "own-process",
  "parking_lot",
  "regex",
  "rtems-exec-gate",

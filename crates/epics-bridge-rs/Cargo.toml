@@ -312,6 +312,9 @@ epics-oracle-rs = { path = "../epics-oracle-rs" }
 named-port = { path = "../named-port" }
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only, path-only: the re-run that gives a test reading process-wide
+# state a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 serial_test = "3"
 tempfile = "3"
 tracing-subscriber = "0.3"

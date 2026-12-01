@@ -159,7 +159,9 @@ mod tests {
         let pool = NDArrayPool::new(1_000_000);
         let wiring = Arc::new(WiringRegistry::new());
         let (handle, data, _jh) = create_std_arrays_runtime(
-            &asyn_rs::asyn_record::claim_port("IMAGE1").unwrap(),
+            &asyn_rs::registry::PortRegistry::new()
+                .claim("IMAGE1")
+                .unwrap(),
             pool.max_memory(),
             1,
             0,
@@ -199,7 +201,9 @@ mod tests {
         let pool = NDArrayPool::new(1_000_000);
         let wiring = Arc::new(WiringRegistry::new());
         let (handle, _data, _jh) = create_std_arrays_runtime(
-            &asyn_rs::asyn_record::claim_port("IMAGE1").unwrap(),
+            &asyn_rs::registry::PortRegistry::new()
+                .claim("IMAGE1")
+                .unwrap(),
             pool.max_memory(),
             1,
             0,
@@ -284,7 +288,9 @@ mod tests {
         let pool = NDArrayPool::new(1_000_000);
         let wiring = Arc::new(WiringRegistry::new());
         let (handle, data, _jh) = create_std_arrays_runtime(
-            &asyn_rs::asyn_record::claim_port("IMAGE1").unwrap(),
+            &asyn_rs::registry::PortRegistry::new()
+                .claim("IMAGE1")
+                .unwrap(),
             pool.max_memory(),
             1,
             0,
@@ -359,7 +365,9 @@ mod tests {
         let pool = NDArrayPool::new(1_000_000);
         let wiring = Arc::new(WiringRegistry::new());
         let (handle, _data, _jh) = create_std_arrays_runtime(
-            &asyn_rs::asyn_record::claim_port("IMAGE1").unwrap(),
+            &asyn_rs::registry::PortRegistry::new()
+                .claim("IMAGE1")
+                .unwrap(),
             pool.max_memory(),
             1,
             0,
@@ -452,7 +460,9 @@ mod tests {
     impl Waveforms {
         fn new(bound: &[asyn_rs::interfaces::InterfaceType]) -> Self {
             let (handle, _data, jh) = create_std_arrays_runtime(
-                &asyn_rs::asyn_record::claim_port("IMAGE1").unwrap(),
+                &asyn_rs::registry::PortRegistry::new()
+                    .claim("IMAGE1")
+                    .unwrap(),
                 1_000_000,
                 1,
                 0,

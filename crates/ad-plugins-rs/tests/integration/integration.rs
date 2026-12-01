@@ -48,7 +48,9 @@ fn test_driver_to_stats_pipeline() {
     let pool = ad_core_rs::ndarray_pool::NDArrayPool::new(10_000_000);
     let wiring = Arc::new(WiringRegistry::new());
     let (stats_handle, stats_data, _params, _jh) = create_stats_runtime(
-        &asyn_rs::asyn_record::claim_port("STATS1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("STATS1")
+            .unwrap(),
         pool.max_memory(),
         10,
         0,
@@ -251,7 +253,9 @@ fn test_rewire_ndarray_port_at_runtime() {
     };
 
     let (handle, _jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("STATS1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("STATS1")
+            .unwrap(),
         proc,
         pool.max_memory(),
         10,
@@ -372,7 +376,9 @@ fn test_rewire_through_real_roi_plugin() {
         auto_size: false,
     };
     let (roi_handle, _roi_jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("ROI1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("ROI1")
+            .unwrap(),
         ROIProcessor::new(roi_config),
         pool.max_memory(),
         10,
@@ -421,7 +427,9 @@ fn test_rewire_through_real_roi_plugin() {
     };
 
     let (stats_handle, _stats_jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("STATS1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("STATS1")
+            .unwrap(),
         proc,
         pool.max_memory(),
         10,
@@ -513,7 +521,9 @@ fn test_roi_param_change_enables_output() {
 
     // Create ROI1 with DEFAULT config (size=0) — like the real IOC
     let (roi_handle, roi_params, _roi_jh) = ad_plugins_rs::roi::create_roi_runtime(
-        &asyn_rs::asyn_record::claim_port("ROI1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("ROI1")
+            .unwrap(),
         pool.max_memory(),
         10,
         0,
@@ -560,7 +570,9 @@ fn test_roi_param_change_enables_output() {
         last_id: last_id.clone(),
     };
     let (stats_handle, _jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("STATS1").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("STATS1")
+            .unwrap(),
         proc,
         pool.max_memory(),
         10,

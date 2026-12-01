@@ -98,7 +98,9 @@ fn a_tsread_without_array_callbacks_takes_no_unique_id() {
 fn a_tsread_allocates_from_the_pool_the_last_frame_brought() {
     let wiring = Arc::new(WiringRegistry::new());
     let (ts, _jh) = create_plugin_runtime(
-        &asyn_rs::asyn_record::claim_port("TSPOOL").unwrap(),
+        &asyn_rs::registry::PortRegistry::new()
+            .claim("TSPOOL")
+            .unwrap(),
         TimeSeriesProcessor::new(1),
         1_000_000,
         10,

@@ -23,8 +23,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 use crate::allowlist::{Allowlist, MatchContext};
@@ -1139,7 +1139,7 @@ pub fn select_types(surface: &Surface, only: &Option<Vec<String>>) -> Vec<String
 /// # Invariant
 ///
 /// **A directory under `<tmp>/epics-oracle/` exists only while a live process
-/// owns it.** [`workdir`] is the only mint, [`Workdir::drop`] the only removal
+/// owns it.** `Mint::mint` is the only mint, [`Workdir::drop`] the only removal
 /// on the ordinary path, and `reap_own_residue` the only removal of what a
 /// crash left behind. Nothing else creates or deletes under that root.
 ///
@@ -1195,11 +1195,12 @@ impl Drop for Workdir {
 
 /// Remove every `<pid>-<n>` leaf under `parent` that carries THIS process's id.
 ///
-/// Called once per process, before that process mints its first workdir, and
-/// that ordering is the whole proof: a leaf named for this pid that exists
-/// before this process has minted anything cannot have a live owner — no other
-/// living process has this pid, and this one has not used it yet. So it is
-/// residue from a run that died before its [`Workdir`] could drop.
+/// Called once per `Mint`, before it mints its first leaf, and that ordering is
+/// the whole proof: a leaf named for this pid that exists under the mint's
+/// parent before the mint has minted anything cannot have a live owner — no
+/// other living process has this pid, and in this one only that mint names
+/// leaves there. So it is residue from a run that died before its [`Workdir`]
+/// could drop.
 ///
 /// It is also the only place the invariant can be restored after a crash, and
 /// the reason pid reuse is not simply an error: the process that would have
@@ -1239,8 +1240,8 @@ fn reap_own_residue(parent: &Path) {
 /// `base` overrides all of it, and then the caller owns both the exclusivity
 /// and the lifetime.
 pub fn workdir(base: Option<&Path>) -> Result<Workdir, String> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static REAP: Once = Once::new();
+    static PROCESS: LazyLock<Mint> =
+        LazyLock::new(|| Mint::new(std::env::temp_dir().join("epics-oracle")));
     match base {
         // The caller owns exclusivity here, so an existing directory is theirs
         // — and so is deciding when it goes away.
@@ -1251,26 +1252,47 @@ pub fn workdir(base: Option<&Path>) -> Result<Workdir, String> {
                 minted: false,
             })
         }
-        None => {
-            let parent = std::env::temp_dir().join("epics-oracle");
-            std::fs::create_dir_all(&parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            REAP.call_once(|| reap_own_residue(&parent));
-            let dir = parent.join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            // `create_dir`, not `create_dir_all`: after the reap above, a
-            // directory already standing on this path cannot be residue, so it
-            // is a writer racing us for the name, and adopting it would be the
-            // silent truncation this function exists to prevent.
-            std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-            Ok(Workdir {
-                path: dir,
-                minted: true,
-            })
+        None => PROCESS.mint(),
+    }
+}
+
+/// One `<pid>-<n>` sequence under one parent.
+///
+/// At most one `Mint` per parent per process: a second one would reap the
+/// first one's live leaves as residue.
+struct Mint {
+    parent: PathBuf,
+    next: AtomicUsize,
+    reap: Once,
+}
+
+impl Mint {
+    fn new(parent: PathBuf) -> Self {
+        Self {
+            parent,
+            next: AtomicUsize::new(0),
+            reap: Once::new(),
         }
+    }
+
+    fn mint(&self) -> Result<Workdir, String> {
+        std::fs::create_dir_all(&self.parent)
+            .map_err(|e| format!("mkdir {}: {e}", self.parent.display()))?;
+        self.reap.call_once(|| reap_own_residue(&self.parent));
+        let dir = self.parent.join(format!(
+            "{}-{}",
+            std::process::id(),
+            self.next.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: after the reap above, a
+        // directory already standing on this path cannot be residue, so it
+        // is a writer racing us for the name, and adopting it would be the
+        // silent truncation this function exists to prevent.
+        std::fs::create_dir(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        Ok(Workdir {
+            path: dir,
+            minted: true,
+        })
     }
 }
 
@@ -1796,7 +1818,7 @@ recordtype(ai) {
 
 #[cfg(test)]
 mod workdir_tests {
-    use super::{reap_own_residue, workdir};
+    use super::{Mint, workdir};
 
     /// Two writers must not be able to name one file.
     ///
@@ -1866,11 +1888,8 @@ mod workdir_tests {
     /// pid that predates this process's first mint has no live owner by
     /// construction.
     ///
-    /// Asserted on the reaper directly rather than through `workdir`, because
-    /// the reap runs once per process before the first mint and a test cannot
-    /// place itself before that point in a shared binary. The other pid's leaf
-    /// is here to pin the trailing dash: reaping by a bare numeric prefix would
-    /// make pid 1234 delete 12345's live directory.
+    /// The other pid's leaf is here to pin the trailing dash: reaping by a bare
+    /// numeric prefix would make pid 1234 delete 12345's live directory.
     #[test]
     fn the_reaper_takes_this_process_s_residue_and_nothing_else() {
         let root = workdir(None).expect("a root to work in");
@@ -1881,7 +1900,9 @@ mod workdir_tests {
             std::fs::write(d.join("ai.db"), "record(ai, \"DEAD\") {}\n").expect("leaf db");
         }
 
-        reap_own_residue(&root);
+        let _first = Mint::new(root.to_path_buf())
+            .mint()
+            .expect("a first mint over residue");
 
         assert!(
             !mine.exists(),
@@ -1897,25 +1918,26 @@ mod workdir_tests {
 
     /// After the reap, an occupied path is a racer and not a ghost, so the
     /// exclusive create still has to refuse it — adopting it is the truncation
-    /// the whole function exists to prevent. Deterministic under nextest, which
-    /// gives each test its own process and so its own counter.
+    /// the whole function exists to prevent. The mint is this test's own, so no
+    /// other test can advance its counter past the planted path.
     #[test]
     fn a_racer_on_the_next_path_is_refused_not_adopted() {
+        let root = workdir(None).expect("a root to work in");
+        let mint = Mint::new(root.to_path_buf());
         // Learn where the counter is, then stand a directory on the very next
-        // path this process will ask for.
-        let first = workdir(None).expect("workdir");
-        let parent = first.parent().expect("a parent").to_path_buf();
+        // path this mint will ask for.
+        let first = mint.mint().expect("workdir");
         let n: usize = first
             .file_name()
             .and_then(|f| f.to_str())
             .and_then(|f| f.rsplit('-').next())
             .and_then(|f| f.parse().ok())
             .expect("a counted leaf");
-        let taken = parent.join(format!("{}-{}", std::process::id(), n + 1));
+        let taken = root.join(format!("{}-{}", std::process::id(), n + 1));
         std::fs::create_dir(&taken).expect("stand up the racer's workdir");
         std::fs::write(taken.join("ai.db"), "record(ai, \"RACER\") {}\n").expect("racer db");
 
-        let got = workdir(None);
+        let got = mint.mint();
         assert!(
             got.is_err(),
             "an occupied workdir was adopted, not refused: {got:?}"
@@ -1927,7 +1949,6 @@ mod workdir_tests {
                 .contains("RACER"),
             "the refused call still wrote into the occupied directory"
         );
-        std::fs::remove_dir_all(&taken).expect("clean up the racer's workdir");
     }
 
     /// The cross-process half: the path carries this process's id, so no other

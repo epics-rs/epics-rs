@@ -50,14 +50,17 @@ where
         return false;
     }
     let thread = thread::current();
-    let name = thread.name().expect("in_own_process read it");
+    let name = thread
+        .name()
+        .expect("libtest runs each test on a thread named after it");
     run_child(name, vars).unwrap_or_else(|why| panic!("{why}"));
     true
 }
 
-/// Sets `key` to `value` in this process, which must be a child
-/// [`rerun_with_env`] started. Any thread of the child may call it. Panics in
-/// any other process, where the variable would outlive the test.
+/// Sets `key` to `value` in this process, which must be the child
+/// [`rerun_with_env`] started for the calling test; any thread of it may
+/// call this. Panics in any other process, where the variable would outlive
+/// the test.
 ///
 /// # Safety
 ///
@@ -66,7 +69,7 @@ where
 pub unsafe fn set_in_own_process(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
     let key = key.as_ref();
     assert!(
-        std::env::var_os(CHILD).is_some(),
+        in_own_process(),
         "{} set outside a process of its own: call rerun_with_env first",
         key.display()
     );
@@ -78,18 +81,21 @@ pub unsafe fn set_in_own_process(key: impl AsRef<OsStr>, value: impl AsRef<OsStr
 /// runs one test and nothing else. `what` names the caller in the message.
 pub fn assert_alone(what: &str) {
     assert!(
-        std::env::var_os(CHILD).is_some(),
+        in_own_process(),
         "{what} in a process other tests share: call rerun_with_env first"
     );
 }
 
-/// Whether this is the child started for the test on this thread.
+/// Whether this process is a child [`rerun_with_env`] started. The child runs
+/// that one test alone, so every thread in it is the test's, including one
+/// the test spawned. The argument check refuses a process that only
+/// inherited [`CHILD`] from one.
 fn in_own_process() -> bool {
-    let thread = thread::current();
-    let name = thread
-        .name()
-        .expect("libtest runs each test on a thread named after it");
-    std::env::var_os(CHILD).is_some_and(|v| v == name)
+    let Some(test) = std::env::var_os(CHILD) else {
+        return false;
+    };
+    let mut args = std::env::args_os();
+    args.any(|a| a == "--exact") && args.next() == Some(test)
 }
 
 fn run_child<'a, V>(name: &str, vars: &[(&str, V)]) -> Result<(), String>
@@ -165,14 +171,20 @@ mod tests {
     }
 
     #[test]
-    fn any_thread_of_the_child_sets() {
+    fn a_thread_the_child_spawned_sets_too() {
         if rerun_with_env::<&str>(&[]) {
+            assert!(
+                std::env::var_os(PROBE).is_none(),
+                "the parent's env changed"
+            );
             return;
         }
-        // SAFETY: no other thread of the child reads the environment.
-        thread::spawn(|| unsafe { set_in_own_process(PROBE, "from a spawned thread") })
-            .join()
-            .unwrap();
+        thread::spawn(|| {
+            // SAFETY: the test thread waits in `join` and reads nothing.
+            unsafe { set_in_own_process(PROBE, "from a spawned thread") };
+        })
+        .join()
+        .expect("a thread of the child may set");
         assert_eq!(std::env::var(PROBE).as_deref(), Ok("from a spawned thread"));
     }
 
@@ -195,6 +207,21 @@ mod tests {
             return;
         }
         assert_alone("probe");
+    }
+
+    #[test]
+    fn a_process_that_only_inherited_the_marker_is_refused() {
+        let refused = "tests::a_shared_process_is_refused";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([refused, "--test-threads=1"])
+            .env(CHILD, refused)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(&format!("{refused} - should panic ... ok")),
+            "{stdout}"
+        );
     }
 
     /// Passes when run as itself, fails when run as a child.

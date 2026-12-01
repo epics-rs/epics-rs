@@ -1559,13 +1559,10 @@ mod tests {
                 .send_to(b"bcast-search", (bcast, port))
                 .unwrap_or_else(|e| panic!("send to {bcast}:{port}: {e}"));
             let mut buf = [0u8; 64];
-            let got = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                bundle.recv_from(&mut buf),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("a datagram to {bcast}:{port} never reached the bundle"))
-            .expect("recv");
+            let got = tokio::time::timeout(fact_budget::FACT_BUDGET, bundle.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("a datagram to {bcast}:{port} never reached the bundle"))
+                .expect("recv");
             assert_eq!(&buf[..got.0], b"bcast-search");
         }
     }
@@ -1587,13 +1584,11 @@ mod tests {
         let _n = sender.send_to(payload, lo_addr).await.expect("send to lo");
 
         let mut buf = [0u8; 64];
-        let meta = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            receiver.recv_with_meta(&mut buf),
-        )
-        .await
-        .expect("recv timeout")
-        .expect("recv ok");
+        let meta =
+            tokio::time::timeout(fact_budget::FACT_BUDGET, receiver.recv_with_meta(&mut buf))
+                .await
+                .expect("recv timeout")
+                .expect("recv ok");
         assert_eq!(meta.n, payload.len());
         assert_eq!(&buf[..meta.n], payload);
         assert!(
@@ -1869,7 +1864,7 @@ mod tests {
         client.send_to(b"second", dest).unwrap();
         let mut buf = [0u8; 64];
         let (meta, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
             bundle.recv_with_meta_with_drops(&mut buf),
         )
         .await
@@ -1890,19 +1885,41 @@ mod tests {
         // No timer inside the task: a timeout there would re-poll the
         // receive when it fires and hide a lost wakeup.
         let receiver = |b: Arc<AsyncUdpV4>| {
-            tokio::spawn(async move {
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
                 let mut buf = [0u8; 64];
-                let m = b.recv_with_meta(&mut buf).await.expect("recv ok");
-                buf[..m.n].to_vec()
-            })
+                let mut parked = Some(parked_tx);
+                let n = {
+                    let mut recv = std::pin::pin!(b.recv_with_meta(&mut buf));
+                    std::future::poll_fn(|cx| {
+                        let r = recv.as_mut().poll(cx);
+                        if r.is_pending()
+                            && let Some(p) = parked.take()
+                        {
+                            let _ = p.send(());
+                        }
+                        r
+                    })
+                    .await
+                    .expect("recv ok")
+                    .n
+                };
+                buf[..n].to_vec()
+            });
+            (task, parked_rx)
         };
-        let (a, b) = (receiver(bundle.clone()), receiver(bundle.clone()));
+        let ((a, a_parked), (b, b_parked)) = (receiver(bundle.clone()), receiver(bundle.clone()));
         // Both receivers wait before anything arrives.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for parked in [a_parked, b_parked] {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, parked)
+                .await
+                .expect("a receiver never parked")
+                .expect("a receiver ended before it parked");
+        }
         let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         client.send_to(b"one", dest).unwrap();
         client.send_to(b"two", dest).unwrap();
-        let wait = |h| tokio::time::timeout(std::time::Duration::from_secs(2), h);
+        let wait = |h| tokio::time::timeout(fact_budget::FACT_BUDGET, h);
         let mut got =
             [wait(a).await, wait(b).await].map(|r| r.expect("a receiver was never woken").unwrap());
         got.sort();
@@ -1937,7 +1954,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let (meta, drops) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
             server.recv_with_meta_with_drops(&mut buf),
         )
         .await
@@ -1977,7 +1994,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let (n, src, drops) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            fact_budget::FACT_BUDGET,
             server.recv_from_with_drop_count(&mut buf),
         )
         .await

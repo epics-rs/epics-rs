@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 use super::callback_executor::{Callback, CallbackHandle, CallbackPriority, CellRun, Taken};
 use super::facility::{run_facility_loop, run_isolated};
 use crate::runtime::sync::{
-    CMutex, Event, PriorityInheritanceMutex, UnlistedPriorityInheritanceMutex,
+    CMutex, Event, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
+    UnlistedPriorityInheritanceMutex,
 };
 use crate::runtime::task::{MandatoryThread, ThreadPriority};
 
@@ -439,7 +440,13 @@ impl TimerHandle {
 /// under it, so `Armed` names the one entry the cell has, pending or just
 /// popped. A fire makes its request under it too, so no other transition
 /// sees the cell between the fire's request and its mark.
-pub(super) struct CellTimer(OnceLock<UnlistedPriorityInheritanceMutex<CellState>>);
+pub(super) struct CellTimer(
+    OnceLock<UnlistedPriorityInheritanceMutex<CellState>>,
+    /// The threads that found the lock held and wait for it, which a test
+    /// cannot otherwise see.
+    #[cfg(test)]
+    std::sync::atomic::AtomicUsize,
+);
 
 struct CellState {
     arm: Arm,
@@ -472,7 +479,11 @@ enum Arm {
 
 impl CellTimer {
     pub(super) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self(
+            OnceLock::new(),
+            #[cfg(test)]
+            std::sync::atomic::AtomicUsize::new(0),
+        )
     }
 
     fn state(&self) -> &UnlistedPriorityInheritanceMutex<CellState> {
@@ -482,6 +493,34 @@ impl CellTimer {
                 due: false,
             })
         })
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn lock<'s>(
+        &self,
+        state: &'s UnlistedPriorityInheritanceMutex<CellState>,
+    ) -> PriorityInheritanceMutexGuard<'s, CellState> {
+        state.lock()
+    }
+
+    #[cfg(test)]
+    fn lock<'s>(
+        &self,
+        state: &'s UnlistedPriorityInheritanceMutex<CellState>,
+    ) -> PriorityInheritanceMutexGuard<'s, CellState> {
+        if let Some(st) = state.try_lock() {
+            return st;
+        }
+        self.1.fetch_add(1, Ordering::SeqCst);
+        let st = state.lock();
+        self.1.fetch_sub(1, Ordering::SeqCst);
+        st
+    }
+
+    #[cfg(test)]
+    fn waiters(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 
     /// C `epicsTimerStartDelay` on the cell's timer (`callback.c:418`): file
@@ -494,7 +533,7 @@ impl CellTimer {
         delay: Duration,
         cell: impl FnOnce() -> Weak<dyn CellRun>,
     ) {
-        let mut st = self.state().lock();
+        let mut st = self.lock(self.state());
         // A handle is dropped only once the lock is released: the last one
         // takes its queue, and the closures in it, with it.
         let mut retired = None;
@@ -531,7 +570,7 @@ impl CellTimer {
         let Some(state) = self.0.get() else {
             return;
         };
-        let mut st = state.lock();
+        let mut st = self.lock(state);
         st.due = false;
         let armed = std::mem::replace(&mut st.arm, Arm::Idle);
         if let Arm::Armed { timer, key } = &armed {
@@ -546,14 +585,14 @@ impl CellTimer {
     pub(super) fn take_due(&self) -> bool {
         self.0
             .get()
-            .is_some_and(|state| std::mem::take(&mut state.lock().due))
+            .is_some_and(|state| std::mem::take(&mut self.lock(state).due))
     }
 
     /// [`take_due`](Self::take_due), but `false` once a start has armed the
     /// cell after the fire; the mark is taken either way.
     pub(super) fn take_due_unless_restarted(&self) -> bool {
         self.0.get().is_some_and(|state| {
-            let mut st = state.lock();
+            let mut st = self.lock(state);
             std::mem::take(&mut st.due) && matches!(st.arm, Arm::Idle)
         })
     }
@@ -570,7 +609,7 @@ impl CellTimer {
         // worker a taken request recruits runs on this lock.
         let _retired;
         let _taken;
-        let mut st = state.lock();
+        let mut st = self.lock(state);
         match &st.arm {
             Arm::Armed { timer: t, key } if key.seq == seq && std::ptr::eq(&*t.inner, timer) => {}
             _ => return,
@@ -590,7 +629,7 @@ impl CellTimer {
         // As in `fire`.
         let retired;
         let _taken;
-        let mut st = self.state().lock();
+        let mut st = self.lock(self.state());
         retired = std::mem::replace(&mut st.arm, Arm::Idle);
         if let Arm::Armed { timer: t, key } = &retired {
             t.inner.cancel(*key);
@@ -1033,7 +1072,7 @@ mod tests {
         // receiver therefore sees the sender gone (Disconnected), and never a
         // delivered `()`.
         assert_eq!(
-            rx.recv_timeout(Duration::from_millis(200)),
+            rx.recv_timeout(fact_budget::FACT_BUDGET),
             Err(mpsc::RecvTimeoutError::Disconnected),
             "a delayed callback fired after shutdown; it must be dropped"
         );
@@ -1081,6 +1120,47 @@ mod tests {
         let key = handle.schedule_wake(Duration::ZERO, Box::new(move || tx.send(()).unwrap()));
         assert!(key.is_some());
         rx.recv_timeout(T).unwrap();
+    }
+
+    /// A marker run on `priority` after every run owed there: the timer
+    /// thread fires what is due in deadline order, and the band's one worker
+    /// runs its requests in order. A shut-down timer's thread has been
+    /// joined and owes nothing.
+    fn marker(handle: &TimerHandle, priority: CallbackPriority) -> mpsc::Receiver<()> {
+        if !handle.inner.is_shut_down() {
+            drain(handle);
+        }
+        let (tx, rx) = mpsc::channel();
+        handle
+            .sink()
+            .request(priority, Box::new(move || tx.send(()).unwrap()))
+            .unwrap();
+        rx
+    }
+
+    #[derive(Debug)]
+    enum Seen<V> {
+        Run(V),
+        Marker,
+    }
+
+    /// Fail if `rx` sees a run before `priority`'s [`marker`].
+    fn no_run_before_the_marker<V: std::fmt::Debug>(
+        what: &str,
+        rx: &mpsc::Receiver<V>,
+        handle: &TimerHandle,
+        priority: CallbackPriority,
+    ) {
+        let marker = marker(handle, priority);
+        fact_budget::barrier::until(
+            what,
+            |seen| matches!(seen, Seen::Run(_)),
+            |seen| matches!(seen, Seen::Marker),
+            |remaining| {
+                marker.recv_timeout(remaining).ok()?;
+                Some(rx.try_recv().map_or(Seen::Marker, Seen::Run))
+            },
+        );
     }
 
     /// The two ways a start fires: on the timer thread at its deadline, and
@@ -1159,7 +1239,12 @@ mod tests {
         let (cell, rx) = probe();
         cell.start(&handle, CallbackPriority::Medium, Duration::from_millis(10));
         assert_eq!(rx.recv_timeout(T), Ok(true));
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "a started cell ran twice",
+            &rx,
+            &handle,
+            CallbackPriority::Medium,
+        );
         assert_eq!(handle.scheduled_count(), 0);
         assert!(!cell.take_due());
     }
@@ -1179,9 +1264,11 @@ mod tests {
         assert_eq!(handle.scheduled_count(), 1);
         handle.expire_all();
         assert_eq!(rx.recv_timeout(T), Ok(true));
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "a restarted arm fired more than once"
+        no_run_before_the_marker(
+            "a restarted arm fired more than once",
+            &rx,
+            &handle,
+            CallbackPriority::Medium,
         );
         assert_eq!(handle.scheduled_count(), 0);
     }
@@ -1363,7 +1450,12 @@ mod tests {
         assert_eq!(requests.get(), 1, "one entry fired twice");
         drop(gate);
         assert_eq!(rx.recv_timeout(T), Ok(true));
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "the armed entry's fire ran the cell twice",
+            &rx,
+            &handle,
+            CallbackPriority::Low,
+        );
     }
 
     /// Boundary: a fire whose request is refused. No run will take its mark,
@@ -1400,7 +1492,12 @@ mod tests {
             fire(&cell, &handle, CallbackPriority::Low);
             drop(gate);
             assert_eq!(rx.recv_timeout(T), Ok(true));
-            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            no_run_before_the_marker(
+                "a refused fire ran the cell",
+                &rx,
+                &handle,
+                CallbackPriority::Low,
+            );
         }
     }
 
@@ -1420,8 +1517,12 @@ mod tests {
         assert_eq!(handle.scheduled_count(), 0, "the armed entry stayed");
         assert_eq!(rx.recv_timeout(T), Ok(true));
         handle.expire_all();
-        drain(&handle);
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "the armed entry a zero start replaced fired",
+            &rx,
+            &handle,
+            CallbackPriority::Medium,
+        );
     }
 
     /// Boundary: a start on a timer that has shut down, with a delay and
@@ -1441,13 +1542,20 @@ mod tests {
             cell.start(&dead_handle, CallbackPriority::Medium, delay);
             assert_eq!(dead_handle.scheduled_count(), 0);
             assert_eq!(handle.scheduled_count(), 0, "the live entry stayed");
-            assert!(
-                rx.recv_timeout(Duration::from_millis(100)).is_err(),
-                "a {delay:?} start on a shut-down timer ran the cell"
+            no_run_before_the_marker(
+                &format!("a {delay:?} start on a shut-down timer ran the cell"),
+                &rx,
+                &handle,
+                CallbackPriority::Medium,
             );
             cell.start(&handle, CallbackPriority::Medium, Duration::from_millis(1));
             assert_eq!(rx.recv_timeout(T), Ok(true));
-            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            no_run_before_the_marker(
+                &format!("a {delay:?} start's 1 ms restart ran twice"),
+                &rx,
+                &handle,
+                CallbackPriority::Medium,
+            );
         }
     }
 
@@ -1538,17 +1646,13 @@ mod tests {
         cell.start(&handle, CallbackPriority::Low, Duration::from_secs(60));
         handle.expire_all();
         entered_rx.recv_timeout(T).unwrap();
-        // The zero start, while the fire is judged. It may wait for the
-        // fire, so it runs on a thread of its own.
-        let (started_tx, started_rx) = mpsc::channel();
+        // The zero start, while the fire is judged.
         let start = {
-            let (cell, handle) = (Arc::clone(&cell), handle.clone());
-            std::thread::spawn(move || {
-                cell.start(&handle, CallbackPriority::Low, Duration::ZERO);
-                started_tx.send(()).unwrap();
+            let (c, h) = (Arc::clone(&cell), handle.clone());
+            behind_the_fire(&*cell, move || {
+                c.start(&h, CallbackPriority::Low, Duration::ZERO)
             })
         };
-        let _ = started_rx.recv_timeout(Duration::from_millis(100));
         verdict_tx.send(false).unwrap();
         start.join().unwrap();
         drain(&handle);
@@ -1558,7 +1662,12 @@ mod tests {
             Ok(true),
             "the admitted run lost its mark"
         );
-        assert!(ran_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "the refused fire ran the cell",
+            &ran_rx,
+            &handle,
+            CallbackPriority::Low,
+        );
     }
 
     /// Starts itself again, at zero delay, from its first run.
@@ -1606,7 +1715,12 @@ mod tests {
         cell.start(&handle, CallbackPriority::Low, Duration::ZERO);
         assert_eq!(rx.recv_timeout(T), Ok(true));
         assert_eq!(rx.recv_timeout(T), Ok(true));
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "a zero start from its own run ran more than once more",
+            &rx,
+            &handle,
+            CallbackPriority::Low,
+        );
         assert_eq!(handle.scheduled_count(), 0);
     }
 
@@ -1624,8 +1738,12 @@ mod tests {
         assert_eq!(handle.scheduled_count(), 0);
         assert_eq!(rx.recv_timeout(T), Ok(true));
         handle.expire_all();
-        drain(&handle);
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "the cancelled arm fired",
+            &rx,
+            &handle,
+            CallbackPriority::Low,
+        );
     }
 
     fn gated() -> (
@@ -1648,15 +1766,25 @@ mod tests {
         (cell, entered_rx, verdict_tx, ran_rx)
     }
 
-    fn on_thread(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
-        let (tx, rx) = mpsc::channel();
-        let h = std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
+    fn wait_for(what: &str, fact: impl Fn() -> bool) {
+        let by = Instant::now() + fact_budget::FACT_BUDGET;
+        while !fact() {
+            assert!(Instant::now() < by, "never: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Run `f` on a thread of its own, once it waits on `cell`'s lock, which
+    /// the fire in `admits` holds.
+    fn behind_the_fire(
+        cell: &dyn CellRun,
+        f: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let t = std::thread::spawn(f);
+        wait_for("a thread waits on the cell's lock", || {
+            cell.delayed().waiters() > 0
         });
-        // Give it the chance to reach the cell lock (or finish).
-        let _ = rx.recv_timeout(Duration::from_millis(100));
-        h
+        t
     }
 
     /// A cancel while the timer thread's fire is in `admits`.
@@ -1672,7 +1800,7 @@ mod tests {
             handle.expire_all();
             entered.recv_timeout(T).unwrap();
             let c = Arc::clone(&cell);
-            let t = on_thread(move || c.cancel());
+            let t = behind_the_fire(&*cell, move || c.cancel());
             verdict_tx.send(verdict).unwrap();
             t.join().unwrap();
             drain(&handle);
@@ -1682,9 +1810,11 @@ mod tests {
                 // The cancel came after the fire's request: that run is taken.
                 assert_eq!(ran.recv_timeout(T), Ok(false), "verdict {verdict}");
             }
-            assert!(
-                ran.recv_timeout(Duration::from_millis(100)).is_err(),
-                "verdict {verdict}: extra run"
+            no_run_before_the_marker(
+                &format!("verdict {verdict}: extra run"),
+                &ran,
+                &handle,
+                CallbackPriority::Low,
             );
             assert!(!cell.is_queued());
         }
@@ -1703,7 +1833,9 @@ mod tests {
             handle.expire_all();
             entered.recv_timeout(T).unwrap();
             let (c, h) = (Arc::clone(&cell), handle.clone());
-            let t = on_thread(move || c.start(&h, CallbackPriority::Low, Duration::from_secs(60)));
+            let t = behind_the_fire(&*cell, move || {
+                c.start(&h, CallbackPriority::Low, Duration::from_secs(60))
+            });
             verdict_tx.send(verdict).unwrap();
             t.join().unwrap();
             drain(&handle);
@@ -1716,7 +1848,12 @@ mod tests {
             if verdict {
                 assert_eq!(ran.recv_timeout(T), Ok(true), "verdict {verdict}");
             }
-            assert!(ran.recv_timeout(Duration::from_millis(100)).is_err());
+            no_run_before_the_marker(
+                &format!("verdict {verdict}: the fire ran the restarted cell twice"),
+                &ran,
+                &handle,
+                CallbackPriority::Low,
+            );
             // The restart's own fire runs once and finds its mark.
             handle.expire_all();
             assert_eq!(
@@ -1724,7 +1861,12 @@ mod tests {
                 Ok(true),
                 "verdict {verdict}: restart's fire"
             );
-            assert!(ran.recv_timeout(Duration::from_millis(100)).is_err());
+            no_run_before_the_marker(
+                &format!("verdict {verdict}: the restart's fire ran twice"),
+                &ran,
+                &handle,
+                CallbackPriority::Low,
+            );
             assert_eq!(handle.scheduled_count(), 0);
         }
     }
@@ -1742,13 +1884,20 @@ mod tests {
             handle.expire_all();
             entered.recv_timeout(T).unwrap();
             let (c, h) = (Arc::clone(&cell), handle.clone());
-            let t = on_thread(move || c.start(&h, CallbackPriority::Low, Duration::ZERO));
+            let t = behind_the_fire(&*cell, move || {
+                c.start(&h, CallbackPriority::Low, Duration::ZERO)
+            });
             verdict_tx.send(verdict).unwrap();
             t.join().unwrap();
             drain(&handle);
             drop(gate);
             assert_eq!(ran.recv_timeout(T), Ok(true), "verdict {verdict}");
-            assert!(ran.recv_timeout(Duration::from_millis(100)).is_err());
+            no_run_before_the_marker(
+                &format!("verdict {verdict}: the zero start ran twice"),
+                &ran,
+                &handle,
+                CallbackPriority::Low,
+            );
             assert_eq!(handle.scheduled_count(), 0);
         }
     }
@@ -1767,9 +1916,11 @@ mod tests {
                 cell.start(&handle, CallbackPriority::Low, Duration::from_secs(60));
                 handle.expire_all();
                 entered.recv_timeout(T).unwrap();
-                let stop = on_thread(move || drop(timer));
+                let stop = std::thread::spawn(move || drop(timer));
+                wait_for("the timer shuts down", || handle.inner.is_shut_down());
                 let (c, h) = (Arc::clone(&cell), handle.clone());
-                let start = on_thread(move || c.start(&h, CallbackPriority::Low, delay));
+                let start =
+                    behind_the_fire(&*cell, move || c.start(&h, CallbackPriority::Low, delay));
                 verdict_tx.send(verdict).unwrap();
                 stop.join().unwrap();
                 start.join().unwrap();
@@ -1778,9 +1929,11 @@ mod tests {
                 if verdict {
                     assert_eq!(ran.recv_timeout(T), Ok(true), "{verdict} {delay:?}");
                 }
-                assert!(
-                    ran.recv_timeout(Duration::from_millis(200)).is_err(),
-                    "{verdict} {delay:?}: a start on the shut-down timer ran"
+                no_run_before_the_marker(
+                    &format!("{verdict} {delay:?}: a start on the shut-down timer ran"),
+                    &ran,
+                    &handle,
+                    CallbackPriority::Low,
                 );
             }
         }
@@ -1816,7 +1969,9 @@ mod tests {
                 std::thread::spawn(move || c.start(&h, CallbackPriority::Low, Duration::ZERO));
             entered.recv_timeout(T).unwrap();
             drop(go_tx);
-            std::thread::sleep(Duration::from_millis(100));
+            wait_for("the timer thread's fire waits on the cell's lock", || {
+                cell.delayed().waiters() > 0
+            });
             verdict_tx.send(verdict).unwrap();
             start.join().unwrap();
             drain(&handle);
@@ -1825,9 +1980,11 @@ mod tests {
             if verdict {
                 assert_eq!(ran.recv_timeout(T), Ok(true), "verdict {verdict}");
             }
-            assert!(
-                ran.recv_timeout(Duration::from_millis(200)).is_err(),
-                "verdict {verdict}: the retired entry's fire ran the cell"
+            no_run_before_the_marker(
+                &format!("verdict {verdict}: the retired entry's fire ran the cell"),
+                &ran,
+                &handle,
+                CallbackPriority::Low,
             );
         }
     }
@@ -1873,13 +2030,22 @@ mod tests {
         cell.start(&handle, CallbackPriority::Low, Duration::from_millis(1));
         drain(&handle);
         std::thread::sleep(Duration::from_millis(20));
-        drain(&handle);
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "a fire whose admits panicked ran the cell",
+            &rx,
+            &handle,
+            CallbackPriority::Low,
+        );
         cell.start(&handle, CallbackPriority::Low, Duration::from_millis(1));
         assert_eq!(rx.recv_timeout(T), Ok(true));
         cell.start(&handle, CallbackPriority::Low, Duration::ZERO);
         assert_eq!(rx.recv_timeout(T), Ok(true));
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        no_run_before_the_marker(
+            "a zero start ran the cell twice",
+            &rx,
+            &handle,
+            CallbackPriority::Low,
+        );
     }
 
     /// Many threads start, zero-start and cancel one cell while its timer
@@ -1908,18 +2074,20 @@ mod tests {
                 }
             }));
         }
+        // not-a-wait: how long the threads contend; any length is a valid run.
         std::thread::sleep(Duration::from_millis(1500));
         stop.store(true, Ordering::Relaxed);
         for t in ts {
             t.join().unwrap();
         }
         cell.cancel();
-        drain(&handle);
         // Let every queued run finish.
-        let quiet = Instant::now();
-        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
-            assert!(quiet.elapsed() < Duration::from_secs(30));
+        for priority in [CallbackPriority::Low, CallbackPriority::Medium] {
+            marker(&handle, priority)
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap();
         }
+        rx.try_iter().for_each(drop);
         assert_eq!(handle.scheduled_count(), 0);
         assert!(!cell.is_queued());
         assert!(!cell.take_due());

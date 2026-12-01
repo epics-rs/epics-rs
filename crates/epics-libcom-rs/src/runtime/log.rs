@@ -2477,7 +2477,7 @@ mod tests {
                 let _ = done_tx.send(());
             });
             entered_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the worker reaches the listener");
 
             let returned_while_gated = done_rx
@@ -2486,7 +2486,7 @@ mod tests {
             let _ = release_tx.send(());
             if !returned_while_gated {
                 done_rx
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(fact_budget::FACT_BUDGET)
                     .expect("the producer returns once the drain completes");
             }
             producer.join().expect("the producer thread");
@@ -2542,7 +2542,7 @@ mod tests {
             .collect();
         drop(done_tx);
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the worker reaches the listener");
         assert_eq!(
             done_rx.recv_timeout(std::time::Duration::from_millis(300)),
@@ -2555,7 +2555,7 @@ mod tests {
         for _ in 0..FLUSHERS {
             released.push(
                 done_rx
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(fact_budget::FACT_BUDGET)
                     .expect("every producer in the rendezvous is released"),
             );
         }
@@ -2596,7 +2596,7 @@ mod tests {
         let was = eltc(false);
         errlog_printf("prime\n");
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the worker reaches the listener");
 
         for i in 0..200 {
@@ -2644,9 +2644,7 @@ mod tests {
             errlog_flush();
             let _ = done_tx.send(());
         });
-        let finished = done_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .is_ok();
+        let finished = done_rx.recv_timeout(fact_budget::FACT_BUDGET).is_ok();
         if finished {
             worker.join().expect("the logging thread");
         }
@@ -3080,7 +3078,7 @@ mod tests {
         crate::runtime::task::set_thread_ok_to_block(false);
         console.log("prime\n");
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the worker reaches the listener");
         for i in 0..200 {
             console.log(&format!("burst line {i}\n"));
@@ -3123,7 +3121,7 @@ mod tests {
         crate::runtime::task::set_thread_ok_to_block(false);
         console.log("prime\n");
         entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the worker reaches the listener");
         console.log("not ok to block\n");
         let before_release = console.text("order");
@@ -3791,7 +3789,7 @@ mod tests {
                 });
                 errlog_printf("prime\n");
                 entered_rx
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(fact_budget::FACT_BUDGET)
                     .expect("the worker reaches the listener");
                 for i in 0..200 {
                     errlog_printf(&format!("burst line {i}\n"));

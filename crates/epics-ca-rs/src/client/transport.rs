@@ -4368,9 +4368,9 @@ mod read_loop_tests {
 
         // Confirm read_loop picked the frame up. This is also the
         // moment the flag clears.
-        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        let event = tokio::time::timeout(fact_budget::FACT_BUDGET, events.recv())
             .await
-            .expect("the frame's event within 1 s")
+            .expect("the frame's event")
             .expect("not closed");
         assert!(
             read_barrier::is_answer(&event),
@@ -4419,9 +4419,9 @@ mod read_loop_tests {
                 .write_all(&version)
                 .await
                 .expect("server end write");
-            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, events.recv())
                 .await
-                .expect("the barrier's event within 1 s")
+                .expect("the barrier's event")
                 .expect("not closed");
             assert!(
                 read_barrier::is_answer(&event),
@@ -4876,6 +4876,20 @@ pub(super) fn monitor_frame(subid: u32, status: u32, value: f64) -> Vec<u8> {
     let mut frame = hdr.to_bytes().to_vec();
     frame.extend_from_slice(&value.to_be_bytes());
     frame
+}
+
+/// A current server's VERSION, then its CREATE_CHAN reply naming `cid` a
+/// one-element DOUBLE with sid `cid`.
+#[cfg(test)]
+pub(super) fn versioned_create_reply(cid: u32) -> Vec<u8> {
+    let mut version = CaHeader::new(CA_PROTO_VERSION);
+    version.count = CA_MINOR_VERSION;
+    let mut reply = CaHeader::new(CA_PROTO_CREATE_CHAN);
+    reply.data_type = DbFieldType::Double as u16;
+    reply.count = 1;
+    reply.cid = cid;
+    reply.available = cid;
+    [version.to_bytes(), reply.to_bytes()].concat()
 }
 
 #[cfg(test)]
@@ -6097,25 +6111,48 @@ mod recv_watchdog_tests {
             .await
             .expect("write echo reply");
         client.flush().await.expect("flush");
-        tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
-            write_rx.try_recv().is_ok(),
+            matches!(
+                tokio::time::timeout(fact_budget::FACT_BUDGET, write_rx.recv()).await,
+                Ok(Some(_))
+            ),
             "a late answer must send another probe"
         );
-        assert!(
-            event_rx.try_recv().is_err(),
-            "and leave the circuit unresponsive"
-        );
+        client
+            .write_all(&read_barrier::frame())
+            .await
+            .expect("write barrier");
+        client.flush().await.expect("flush");
+        #[derive(Debug)]
+        enum Seen {
+            Event,
+            Barrier,
+        }
+        fact_budget::barrier::until_async(
+            "a late answer must leave the circuit unresponsive",
+            |s: &Seen| matches!(s, Seen::Event),
+            |s: &Seen| matches!(s, Seen::Barrier),
+            async |remaining| {
+                let ev = tokio::time::timeout(remaining, event_rx.recv())
+                    .await
+                    .ok()??;
+                Some(if read_barrier::is_answer(&ev) {
+                    Seen::Barrier
+                } else {
+                    Seen::Event
+                })
+            },
+        )
+        .await;
         client
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo reply");
         client.flush().await.expect("flush");
-        tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
             matches!(
-                event_rx.try_recv(),
-                Ok(TransportEvent::CircuitResponsive { .. })
+                tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await,
+                Ok(Some(TransportEvent::CircuitResponsive { .. }))
             ),
             "the answer to that probe must recover the circuit"
         );
@@ -8016,9 +8053,11 @@ mod circuit_retirement_tests {
     /// from `ChannelCreated` and signal the peer to `kill` the socket, wait
     /// for `TcpClosed` (death), then poll that writer for retirement. Shared
     /// by both cases. Returns `(established, closes, retired)`, `closes`
-    /// counting every `TcpClosed` up to a quiet spell after retirement.
+    /// counting the `TcpClosed`s up to the first; another one before the
+    /// manager has exited fails here.
     #[cfg(tokio_backend)]
     async fn observe_establish_close_retire(
+        cmd_tx: mpsc::UnboundedSender<TransportCommand>,
         event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
         kill: std::sync::mpsc::Sender<()>,
     ) -> (bool, usize, bool) {
@@ -8050,14 +8089,30 @@ mod circuit_retirement_tests {
         while tokio::time::Instant::now() < retire_by && !writer.write_tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Both pumps are gone by now, the dead one and its aborted sibling,
-        // and each reported its exit.
-        while let Ok(Some(ev)) =
-            tokio::time::timeout(Duration::from_millis(500), event_rx.recv()).await
-        {
-            closes += usize::from(matches!(ev, TransportEvent::TcpClosed { .. }));
+        let retired = writer.write_tx.is_closed();
+        // The manager's exit drops its event sender and its circuits, whose
+        // drop aborts their pumps, so the channel ends after anything any of
+        // them sent.
+        drop(cmd_tx);
+        #[derive(Debug)]
+        enum Tail {
+            Closed,
+            Other,
+            End,
         }
-        (established, closes, writer.write_tx.is_closed())
+        fact_budget::barrier::until_async(
+            "a circuit closes once, though both its pumps report their exit",
+            |t: &Tail| matches!(t, Tail::Closed),
+            |t: &Tail| matches!(t, Tail::End),
+            async |remaining| match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some(TransportEvent::TcpClosed { .. })) => Some(Tail::Closed),
+                Ok(Some(_)) => Some(Tail::Other),
+                Ok(None) => Some(Tail::End),
+                Err(_) => None,
+            },
+        )
+        .await;
+        (established, closes, retired)
     }
 
     #[cfg(tokio_backend)]
@@ -8082,7 +8137,7 @@ mod circuit_retirement_tests {
             .unwrap();
 
         let (established, closes, retired) =
-            observe_establish_close_retire(&mut event_rx, kill).await;
+            observe_establish_close_retire(cmd_tx, &mut event_rx, kill).await;
         peer.join().unwrap();
 
         assert!(
@@ -8129,7 +8184,7 @@ mod circuit_retirement_tests {
             .unwrap();
 
         let (established, closes, retired) =
-            observe_establish_close_retire(&mut event_rx, kill).await;
+            observe_establish_close_retire(cmd_tx, &mut event_rx, kill).await;
         peer.join().unwrap();
 
         assert!(established, "the circuit must establish first");
@@ -8240,8 +8295,7 @@ mod circuit_retirement_tests {
         while shut_rx.try_recv().is_err() {
             sleep(Duration::from_millis(10)).await;
         }
-        // Time for a reader running inside the dial to read the EOF, and for
-        // the manager to read its death report.
+        // not-a-wait: paces the dial's return behind the peer's EOF; only `close::store` starts a pump, so no reader runs inside the held dial to die first.
         sleep(Duration::from_millis(300)).await;
         release.send(()).unwrap();
 
@@ -9181,9 +9235,17 @@ mod send_timeout_watchdog_tests {
         io: Arc<CircuitIo>,
         gate: Arc<UnresponsiveGate>,
         event_tx: mpsc::UnboundedSender<TransportEvent>,
+        events: mpsc::UnboundedReceiver<TransportEvent>,
         notice_tx: mpsc::UnboundedSender<WatchdogNotice>,
         /// The probes `read_loop` queued for `write_loop`.
         writes: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    #[derive(Debug)]
+    enum Seen {
+        Responsive,
+        Barrier,
+        Other,
     }
 
     /// The idle period a circuit runs on unless a test shortens it.
@@ -9205,7 +9267,7 @@ mod send_timeout_watchdog_tests {
         fn start_on(watchdog: CircuitWatchdog) -> (Self, tokio::io::DuplexStream) {
             let io = CircuitIo::with_minor(CA_MINOR_VERSION);
             let (server_end, client_end) = tokio::io::duplex(8192);
-            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let (event_tx, events) = mpsc::unbounded_channel();
             let (write_tx, writes) = mpsc::unbounded_channel();
             let (notice_tx, notices) = mpsc::unbounded_channel::<WatchdogNotice>();
             let gate = Arc::new(UnresponsiveGate::new(io.clone()));
@@ -9233,6 +9295,7 @@ mod send_timeout_watchdog_tests {
                     io,
                     gate,
                     event_tx,
+                    events,
                     notice_tx,
                     writes,
                 },
@@ -9250,22 +9313,110 @@ mod send_timeout_watchdog_tests {
             std::iter::from_fn(|| self.writes.try_recv().ok()).count()
         }
 
-        /// Wait for the next probe `read_loop` queues, then let it park.
+        /// Wait for the next probe `read_loop` queues, then for its turn to
+        /// end.
         async fn probed(&mut self, what: &str) {
             epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, self.writes.recv())
                 .await
                 .expect(what)
                 .expect("read_loop holds its write queue");
-            settle().await;
+            self.notices_handled().await;
+        }
+
+        /// Wait until every notice sent so far, and every turn already
+        /// begun, has ended with its watchdog published. A notice's turn
+        /// takes the gate's pending mark, and takes a mark of episode 0, which
+        /// no unresponsive circuit is in, without acting on it. A notice
+        /// already queued can take the first such mark; only a later turn
+        /// can take the second.
+        async fn notices_handled(&mut self) {
+            let pending = |gate: &UnresponsiveGate| gate.state.lock().unwrap().send_timeout;
+            until_fact(
+                "read_loop takes the pending mark",
+                || pending(&self.gate),
+                Option::is_none,
+            )
+            .await;
+            for _ in 0..2 {
+                self.gate.state.lock().unwrap().send_timeout = Some(UnresponsiveMark {
+                    episode: 0,
+                    newly: false,
+                });
+                self.notice_tx
+                    .send(WatchdogNotice::SendTimeout)
+                    .expect("notice inbox open");
+                until_fact(
+                    "read_loop takes the barrier mark",
+                    || pending(&self.gate),
+                    Option::is_none,
+                )
+                .await;
+            }
+        }
+
+        /// Read the circuit's events until `until` matches one, failing if a
+        /// `denied` one comes first, then let that turn end.
+        async fn read_until(
+            &mut self,
+            what: &str,
+            denied: impl Fn(&Seen) -> bool,
+            until: impl Fn(&Seen) -> bool,
+        ) {
+            let events = &mut self.events;
+            fact_budget::barrier::until_async(what, denied, until, async |remaining| {
+                let ev = epics_base_rs::runtime::task::timeout(remaining, events.recv())
+                    .await
+                    .ok()??;
+                Some(match ev {
+                    TransportEvent::CircuitResponsive { .. } => Seen::Responsive,
+                    ev if read_barrier::is_answer(&ev) => Seen::Barrier,
+                    _ => Seen::Other,
+                })
+            })
+            .await;
+            self.notices_handled().await;
+        }
+
+        /// Wait for a probe's answer to end the episode.
+        async fn answered(&mut self, what: &str) {
+            self.read_until(what, |_| false, |s| matches!(s, Seen::Responsive))
+                .await;
+        }
+
+        /// Read every frame written to `server` so far, failing on a `denied`
+        /// event among their answers. Only with a probe out: the barrier
+        /// frame restarts an idle deadline.
+        async fn read_through(
+            &mut self,
+            server: &mut tokio::io::DuplexStream,
+            what: &str,
+            denied: impl Fn(&Seen) -> bool,
+        ) {
+            use tokio::io::AsyncWriteExt;
+            server
+                .write_all(&read_barrier::frame())
+                .await
+                .expect("write the barrier frame");
+            self.read_until(what, denied, |s| matches!(s, Seen::Barrier))
+                .await;
         }
     }
 
-    /// Let `read_loop` handle what was handed to it and park again.
-    async fn settle() {
-        for _ in 0..4 {
-            epics_base_rs::runtime::task::yield_now().await;
+    /// Poll `read` until `fact` holds of what it returns.
+    async fn until_fact<T: std::fmt::Debug>(
+        what: &str,
+        mut read: impl FnMut() -> T,
+        fact: impl Fn(&T) -> bool,
+    ) -> T {
+        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        loop {
+            let seen = read();
+            if fact(&seen) {
+                return seen;
+            }
+            assert!(std::time::Instant::now() < give_up, "{what}: {seen:?}");
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(1)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
     }
 
     /// With no probe out, a send timeout puts the receive watchdog on the
@@ -9274,11 +9425,10 @@ mod send_timeout_watchdog_tests {
     #[epics_macros_rs::epics_test]
     async fn a_send_stall_puts_the_receive_watchdog_on_the_echo_window() {
         let (mut c, _server_end) = Circuit::start(idle());
-        settle().await;
         // not-a-wait: puts the stall partway into the idle period it must cut short.
         epics_base_rs::runtime::task::sleep(Duration::from_secs(1)).await;
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let left = c.io.watchdog_delay();
         assert!(
@@ -9309,7 +9459,7 @@ mod send_timeout_watchdog_tests {
         );
 
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         assert_eq!(c.io.watchdog_delay(), None, "cancelled as unresponsive");
         assert_eq!(c.probes(), 1, "the transition requests one probe");
 
@@ -9317,11 +9467,8 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo");
-        settle().await;
-        assert!(
-            !c.gate.is_unresponsive(),
-            "the probe's answer ends the episode"
-        );
+        c.answered("the probe's answer ends the episode").await;
+        assert!(!c.gate.is_unresponsive());
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d <= idle),
@@ -9335,9 +9482,8 @@ mod send_timeout_watchdog_tests {
     #[epics_macros_rs::epics_test]
     async fn only_the_transition_requests_a_probe() {
         let (mut c, _server_end) = Circuit::start(idle());
-        settle().await;
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         assert_eq!(c.probes(), 1, "the transition requests one probe");
         let first = c.io.watchdog_delay().expect("on the echo window");
 
@@ -9345,7 +9491,7 @@ mod send_timeout_watchdog_tests {
         // not-a-wait: the gap a restarted echo window would give back.
         epics_base_rs::runtime::task::sleep(gap).await;
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         assert_eq!(c.probes(), 0, "a second send timeout requests none");
         let left = c.io.watchdog_delay().expect("still on the echo window");
         assert!(
@@ -9353,14 +9499,12 @@ mod send_timeout_watchdog_tests {
             "nor restarts the echo window: {left:?} left, {first:?} {gap:?} earlier"
         );
 
-        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
-        while c.io.watchdog_delay().is_some() {
-            assert!(
-                std::time::Instant::now() < give_up,
-                "the echo timeout cancels it"
-            );
-            settle().await;
-        }
+        until_fact(
+            "the echo timeout cancels it",
+            || c.io.watchdog_delay(),
+            Option::is_none,
+        )
+        .await;
         assert_eq!(c.probes(), 0, "and requests no probe: no transition");
         assert!(c.gate.is_unresponsive());
     }
@@ -9389,16 +9533,13 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo");
-        settle().await;
-        assert!(
-            !c.gate.is_unresponsive(),
-            "the probe's answer ends the episode"
-        );
+        c.answered("the probe's answer ends the episode").await;
+        assert!(!c.gate.is_unresponsive());
         assert_eq!(c.probes(), 1, "the transition requests its probe");
 
         let late = held.try_recv().expect("the stall's notice");
         c.notice_tx.send(late).expect("notice inbox open");
-        settle().await;
+        c.notices_handled().await;
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d <= idle),
@@ -9407,7 +9548,7 @@ mod send_timeout_watchdog_tests {
         assert_eq!(c.probes(), 0, "and requests no probe");
 
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d > idle && d <= echo),
@@ -9424,18 +9565,15 @@ mod send_timeout_watchdog_tests {
     async fn an_echo_read_before_the_send_timeout_notice_answers_its_probe() {
         use tokio::io::AsyncWriteExt;
         let (mut c, mut server_end) = Circuit::start(idle());
-        settle().await;
         let (held_tx, _held) = mpsc::unbounded_channel();
         c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
         server_end
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo");
-        settle().await;
-        assert!(
-            !c.gate.is_unresponsive(),
-            "the answer ends the send timeout's episode"
-        );
+        c.answered("the answer ends the send timeout's episode")
+            .await;
+        assert!(!c.gate.is_unresponsive());
         assert_eq!(c.probes(), 1, "the transition requests its probe");
     }
 
@@ -9449,20 +9587,17 @@ mod send_timeout_watchdog_tests {
         let idle = Duration::from_secs(1);
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let (mut c, _server_end) = Circuit::start(idle);
-        settle().await;
         let (held_tx, mut held) = mpsc::unbounded_channel();
         c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
-        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
-        while c.io.watchdog_delay().is_some_and(|d| d <= idle) {
-            assert!(
-                std::time::Instant::now() < give_up,
-                "the idle deadline expires"
-            );
-            settle().await;
-        }
+        until_fact(
+            "the idle deadline expires onto the echo window",
+            || c.io.watchdog_delay(),
+            |left| left.is_some_and(|d| d > idle),
+        )
+        .await;
         let late = held.try_recv().expect("the stall's notice");
         c.notice_tx.send(late).expect("notice inbox open");
-        settle().await;
+        c.notices_handled().await;
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d > idle && d <= echo),
@@ -9487,7 +9622,8 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
             .await
             .expect("write version");
-        settle().await;
+        c.read_through(&mut server_end, "the VERSION frame is read", |_| false)
+            .await;
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d > idle && d <= probing),
@@ -9502,9 +9638,8 @@ mod send_timeout_watchdog_tests {
     async fn a_non_echo_frame_does_not_end_a_send_stall_episode() {
         use tokio::io::AsyncWriteExt;
         let (mut c, mut server_end) = Circuit::start(idle());
-        settle().await;
         c.send_timeout();
-        settle().await;
+        c.notices_handled().await;
         assert_eq!(c.probes(), 1, "the transition probes");
         let probing = c.io.watchdog_delay().expect("on the echo window");
 
@@ -9512,11 +9647,13 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_VERSION).to_bytes())
             .await
             .expect("write version");
-        settle().await;
-        assert!(
-            c.gate.is_unresponsive(),
-            "a non-ECHO frame must leave the circuit unresponsive"
-        );
+        c.read_through(
+            &mut server_end,
+            "a non-ECHO frame must leave the circuit unresponsive",
+            |s| matches!(s, Seen::Responsive),
+        )
+        .await;
+        assert!(c.gate.is_unresponsive());
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d <= probing),
@@ -9550,11 +9687,13 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo");
-        settle().await;
-        assert!(
-            c.gate.is_unresponsive(),
-            "a late answer must leave the circuit unresponsive"
-        );
+        c.read_through(
+            &mut server_end,
+            "a late answer must leave the circuit unresponsive",
+            |s| matches!(s, Seen::Responsive),
+        )
+        .await;
+        assert!(c.gate.is_unresponsive());
         assert_eq!(c.probes(), 1, "and send another probe");
         let left = c.io.watchdog_delay();
         assert!(
@@ -9566,11 +9705,8 @@ mod send_timeout_watchdog_tests {
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
             .await
             .expect("write echo");
-        settle().await;
-        assert!(
-            !c.gate.is_unresponsive(),
-            "that probe's answer ends the episode"
-        );
+        c.answered("that probe's answer ends the episode").await;
+        assert!(!c.gate.is_unresponsive());
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d > echo),
@@ -9658,8 +9794,7 @@ mod send_timeout_watchdog_tests {
         );
         // The probe has left behind the put, and it goes unanswered.
         let reported =
-            epics_base_rs::runtime::task::timeout(echo + Duration::from_secs(1), event_rx.recv())
-                .await;
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await;
         assert!(
             matches!(
                 reported,

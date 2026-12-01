@@ -7690,7 +7690,100 @@ mod review_race_tests {
         snapshots: ChannelSnapshots,
         raised: Arc<parking_lot::Mutex<Vec<u32>>>,
         search_rx: mpsc::UnboundedReceiver<SearchRequest>,
+        probed: mpsc::UnboundedReceiver<()>,
+        read_past: std::collections::VecDeque<TransportCommand>,
         _coordinator: Box<dyn std::any::Any>,
+    }
+
+    const PROBE: u32 = 0xBA77_1E00;
+    const PROBE_PV: &str = "RIG:PROBE";
+
+    /// A command the coordinator sent; `TransportCommand` has no `Debug`.
+    struct Sent(TransportCommand);
+
+    impl std::fmt::Debug for Sent {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::mem::discriminant(&self.0).fmt(f)
+        }
+    }
+
+    impl Rig {
+        /// The coordinator takes each input to its end before the next, so
+        /// its answers to probes sent behind the test's `found_tx` and
+        /// `event_tx` sends come after everything those sends caused.
+        async fn settle(&mut self) {
+            self.found_tx
+                .send(SearchResponse::MultiplyDefined {
+                    pv_name: PROBE_PV.into(),
+                    prev_addr: addr(),
+                    new_addr: addr(),
+                })
+                .unwrap();
+            self.event_tx
+                .send(channel_created(PROBE, &types::CircuitIo::new(), PROBE))
+                .unwrap();
+            assert!(
+                matches!(
+                    epics_base_rs::runtime::task::timeout(
+                        fact_budget::FACT_BUDGET,
+                        self.probed.recv()
+                    )
+                    .await,
+                    Ok(Some(()))
+                ),
+                "the coordinator never answered the search-side probe"
+            );
+            self.cleared().await;
+        }
+
+        /// A reader posts its frames in stream order, so a create reply
+        /// written behind `server`'s frames is answered after them.
+        async fn settle_reader(&mut self, server: &mut tokio::io::DuplexStream) {
+            use tokio::io::AsyncWriteExt;
+            server
+                .write_all(&transport::versioned_create_reply(PROBE))
+                .await
+                .unwrap();
+            self.cleared().await;
+        }
+
+        /// Read the commands up to the probe's `ClearChannel`, keeping the
+        /// ones before it for the test.
+        async fn cleared(&mut self) {
+            let answer =
+                |s: &Sent| matches!(s.0, TransportCommand::ClearChannel { cid: PROBE, .. });
+            let commands = &mut self.commands;
+            let seen = fact_budget::barrier::until_async(
+                "the coordinator answers its probe",
+                |_: &Sent| false,
+                answer,
+                async |remaining| {
+                    epics_base_rs::runtime::task::timeout(remaining, commands.recv())
+                        .await
+                        .ok()?
+                        .map(Sent)
+                },
+            )
+            .await;
+            self.read_past
+                .extend(seen.into_iter().filter(|s| !answer(s)).map(|s| s.0));
+        }
+
+        async fn command(&mut self) -> Option<TransportCommand> {
+            if let Some(sent) = self.read_past.pop_front() {
+                return Some(sent);
+            }
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, self.commands.recv())
+                .await
+                .ok()
+                .flatten()
+        }
+
+        fn try_command(&mut self) -> Option<TransportCommand> {
+            self.read_past
+                .pop_front()
+                .or_else(|| self.commands.try_recv().ok())
+        }
     }
 
     fn rig() -> Rig {
@@ -7702,8 +7795,19 @@ mod review_race_tests {
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
         let raised: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::default();
         let sink = raised.clone();
+        let (probed_tx, probed) = mpsc::unbounded_channel();
         let slot: types::CaExceptionSlot = Arc::new(parking_lot::RwLock::new(Some(Arc::new(
-            move |exc: &types::CaException| sink.lock().push(exc.status.unwrap_or(0)),
+            move |exc: &types::CaException| {
+                if exc
+                    .pv_name
+                    .as_ref()
+                    .is_some_and(|n| n.as_bytes() == PROBE_PV.as_bytes())
+                {
+                    let _ = probed_tx.send(());
+                } else {
+                    sink.lock().push(exc.status.unwrap_or(0));
+                }
+            },
         ))));
         #[cfg(ca_beacon_monitor)]
         let (beacon_ctrl_tx, beacon_ctrl_rx) = mpsc::unbounded_channel();
@@ -7734,13 +7838,19 @@ mod review_race_tests {
             snapshots,
             raised,
             search_rx,
+            probed,
+            read_past: Default::default(),
             _coordinator: Box::new(coordinator),
         }
     }
 
     fn created(io: &Arc<CircuitIo>, sid: u32) -> TransportEvent {
+        channel_created(1, io, sid)
+    }
+
+    fn channel_created(cid: u32, io: &Arc<CircuitIo>, sid: u32) -> TransportEvent {
         TransportEvent::ChannelCreated(Box::new(types::ChannelCreated {
-            cid: 1,
+            cid,
             sid: Some(sid),
             native_type: DbFieldType::Double,
             element_count: 1,
@@ -7764,13 +7874,6 @@ mod review_race_tests {
         }
     }
 
-    async fn settle() {
-        for _ in 0..64 {
-            epics_base_rs::runtime::task::yield_now().await;
-        }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
-    }
-
     async fn register_and_find(r: &mut Rig) {
         let (conn_tx, _conn_rx) = state::ConnEvents::new(16);
         std::mem::forget(_conn_rx);
@@ -7790,7 +7893,7 @@ mod review_race_tests {
             })
             .unwrap();
         assert!(matches!(
-            r.commands.recv().await,
+            r.command().await,
             Some(TransportCommand::CreateChannel { cid: 1, .. })
         ));
     }
@@ -7806,7 +7909,7 @@ mod review_race_tests {
         let b = types::CircuitIo::new();
         r.event_tx.send(closed(&a)).unwrap();
         r.event_tx.send(created(&b, 9)).unwrap();
-        settle().await;
+        r.settle().await;
         assert!(
             r.snapshots
                 .get(&1)
@@ -7815,7 +7918,7 @@ mod review_race_tests {
         );
         r.raised.lock().clear();
         r.event_tx.send(closed(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(
             r.raised.lock().clone(),
             vec![crate::protocol::ECA_DISCONN],
@@ -7832,7 +7935,7 @@ mod review_race_tests {
         register_and_find(&mut r).await;
         let a = types::CircuitIo::new();
         r.event_tx.send(closed(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         // The reconnect search A's close scheduled answers before B's
         // CREATE_CHAN reply does.
         r.found_tx
@@ -7842,9 +7945,9 @@ mod review_race_tests {
                 set_up: types::ReplySetUp::CURRENT,
             })
             .unwrap();
-        settle().await;
+        r.settle().await;
         let mut creates = 0;
-        while let Ok(cmd) = r.commands.try_recv() {
+        while let Some(cmd) = r.try_command() {
             if matches!(cmd, TransportCommand::CreateChannel { cid: 1, .. }) {
                 creates += 1;
             }
@@ -7879,13 +7982,13 @@ mod review_race_tests {
             })
             .unwrap();
         assert!(matches!(
-            r.commands.recv().await,
+            r.command().await,
             Some(TransportCommand::CreateChannel { cid: 1, .. })
         ));
         while conn_rx.try_recv().is_ok() {}
         let a = types::CircuitIo::new();
         r.event_tx.send(closed(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         let mut heard = Vec::new();
         while let Ok(ev) = conn_rx.try_recv() {
             heard.push(format!("{ev:?}"));
@@ -7935,7 +8038,7 @@ mod review_race_tests {
             })
             .unwrap();
         assert!(matches!(
-            r.commands.recv().await,
+            r.command().await,
             Some(TransportCommand::CreateChannel { cid: 1, .. })
         ));
     }
@@ -7980,7 +8083,7 @@ mod review_race_tests {
         let b = types::CircuitIo::new();
         r.event_tx.send(queued(&b)).unwrap();
         r.event_tx.send(closed(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
         assert_eq!(heard(&mut conn_rx), vec![]);
         assert_eq!(searches(&mut r), (1, 0));
@@ -7997,7 +8100,7 @@ mod review_race_tests {
         let a = types::CircuitIo::new();
         r.event_tx.send(closed(&a)).unwrap();
         r.event_tx.send(queued(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         assert!(
             r.raised.lock().is_empty(),
             "A carried nothing when it closed"
@@ -8018,7 +8121,7 @@ mod review_race_tests {
         r.event_tx.send(queued(&a)).unwrap();
         r.event_tx.send(closed(&a)).unwrap();
         r.event_tx.send(failed(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(r.raised.lock().clone(), vec![crate::protocol::ECA_DISCONN]);
         assert_eq!(heard(&mut conn_rx), vec![]);
         assert_eq!(searches(&mut r), (1, 1));
@@ -8045,12 +8148,12 @@ mod review_race_tests {
             })
             .unwrap();
         r.event_tx.send(created(&a, 5)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), vec![]);
         assert_eq!(searches(&mut r), (0, 1));
         assert!(r.snapshots.get(&1).is_none(), "connected on A");
         r.event_tx.send(created(&b, 9)).unwrap();
-        settle().await;
+        r.settle().await;
         assert!(
             r.snapshots
                 .get(&1)
@@ -8071,12 +8174,12 @@ mod review_race_tests {
         let mut conn_rx = register_found(r).await;
         let (a, b) = (types::CircuitIo::new(), types::CircuitIo::new());
         r.event_tx.send(created(&a, 5)).unwrap();
-        settle().await;
+        r.settle().await;
         r.event_tx.send(closed(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         find_again(r).await;
         r.event_tx.send(created(&b, 9)).unwrap();
-        settle().await;
+        r.settle().await;
         assert!(
             r.snapshots
                 .get(&1)
@@ -8136,7 +8239,7 @@ mod review_race_tests {
         let mut r = rig();
         let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
         r.event_tx.send(unresponsive(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(
             r.raised.lock().clone(),
             Vec::<u32>::new(),
@@ -8144,7 +8247,7 @@ mod review_race_tests {
         );
         assert_eq!(heard(&mut conn_rx), vec![]);
         r.event_tx.send(unresponsive(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(
             r.raised.lock().clone(),
             vec![crate::protocol::ECA_UNRESPTMO]
@@ -8159,17 +8262,17 @@ mod review_race_tests {
         let mut r = rig();
         let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
         r.event_tx.send(unresponsive(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), DOWN);
         r.event_tx.send(responsive(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(
             heard(&mut conn_rx),
             vec![],
             "A's recovery reconnected the channel stalled on B"
         );
         r.event_tx.send(responsive(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert!(heard(&mut conn_rx).contains(&ConnectionEvent::Connected));
     }
 
@@ -8180,11 +8283,11 @@ mod review_race_tests {
         let mut r = rig();
         let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
         r.event_tx.send(server_disconnect(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), vec![], "A retired the channel on B");
         assert_eq!(searches(&mut r), (0, 0));
         r.event_tx.send(server_disconnect(&b)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), DOWN);
         assert_eq!(searches(&mut r), (1, 0));
     }
@@ -8196,10 +8299,10 @@ mod review_race_tests {
         let mut r = rig();
         let (mut conn_rx, a, b) = connected_on_b_after_a(&mut r).await;
         r.event_tx.send(rights(&a, 0)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), vec![], "A set the rights on B");
         r.event_tx.send(rights(&b, 0)).unwrap();
-        settle().await;
+        r.settle().await;
         assert_eq!(heard(&mut conn_rx), DOWN[1..]);
     }
 
@@ -8208,7 +8311,7 @@ mod review_race_tests {
 
     /// The circuit the next `Subscribe` command rides, for `subid`.
     async fn subscribed_on(r: &mut Rig, subid: u32) -> Arc<CircuitIo> {
-        match r.commands.recv().await {
+        match r.command().await {
             Some(TransportCommand::Subscribe {
                 subid: sent,
                 circuit,
@@ -8223,7 +8326,7 @@ mod review_race_tests {
         register_found(r).await;
         let a = types::CircuitIo::new();
         r.event_tx.send(created(&a, 5)).unwrap();
-        settle().await;
+        r.settle().await;
         let updates = Updates::default();
         let sink = updates.clone();
         let (reply, subid) = oneshot::channel();
@@ -8267,7 +8370,28 @@ mod review_race_tests {
             r.event_tx.clone(),
             transport::monitor_frame(subid, status, value),
         );
-        settle().await;
+        let search_rx = &mut r.search_rx;
+        let rescheduled = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while let Some(req) = search_rx.recv().await {
+                if matches!(
+                    req,
+                    SearchRequest::Schedule {
+                        cid: 1,
+                        reason: SearchReason::Reconnect,
+                        ..
+                    }
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(rescheduled, Ok(true)),
+            "A's close never reached the channel"
+        );
+        r.settle().await;
         find_again(r).await;
         let b = types::CircuitIo::new();
         r.event_tx.send(created(&b, 9)).unwrap();
@@ -8275,7 +8399,7 @@ mod review_race_tests {
             Arc::ptr_eq(&subscribed_on(r, subid).await, &b),
             "re-created on B"
         );
-        settle().await;
+        r.settle().await;
         (updates, subid, b)
     }
 
@@ -8293,7 +8417,7 @@ mod review_race_tests {
         on_b.write_all(&transport::monitor_frame(subid, ECA_NORMAL, 2.0))
             .await
             .unwrap();
-        settle().await;
+        r.settle_reader(&mut on_b).await;
         assert_eq!(
             updates.lock().clone(),
             [
@@ -8317,7 +8441,7 @@ mod review_race_tests {
         on_b.write_all(&transport::monitor_frame(subid, ECA_NORDACCESS, 0.0))
             .await
             .unwrap();
-        settle().await;
+        r.settle_reader(&mut on_b).await;
         let denied = format!("{:?}", CaError::ServerError(ECA_NORDACCESS));
         assert_eq!(
             updates.lock().clone(),
@@ -8342,13 +8466,13 @@ mod review_race_tests {
         let (updates, subid, a) = subscribed_on_a(&mut r).await;
         r.event_tx.send(unresponsive(&a)).unwrap();
         r.event_tx.send(responsive(&a)).unwrap();
-        settle().await;
+        r.settle().await;
         updates.lock().clear();
         let (mut on_a, _a) = transport::spawn_reader(a, r.event_tx.clone());
         on_a.write_all(&transport::monitor_frame(subid, ECA_NORMAL, 3.0))
             .await
             .unwrap();
-        settle().await;
+        r.settle_reader(&mut on_a).await;
         assert_eq!(updates.lock().clone(), ["Double(3.0)"]);
     }
 }

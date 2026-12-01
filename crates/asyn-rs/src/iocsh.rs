@@ -2974,9 +2974,13 @@ mod tests {
     /// clamped it to 0 and wrote that.
     #[test]
     fn iocsh_set_trace_io_truncate_size_refuses_a_negative_size() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = fresh_mgr_with_multi_device_port("trunc_neg_port", 8);
         let trace = mgr.trace_manager().clone();
         let out = shell_output(
+            &own,
             mgr,
             &[
                 "asynSetTraceIOTruncateSize trunc_neg_port -1 40",
@@ -3254,6 +3258,9 @@ mod tests {
     /// port (:569-572).
     #[test]
     fn wait_connect_reports_through_the_trace() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = Arc::new(PortManager::new());
         let cfg = RuntimeConfig {
             auto_connect: false,
@@ -3283,6 +3290,7 @@ mod tests {
         port_trace.set_trace_mask(Some("wc2_never"), TraceMask::ERROR | TraceMask::FLOW);
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynWaitConnect("wc2_nosuch", 0.05)"#,
@@ -3827,9 +3835,22 @@ mod tests {
         );
     }
 
+    /// The command table is the process's, as C's `iocshRegister` table is, so
+    /// binding the asyn commands there to a test's own manager rebinds them
+    /// under every other shell test. Only a test rerun in a process of its own
+    /// holds this.
+    struct OwnProcess(());
+
+    impl OwnProcess {
+        /// `None` in the parent, once the child passed. Call it first.
+        fn rerun() -> Option<Self> {
+            (!own_process::rerun_with_env::<&str>(&[])).then_some(Self(()))
+        }
+    }
+
     /// Run `lines` through a real iocsh carrying the asyn commands on `mgr`,
     /// returning what they printed to stdout.
-    fn shell_output(mgr: Arc<PortManager>, lines: &[&str]) -> String {
+    fn shell_output(_own: &OwnProcess, mgr: Arc<PortManager>, lines: &[&str]) -> String {
         let ctx = make_ctx();
         let shell =
             epics_base_rs::server::iocsh::IocShell::new(ctx.db().clone(), ctx.bridge().clone());
@@ -3862,6 +3883,9 @@ mod tests {
     /// findInterface (:74-89).
     #[test]
     fn option_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct OptPort {
             base: PortDriverBase,
         }
@@ -3926,6 +3950,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynSetOption("opt_port", 0, "parity")"#,
@@ -3962,6 +3987,9 @@ mod tests {
     /// noProcessEos takes no terminator (mythen's `IP_M1K`).
     #[test]
     fn eos_shell_failures_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct NoEosPort {
             base: PortDriverBase,
         }
@@ -3989,6 +4017,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetSetOutputEos("eos_refusing", 0, "\r")"#,
@@ -4011,9 +4040,13 @@ mod tests {
     /// C's `eos[10]` are refused with C's lines.
     #[test]
     fn eos_argument_failures_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         let mgr = Arc::new(PortManager::new());
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetSetInputEos("eosarg_nosuch", 0)"#,
@@ -4035,6 +4068,9 @@ mod tests {
     /// output terminator (:366-391).
     #[test]
     fn get_eos_without_a_layer_prints_the_fail_stub() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct NoEosPort {
             base: PortDriverBase,
         }
@@ -4058,6 +4094,7 @@ mod tests {
         }
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynOctetGetInputEos("geos_none", 0)"#,
@@ -4082,6 +4119,9 @@ mod tests {
     /// file (:866-881).
     #[test]
     fn trace_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct TrPort {
             base: PortDriverBase,
         }
@@ -4102,6 +4142,7 @@ mod tests {
         )
         .unwrap();
         let out = shell_output(
+            &own,
             mgr.clone(),
             &[
                 r#"asynSetTraceMask("tr_nosuch", -1, "ERROR")"#,
@@ -4155,6 +4196,9 @@ mod tests {
     /// :1291; asynManager.c:1331-1343) and the call's own the same way (:962).
     #[test]
     fn enable_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct EnPort {
             base: PortDriverBase,
         }
@@ -4174,6 +4218,7 @@ mod tests {
         mgr.shutdown_port("en_dead").unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynEnable("en_nosuch", 0, 1)"#,
@@ -4202,6 +4247,9 @@ mod tests {
     /// (asynShellCommands.c:1324-1342, asynManager.c:2268-2278).
     #[test]
     fn shutdown_port_shell_command_prints_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct SdPort {
             base: PortDriverBase,
         }
@@ -4227,6 +4275,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynShutdownPort("sd_nosuch")"#,
@@ -4249,6 +4298,9 @@ mod tests {
     /// (asynShellCommands.c:1187-1201, :1210-1219).
     #[test]
     fn time_stamp_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         struct TsPort {
             base: PortDriverBase,
         }
@@ -4313,6 +4365,7 @@ mod tests {
         );
         assert_eq!(
             shell_output(
+                &own,
                 mgr,
                 &[
                     r#"asynShutdownPort("tss_gone")"#,
@@ -6101,6 +6154,9 @@ mod tests {
     /// read's eomReason and escaped data, and each refusal's line.
     #[test]
     fn octet_device_shell_commands_print_cs_lines() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         use crate::interpose::EomReason;
         use std::collections::VecDeque;
 
@@ -6149,6 +6205,7 @@ mod tests {
         .unwrap();
 
         let out = shell_output(
+            &own,
             mgr,
             &[
                 "asynOctetWrite od_dev ab",
@@ -6184,6 +6241,9 @@ mod tests {
     /// read that delivered bytes before it timed out reports them in `ninp=`.
     #[test]
     fn a_failed_octet_read_reports_the_bytes_it_delivered() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
         use crate::interpose::{EomReason, OctetReadResult};
         use crate::trace::TraceFile;
 
@@ -6228,6 +6288,7 @@ mod tests {
         trace.set_trace_file(Some(port), TraceFile::File(file.clone()));
         trace.set_device_trace_file(port, 0, TraceFile::File(file));
         shell_output(
+            &own,
             mgr,
             &[
                 &format!("asynOctetConnect cut_dev {port}"),

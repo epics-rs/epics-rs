@@ -2500,7 +2500,7 @@ pub struct OwnFrame<'a> {
     common: &'a CommonFields,
     pact: &'a std::sync::atomic::AtomicBool,
     cold: &'a super::record_instance::RecordCold,
-    link_slots: &'a super::record_instance::LinkSlots,
+    links: super::record_instance::RecordLinks<'a>,
     dpvt: &'a crate::server::device_support::Dpvt,
 }
 
@@ -2510,7 +2510,7 @@ impl<'a> OwnFrame<'a> {
         common: &'a CommonFields,
         pact: &'a std::sync::atomic::AtomicBool,
         cold: &'a super::record_instance::RecordCold,
-        link_slots: &'a super::record_instance::LinkSlots,
+        links: super::record_instance::RecordLinks<'a>,
         dpvt: &'a crate::server::device_support::Dpvt,
     ) -> Self {
         Self {
@@ -2518,7 +2518,7 @@ impl<'a> OwnFrame<'a> {
             common,
             pact,
             cold,
-            link_slots,
+            links,
             dpvt,
         }
     }
@@ -2529,9 +2529,9 @@ impl<'a> OwnFrame<'a> {
     }
 
     /// The link the record stores in `field`, when `field` is one of its
-    /// type's links.
+    /// links.
     pub(crate) fn link(self, field: &str) -> Option<&'a std::sync::Arc<super::ParsedLink>> {
-        self.link_slots.parse_of(field)
+        self.links.stored(field)
     }
 
     /// The record this frame is lent for, whose code is `record`.
@@ -2574,8 +2574,8 @@ impl<'a> OwnRecord<'a> {
         self.frame.cold
     }
 
-    pub(crate) fn link_slots(self) -> &'a super::record_instance::LinkSlots {
-        self.frame.link_slots
+    pub(crate) fn record_links(self) -> super::record_instance::RecordLinks<'a> {
+        self.frame.links
     }
 
     pub(crate) fn dpvt(self) -> &'a crate::server::device_support::Dpvt {

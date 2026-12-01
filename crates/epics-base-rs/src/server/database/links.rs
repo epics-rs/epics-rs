@@ -1210,17 +1210,20 @@ fn link_source_render(
     reader: Option<HeldReaderAt<'_, '_>>,
 ) -> crate::server::record::record_instance::SourceRender {
     let mut resolved = std::collections::HashMap::new();
-    if let Some(link_field) = instance.link_backed_metadata_field_of(field) {
+    if let Some((link_field, Some(link))) =
+        crate::server::record::record_instance::FieldReader::Held(instance).link_backing(field)
+    {
         // Resolved under the read's hold, as C's `dbGetPrecision` runs inside
         // `dbGet` under the lock set (`dbDbLink.c:252-256`): the backing
         // link's target is in that set. `Served` neither waits nor reads a
         // record this thread holds for writing, which answers as an
         // unresolved link, save the reader, read through its own view.
         let own = reader.map(|(cell, reader)| (cell, reader.own()));
-        let meta = instance.stored_link_shared(&link_field).and_then(|link| {
-            db.link_metadata_through(link, &mut HashSet::new(), super::ReadPolicy::Served { own })
-        });
-        if let Some(meta) = meta {
+        if let Some(meta) = db.link_metadata_through(
+            &link,
+            &mut HashSet::new(),
+            super::ReadPolicy::Served { own },
+        ) {
             resolved.insert(link_field, meta);
         }
     }

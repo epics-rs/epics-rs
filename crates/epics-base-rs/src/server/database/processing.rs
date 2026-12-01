@@ -2589,15 +2589,10 @@ impl InputLinkTexts {
                 }
                 instance.cached_multi_input(slot, field)
             }
-            None => match instance.declared_record_link(field) {
-                Some(link) => (!matches!(**link, crate::server::record::ParsedLink::None))
-                    .then(|| link.clone()),
-                // A dbCommon link (calcout's OUT) has its own cache, not a slot.
-                None => instance
-                    .stored_link_shared(field)
-                    .filter(|link| !matches!(***link, crate::server::record::ParsedLink::None))
-                    .map(Arc::clone),
-            },
+            None => instance
+                .stored_link_shared(field)
+                .filter(|link| !matches!(***link, crate::server::record::ParsedLink::None))
+                .map(Arc::clone),
         }
     }
 }
@@ -3025,7 +3020,7 @@ impl PvDatabase {
         let entry = ParsedInputLink::validated(
             inputs,
             &*reader.record,
-            reader.link_slots,
+            reader.links.slots(),
             cache_slot,
             declared,
             generation,

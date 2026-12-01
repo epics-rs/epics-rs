@@ -6603,7 +6603,7 @@ impl crate::server::record::OwnRecord<'_> {
         Some(reader_sees(
             record,
             self.common(),
-            self.link_slots(),
+            self.record_links().slots(),
             self.dpvt(),
             desc,
             value,
@@ -6743,6 +6743,69 @@ fn own_field_snapshot(
     Some(snap)
 }
 
+/// A record's own link fields as its instance keeps them: the slots of the
+/// links its type declares, then the caches of the `dbCommon` links it does
+/// not slot. The record read under its lock and the record read from inside
+/// itself both answer from this view, so they name the same links.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordLinks<'a> {
+    slots: &'a LinkSlots,
+    inp: &'a LinkCache,
+    out: &'a OutLinkCache,
+    tsel: &'a LinkCache,
+    sdis: &'a LinkCache,
+    flnk: &'a LinkCache,
+}
+
+/// [`RecordLinks`] of an instance, borrowing only its link fields, so a
+/// split that lends the record mutably can lend them beside it.
+macro_rules! record_links {
+    ($inst:expr) => {
+        RecordLinks {
+            slots: &$inst.link_slots,
+            inp: &$inst.parsed_inp,
+            out: &$inst.parsed_out,
+            tsel: &$inst.parsed_tsel,
+            sdis: &$inst.parsed_sdis,
+            flnk: &$inst.parsed_flnk,
+        }
+    };
+}
+
+impl<'a> RecordLinks<'a> {
+    pub(crate) fn slots(self) -> &'a LinkSlots {
+        self.slots
+    }
+
+    /// The link stored in `field`; `None` for a field that is not one of
+    /// the record's links.
+    pub(crate) fn stored(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
+        if let Some(link) = self.slots.parse_of(field) {
+            return Some(link);
+        }
+        match field {
+            "INP" => Some(self.inp.shared()),
+            "OUT" => Some(self.out.shared()),
+            "TSEL" => Some(self.tsel.shared()),
+            "SDIS" => Some(self.sdis.shared()),
+            "FLNK" => Some(self.flnk.shared()),
+            _ => None,
+        }
+    }
+
+    /// The link field `record`'s rset answers `field`'s metadata from (C
+    /// `get_linkNumber`), and the link stored there.
+    pub(crate) fn metadata_link(
+        self,
+        record: &dyn Record,
+        field: &str,
+    ) -> Option<(String, Option<&'a Arc<ParsedLink>>)> {
+        let link_field = record.link_backed_metadata_field(&upper_field(field))?;
+        let link = self.stored(&link_field);
+        Some((link_field, link))
+    }
+}
+
 /// A record its cycle holds for writing, split from its link caches
 /// ([`RecordInstance::split_reader`]) so that a read through one of them
 /// can reach the record back: C's `dbScanLock` re-enters the lock set the
@@ -6751,7 +6814,7 @@ fn own_field_snapshot(
 pub(crate) struct HeldReader<'a> {
     pub(crate) record: &'a mut dyn Record,
     pub(crate) common: &'a mut CommonFields,
-    pub(crate) link_slots: &'a LinkSlots,
+    pub(crate) links: RecordLinks<'a>,
     name: &'a crate::types::RecordName,
     pact: &'a AtomicBool,
     cold: &'a RecordCold,
@@ -6765,7 +6828,7 @@ impl HeldReader<'_> {
             self.common,
             self.pact,
             self.cold,
-            self.link_slots,
+            self.links,
             self.dpvt,
         )
         .of(&*self.record)
@@ -6785,20 +6848,12 @@ impl FieldReader<'_> {
     /// The link field behind `field`'s metadata, with the link it stores;
     /// `None` when no link backs `field`.
     pub(crate) fn link_backing(self, field: &str) -> Option<(String, Option<Arc<ParsedLink>>)> {
-        match self {
-            Self::Held(inst) => {
-                let link_field = inst.link_backed_metadata_field_of(field)?;
-                let link = inst.stored_link_shared(&link_field).cloned();
-                Some((link_field, link))
-            }
-            Self::Own(own, _) => {
-                let link_field = own
-                    .record()
-                    .link_backed_metadata_field(&upper_field(field))?;
-                let link = own.link_slots().parse_of(&link_field).cloned();
-                Some((link_field, link))
-            }
-        }
+        let (record, links) = match self {
+            Self::Held(inst) => (&*inst.record, inst.record_links()),
+            Self::Own(own, _) => (own.record(), own.record_links()),
+        };
+        let (link_field, link) = links.metadata_link(record, field)?;
+        Some((link_field, link.cloned()))
     }
 
     /// [`RecordInstance::channel_snapshot_for_field`].
@@ -7110,8 +7165,8 @@ impl RecordInstance {
 
     /// The link fields whose target metadata this record's rset serves — the
     /// work list [`PvDatabase::resolve_link_backed_metadata`] resolves for a
-    /// batch post, and the set `Self::link_backed_metadata_field_of` answers
-    /// one field out of.
+    /// batch post, and the set [`RecordLinks::metadata_link`] answers one
+    /// field out of.
     ///
     /// [`PvDatabase::resolve_link_backed_metadata`]: crate::server::database::PvDatabase
     pub fn link_backed_metadata_links(&self) -> &[String] {
@@ -7185,7 +7240,7 @@ impl RecordInstance {
             &self.common,
             &self.pact,
             &self.cold,
-            &self.link_slots,
+            record_links!(self),
             &self.dpvt,
         );
         (&mut *self.record, own)
@@ -7203,7 +7258,7 @@ impl RecordInstance {
         let reader = HeldReader {
             record: &mut *self.record,
             common: &mut self.common,
-            link_slots: &self.link_slots,
+            links: record_links!(self),
             name: &self.name,
             pact: &self.pact,
             cold: &self.cold,
@@ -8015,25 +8070,11 @@ impl RecordInstance {
     /// [`Self::stored_link`] as the shared parse, which an output write
     /// keeps past a swap of the field.
     pub(crate) fn stored_link_shared(&self, field: &str) -> Option<&Arc<ParsedLink>> {
-        if let Some(link) = self.declared_record_link(field) {
-            return Some(link);
-        }
-        match field {
-            "INP" => Some(self.parsed_inp.shared()),
-            "OUT" => Some(self.parsed_out.shared()),
-            "TSEL" => Some(self.parsed_tsel.shared()),
-            "SDIS" => Some(self.parsed_sdis.shared()),
-            "FLNK" => Some(self.parsed_flnk.shared()),
-            _ => None,
-        }
+        self.record_links().stored(field)
     }
 
-    /// [`Self::record_link`] for a field the type may not declare: `None`
-    /// when it is not one of this type's links.
-    pub(crate) fn declared_record_link(&self, field: &str) -> Option<&Arc<ParsedLink>> {
-        self.link_slots
-            .position(field)
-            .map(|i| self.link_slots.at(i))
+    pub(crate) fn record_links(&self) -> RecordLinks<'_> {
+        record_links!(self)
     }
 
     /// Link `i` of the type's output row (fanout/seq `LNKn`, dfanout `OUTn`),
@@ -9689,7 +9730,7 @@ impl RecordInstance {
     /// rather than a seeded snapshot is what makes a caller that reached for
     /// the wrong door serve nothing instead of something stale.
     pub fn snapshot_for_field(&self, field: &str) -> Option<super::super::snapshot::Snapshot> {
-        if self.link_backed_metadata_field_of(field).is_some() {
+        if FieldReader::Held(self).link_backing(field).is_some() {
             return None;
         }
         self.snapshot_for_field_with(field, LinkBacking::none())
@@ -9707,13 +9748,6 @@ impl RecordInstance {
         // the same one the monitor path posts.
         let value = self.client_field_value(field)?;
         Some(self.finish_field_snapshot(field, value, backing))
-    }
-
-    /// Which of this record's own link fields, if any, supplies `field`'s
-    /// metadata — C's `get_linkNumber` question, asked before any lock is
-    /// dropped so `PvDatabase` knows whether it has to resolve at all.
-    pub(crate) fn link_backed_metadata_field_of(&self, field: &str) -> Option<String> {
-        self.record.link_backed_metadata_field(&upper_field(field))
     }
 
     /// The value a channel bound to `field` serves, through the `$` view
@@ -13882,6 +13916,53 @@ mod metadata_tests {
             db_link(output.sim_link(SimLink::Siol)).policy,
             crate::server::record::LinkProcessPolicy::NoProcess
         );
+    }
+
+    /// A type whose `VAL` metadata comes from `INP`, a link it does not slot.
+    struct InpMetaRecord;
+
+    impl Record for InpMetaRecord {
+        fn record_type(&self) -> &'static str {
+            "inp_meta"
+        }
+        fn get_field(&self, name: &str) -> Option<EpicsValue> {
+            (name == "VAL").then_some(EpicsValue::Double(0.0))
+        }
+        fn put_field(&mut self, name: &str, _value: EpicsValue) -> CaResult<()> {
+            Err(CaError::FieldNotFound(name.to_string()))
+        }
+        fn link_backed_metadata_field(&self, field: &str) -> Option<String> {
+            (field == "VAL").then(|| "INP".into())
+        }
+    }
+
+    /// The record read under its lock and the record read from inside itself
+    /// name the same link behind a field's metadata, whether the type slots
+    /// that link (calc's `INPA`) or the instance caches it (`INP`).
+    #[test]
+    fn both_read_paths_name_the_same_metadata_link() {
+        use crate::server::record::{LinkFieldType, parse_link_field};
+        let src = || parse_link_field("SRC.VAL", LinkFieldType::In);
+        let mut inp_meta = RecordInstance::new_boxed("IM", Box::new(InpMetaRecord));
+        assert!(inp_meta.set_link_cache("INP", src()));
+        let mut calc =
+            RecordInstance::new("C", crate::server::records::calc::CalcRecord::default());
+        assert!(calc.set_link_cache("INPA", src()));
+        for (mut inst, field, link_field) in [(inp_meta, "VAL", "INP"), (calc, "A", "INPA")] {
+            let stored = Arc::clone(inst.stored_link_shared(link_field).unwrap());
+            let held = FieldReader::Held(&inst).link_backing(field);
+            let (record, own) = inst.split_own();
+            let record = &*record;
+            let own = FieldReader::Own(own.of(record), MetaFields::of(record)).link_backing(field);
+            for (path, answer) in [("held", held), ("own", own)] {
+                let (name, link) = answer.unwrap_or_else(|| panic!("{path}: {field}"));
+                assert_eq!(name, link_field, "{path}");
+                assert!(
+                    link.is_some_and(|l| Arc::ptr_eq(&l, &stored)),
+                    "{path}: {field} names {link_field} but not its stored link"
+                );
+            }
+        }
     }
 }
 

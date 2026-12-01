@@ -93,7 +93,6 @@ async fn cnt_abort_leaves_no_delayed_reentry() {
     let server = abort_fixture().await;
 
     put_cnt(&server, 1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let armed = counter(&server).await;
     assert_eq!(
         armed, 0.0,
@@ -102,14 +101,15 @@ async fn cnt_abort_leaves_no_delayed_reentry() {
 
     // The operator changes their mind well inside DLY.
     put_cnt(&server, 0).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let aborted = counter(&server).await;
     assert_eq!(
         aborted, 1.0,
         "the abort's own process cycle fires FLNK once"
     );
 
-    // Past the cancelled deadline.
+    // absence-window: past the cancelled deadline. A cancelled timer leaves
+    // no event to put a probe behind, and re-arming DLY restarts this same
+    // callback cell, so only the deadline passing shows it never fires.
     tokio::time::sleep(DLY + Duration::from_millis(300)).await;
     assert_eq!(
         counter(&server).await,

@@ -15,7 +15,7 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
 
-use crate::fd_capture::FdCapture;
+use own_process::FdCapture;
 
 const DB: &str = r#"
 record(ai, "R:PV3") { field(INP, {pva:{pv:"T:A",pv:3}}) }

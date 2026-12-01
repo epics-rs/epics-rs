@@ -17,7 +17,7 @@ use epics_pva_rs::server::PvDatabaseSource;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
-use crate::fd_capture::FdCapture;
+use own_process::FdCapture;
 
 const REMOTE: &str = r#"
 record(ai, "SRC") { field(VAL, "3") }

@@ -16,7 +16,7 @@ use epics_base_rs::types::EpicsValue;
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
 use fact_budget::FACT_BUDGET;
 
-use crate::fd_capture::FdCapture;
+use own_process::FdCapture;
 
 const DB: &str = r#"
 record(ai, "L:INP") { field(INP, {pva:{pv:"L:NOSUCH", local:true}}) }

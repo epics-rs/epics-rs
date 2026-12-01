@@ -75,6 +75,8 @@ struct Ioc {
     _scan: ScanOwner,
 }
 
+/// The sequencer keeps one PV system per process, bound to the database of
+/// the first `seq`, so a test that boots runs in a process of its own.
 async fn boot() -> Ioc {
     let db = Arc::new(PvDatabase::new());
     let (name, port) = serve(&db).await;
@@ -187,6 +189,9 @@ impl Client {
 
 #[epics_base_rs::epics_test]
 async fn each_client_line_lands_in_the_input_and_is_answered() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot().await;
     assert_eq!(ioc.connected(), 0.0, "Disconnected at boot");
     let mut client = ioc.client().await;
@@ -214,6 +219,9 @@ async fn each_client_line_lands_in_the_input_and_is_answered() {
 
 #[epics_base_rs::epics_test]
 async fn a_client_close_disconnects_and_the_next_client_is_served() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot().await;
     let mut first = ioc.client().await;
     assert_eq!(first.ask("hello").await, "OK\r\n");

@@ -11,8 +11,10 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::broadcast;
+use epics_base_rs::runtime::sync::broadcast::error::TryRecvError;
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::client::{CaClient, ConnectionEvent};
 use epics_ca_rs::protocol::{CA_PROTO_CREATE_CHAN, CA_PROTO_READ_SYNC, CA_PROTO_SEARCH, CaHeader};
@@ -49,6 +51,7 @@ impl Mock {
         let halt = stop.clone();
         let searched = cid.clone();
         threads.push(thread::spawn(move || {
+            // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
             udp.set_read_timeout(Some(Duration::from_millis(100)))
                 .unwrap();
             let mut buf = [0u8; 4096];
@@ -126,6 +129,7 @@ fn serve(
     cid: &AtomicU32,
 ) {
     stream
+        // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
     let mut pending = Vec::new();
@@ -194,29 +198,57 @@ async fn a_minor_2_circuit_outlives_its_unanswered_probe() {
     }
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel("LEGACY:V42");
-    let connected = ch.wait_connected(Duration::from_secs(5)).await;
-    let mut events = ch.connection_events();
-    // Idle period 1 s, then two 5 s echo windows (`CA_ECHO_TIMEOUT`).
-    epics_base_rs::runtime::task::sleep(Duration::from_secs(12)).await;
-    let probes = mock.read_syncs.load(Ordering::SeqCst);
+    ch.wait_connected(fact_budget::FACT_BUDGET)
+        .await
+        .expect("the minor-2 channel connects on its CREATE_CHAN reply");
     // An unresponsive channel still answers `info`, so watch its events.
-    let mut kept = true;
-    while let Ok(event) = events.try_recv() {
-        kept &= !matches!(event, ConnectionEvent::Disconnected);
-    }
+    let mut events = ch.connection_events();
+    let mut last = 0;
+    // Each expiry either sends the next probe or marks the circuit
+    // unresponsive and stops (`tcpRecvWatchdog.cpp:54-91`), so the third
+    // READ_SYNC closes the idle period and both echo windows after it.
+    fact_budget::barrier::until_async(
+        "a minor-2 circuit's unanswered READ_SYNCs",
+        |seen: &Seen| matches!(seen, Seen::Event(ConnectionEvent::Disconnected)),
+        |seen: &Seen| matches!(seen, Seen::Probes(3..)),
+        async |remaining| next_seen(&mut events, &mock.read_syncs, &mut last, remaining).await,
+    )
+    .await;
 
     drop(ch);
     client.shutdown().await;
     mock.stop();
+}
 
-    connected.expect("the minor-2 channel connects on its CREATE_CHAN reply");
-    assert!(probes >= 1, "the client never probed the minor-2 circuit");
-    assert!(
-        kept,
-        "the minor-2 circuit was marked unresponsive when its READ_SYNC probe went unanswered"
-    );
-    // C sends a READ_SYNC at the idle expiry and each echo window after it.
-    assert!(probes >= 3, "READ_SYNC probes sent: {probes}");
+#[derive(Debug)]
+enum Seen {
+    Event(ConnectionEvent),
+    Probes(usize),
+}
+
+async fn next_seen(
+    events: &mut broadcast::Receiver<ConnectionEvent>,
+    read_syncs: &AtomicUsize,
+    last: &mut usize,
+    remaining: Duration,
+) -> Option<Seen> {
+    let deadline = Instant::now() + remaining;
+    loop {
+        let probes = read_syncs.load(Ordering::SeqCst);
+        match events.try_recv() {
+            Ok(event) => return Some(Seen::Event(event)),
+            Err(TryRecvError::Empty) => {}
+            Err(_) => return None,
+        }
+        if probes > *last {
+            *last = probes;
+            return Some(Seen::Probes(probes));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A client runs on the `EPICS_CA_CONN_TMO` its own construction read, as each
@@ -246,14 +278,14 @@ async fn a_later_client_probes_on_its_own_conn_tmo() {
         own_process::set_in_own_process("EPICS_CA_CONN_TMO", "1");
     }
     let client = CaClient::new().await.expect("CA client");
+    let created = Instant::now();
     let ch = client.create_channel("LEGACY:V42");
-    let connected = ch.wait_connected(Duration::from_secs(5)).await;
-    // The first probe is due 1 s after the claim reply; on the first client's
-    // 30 s it would be 30 s.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while mock.read_syncs.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+    let connected = ch.wait_connected(fact_budget::FACT_BUDGET).await;
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    while mock.read_syncs.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
     }
+    let first_probe = created.elapsed();
     let probes = mock.read_syncs.load(Ordering::SeqCst);
 
     drop(ch);
@@ -261,8 +293,11 @@ async fn a_later_client_probes_on_its_own_conn_tmo() {
     mock.stop();
 
     connected.expect("the minor-2 channel connects on its CREATE_CHAN reply");
+    assert!(probes >= 1, "the later client never probed");
+    // The first client's 30 s default would hold the first probe until 30 s
+    // after the claim reply, which follows `created`.
     assert!(
-        probes >= 1,
-        "the later client never probed within 10 s of EPICS_CA_CONN_TMO=1"
+        first_probe < Duration::from_secs(30),
+        "the later client first probed {first_probe:?} after creating its channel"
     );
 }

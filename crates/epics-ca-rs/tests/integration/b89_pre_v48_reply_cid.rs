@@ -7,7 +7,6 @@
 #![cfg(feature = "client-core")]
 
 use std::net::Ipv4Addr;
-use std::time::Duration;
 
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
@@ -72,7 +71,7 @@ async fn a_minor_7_search_reply_is_dialled_at_its_source() {
 
     let client = CaClient::new().await.expect("CA client");
     let _ch = client.create_channel("LEGACY:V47");
-    let dialled = tokio::time::timeout(Duration::from_secs(5), tcp.accept()).await;
+    let dialled = tokio::time::timeout(fact_budget::FACT_BUDGET, tcp.accept()).await;
     assert!(
         dialled.is_ok(),
         "the minor-7 reply's m_cid was dialled as the server address"

@@ -7,8 +7,6 @@
 #![cfg(tokio_backend)]
 #![cfg(feature = "client-core")]
 
-use std::time::Duration;
-
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
@@ -83,7 +81,7 @@ async fn a_minor_1_channel_connects_on_its_claim() {
 
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel("LEGACY:V41");
-    let connected = ch.wait_connected(Duration::from_secs(5)).await;
+    let connected = ch.wait_connected(fact_budget::FACT_BUDGET).await;
     let info = ch.info().await;
     assert!(
         connected.is_ok(),

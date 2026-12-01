@@ -6,8 +6,6 @@
 #![cfg(tokio_backend)]
 #![cfg(feature = "client-core")]
 
-use std::time::Duration;
-
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_CREATE_CHAN, CA_PROTO_SEARCH, CA_PROTO_VERSION, CaHeader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,7 +75,7 @@ async fn a_minor_3_claim_names_the_search_replys_sid() {
 
     let client = CaClient::new().await.expect("CA client");
     let _ch = client.create_channel("LEGACY:V43");
-    let claim = tokio::time::timeout(Duration::from_secs(5), async {
+    let claim = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
         let (mut stream, _) = tcp.accept().await.expect("accept the circuit");
         let mut version = CaHeader::new(CA_PROTO_VERSION);
         version.count = 3;

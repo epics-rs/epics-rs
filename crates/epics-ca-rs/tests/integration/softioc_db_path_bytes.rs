@@ -10,14 +10,14 @@
 // its backslash path is `softioc_undeclared_json_link_type`'s.
 #![cfg(all(tokio_backend, unix))]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[test]
 fn a_db_path_reaches_the_loader_unchanged() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join(r#"a\b "c" 'd' $,(e)<f>.db"#);
     std::fs::write(&db, "record(nosuchtype, \"A\") {}\n").expect("write db");
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&db)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

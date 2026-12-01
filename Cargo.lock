@@ -483,6 +483,7 @@ version = "0.35.0"
 dependencies = [
  "fact-budget",
  "named-port",
+ "own-process",
  "tempfile",
 ]
 

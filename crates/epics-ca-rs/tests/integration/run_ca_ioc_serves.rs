@@ -99,11 +99,10 @@ fn ca_env(port: u16) -> [(&'static str, String); 5] {
 
 /// [`ioc_child`] serving `db` on `port`.
 fn ioc_child_on(db: &std::path::Path, port: u16) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = own_process::command(std::env::current_exe().unwrap());
     cmd.args(["run_ca_ioc_serves::ioc_child", "--exact", "--nocapture"])
         .env(CHILD, db)
-        .envs(ca_env(port))
-        .env_remove("EPICS_CA_NAME_SERVERS");
+        .envs(ca_env(port));
     cmd
 }
 

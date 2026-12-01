@@ -19,7 +19,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ impl Ioc {
     /// `None` when the console says `port` was taken before `iocRun`: RSRV
     /// binds in iocInit.
     fn start(db: &std::path::Path, port: u16, addr_list: &str) -> Option<Ioc> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .arg("-d")
             .arg(db)
             .env("EPICS_CA_SERVER_PORT", port.to_string())

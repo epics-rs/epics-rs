@@ -35,7 +35,6 @@
 //! arriving at the probe.
 
 use std::net::UdpSocket;
-use std::process::Command;
 use std::time::Duration;
 
 /// UDP probe on an ephemeral port, with a short read timeout.
@@ -53,7 +52,7 @@ fn probe() -> (UdpSocket, u16) {
 /// Run `caget-rs` for a PV nobody serves, with `EPICS_CA_SERVER_PORT=value`,
 /// and return its stderr. The SEARCH goes to `127.0.0.1:<resolved port>`.
 fn caget_stderr(var: &str, value: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .args(["-w", "0.5", "R17-16:NO-SUCH-PV"])
         .env(var, value)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -76,7 +75,7 @@ fn drain(sock: &UdpSocket) {
 /// port decides where the SEARCH lands. Returns (stderr, search_seen).
 fn caget_search_lands_on(value: &str, probe: &UdpSocket) -> (String, bool) {
     drain(probe);
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .args(["-w", "0.5", "R17-16:NO-SUCH-PV"])
         .env("EPICS_CA_SERVER_PORT", value)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

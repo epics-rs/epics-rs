@@ -28,7 +28,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use std::time::Instant;
@@ -61,7 +61,7 @@ fn a_taken_tcp_port_makes_the_server_print_cs_five_warning_lines() {
     let port = held.local_addr().expect("bound addr").port();
 
     let mut ioc = Reaped(
-        Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .args([
                 "-S",
                 "--port",
@@ -159,7 +159,7 @@ fn a_free_tcp_port_is_silent() {
         };
 
         let mut ioc = Reaped(
-            Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+            own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
                 .args([
                     "-S",
                     "--port",

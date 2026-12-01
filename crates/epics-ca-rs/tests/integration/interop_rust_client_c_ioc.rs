@@ -216,7 +216,7 @@ async fn rust_client_handles_softioc_restart() {
 /// Stop or continue the IOC process; a stopped softIoc keeps its socket and
 /// answers nothing, which is the echo-timeout path, not a circuit close.
 fn signal(pid: u32, sig: &str) {
-    let ok = std::process::Command::new("kill")
+    let ok = own_process::command("kill")
         .args([sig, &pid.to_string()])
         .status()
         .expect("run kill")

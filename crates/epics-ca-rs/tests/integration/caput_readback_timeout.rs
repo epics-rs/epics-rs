@@ -193,7 +193,7 @@ async fn caput_readback_timeout_prints_the_new_line_and_exits_zero() {
     // aborts with "Channel connect timed out" and never reaches the readback
     // this test asserts on. 2 s matches the sibling `caput_old_read_never_aborts`
     // (same proxy shape, same deterministically-denied read).
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(["-w", "2", "R918:PUT", "42"])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -251,7 +251,7 @@ async fn served_without_reads(
 /// Run `caput-rs args` against the proxy: its output and how long it took.
 async fn caput(search_port: u16, args: &[&str]) -> (std::process::Output, Duration) {
     let started = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(args)
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

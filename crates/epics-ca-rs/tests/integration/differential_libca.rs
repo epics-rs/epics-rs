@@ -28,7 +28,7 @@
 #![allow(clippy::disallowed_macros, reason = "tests may keep eprintln!")]
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serial_test::serial;
 
@@ -38,7 +38,7 @@ fn libca_paths() -> (String, String, String) {
 }
 
 fn which(name: &str) -> Option<String> {
-    let out = Command::new("which").arg(name).output().ok()?;
+    let out = own_process::command("which").arg(name).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -50,7 +50,7 @@ fn which(name: &str) -> Option<String> {
 /// a string (everything after the first whitespace).
 fn run_caget(port: u16, pv: &str) -> Option<String> {
     let (_, caget, _) = libca_paths();
-    let out = Command::new(&caget)
+    let out = own_process::command(&caget)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_SERVER_PORT", port.to_string())
@@ -79,7 +79,7 @@ fn run_caget(port: u16, pv: &str) -> Option<String> {
 /// Run caput against the given port. Returns success.
 fn run_caput(port: u16, pv: &str, value: &str) -> bool {
     let (_, _, caput) = libca_paths();
-    Command::new(&caput)
+    own_process::command(&caput)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_SERVER_PORT", port.to_string())

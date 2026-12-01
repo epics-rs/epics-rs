@@ -17,6 +17,10 @@
 //! A helper that changes or counts what every test of a process shares, such
 //! as its fds 1 and 2, refuses one with [`assert_alone`].
 //!
+//! A binary the test spawns reads the environment too, and inherits what the
+//! shell exported and any test of the process set. [`command`] starts it with
+//! no `EPICS_*` variable but those the test sets on it.
+//!
 //! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
 //! another descriptor and [`FdCapture`] at a temp file, each until it drops,
 //! and both refuse any process but the child.
@@ -84,6 +88,20 @@ pub fn assert_alone(what: &str) {
         in_own_process(),
         "{what} in a process other tests share: call rerun_with_env first"
     );
+}
+
+/// A [`Command`] for `program` that inherits no `EPICS_*` variable, nor the
+/// mark of a [`rerun_with_env`] child: the child reads only what the caller
+/// sets on it.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"EPICS_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove(CHILD);
+    cmd
 }
 
 /// Whether this process is a child [`rerun_with_env`] started. The child runs
@@ -220,6 +238,34 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && stdout.contains(&format!("{refused} - should panic ... ok")),
+            "{stdout}"
+        );
+    }
+
+    /// What [`a_command_inherits_no_epics_variable`] reads from its child.
+    #[test]
+    fn prints_what_it_inherited() {
+        let mut epics: Vec<_> = std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| key.as_encoded_bytes().starts_with(b"EPICS_"))
+            .collect();
+        epics.sort();
+        println!("inherited {epics:?} {:?}", std::env::var_os(CHILD));
+    }
+
+    #[test]
+    fn a_command_inherits_no_epics_variable() {
+        if rerun_with_env(&[("EPICS_OWN_PROCESS_PROBE", "exported")]) {
+            return;
+        }
+        let out = command(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::prints_what_it_inherited", "--nocapture"])
+            .env("EPICS_OWN_PROCESS_SET", "set")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(r#"inherited ["EPICS_OWN_PROCESS_SET"] None"#),
             "{stdout}"
         );
     }

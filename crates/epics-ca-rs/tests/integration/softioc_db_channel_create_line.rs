@@ -21,7 +21,7 @@
 #![cfg(feature = "client-core")]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ impl Ioc {
         // is on stderr and the dbpf echo on stdout, and `errlogVprintf`
         // flushes the iocsh thread's line before returning (`errlog.c:186`).
         let (out, out_w) = std::io::pipe().expect("pipe");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .arg("-d")
             .arg(&path)
             .env("EPICS_CA_SERVER_PORT", port.to_string())

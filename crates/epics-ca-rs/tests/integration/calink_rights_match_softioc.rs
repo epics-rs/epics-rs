@@ -146,7 +146,7 @@ fn a_read_only_connect_processes_the_cp_holder_as_softioc_does() {
     // The holder's own RSRV takes a candidate number too, so a steal of it
     // is retried as the server's is, instead of suspending its iocInit.
     let c_holder = named_port::on_a_named_port(|port| {
-        let mut cmd = std::process::Command::new("softIoc");
+        let mut cmd = own_process::command("softIoc");
         cmd.env("EPICS_CAS_SERVER_PORT", port.to_string());
         let h = LinkHolder::spawn(cmd, &db, server.udp_port);
         let settled = h.err.wait_for(fact_budget::FACT_BUDGET, |t| {
@@ -158,7 +158,7 @@ fn a_read_only_connect_processes_the_cp_holder_as_softioc_does() {
             _ => None,
         }
     });
-    let mut rs_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_softioc-rs"));
+    let mut rs_cmd = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
     rs_cmd.args(["--port", "0"]);
     let mut holders = [
         ("softIoc", c_holder),

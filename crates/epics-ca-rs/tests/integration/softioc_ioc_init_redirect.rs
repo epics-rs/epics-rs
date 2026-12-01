@@ -6,7 +6,7 @@
 
 #![cfg(all(unix, tokio_backend))]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// softioc-rs on `script` with stdin at EOF: the redirect target's text,
 /// and the process's stdout. A port taken before the IOC bound it is drawn
@@ -19,7 +19,7 @@ fn run_on(script: &str, target: &str, port: u16) -> Option<(String, String)> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.db"), "record(ai, \"R1\") {\n}\n").unwrap();
     std::fs::write(dir.path().join("st.cmd"), script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .current_dir(dir.path())
         .arg("st.cmd")
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

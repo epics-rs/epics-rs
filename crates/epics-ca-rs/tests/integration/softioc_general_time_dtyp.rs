@@ -5,7 +5,7 @@
 
 #![cfg(all(unix, tokio_backend))]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const DB: &str = r#"record(ai, "A:LC") { field(DTYP, "General Time") field(INP, "@time") }
 record(ai, "A:BAD") { field(DTYP, "General Time") field(INP, "@XX") }
@@ -64,7 +64,7 @@ fn general_time_records_read_as_softioc_does() {
     std::fs::write(dir.path().join("st.cmd"), SCRIPT).unwrap();
     // A port taken before the IOC bound it is drawn again.
     let (stdout, stderr) = named_port::on_a_named_port(|port| {
-        let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .current_dir(dir.path())
             .arg("st.cmd")
             .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

@@ -4,7 +4,7 @@
 
 #![cfg(all(unix, tokio_backend))]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const DB: &str = r#"record(aSub, "A") { field(INAM, "noInit") }
 record(aSub, "B") { field(SNAM, "noSnam") }
@@ -23,7 +23,7 @@ fn asub_misses_go_to_the_thread_stderr() {
             "dbLoadRecords t.db\niocInit 2> e.txt\n",
         )
         .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+        let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
             .current_dir(dir.path())
             .arg("st.cmd")
             .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

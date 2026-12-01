@@ -20,8 +20,6 @@
 //! the address list is being built, long before anything is searched for, so no
 //! IOC and no port of our own is needed.
 
-use std::process::Command;
-
 /// The line, byte for byte, that C's `removeDuplicateAddresses` writes for a
 /// repeat of `127.0.0.1:15099`.
 const DUP: &str = "Warning: Duplicate EPICS CA Address list entry \"127.0.0.1:15099\" discarded\n";
@@ -29,7 +27,7 @@ const DUP: &str = "Warning: Duplicate EPICS CA Address list entry \"127.0.0.1:15
 /// `EPICS_CA_ADDR_LIST` — C `iocinf.cpp:227`.
 #[test]
 fn a_repeated_ca_addr_list_entry_is_reported_once_per_repeat() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
@@ -55,7 +53,7 @@ fn a_repeated_ca_addr_list_entry_is_reported_once_per_repeat() {
 /// per-dropped-entry, not per-duplicated-address.
 #[test]
 fn every_repeat_after_the_first_is_reported() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
@@ -79,7 +77,7 @@ fn every_repeat_after_the_first_is_reported() {
 /// parser was a second hand-rolled copy that had lost the dedup too.
 #[test]
 fn a_repeated_name_server_entry_is_reported() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
@@ -112,7 +110,7 @@ fn a_repeated_name_server_entry_is_reported() {
 /// client searching a shorter list than the operator wrote, with nothing said.
 #[test]
 fn a_bad_addr_list_token_prints_cs_two_lines() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
@@ -146,7 +144,7 @@ fn a_bad_addr_list_token_prints_cs_two_lines() {
 /// `pEnv->name`.
 #[test]
 fn a_bad_name_server_token_prints_cs_two_lines() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")
@@ -168,7 +166,7 @@ fn a_bad_name_server_token_prints_cs_two_lines() {
 /// "this list was processed" trace.
 #[test]
 fn a_clean_list_is_silent() {
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .arg("-w")
         .arg("0.2")
         .arg("TST:NOSUCHPV")

@@ -268,7 +268,7 @@ async fn a_bad_native_type_refuses_its_channel_and_spares_the_circuit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn caget_logs_each_refusal_once_and_reports_the_pv_unconnected() {
     let (search_port, retype) = served_behind_retyping_proxy(Retype::default()).await;
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caget-rs")))
         .args(["-w", "3", BAD])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search_port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

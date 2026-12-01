@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::types::EpicsValue;
@@ -28,7 +28,7 @@ fn puts_past_a_stalled_console(
     let (mut out, writer) = std::io::pipe().expect("pipe");
     // SAFETY: F_SETPIPE_SZ on a pipe this test owns.
     assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } >= 4096);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-d")
         .arg(path)
         .env("EPICS_CA_SERVER_PORT", port.to_string())

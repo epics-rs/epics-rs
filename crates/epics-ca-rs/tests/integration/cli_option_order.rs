@@ -20,10 +20,8 @@
 //! with the argv position getopt would have raised it at, replaying them in that
 //! order up to the first terminal option (`Scan::finish`).
 
-use std::process::Command;
-
 fn stderr_of(bin: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
+    let out = own_process::command(bin)
         .args(args)
         .output()
         .expect("spawn the CA tool");

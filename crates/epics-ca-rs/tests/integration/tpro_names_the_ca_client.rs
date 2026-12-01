@@ -125,7 +125,7 @@ impl Client {
 /// This test run again in a child whose stdout is not captured, and the
 /// `dbProcess` lines it printed.
 fn trace_of(test: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = own_process::command(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()

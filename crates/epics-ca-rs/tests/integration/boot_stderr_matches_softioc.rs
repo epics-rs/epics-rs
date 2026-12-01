@@ -32,7 +32,7 @@
 #![cfg(feature = "client-core")]
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 const SOFTIOC_BOOT_STDERR: &str = "Starting iocInit\niocRun: All initialization complete\n";
@@ -53,11 +53,8 @@ use named_port::verdict as softioc_verdict;
 /// under `dir`.
 fn spawn(bin: &str, args: &[&std::ffi::OsStr], dir: &std::path::Path, port: u16) -> Child {
     let err = std::fs::File::create(dir.join("stderr")).unwrap();
-    let mut cmd = Command::new(bin);
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("EPICS_")) {
-        cmd.env_remove(k);
-    }
-    cmd.args(args)
+    own_process::command(bin)
+        .args(args)
         .env("EPICS_CA_SERVER_PORT", port.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

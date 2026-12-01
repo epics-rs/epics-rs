@@ -19,7 +19,7 @@
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const BURST: usize = 1000;
@@ -68,7 +68,7 @@ fn console_of_a_stalled_pass(path: &std::path::Path, port: u16) -> Option<String
     // One page, so the worker blocks on the console long before the pass ends.
     // SAFETY: F_SETPIPE_SZ on a pipe this test owns.
     assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) } >= 4096);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-d")
         .arg(path)
         .env("EPICS_CA_SERVER_PORT", port.to_string())

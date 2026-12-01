@@ -9,7 +9,7 @@
 
 #![cfg(tokio_backend)]
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use c_ca_tools::{LineCollector, Reaped, require_tool, run_caget, run_caput};
@@ -75,7 +75,7 @@ fn spawn_rust_ioc(db_content: &str) -> RustIoc {
     std::fs::write(&db_path, db_content).expect("write the IOC database");
     std::mem::forget(dir);
 
-    let mut child = Command::new(&exe)
+    let mut child = own_process::command(&exe)
         .arg("-S")
         .arg("--db")
         .arg(&db_path)
@@ -145,7 +145,7 @@ fn c_camonitor_sees_rust_ioc_changes() {
     let ioc = spawn_rust_ioc(TEST_DB);
 
     let mut mon = Reaped(
-        Command::new("camonitor")
+        own_process::command("camonitor")
             .arg("TEST:LOUT")
             .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
             .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -187,7 +187,7 @@ fn c_camonitor_sees_rust_ioc_changes() {
 fn c_cainfo_describes_rust_ioc_channel() {
     require_tool("cainfo");
     let ioc = spawn_rust_ioc(TEST_DB);
-    let out = Command::new("cainfo")
+    let out = own_process::command("cainfo")
         .arg("TEST:AI")
         .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
@@ -209,7 +209,7 @@ fn pyepics_caget_via_libca_against_rust_ioc() {
     // Pyepics uses libca; if the C tools work this is largely covered.
     // A missing interpreter or module is a failed run, not a pass: nextest
     // scores an early return as green.
-    let pyepics_check = Command::new("python3")
+    let pyepics_check = own_process::command("python3")
         .args(["-c", "import epics"])
         .output()
         .expect("`python3` not found on PATH; install it to run this test");
@@ -219,7 +219,7 @@ fn pyepics_caget_via_libca_against_rust_ioc() {
         String::from_utf8_lossy(&pyepics_check.stderr)
     );
     let ioc = spawn_rust_ioc(TEST_DB);
-    let mut child = Command::new("python3")
+    let mut child = own_process::command("python3")
         .args([
             "-c",
             "import os, epics, sys; \

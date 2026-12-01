@@ -16,7 +16,7 @@ use tokio::process::Command;
 const CAGET: &str = env!("CARGO_BIN_EXE_caget-rs");
 
 async fn caget(port: u16, wait: &str, name: &str) -> std::process::Output {
-    Command::new(CAGET)
+    Command::from(own_process::command(CAGET))
         .args(["-w", wait, "-t", name])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

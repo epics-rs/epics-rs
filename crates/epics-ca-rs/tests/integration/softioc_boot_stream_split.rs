@@ -15,7 +15,7 @@
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use named_port::verdict as softioc_verdict;
 
@@ -45,7 +45,7 @@ fn mask_vcs_stamp(lines: &[&str]) -> Vec<String> {
 /// `softioc-rs -d <db>` on `port` fed `iocInit`, `exit`; its stdout and
 /// stderr, or `None` when it names `port` as taken by someone else.
 fn boot(db: &std::path::Path, port: u16) -> Option<(String, String)> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .arg("-d")
         .arg(db)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

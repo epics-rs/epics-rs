@@ -24,7 +24,7 @@ async fn a_put_callback_past_w_prints_cs_line_and_exits_one() {
     let port = server.udp_port();
     tokio::spawn(async move { server.run().await });
 
-    let out = Command::new(env!("CARGO_BIN_EXE_caput-rs"))
+    let out = Command::from(own_process::command(env!("CARGO_BIN_EXE_caput-rs")))
         .args(["-c", "-w", "2", "CB:SLOW.A", "5"])
         .env("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")

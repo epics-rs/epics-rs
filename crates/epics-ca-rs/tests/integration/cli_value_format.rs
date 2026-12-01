@@ -31,8 +31,6 @@
 
 #![cfg(tokio_backend)]
 
-use std::process::Command;
-
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_ca_rs::server::CaServer;
 use serial_test::serial;
@@ -48,7 +46,7 @@ async fn caget(port: u16, args: &[&str]) -> String {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let shown = args.clone();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+        own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
             .arg("-w")
             .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
             .args(&args)

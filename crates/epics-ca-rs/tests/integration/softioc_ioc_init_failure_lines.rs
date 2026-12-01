@@ -10,7 +10,7 @@
 #![cfg(all(unix, tokio_backend))]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const AS_FAILED: [&str; 4] = [
     "Starting iocInit",
@@ -32,7 +32,7 @@ fn stderr_lines_on(args: &[&str], script: &str, port: u16) -> Option<Vec<String>
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.db"), "record(ai, \"R1\") {\n}\n").unwrap();
     std::fs::write(dir.path().join("st.cmd"), script).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .current_dir(dir.path())
         .args(args)
         .arg("st.cmd")

@@ -13,4 +13,5 @@ publish = false
 [dependencies]
 named-port = { path = "../named-port" }
 fact-budget = { path = "../fact-budget" }
+own-process = { path = "../own-process" }
 tempfile = "3"

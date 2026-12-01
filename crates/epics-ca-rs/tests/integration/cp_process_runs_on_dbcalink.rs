@@ -19,7 +19,7 @@
 #![cfg(tokio_backend)]
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const LOOP_DB: &str = "\
 record(ao, \"SRC\") {}
@@ -33,7 +33,7 @@ fn traced(db: &str) -> Vec<String> {
     let path = dir.path().join("cp.db");
     std::fs::write(&path, db).expect("write db");
     let (mut output, writer) = std::io::pipe().expect("pipe");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .args(["--port", "0", "-d"])
         .arg(&path)
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")

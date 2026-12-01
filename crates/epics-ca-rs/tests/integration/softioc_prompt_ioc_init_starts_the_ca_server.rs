@@ -5,7 +5,7 @@
 #![cfg(all(tokio_backend, feature = "client-core", target_os = "linux"))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use epics_base_rs::types::EpicsValue;
@@ -15,7 +15,7 @@ use named_port::verdict as softioc_verdict;
 /// `port` taken. The prompt stays open until the read is done, then EOF ends
 /// the process.
 fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<Option<EpicsValue>> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_softioc-rs"))
+    let mut child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
         .env("EPICS_CA_SERVER_PORT", port.to_string())
         .env("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")
         .env("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1")

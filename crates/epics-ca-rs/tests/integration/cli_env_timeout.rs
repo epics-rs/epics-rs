@@ -21,8 +21,6 @@
 //! value half lives in `epics_ca_rs::cli`'s unit tests, which can read the
 //! resolved timeout directly.
 
-use std::process::Command;
-
 const TOOLS: [(&str, &str); 4] = [
     (env!("CARGO_BIN_EXE_caget-rs"), "caget"),
     (env!("CARGO_BIN_EXE_camonitor-rs"), "camonitor"),
@@ -35,7 +33,7 @@ const ENV_WARNING: &str = "'abc' is not a valid timeout value (from 'EPICS_CLI_T
 
 /// stderr of a tool run with `EPICS_CLI_TIMEOUT` set to `value`.
 fn stderr_with_env(bin: &str, value: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
+    let out = own_process::command(bin)
         .args(args)
         .env("EPICS_CLI_TIMEOUT", value)
         .output()
@@ -103,7 +101,7 @@ fn a_scannable_env_timeout_is_silent() {
 #[test]
 fn an_env_timeout_that_is_not_utf8_warns() {
     use std::os::unix::ffi::OsStrExt;
-    let out = Command::new(env!("CARGO_BIN_EXE_caget-rs"))
+    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
         .env("EPICS_CLI_TIMEOUT", std::ffi::OsStr::from_bytes(b"1\xff"))
         .output()
         .expect("spawn the CA tool");

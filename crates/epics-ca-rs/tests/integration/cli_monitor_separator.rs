@@ -21,7 +21,7 @@
 
 #![cfg(tokio_backend)]
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use c_ca_tools::LineCollector;
 use epics_base_rs::server::records::ao::AoRecord;
@@ -40,7 +40,7 @@ async fn first_line(port: u16, args: &[&str]) -> String {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let port_env = port.to_string();
     tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_camonitor-rs"))
+        let mut child = own_process::command(env!("CARGO_BIN_EXE_camonitor-rs"))
             .arg("-w")
             .arg(fact_budget::FACT_BUDGET.as_secs().to_string())
             .args(&args)

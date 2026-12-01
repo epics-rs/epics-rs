@@ -15788,6 +15788,9 @@ Total 3 records, 2 aliases
     /// used to build with no scan owner, so nothing periodic ever processed.
     #[test]
     fn a_bare_shell_ioc_init_starts_periodic_scanning() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("per.db");

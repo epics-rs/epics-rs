@@ -692,6 +692,9 @@ mod tests {
     /// can't redefine one, and only the first is initialised.
     #[epics_macros_rs::epics_test]
     async fn a_second_server_under_one_name_is_refused() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::db_server::db_register_server;
         static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         assert!(db_register_server(probe("probe", &RAN, 1)));
@@ -710,9 +713,10 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn an_ignored_server_is_not_initialised() {
         use crate::server::db_server::db_register_server;
+        if own_process::rerun_with_env(&[("EPICS_IOC_IGNORE_SERVERS", "probe")]) {
+            return;
+        }
         static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        // SAFETY: this test's own process; nothing else here reads it.
-        unsafe { std::env::set_var("EPICS_IOC_IGNORE_SERVERS", "probe") };
         assert!(
             db_register_server(probe("probe", &RAN, 1)),
             "C's ignore is a success"
@@ -733,6 +737,9 @@ mod tests {
     /// A name with a space is refused, so its init does not run either.
     #[epics_macros_rs::epics_test]
     async fn a_space_named_server_is_not_initialised() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::db_server::db_register_server;
         static RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         assert!(!db_register_server(probe("bad name", &RAN, 1)));

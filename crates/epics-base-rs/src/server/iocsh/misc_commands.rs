@@ -365,6 +365,9 @@ mod tests {
     /// shell: refused from the wrong state, accepted from the right one.
     #[test]
     fn ioc_run_and_ioc_pause_carry_the_transition_status() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::ioc_app::{IocState, build_without_application, get_ioc_state, ioc_run};
 
         let ctx = make_ctx();

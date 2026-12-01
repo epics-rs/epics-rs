@@ -5037,8 +5037,7 @@ mod lifecycle_tests {
     //! `iocShutdown` :723), not one case per narrative.
     //!
     //! Every case drives the process-global lifecycle, which is what C's
-    //! file-static `iocState` is; nextest gives each test its own process,
-    //! so they do not share it.
+    //! file-static `iocState` is, so each runs in a process of its own.
 
     use super::*;
     use crate::server::scan::ScanCtl;
@@ -5049,6 +5048,9 @@ mod lifecycle_tests {
     /// (`:279-282`) — and leaves the state alone.
     #[test]
     fn a_void_ioc_refuses_run_and_pause() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(get_ioc_state(), IocState::Void);
         assert_eq!(ioc_run(), -1, "iocRun from iocVoid is C's -1");
         assert_eq!(ioc_pause(), -1, "iocPause from iocVoid is C's -1");
@@ -5060,6 +5062,9 @@ mod lifecycle_tests {
     /// on every exit path, including one that never built an IOC.
     #[test]
     fn shutting_down_a_void_ioc_is_a_success() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(ioc_shutdown(), 0);
         assert_eq!(get_ioc_state(), IocState::Void);
     }
@@ -5084,6 +5089,9 @@ mod lifecycle_tests {
     /// (`iocInit.c:123-206`), as `IocApplication` and `build_ioc` do.
     #[epics_macros_rs::epics_test]
     async fn a_bare_build_walks_c_build_hooks() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         init_hook_register(Arc::new(move |state: InitHookState| {
@@ -5121,6 +5129,9 @@ mod lifecycle_tests {
     /// cannot say `Starting iocInit` twice.
     #[epics_macros_rs::epics_test]
     async fn a_second_bare_build_is_refused() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         build_and_run().await;
         assert!(BuildSequence::begin(|line| println!("{line}")).is_none());
         assert_eq!(get_ioc_state(), IocState::Running);
@@ -5130,6 +5141,9 @@ mod lifecycle_tests {
     /// finished leaves the state there, as a failed C `iocBuild` does.
     #[test]
     fn an_unfinished_bare_build_stays_building() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let _unfinished: BuildSequence =
             BuildSequence::begin(|line| println!("{line}")).expect("void");
         assert_eq!(get_ioc_state(), IocState::Building);
@@ -5140,6 +5154,9 @@ mod lifecycle_tests {
     /// The full walk, and the scan gate at each stop.
     #[epics_macros_rs::epics_test]
     async fn the_lifecycle_walks_void_running_paused_running_void() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = build_and_run().await;
         let scan_ctl = || db.scan_control().ctl();
         assert_eq!(get_ioc_state(), IocState::Running);
@@ -5167,6 +5184,9 @@ mod lifecycle_tests {
     /// not paused", both -1, and neither moves the state.
     #[epics_macros_rs::epics_test]
     async fn a_repeated_transition_is_refused_from_its_own_end_state() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         build_and_run().await;
         assert_eq!(ioc_run(), -1, "already running");
         assert_eq!(get_ioc_state(), IocState::Running);
@@ -5181,6 +5201,9 @@ mod lifecycle_tests {
     /// leftovers and the old one's records are freed.
     #[epics_macros_rs::epics_test]
     async fn shutdown_releases_the_published_database() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut build = BuildSequence::begin(|line| println!("{line}")).expect("void");
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
@@ -5202,6 +5225,9 @@ mod lifecycle_tests {
     /// `asprules` shows on softIoc R7.0.10.
     #[epics_macros_rs::epics_test]
     async fn a_bare_build_serves_the_acf_inputs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = tempfile::tempdir().expect("fixture root");
         let acf = dir.path().join("gate.acf");
         std::fs::write(
@@ -5234,6 +5260,9 @@ mod lifecycle_tests {
     /// too.
     #[epics_macros_rs::epics_test]
     async fn a_bare_build_is_shut_down_by_the_exit_callbacks() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         build_and_run().await;
         crate::runtime::exit::call_at_exits();
         assert_eq!(get_ioc_state(), IocState::Void);
@@ -5270,6 +5299,9 @@ mod lifecycle_tests {
     /// first one again.
     #[epics_macros_rs::epics_test]
     async fn an_isolated_shutdown_resets_as_init_s_first_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             as_init_after_a_shutdown(BuildMode::Isolated).await,
             crate::server::iocsh::AsInitOutcome::NeverEnabled
@@ -5279,6 +5311,9 @@ mod lifecycle_tests {
     /// `asShutdown` is on the isolated branch only (`iocInit.c:745`).
     #[epics_macros_rs::epics_test]
     async fn a_servers_shutdown_keeps_as_init_s_first_time() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             as_init_after_a_shutdown(BuildMode::Servers).await,
             crate::server::iocsh::AsInitOutcome::NotActive
@@ -5290,6 +5325,9 @@ mod lifecycle_tests {
     /// that fails after an isolated IOC shut down is shut down as Servers.
     #[epics_macros_rs::epics_test]
     async fn a_failed_build_after_an_isolated_ioc_shuts_down_as_servers() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         build_run_and_shut_down(BuildMode::Isolated).await;
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
@@ -5343,6 +5381,9 @@ mod lifecycle_tests {
     /// IOC no command or variable a registrar of this one added.
     #[epics_macros_rs::epics_test]
     async fn an_isolated_shutdown_frees_the_iocsh_tables() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             iocsh_tables_after_a_shutdown(BuildMode::Isolated).await,
             (false, false)
@@ -5352,6 +5393,9 @@ mod lifecycle_tests {
     /// `iocshFree` is on the isolated branch only.
     #[epics_macros_rs::epics_test]
     async fn a_servers_shutdown_keeps_the_iocsh_tables() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             iocsh_tables_after_a_shutdown(BuildMode::Servers).await,
             (true, true)
@@ -5363,6 +5407,9 @@ mod lifecycle_tests {
     /// before: softIoc's `AfterInitDevSup` `epicsAtExit` sees `iocVoid`.
     #[epics_macros_rs::epics_test]
     async fn exit_callbacks_armed_inside_the_build_run_around_ioc_shutdown() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         init_hook_register(Arc::new(move |state: InitHookState| {
@@ -5391,6 +5438,9 @@ mod lifecycle_tests {
     /// non-void state, not only from running.
     #[epics_macros_rs::epics_test]
     async fn a_paused_ioc_can_be_shut_down() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         build_and_run().await;
         assert_eq!(ioc_pause(), 0);
         assert_eq!(ioc_shutdown(), 0);
@@ -5402,6 +5452,9 @@ mod lifecycle_tests {
     /// record does not process on a paused IOC and does again once it runs.
     #[epics_macros_rs::epics_test]
     async fn a_paused_ioc_does_not_process_its_event_records() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::error::CaResult;
         use crate::server::record::{FieldDesc, ProcessOutcome, Record, ScanType};
         use crate::types::EpicsValue;

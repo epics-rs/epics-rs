@@ -1054,6 +1054,7 @@ dependencies = [
  "hostname",
  "libc",
  "memchr",
+ "own-process",
  "parking_lot",
  "record-seam-gate",
  "rtems-exec-gate",

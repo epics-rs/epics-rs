@@ -124,6 +124,9 @@ criterion = { version = "0.5", features = ["html_reports"] }
 tracing-subscriber = "0.3"
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only, path-only: the re-run that gives a test of process-wide state a
+# process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 
 [features]
 # Test-only: enables the `client_server` integration test, whose

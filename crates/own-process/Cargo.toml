@@ -2,10 +2,14 @@
 name = "own-process"
 version.workspace = true
 edition.workspace = true
-description = "Test-only: run a test whose subject reads the environment in a process of its own, with the variables set at its spawn"
+description = "Test-only: run a test whose subject reads the environment, or that redirects fd 1 or fd 2, in a process of its own"
 license-file = "LICENSE"
 authors.workspace = true
 repository.workspace = true
 # Never published. Every consumer takes it as a `path`-only dev-dependency,
 # which `cargo package` drops from the uploaded manifest.
 publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tempfile = "3"

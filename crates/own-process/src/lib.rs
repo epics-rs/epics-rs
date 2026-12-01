@@ -16,10 +16,19 @@
 //! child sets with [`set_in_own_process`], which refuses any other process.
 //! A helper that changes or counts what every test of a process shares, such
 //! as its fds 1 and 2, refuses one with [`assert_alone`].
+//!
+//! Fds 1 and 2 are the process's too. On unix, [`FdRedirect`] points one at
+//! another descriptor and [`FdCapture`] at a temp file, each until it drops,
+//! and both refuse any process but the child.
 
 use std::ffi::OsStr;
 use std::process::Command;
 use std::thread;
+
+#[cfg(unix)]
+mod fd;
+#[cfg(unix)]
+pub use fd::{FdCapture, FdRedirect};
 
 /// Set on the child to the name of the one test it runs.
 const CHILD: &str = "OWN_PROCESS_TEST";

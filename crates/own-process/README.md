@@ -4,9 +4,10 @@ Test-only. `rerun_with_env`, the way a test whose subject reads the process
 environment gets that environment: at the spawn of a process of its own, never
 from `std::env::set_var`. It ports no C module.
 
-Never published (`publish = false`). `epics-ca-rs` takes it as a `path`-only
-dev-dependency, which `cargo package` drops from the uploaded manifest. No
-feature flags, no dependencies.
+Never published (`publish = false`). `epics-ca-rs` and `epics-bridge-rs` take
+it as a `path`-only dev-dependency, which `cargo package` drops from the
+uploaded manifest. No feature flags; on unix it depends on `libc` and
+`tempfile` for the fd guards.
 
 ## Why
 
@@ -44,6 +45,31 @@ the calling test, so the variable cannot outlive that test.
 A helper that changes or counts what every test of a process shares, such as
 its fds 1 and 2, calls `assert_alone("what")`, which panics in any process
 `rerun_with_env` did not start.
+
+## Fd 1 and fd 2
+
+A test that reads what its subject prints redirects a descriptor of the
+process, which in a shared process takes every other test's output and
+libtest's report. On unix, `FdRedirect::new(fd, target)` points `fd` at a file,
+a pipe's write end or a pty, and `FdCapture::new(fd)` at a temp file; each puts
+`fd` back when it drops, a panic included, and keeps the old descriptor in a
+close-on-exec duplicate. Both panic outside the child, so they go after
+`rerun_with_env`:
+
+```rust
+#[test]
+fn dbl_prints_every_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let stdout = own_process::FdCapture::new(1);
+    // the subject prints
+    let out = stdout.finish(); // fd 1 is back
+}
+```
+
+The child runs with `--nocapture`, so `print!` and `eprint!` reach fds 1 and 2;
+the parent pipes both and shows them when the child fails.
 
 ## Testing
 

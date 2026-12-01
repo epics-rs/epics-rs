@@ -2769,6 +2769,10 @@ dependencies = [
 [[package]]
 name = "own-process"
 version = "0.35.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
 
 [[package]]
 name = "p12"

@@ -35,10 +35,11 @@ pub struct Lifecycle {
     /// Raised by `MqttDriver`'s `Drop`: C disconnects from `~MqttClient`
     /// (mqttClient.cpp:37-41).
     pub shutdown: Arc<Notify>,
-    /// The other end of that `Drop`, which is blocked on it. C's `disconnect()`
-    /// waits for the packet (`->wait()`, mqttClient.cpp:51-55); this is what
-    /// ends the wait. The event loop owns it for its whole life, so every way
-    /// the loop can end releases the driver — see
+    /// The other end of that `Drop`, which waits on it while a session is up.
+    /// C's `disconnect()` waits for the packet (`->wait()`,
+    /// mqttClient.cpp:51-55); this is what ends the wait. The event loop owns
+    /// it for its whole life, so every way the loop can end releases the
+    /// driver — see
     /// [`MqttDriver::teardown_ack`](crate::driver::MqttDriver::teardown_ack).
     pub done: std::sync::mpsc::Sender<()>,
 }
@@ -146,8 +147,8 @@ async fn run<T: RetryTimer>(
     //
     // Armed here, ahead of the `start` wait below, because an IOC can be told
     // to exit before it finishes booting: a shutdown raised while this task is
-    // still parked on `start` would otherwise be seen by nobody, and the
-    // `Drop` that raised it would wait out its whole timeout.
+    // still parked on `start` would otherwise be seen by nobody, and the task
+    // would stay parked on it.
     let shutting_down = Arc::new(AtomicBool::new(false));
     // A second signal rather than a second waiter on `shutdown`: `notify_one`
     // wakes exactly one waiter, so two waiters on the one signal would race for
@@ -181,8 +182,7 @@ async fn run<T: RetryTimer>(
         _ = start.notified() => {}
         // Shutdown before `AfterScanInit`: the IOC is leaving before it ever
         // connected, and C sends nothing with the session down
-        // (`if (client_.is_connected())`, mqttClient.cpp:52). Returning drops
-        // `done`, which is what releases the driver's `Drop`.
+        // (`if (client_.is_connected())`, mqttClient.cpp:52).
         _ = abort.notified() => return,
     }
 
@@ -367,9 +367,9 @@ async fn run<T: RetryTimer>(
     // and flushed by then — or on an error while shutting down, where C sends
     // nothing at all because the session is already down (mqttClient.cpp:52).
     // Either way the goodbye this driver owed its broker is finished, so
-    // release the `Drop` that is blocked waiting for it. Dropping `done` would
-    // release it too; sending first is what lets the far side tell a loop that
-    // ended from a task that died.
+    // release the `Drop` that may be blocked waiting for it. Dropping `done`
+    // would release it too; sending first is what lets the far side tell a
+    // loop that ended from a task that died.
     end_session(&acks).await;
     let _ = done.send(());
 }
@@ -2174,10 +2174,10 @@ mod tests {
     ///
     /// There is no session, so there is no DISCONNECT to send: C's
     /// `disconnect()` checks `client_.is_connected()` first
-    /// (mqttClient.cpp:52). But the driver's `Drop` waits on `done` all the
-    /// same, so the loop must still release it, by returning. `start` never
-    /// fires here, so only the shutdown can end the loop, and the test holds
-    /// the far end of `done` in the driver's place to see it let go.
+    /// (mqttClient.cpp:52). The loop must still return rather than stay
+    /// parked on `start`. `start` never fires here, so only the shutdown can
+    /// end the loop, and the test holds the far end of `done` in the driver's
+    /// place to see it let go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_before_the_start_hook_still_releases_the_driver() {
         let config = MqttConfig {

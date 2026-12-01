@@ -1138,7 +1138,7 @@ pub struct EpicsEvent {
 pub fn event_wait_timeout(secs: f64) -> std::time::Duration {
     const TEN_YEARS: f64 = 60.0 * 60.0 * 24.0 * 3652.5;
     if secs > 0.0 {
-        std::time::Duration::from_secs_f64(secs.min(TEN_YEARS))
+        crate::runtime::time::duration_from_secs(secs.min(TEN_YEARS))
     } else {
         std::time::Duration::ZERO
     }

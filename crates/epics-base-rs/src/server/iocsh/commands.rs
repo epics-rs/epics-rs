@@ -510,17 +510,13 @@ fn print_fields_list(ctx: &CommandContext, name: &[u8], fields: &[String]) {
 /// `dbl` listed no alias at all for as long as the walk had no alias
 /// in it to skip.
 ///
-/// The type sequence is `dbd_generated::RECORD_TYPES`, which the
-/// generator emits in name order; C's is `recordTypeList`, the order
-/// the loaded `.dbd` declared them in. The port has no per-database
-/// declaration order to read, so the grouping is C's and the sequence
-/// of the groups is the table's. A type registered at runtime is not
-/// in the table and follows those that are, by name. An alias ranks by
+/// The type sequence is [`record_types`](crate::server::record::record_types),
+/// C's `recordTypeList` over base's and every contributed `.dbd`. A type
+/// registered with no `.dbd` follows those, by name. An alias ranks by
 /// the type of the record it names, which is the type list C's
 /// `dbCreateAlias` put its node in.
 fn db_nodes_type_major(ctx: &CommandContext) -> Vec<DbNode> {
-    use crate::server::record::dbd_generated::RECORD_TYPES;
-
+    let record_types = crate::server::record::record_types();
     let mut nodes = ctx.block_on(ctx.db().all_db_nodes());
     let rank = |node: &DbNode| {
         let record_type = ctx
@@ -528,7 +524,7 @@ fn db_nodes_type_major(ctx: &CommandContext) -> Vec<DbNode> {
             .get_record(&node.name)
             .map(|rec| rec.read().record.record_type().to_string())
             .unwrap_or_default();
-        match RECORD_TYPES.iter().position(|t| *t == record_type) {
+        match record_types.iter().position(|t| *t == record_type) {
             Some(i) => (0usize, i, String::new()),
             None => (1usize, 0, record_type),
         }
@@ -6608,8 +6604,6 @@ fn cmd_dbnr() -> CommandDef {
         "dbnr [verbose] — List number of records and aliases by type.\n\
          If verbose, list all record types regardless of being instanced",
         |args: &[ArgValue], ctx: &CommandContext| {
-            use crate::server::record::dbd_generated::RECORD_TYPES;
-
             let verbose = matches!(args[0], ArgValue::Int(v) if v != 0);
 
             // DELIBERATE NON-MATCH under `verbose`: the row set is whatever
@@ -6640,20 +6634,19 @@ fn cmd_dbnr() -> CommandDef {
                 }
             }
 
-            // C walks `recordTypeList`, the order the loaded `.dbd` declared the
-            // types in; the port's sequence is `RECORD_TYPES` (name order) with
-            // any runtime-registered type after it, which is the same rule
-            // `record_names_type_major` states and follows.
+            // C walks `recordTypeList`; a type registered with no `.dbd`
+            // follows it, the rule `db_nodes_type_major` states.
+            let record_types = crate::server::record::record_types();
             let mut runtime_types: Vec<String> = per_type
                 .keys()
-                .filter(|t| !RECORD_TYPES.contains(&t.as_str()))
+                .filter(|t| !record_types.contains(&t.as_str()))
                 .cloned()
                 .collect();
             runtime_types.sort();
 
             ctx.println("Records  Aliases  Record Type");
             let (mut total_records, mut total_aliases) = (0i64, 0i64);
-            for record_type in RECORD_TYPES
+            for record_type in record_types
                 .iter()
                 .map(|t| (*t).to_string())
                 .chain(runtime_types)

@@ -3570,9 +3570,10 @@ fn create_record_raw(record_type: &str) -> CaResult<Box<dyn Record>> {
 
 /// The error a record type reaches when no arm above claims it.
 ///
-/// Two populations land here and they are not the same mistake. A type
-/// `epics-base-rs` vendors a `.dbd` for — so `record_fields` knows its shape —
-/// but does not construct is **module-owned**: `dbd/stdRecords.dbd`, vendored
+/// Two populations land here and they are not the same mistake. A type a
+/// `.dbd` declares — base's vendored ones or a contributed one, so
+/// `record_fields` knows its shape — but base does not construct is
+/// **module-owned**: `dbd/stdRecords.dbd`, vendored
 /// byte-identical from C, is the manifest of what an EPICS Base IOC links, and
 /// `aCalcout`/`asyn`/`busy`/`sCalcout`/`sseq`/`swait`/`transform` are not in
 /// it. They belong to calc, asyn and busy, and base's default registry no
@@ -3580,7 +3581,7 @@ fn create_record_raw(record_type: &str) -> CaResult<Box<dyn Record>> {
 /// [`register_record_type`] (or `IocBuilder`/`IocApplication`'s method of the
 /// same name). Anything else is simply not a record type the port knows.
 fn unregistered_record_type(record_type: &str) -> CaError {
-    let message = if crate::server::record::dbd_generated::record_fields(record_type).is_some() {
+    let message = if crate::server::record::record_fields(record_type).is_some() {
         format!(
             "record type '{record_type}' is not an EPICS Base record type \
              (it is not in stdRecords.dbd) and is not registered; register it \
@@ -3706,19 +3707,25 @@ pub(crate) fn check_link_types(
 /// `cvt_dbaddr.types` so they can be SERVED; rows whose `extra(...)` names a
 /// plain scalar (`BKPT`, `TIME`) are carried for their width and stay
 /// unservable. Everything else is dropped from the table and survives only as a
-/// name, in `record_noaccess_fields` / `DB_COMMON_NOACCESS`. The union of table
-/// and names is the declaration, so both are asked.
+/// name in the declaration order, base's or a contributed `.dbd`'s, so a
+/// declared name with no row is one.
 fn is_declared_no_access(
     record_type: &str,
     field: &str,
     spec: Option<&'static crate::server::record::FieldDesc>,
 ) -> bool {
-    if spec.is_some_and(|f| f.no_access()) {
-        return true;
+    use crate::server::record::dbd_generated::{DB_COMMON_FIELDS, DB_COMMON_NOACCESS};
+    use crate::server::record::{FieldDesc, record_declaration_order, record_fields};
+
+    if let Some(desc) = spec {
+        return desc.no_access();
     }
     let named = |list: &[&str]| list.iter().any(|f| f.eq_ignore_ascii_case(field));
-    crate::server::record::dbd_generated::record_noaccess_fields(record_type).is_some_and(named)
-        || named(crate::server::record::dbd_generated::DB_COMMON_NOACCESS)
+    let has_row = |rows: &[FieldDesc]| rows.iter().any(|d| d.name.eq_ignore_ascii_case(field));
+    named(DB_COMMON_NOACCESS)
+        || record_declaration_order(record_type).is_some_and(named)
+            && !record_fields(record_type).is_some_and(has_row)
+            && !has_row(DB_COMMON_FIELDS)
 }
 
 /// The value C's `.db` loader stores for `value` on a numeric `field`, or

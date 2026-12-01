@@ -1518,7 +1518,7 @@ mod tests {
             .unwrap();
         // PINGREQ, and the connection stays open.
         client.write_all(&[0xC0, 0x00]).await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), accept_connect(&listener)).await;
+        let _ = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener)).await;
     }
 
     /// Read one MQTT control packet from `sock` and return its type nibble.
@@ -1635,19 +1635,19 @@ mod tests {
         // below. Without this the two signals reached `mqtt_event_loop`'s
         // `select!` together and it was free to take the `abort` arm and return
         // before connecting: the broker then saw no connection at all and the
-        // 10 s budget below expired, on 2 of 20 SOLO runs.
-        tokio::time::timeout(Duration::from_secs(10), up_rx)
+        // budget below expired, on 2 of 20 SOLO runs.
+        tokio::time::timeout(FACT_BUDGET, up_rx)
             .await
-            .expect("the broker CONNACKed within 10s")
+            .expect("the broker never CONNACKed")
             .expect("broker task died");
 
         // Stop the port actor, which drops the driver — the production teardown
         // point, and the one C destructs at.
         runtime.shutdown();
 
-        let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+        let seen = tokio::time::timeout(FACT_BUDGET, seen_rx)
             .await
-            .expect("broker saw no further packet within 10s")
+            .expect("broker saw no further packet")
             .expect("broker task died");
         assert_eq!(
             seen,
@@ -1656,7 +1656,7 @@ mod tests {
         );
 
         // And the loop must actually return rather than reconnecting.
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit after DISCONNECT")
             .unwrap();
@@ -1848,21 +1848,14 @@ mod tests {
             wait_for_n(path, needle, 1).await;
         }
         async fn wait_for_n(path: &std::path::Path, needle: &str, n: usize) {
-            for _ in 0..100 {
-                if std::fs::read_to_string(path)
-                    .unwrap()
-                    .matches(needle)
-                    .count()
-                    >= n
-                {
-                    return;
+            let seen = || std::fs::read_to_string(path).unwrap();
+            tokio::time::timeout(FACT_BUDGET, async {
+                while seen().matches(needle).count() < n {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!(
-                "no '{needle}' in:\n{}",
-                std::fs::read_to_string(path).unwrap()
-            );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no '{needle}' in:\n{}", seen()));
         }
         let (runtime, ev, _) = spawn_traced_loop("MQEDGE", addr, file);
 
@@ -1939,7 +1932,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2033,7 +2026,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2158,7 +2151,7 @@ mod tests {
         start.notify_one();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while log().matches("onFailCb: MQTT Operation error").count() < 2 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2167,7 +2160,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("fewer than two onFailCb lines in:\n{}", log()));
 
         runtime.shutdown();
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2235,7 +2228,10 @@ mod tests {
 
         runtime.shutdown();
 
-        ev.await.unwrap();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
         assert_eq!(
             released.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected),
@@ -2417,7 +2413,7 @@ mod tests {
             .unwrap();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !log().contains("MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2432,7 +2428,7 @@ mod tests {
         .await
         .unwrap();
         let reader = runtime.port_handle().clone();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while reader.read_int32(reason, 0).await.ok() != Some(5) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2445,7 +2441,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2557,7 +2553,7 @@ mod tests {
         let log = || std::fs::read_to_string(&path).unwrap();
         let mut topics = HashSet::new();
         while topics.len() < TOPICS {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
                 .await
                 .unwrap_or_else(|_| panic!("{} of {TOPICS} subscribed:\n{}", topics.len(), log()))
                 .unwrap();
@@ -2569,7 +2565,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while log().matches("onSubscribeCb: Subscribed to topic").count() < TOPICS {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -2580,7 +2576,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2690,7 +2686,7 @@ mod tests {
         };
         let log = || std::fs::read_to_string(&path).unwrap();
         let wait_for = |needle: &'static str, n: usize| async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(FACT_BUDGET, async {
                 while log().matches(needle).count() < n {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -2741,7 +2737,7 @@ mod tests {
         assert_eq!(read_packet_type(&mut sock).await, Some(3), "PUBLISH");
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2830,7 +2826,7 @@ mod tests {
         }
         let mut seen = 0;
         while seen < SENT {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_packet(&mut sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
                 .await
                 .unwrap_or_else(|_| panic!("publishing stalled after {seen} of {SENT}"))
                 .unwrap();
@@ -2845,7 +2841,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -2868,7 +2864,7 @@ mod tests {
         let log = || std::fs::read_to_string(&path).unwrap();
         /// The topic of a PUBLISH, and its PUBACK.
         async fn read_publish(sock: &mut tokio::net::TcpStream) -> (String, [u8; 4]) {
-            let (kind, body) = tokio::time::timeout(Duration::from_secs(10), read_packet(sock))
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(sock))
                 .await
                 .expect("no PUBLISH")
                 .unwrap();
@@ -2908,7 +2904,7 @@ mod tests {
             assert_eq!(sent, topic);
             sock.write_all(&puback).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !log().contains("Published to topic 'dev/c'") {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2925,7 +2921,7 @@ mod tests {
         assert!(text.contains("Published to topic 'dev/b'"), "{text}");
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -3002,11 +2998,11 @@ mod tests {
 
         // No PUBACK: the flow stays in flight through the exit.
         runtime.shutdown();
-        let seen = tokio::time::timeout(Duration::from_secs(2), read_packet_type(&mut sock))
+        let seen = tokio::time::timeout(FACT_BUDGET, read_packet_type(&mut sock))
             .await
             .expect("the DISCONNECT waited for the unacked PUBLISH");
         assert_eq!(seen, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();
@@ -3263,7 +3259,7 @@ mod tests {
             .unwrap();
 
         let log = || std::fs::read_to_string(&path).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FACT_BUDGET, async {
             while !(log().contains("MqttDriver::onPublishCb: Published to topic 'dev/b'")
                 && log().contains("MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'"))
             {
@@ -3276,7 +3272,7 @@ mod tests {
 
         runtime.shutdown();
         assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
-        tokio::time::timeout(Duration::from_secs(10), ev)
+        tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
             .unwrap();

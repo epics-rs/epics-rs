@@ -44,10 +44,6 @@ const TEST_NAME: &str = "ioc_exit_sends_disconnect::an_ioc_exit_puts_a_disconnec
 const CONNECT: u8 = 1;
 const DISCONNECT: u8 = 14;
 
-/// Whole-test bound. Generous: it is a process spawn plus a boot, and a wedge
-/// here must fail rather than hang a CI runner.
-const DEADLINE: Duration = Duration::from_secs(60);
-
 #[test]
 fn an_ioc_exit_puts_a_disconnect_on_the_wire() {
     if std::env::var(BROKER_PORT).is_ok() {
@@ -92,7 +88,7 @@ fn be_the_broker() {
             .spawn()
             .expect("spawn the IOC child");
 
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(DEADLINE);
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     let outcome = broker_session(&broker, &ready, deadline);
 
     // Let the child end by itself. The question is what an *exiting* process
@@ -133,7 +129,7 @@ fn broker_session(
     // connection that ends before its first byte is someone else's, skipped.
     let mut sock = loop {
         let mut sock = accept_before(broker, deadline)?;
-        sock.set_read_timeout(Some(Duration::from_secs(20)))
+        sock.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
             .map_err(|e| format!("set_read_timeout: {e}"))?;
         match next_packet(&mut sock) {
             Ok(CONNECT) => break sock,

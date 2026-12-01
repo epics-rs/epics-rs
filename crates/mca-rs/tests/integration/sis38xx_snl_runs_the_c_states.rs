@@ -92,6 +92,9 @@ async fn put(db: &PvDatabase, record: &str, field: &str, v: u16) {
 /// to Done reads each array again and clears Acquiring.
 #[epics_base_rs::epics_test]
 async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("2").await;
     let db = &ioc.db;
     assert!(eventually(|| value(db, "SIS:SNL_Connected") == 1.0).await);
@@ -111,6 +114,9 @@ async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
 /// Done it reads nothing.
 #[epics_base_rs::epics_test]
 async fn do_read_all_reads_every_array_and_resets() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("2").await;
     let db = &ioc.db;
     assert!(eventually(|| reads(db) == [1.0, 1.0]).await);
@@ -127,6 +133,9 @@ async fn do_read_all_reads_every_array_and_resets() {
 /// sets SNL_Connected and answers neither trigger.
 #[epics_base_rs::epics_test]
 async fn a_missing_array_record_holds_the_program() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = boot("3").await;
     let db = &ioc.db;
     task::sleep(Duration::from_millis(500)).await;

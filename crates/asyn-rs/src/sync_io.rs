@@ -1176,11 +1176,14 @@ mod tests {
     #[test]
     fn test_sync_io_via_manager() {
         let mgr = PortManager::new();
-        mgr.register_port_unclaimed(TestPort::new(), &crate::registry::open_owner())
-            .unwrap();
+        mgr.register_port_unclaimed(
+            TestPort::named("sync_via_manager"),
+            &crate::registry::open_owner(),
+        )
+        .unwrap();
         let sio = SyncIOHandle::connect(
             &mgr,
-            "synctest",
+            "sync_via_manager",
             0,
             Duration::from_secs(1),
             InterfaceType::Int32,
@@ -1360,11 +1363,14 @@ mod tests {
     #[test]
     fn a_manager_connect_refuses_a_missing_interface() {
         let mgr = PortManager::new();
-        mgr.register_port_unclaimed(TestPort::new(), &crate::registry::open_owner())
-            .unwrap();
+        mgr.register_port_unclaimed(
+            TestPort::named("sync_missing_iface"),
+            &crate::registry::open_owner(),
+        )
+        .unwrap();
         let err = SyncIOHandle::connect(
             &mgr,
-            "synctest",
+            "sync_missing_iface",
             0,
             Duration::from_secs(1),
             InterfaceType::Int32Array,

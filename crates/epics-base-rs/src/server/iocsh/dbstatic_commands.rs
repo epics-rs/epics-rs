@@ -2086,6 +2086,9 @@ variable(seqDLYprecision,int)
     /// `pdsxt`.
     #[test]
     fn dump_device_prints_the_devsup_block() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         let out = run(&ctx, "dbDumpDevice", &["pdbbase", "ai"]).unwrap();
         assert!(out.starts_with("recordtype(ai)\n"), "got:\n{out}");
@@ -2114,6 +2117,9 @@ variable(seqDLYprecision,int)
     /// (`dbStaticLib.c:3438-3442`).
     #[test]
     fn dump_device_without_a_type_walks_them_all() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         let out = run(&ctx, "dbDumpDevice", &["pdbbase"]).unwrap();
         assert!(out.contains("recordtype(ai)\n") && out.contains("recordtype(bi)\n"));
@@ -2174,6 +2180,9 @@ variable(seqDLYprecision,int)
     /// carries, in C's own order.
     #[test]
     fn db_dump_registrar_reports_the_compiled_in_declarations() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         assert_eq!(
             run(&ctx, "dbDumpRegistrar", &["pdbbase"]).unwrap(),
@@ -2199,6 +2208,9 @@ variable(seqDLYprecision,int)
     /// pdbbase`, minus the `asSub` line this crate does not carry.
     #[test]
     fn a_registrar_another_crate_owns_lands_in_cs_slot_not_last() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         super::add_registrars(&["rsrvRegistrar".to_string()]);
         assert_eq!(
@@ -2221,6 +2233,9 @@ variable(seqDLYprecision,int)
     /// append even when they sort ahead of every compiled-in one.
     #[test]
     fn a_runtime_declaration_appends_even_when_it_sorts_first() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         let (_db, ctx) = make_ctx();
         let mut tmp = tempfile::Builder::new().suffix(".dbd").tempfile().unwrap();

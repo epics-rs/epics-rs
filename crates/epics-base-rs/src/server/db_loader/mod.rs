@@ -6056,6 +6056,9 @@ record(ai, "REC") {
     /// than a C IOC for the same `.dbd`.
     #[test]
     fn a_menu_declaration_keeps_its_choices_in_declaration_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let src = r#"
 menu(menuScan) {
 	choice(menuScanPassive,"Passive")
@@ -6576,6 +6579,9 @@ mod menu_refusal_tests {
     /// none).
     #[test]
     fn a_dtyp_is_judged_by_the_device_menu() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let no_such = |rt: &str, rec: &str, value: &str| {
             Some(format!(
                 "{ERL_ERROR}: Can't set '{rec}.DTYP' to '{value}' no such device support \

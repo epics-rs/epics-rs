@@ -12909,6 +12909,11 @@ A.OEOS
     /// does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn any_port_exception_refreshes_the_connect_state_immediately() {
+        // `EXCEPT_REFRESH` is shared by every port of the process, and the
+        // worker count below is exact.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::exception::ExceptionManager;
         use crate::interrupt::InterruptManager;
         use crate::port::InterfaceMask;

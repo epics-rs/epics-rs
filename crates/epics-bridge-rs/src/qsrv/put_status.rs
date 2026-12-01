@@ -12,7 +12,7 @@
 //! - `"Links not supported for put"` — `groupsource.cpp:605`
 //! - `"No fields changed"` — `groupsource.cpp:658`
 //! - `errSymLookup(status)` of a refused `dbChannelPut`, e.g. `"Attempt to
-//!   modify noMod field"` — `iocsource.cpp:455-467` (`doDbPut`)
+//!   modify noMod field"` — `iocsource.cpp:451-463` (`doDbPut`)
 //!
 //! None of them carries record/group/member identity, a user/host, or a
 //! source citation: pvxs keeps that detail in `log_debug_printf`
@@ -76,7 +76,7 @@ pub(crate) fn no_fields_changed(detail: &str) -> BridgeError {
     BridgeError::PutRejected(NO_FIELDS_CHANGED.to_string())
 }
 
-/// `doDbPut` (`iocsource.cpp:455-467`) — the database refused the put.
+/// `doDbPut` (`iocsource.cpp:451-463`) — the database refused the put.
 pub(crate) fn db_put_refused(e: CaError) -> BridgeError {
     let msg = e.db_put_message().into_owned();
     tracing::debug!("QSRV PUT rejected: {msg} ({e})");

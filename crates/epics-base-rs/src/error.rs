@@ -198,7 +198,7 @@ impl CaError {
     }
 
     /// What pvxs's `doDbPut` tells a PVA client about a refused database put:
-    /// `errSymLookup(status)` (`iocsource.cpp:455-467`). A
+    /// `errSymLookup(status)` (`iocsource.cpp:451-463`). A
     /// [`Self::ReadOnlyField`] reads as `S_db_noMod`, the status `dbPut`
     /// refuses a no-modify field with; an error with no C status keeps its
     /// own text. [`Self::PutDisabled`] is pvxs's `doPreProcessing` DISP

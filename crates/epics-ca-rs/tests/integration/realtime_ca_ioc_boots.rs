@@ -126,6 +126,11 @@ mod exec_model {
             let log = std::fs::File::create(&log_path).expect("create the console log");
             let log_err = log.try_clone().expect("clone the console log handle");
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_realtime-ca-ioc"));
+            // The IOC reads only what `argv` names: under `cargo test` this
+            // process carries whatever EPICS_* a sibling test last set.
+            for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("EPICS_")) {
+                cmd.env_remove(k);
+            }
             argv(&mut cmd, port);
             let child = cmd
                 .stdin(Stdio::null())

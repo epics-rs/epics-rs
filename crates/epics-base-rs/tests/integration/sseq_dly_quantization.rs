@@ -137,23 +137,14 @@ async fn r9_70_default_dly_serves_positive_zero_not_negative_zero() {
     }
 }
 
-/// Oracle symptom (put): a huge `caput DLY1` overflows C's `(long)` cast to
-/// i64::MIN, so the served value is `quantum * i64::MIN` ≈ -9.22e16 — finite
-/// and negative. An `f64::trunc` port kept `inf`.
+/// A huge `caput DLY1` overflows C's `(long)` cast, which is undefined (x86-64
+/// serves ~-9.22e16); the port serves the value as written.
 #[epics_macros_rs::epics_test]
-async fn r9_70_huge_put_to_dly1_overflows_to_c_long_min() {
-    let q = thread_sleep_quantum();
-    let expect_overflow = q * (i64::MIN as f64);
-
+async fn r9_70_huge_put_to_dly1_is_served_as_written() {
     let mut rec = SseqRecord::default();
     rec.put_field("DLY1", EpicsValue::Double(1e300)).unwrap();
     rec.special("DLY1", true, &Default::default()).unwrap();
-    let v = dly(&rec, "1");
-    assert_eq!(
-        v, expect_overflow,
-        "a huge DLY1 must serve C's overflow value ~-9.22e16, not inf"
-    );
-    assert!(v.is_finite() && v < 0.0, "must be finite negative, got {v}");
+    assert_eq!(dly(&rec, "1"), 1e300);
 
     // The same for a value that rounds to exactly zero on the put path.
     let mut rec2 = SseqRecord::default();

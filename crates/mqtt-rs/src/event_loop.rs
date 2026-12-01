@@ -57,8 +57,9 @@ pub struct Lifecycle {
 /// 3. Dispatches incoming messages to the param cache via `PortHandle`,
 ///    delivering only to interrupt-bound records (drvMqtt.cpp:250-255).
 /// 4. Publishes outgoing messages from EPICS write operations.
-/// 5. On `shutdown` (the driver's `Drop`), sends a DISCONNECT and returns —
-///    C parity: `~MqttClient` calls `disconnect()` (mqttClient.cpp:37-41).
+/// 5. On `shutdown` (the driver's `Drop`), sends a DISCONNECT behind every
+///    write queued before it and returns — C parity: `~MqttClient` calls
+///    `disconnect()` (mqttClient.cpp:37-41).
 pub async fn mqtt_event_loop(
     config: MqttConfig,
     topic_map: SharedTopicMap,
@@ -129,7 +130,7 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     mqttoptions.set_connect_timeout(Duration::from_secs(30));
 
     // Unbounded: `Commands` hands with `try_`, also from the task that drains
-    // the channel, and the exit hands everything still waiting at once.
+    // the channel.
     let (client, mut eventloop) = AsyncClient::builder(mqttoptions).unbounded().build();
 
     // `EventLoop::poll()` is not cancel-safe (rumqttc internal iterators can be
@@ -138,17 +139,13 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // forwarded on a dedicated task, and the main loop only awaits `poll()`.
     let (acks, ack_rx) = mpsc::unbounded_channel();
     tokio::spawn(ack_task(ack_rx, port_handle.clone()));
-    let commands = Commands::new(client.clone(), acks.clone(), port_handle.clone());
-    tokio::spawn(publish_task::<P>(commands.clone(), publish_rx));
+    let commands = Commands::new(client, acks.clone(), port_handle.clone());
 
     // MQ4 shutdown. C's `~MqttClient` calls `disconnect()`
-    // (mqttClient.cpp:37-41), which sends a DISCONNECT and waits for the packet
-    // to go out while the session is up (mqttClient.cpp:51-55). Its default
-    // options carry `timeout` 0 (MQTTAsync.h:1484), so paho does not wait for
-    // in-flight QoS 1/2 flows (`MQTTAsync_checkDisconnect`,
-    // MQTTAsyncUtils.c:975-978): `disconnect_now`, not rumqttc's graceful
-    // `disconnect`, which holds the DISCONNECT until every flow is acked.
-    // `poll()` writes AND FLUSHES the packet before it yields
+    // (mqttClient.cpp:37-41), which queues a DISCONNECT
+    // ([`Command::Disconnect`]) and waits for the packet to go out while the
+    // session is up (mqttClient.cpp:51-55). `poll()` writes AND FLUSHES the
+    // packet before it yields
     // `Outgoing::Disconnect` (rumqttc eventloop.rs:1293-1310, :1473-1478,
     // :1506-1533), and the loop breaks on that event — so the break happens
     // after the bytes are on the wire, which is what `disconnect()->wait()`
@@ -165,19 +162,13 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // when nobody is waiting yet, so the `select!` below cannot miss it by
     // registering late.
     let abort = Arc::new(Notify::new());
-    {
-        let flag = shutting_down.clone();
-        let dc = client.clone();
-        let abort = abort.clone();
-        let commands = commands.clone();
-        tokio::spawn(async move {
-            shutdown.notified().await;
-            flag.store(true, Ordering::Release);
-            abort.notify_one();
-            commands.close();
-            let _ = dc.disconnect_now().await;
-        });
-    }
+    tokio::spawn(publish_task::<P>(
+        commands.clone(),
+        publish_rx,
+        shutdown,
+        shutting_down.clone(),
+        abort.clone(),
+    ));
 
     // C parity: `drvMqtt` does not connect from its constructor; it registers
     // `setInitHook(initHook)` (drvMqtt.cpp:124) and only calls
@@ -192,7 +183,10 @@ async fn run<T: RetryTimer, P: QueueProbe>(
         // Shutdown before `AfterScanInit`: the IOC is leaving before it ever
         // connected, and C sends nothing with the session down
         // (`if (client_.is_connected())`, mqttClient.cpp:52).
-        _ = abort.notified() => return,
+        _ = abort.notified() => {
+            commands.end();
+            return;
+        }
     }
 
     // Records create their topic params on demand during iocInit
@@ -380,6 +374,7 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // would release it too; sending first is what lets the far side tell a
     // loop that ended from a task that died.
     end_session(&acks).await;
+    commands.end();
     let _ = done.send(());
 }
 
@@ -516,10 +511,21 @@ fn print_fail(port_handle: &PortHandle, e: &str) {
     );
 }
 
-/// One SUBSCRIBE or PUBLISH the IOC asked for.
+/// One command for the broker, in the order the driver queued it.
 enum Command {
-    Subscribe { topic: String, qos: rumqttc::QoS },
+    Subscribe {
+        topic: String,
+        qos: rumqttc::QoS,
+    },
     Publish(PublishRequest),
+    /// `~MqttClient`'s `disconnect()`, which paho appends behind every
+    /// command queued before it (MQTTAsyncUtils.c:838-843). rumqttc's
+    /// `disconnect_now` goes ahead of every request it has not taken yet
+    /// (client.rs:2271-2280), so it waits its turn here like any command.
+    /// `_now` because C's `timeout` 0 (MQTTAsync.h:1484) does not wait for
+    /// in-flight QoS 1/2 flows (`MQTTAsync_checkDisconnect`,
+    /// MQTTAsyncUtils.c:975-978).
+    Disconnect,
 }
 
 impl Command {
@@ -527,6 +533,7 @@ impl Command {
         match self {
             Self::Subscribe { .. } => true,
             Self::Publish(p) => p.qos != crate::config::QoS::AtMostOnce,
+            Self::Disconnect => false,
         }
     }
 }
@@ -557,8 +564,6 @@ struct CommandQueue {
     /// paho's `maxInflightMessages`.
     window: u16,
     up: bool,
-    /// The driver is going: what waits is handed at once, or fails.
-    closing: bool,
 }
 
 impl Commands {
@@ -578,7 +583,6 @@ impl Commands {
                 inflight: 0,
                 window: u16::MAX,
                 up: false,
-                closing: false,
             }),
         }))
     }
@@ -635,13 +639,17 @@ impl Commands {
         queue.inflight = 0;
     }
 
-    /// `~MqttClient`: paho sends what it queued ahead of the DISCONNECT
-    /// (MQTTAsyncUtils.c:803-830) and fails what it never could
-    /// (`MQTTAsync_freeCommands`, :1950-1990).
-    fn close(&self) {
+    /// The loop is over: paho's `MQTTAsync_destroy` fails every command it
+    /// never took (`MQTTAsync_freeCommands`, MQTTAsyncUtils.c:1950-1990). A
+    /// DISCONNECT left here prints nothing, as `~MqttClient` catches its
+    /// failure (mqttClient.cpp:37-41).
+    fn end(&self) {
         let mut queue = self.0.queue.lock().unwrap();
-        queue.closing = true;
-        self.feed(&mut queue);
+        for command in queue.waiting.drain(..) {
+            if !matches!(command, Command::Disconnect) {
+                print_fail(&self.0.port_handle, "");
+            }
+        }
     }
 
     /// Hand the head of the queue on while rumqttc can write it at once.
@@ -649,20 +657,16 @@ impl Commands {
     /// while the window is full (MQTTAsyncUtils.c:1252-1262); rumqttc's
     /// holds the publish alone, unwritten, where the loss would fail it.
     fn feed(&self, queue: &mut CommandQueue) {
-        while queue.closing || (queue.up && queue.held.is_none()) {
+        while queue.up && queue.held.is_none() {
             let Some(head) = queue.waiting.front() else {
                 return;
             };
-            if !queue.closing && head.flow_controlled() && queue.inflight >= queue.window {
+            if head.flow_controlled() && queue.inflight >= queue.window {
                 return;
             }
             let Some(command) = queue.waiting.pop_front() else {
                 return;
             };
-            if !queue.up {
-                print_fail(&self.0.port_handle, "");
-                continue;
-            }
             queue.handed += 1;
             if self.hand(command, queue.handed) {
                 queue.held = Some(queue.handed);
@@ -687,6 +691,7 @@ impl Commands {
             }
         };
         let owed = match command {
+            Command::Disconnect => return client.try_disconnect_now().is_ok(),
             Command::Subscribe { topic, qos } => {
                 match client.try_subscribe_tracked(topic.as_str(), qos) {
                     Ok(notice) => Owed {
@@ -951,17 +956,37 @@ async fn mark_connected(port_handle: &PortHandle, connected_param: usize, connec
         .await;
 }
 
-/// Queue the publish requests of EPICS writes as [`Commands`]. Runs on its
-/// own task so the main event-loop task can own `poll()` exclusively without
-/// cancel-safety hazards.
+/// Queue the publish requests of EPICS writes as [`Commands`] and, once the
+/// driver goes, the DISCONNECT behind the last of them: one task owns both,
+/// so none lands behind it. Runs on its own task so the main event-loop task
+/// can own `poll()` exclusively without cancel-safety hazards.
 async fn publish_task<P: QueueProbe>(
     commands: Commands,
     mut publish_rx: mpsc::UnboundedReceiver<PublishRequest>,
+    shutdown: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+    abort: Arc<Notify>,
 ) {
-    while let Some(req) = publish_rx.recv().await {
+    let queue = |req| {
         commands.push(Command::Publish(req));
         P::queued();
+    };
+    let gone = shutdown.notified();
+    tokio::pin!(gone);
+    loop {
+        tokio::select! {
+            Some(req) = publish_rx.recv() => queue(req),
+            () = &mut gone => break,
+        }
     }
+    // The driver raises `shutdown` from its `Drop`, after its last write.
+    publish_rx.close();
+    while let Some(req) = publish_rx.recv().await {
+        queue(req);
+    }
+    shutting_down.store(true, Ordering::Release);
+    commands.push(Command::Disconnect);
+    abort.notify_one();
 }
 
 /// Build the reverse index `reason -> topic` from the topic map. The ConnAck
@@ -3081,6 +3106,111 @@ mod tests {
             .await
             .expect("event loop did not exit")
             .unwrap();
+    }
+
+    /// paho appends the exit DISCONNECT behind every command queued before it
+    /// and takes a client's commands in order, Receive Maximum included
+    /// (MQTTAsyncUtils.c:838-843, :1240-1262): both writes the driver made
+    /// before it went reach the broker, `dev/b` once `dev/a` is acked, and
+    /// the DISCONNECT after them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_exit_disconnect_follows_every_write_before_it() {
+        use tokio::io::AsyncWriteExt;
+
+        // CONNACK with one property: Receive Maximum (0x21) = 1.
+        const CONNACK: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0x00, 0x01];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = MqttConfig {
+            broker_host: "127.0.0.1".into(),
+            broker_port: listener.local_addr().unwrap().port(),
+            client_id: "queued-exit".into(),
+            keep_alive_secs: 3600,
+            ..MqttConfig::default()
+        };
+        let (publish_tx, publish_rx) = mpsc::unbounded_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let mut driver = crate::driver::MqttDriver::new(
+            "MQEXIT",
+            &config,
+            Vec::new(),
+            publish_tx.clone(),
+            connected.clone(),
+        );
+        let topic_map = driver.topic_map();
+        let connected_param = driver.connected_param;
+        let shutdown = driver.shutdown_signal();
+        let teardown_done = driver.teardown_ack();
+        let (runtime, _actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
+            driver,
+            asyn_rs::runtime::config::RuntimeConfig::default(),
+        )
+        .unwrap();
+        let port_handle = runtime.port_handle().clone();
+        let start = Arc::new(Notify::new());
+        let ev = tokio::spawn(mqtt_event_loop(
+            config,
+            topic_map,
+            port_handle,
+            publish_rx,
+            connected_param,
+            connected.clone(),
+            Lifecycle {
+                start: start.clone(),
+                shutdown: shutdown.clone(),
+                done: teardown_done,
+            },
+        ));
+        start.notify_one();
+
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&CONNACK).await.unwrap();
+        // The driver writes only with the session up (mqttClient.cpp:70-72).
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session never came up");
+        // Written, then gone, from one task on the one worker: each wake
+        // lands in its LIFO slot, so the last one woken runs first.
+        tokio::spawn(async move {
+            for topic in ["dev/a", "dev/b"] {
+                publish_tx
+                    .send(PublishRequest {
+                        topic: topic.into(),
+                        payload: b"1".to_vec(),
+                        qos: crate::config::QoS::AtLeastOnce,
+                        retained: false,
+                    })
+                    .unwrap();
+            }
+            shutdown.notify_one();
+        })
+        .await
+        .unwrap();
+
+        for topic in ["dev/a", "dev/b"] {
+            let (kind, body) = tokio::time::timeout(FACT_BUDGET, read_packet(&mut sock))
+                .await
+                .expect("no packet")
+                .expect("closed");
+            assert_eq!(kind, 3, "{topic} must go out before the DISCONNECT");
+            let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            assert_eq!(&body[2..2 + len], topic.as_bytes());
+            sock.write_all(&[0x40, 0x02, body[2 + len], body[3 + len]])
+                .await
+                .unwrap();
+        }
+        let seen = tokio::time::timeout(FACT_BUDGET, read_packet_type(&mut sock))
+            .await
+            .expect("no DISCONNECT");
+        assert_eq!(seen, Some(14), "DISCONNECT");
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+        runtime.shutdown();
     }
 
     #[test]

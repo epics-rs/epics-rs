@@ -1,4 +1,4 @@
-// RTEMS-EXEC-MODEL-ALLOW(41): checked, not waived — all 41 ran and passed
+// RTEMS-EXEC-MODEL-ALLOW(4): checked, not waived — all 4 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p asyn-rs
 // --all-features`, 1598/1598). asyn-rs became a census subject when its
@@ -6971,6 +6971,8 @@ mod tests {
         assert!(seen.iter().any(|m| m.trim_end() == line), "{seen:?}");
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p asyn-rs`.
     /// devAsynXXXArray.cpp:124-129: an array record whose FTVL is neither of
     /// its interface's types errlogs C's line and dies in LINK/INVALID.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7073,6 +7075,8 @@ mod tests {
         }
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(37): the file-level marker's sites resume
+    // here; checked as it says.
     /// devAsynXXXTimeSeries.h:73-77 checks FTVL before it parses the link,
     /// connects or calls `drvUserCreate`: a bad FTVL prints only its line.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

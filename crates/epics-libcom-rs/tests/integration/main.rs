@@ -1,6 +1,7 @@
-//! The `tests/*.rs` of `epics-libcom-rs` that need no process of their own,
-//! built as one binary: test `t` of the former binary `X` is `X::t` here, and
-//! `binary(integration) & test(/^X::/)` selects what `X` ran.
+//! The `tests/*.rs` of `epics-libcom-rs`, built as one binary: test `t` of the
+//! former binary `X` is `X::t` here, and `binary(integration) & test(/^X::/)`
+//! selects what `X` ran. A test that reads process state another test changes
+//! runs itself again in a process of its own.
 
 mod a_panic_tokio_catches_is_contained;
 mod b107_parked_task_is_kept;

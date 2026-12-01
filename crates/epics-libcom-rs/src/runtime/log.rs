@@ -2017,18 +2017,11 @@ fn strip_ansi_in_place(b: &mut [u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
-    // One `#[serial]` key for this whole module, because there is one piece of
-    // state behind it: the arena, the listener list, `eltc` and the console are
-    // all `pvt`, and a test that touches any of them can be the reason another
-    // one sees the wrong thing. These tests used to hold four independent keys
-    // over it — the default plus `errlog_listeners`, `errlog_console` and
-    // `errlog_sev` — so any two groups could run at once and clobber each
-    // other: a `eltc(false)` landing inside the test that asserts the setting,
-    // or a console line consuming the arena the boot-burst test measures. The
-    // keys bought parallelism only under `cargo test`; `cargo nextest` gives
-    // each test a process and does not need them at all.
+    // errlog's state is the process's, as C's `pvt` is: the arena, the
+    // listener list, `eltc`, `sevToLog` and the console, and beside them the
+    // panic hook and tracing's level. Any test of this binary may post to it,
+    // so a test here that reads or changes it runs in a process of its own.
 
     #[test]
     fn test_log_macros_compile() {
@@ -2039,8 +2032,10 @@ mod tests {
     }
 
     #[test]
-    #[serial(errlog)]
     fn the_console_subscriber_declares_itself_to_the_dispatcher() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use tracing::level_filters::LevelFilter;
         use tracing::subscriber::with_default;
 
@@ -2081,8 +2076,10 @@ mod tests {
     /// rendering it through `Debug` is what keeps it readable; switching to a
     /// `record_str` arm would wrap every diagnostic in quotes.
     #[test]
-    #[serial(errlog)]
     fn the_console_line_carries_message_and_fields() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         tracing::subscriber::with_default(CapturingSubscriber(seen.clone()), || {
             tracing::warn!(target: "epics_base_rs::test", nth = 7, "refused a client");
@@ -2101,8 +2098,10 @@ mod tests {
     /// `debug!` that produced no line, and here at the filter itself so the
     /// reason is not mistaken for a rendering accident.
     #[test]
-    #[serial(errlog)]
     fn the_console_subscriber_declines_below_info() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use tracing::level_filters::LevelFilter;
         let taken = tracing::subscriber::with_default(ConsoleSubscriber, || {
             LevelFilter::current() >= LevelFilter::DEBUG
@@ -2127,8 +2126,10 @@ mod tests {
     }
 
     #[test]
-    #[serial(errlog)]
     fn sev_to_log_threshold_roundtrips() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         errlog_set_sev_to_log(ErrlogSevEnum::Major);
         assert_eq!(errlog_get_sev_to_log(), ErrlogSevEnum::Major);
         // Restore the C default.
@@ -2137,11 +2138,12 @@ mod tests {
     }
 
     /// C's `pvt` is a file-scope static, so `pvt.sevToLog` starts at 0 —
-    /// `errlogInfo`. Every test in the `errlog_sev` group restores that
-    /// value, so this holds whichever order they run in.
+    /// `errlogInfo`.
     #[test]
-    #[serial(errlog)]
     fn sev_to_log_defaults_to_info_like_c_zero_init() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             errlog_get_sev_to_log(),
             ErrlogSevEnum::Info,
@@ -2154,8 +2156,10 @@ mod tests {
     /// C IOC prints `sevr=info` lines even after `errlogSetSevToLog(major)`
     /// — e.g. `devBiDbState`'s "Creating new db state" notice at iocInit.
     #[test]
-    #[serial(errlog)]
     fn sev_printf_emits_every_severity_whatever_sev_to_log_says() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let capture = ErrlogCapture::start();
         errlog_set_sev_to_log(ErrlogSevEnum::Fatal);
         errlog_sev_printf(ErrlogSevEnum::Info, "creating new db state 'mystate'");
@@ -2254,32 +2258,13 @@ mod tests {
         }
     }
 
-    /// `install_panic_hook`'s two halves, restored together.
-    ///
-    /// The refusal is a process one-shot — `PANIC_HOOK_INSTALLED`, so that a
-    /// second install cannot chain the hook onto itself — and a test that
-    /// takes the hook back without clearing the flag leaves the one state no
-    /// process can reach on its own: the flag set and the default hook in
-    /// place, where the next `install_panic_hook` refuses and installs
-    /// nothing. Under `cargo nextest` each test has a process of its own and
-    /// never sees it; under `cargo test`, which shares one, whichever of
-    /// these tests ran second used to fail. Both halves on drop is what makes
-    /// that state unreachable, panic or not.
-    struct PanicHookUnderTest;
-
-    impl Drop for PanicHookUnderTest {
-        fn drop(&mut self) {
-            let _ = std::panic::take_hook();
-            PANIC_HOOK_INSTALLED.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
-
     /// Installing twice must not chain the hook onto itself: that prints every
     /// panic once per install, and the second copy looks like a second panic.
     #[test]
-    #[serial(errlog)]
     fn the_panic_hook_installs_once() {
-        let _restore = PanicHookUnderTest;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(install_panic_hook(), "the first install takes effect");
         assert!(
             !install_panic_hook(),
@@ -2295,12 +2280,13 @@ mod tests {
     /// environment that does not exist. A sentinel hook proves the absence
     /// directly: if the previous hook still ran, it would flip the flag.
     #[test]
-    #[serial(errlog)]
     fn the_panic_hook_does_not_run_the_hook_it_replaced() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-        let _restore = PanicHookUnderTest;
         let previous_ran = Arc::new(AtomicBool::new(false));
         let flag = previous_ran.clone();
         std::panic::set_hook(Box::new(move |_| {
@@ -2432,8 +2418,10 @@ mod tests {
     /// Deterministic, not a race: the last message's flush cannot return until
     /// the worker has completed a pass with it in hand.
     #[test]
-    #[serial(errlog)]
     fn a_boot_sized_burst_of_console_messages_loses_none() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sink = std::sync::Arc::clone(&seen);
         let id = errlog_add_listener(move |_| {
@@ -2465,8 +2453,10 @@ mod tests {
     /// is shut the drain cannot complete, so a producer that waits for it
     /// cannot return, and a producer that does not wait must already have.
     #[test]
-    #[serial(errlog)]
     fn only_a_blocking_producer_waits_for_the_drain() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for ok_to_block in [true, false] {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -2521,8 +2511,10 @@ mod tests {
     /// while the gate is shut not one of them may return, and once it opens
     /// all of them must.
     #[test]
-    #[serial(errlog)]
     fn every_producer_in_the_flush_rendezvous_is_released() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         const FLUSHERS: usize = 8;
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -2586,8 +2578,10 @@ mod tests {
     /// hold that shows the previous test is measuring something, since without
     /// the flush that burst is this one.
     #[test]
-    #[serial(errlog)]
     fn the_same_burst_with_the_console_off_overflows_and_is_counted() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
@@ -2632,8 +2626,10 @@ mod tests {
     /// test does not fail, it hangs, so the wait is bounded and the failure is
     /// a timeout rather than a wedged process.
     #[test]
-    #[serial(errlog)]
     fn a_listener_that_logs_does_not_wait_for_its_own_drain() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let logged = std::sync::atomic::AtomicBool::new(false);
         let id = errlog_add_listener(move |_| {
             if !logged.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -2705,8 +2701,10 @@ mod tests {
     /// C's arena is bytes: a byte that is not UTF-8 is stored and reaches the
     /// console as itself, and only a `&str` listener sees it as U+FFFD.
     #[test]
-    #[serial(errlog)]
     fn device_bytes_reach_the_console_as_bytes_and_listeners_as_text() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut q = test_queue();
         assert!(q.accept(Message::Bytes(&[b"a\xff", b"\0b"]), true));
         assert_eq!(q.log.message_bytes().next(), Some((true, &b"a\xff"[..])));
@@ -2910,12 +2908,9 @@ mod tests {
         assert!(datagrams.contains(&line), "{datagrams:?}");
     }
 
-    /// A file console for one test, taken back however the test leaves.
-    ///
-    /// The console and `eltc` are both process-global, and `#[serial(errlog)]` only
-    /// keeps these tests from overlapping — it does not undo a redirect a
-    /// failing one left behind, which would silence every later test's
-    /// console. Restoring on drop does, panic or not.
+    /// A file console for one test, given back to stderr however the test
+    /// leaves. The console and `eltc` are the process's, so only a test in a
+    /// process of its own makes one.
     struct ConsoleUnderTest {
         dir: tempfile::TempDir,
         eltc_was: bool,
@@ -2927,6 +2922,7 @@ mod tests {
         /// all, posted to from a thread that may block as a shell's does, so
         /// a line is on the console when [`Self::log`] returns.
         fn new(name: &str) -> Self {
+            own_process::assert_alone("a console under test");
             let dir = tempfile::tempdir().expect("console dir");
             let under_test = ConsoleUnderTest {
                 dir,
@@ -2970,8 +2966,10 @@ mod tests {
     /// the caller's stream, and they are still only the caller's bytes — a set
     /// console gets the same framing as `stderr`.
     #[test]
-    #[serial(errlog)]
     fn a_set_console_takes_the_message_bytes_and_nothing_else() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("set");
         console.log("iocPause: IOC suspended\n");
         console.log("dbConvertJSON: ");
@@ -2984,8 +2982,10 @@ mod tests {
     /// A line this crate's own subscriber renders goes to `pvt.console` too: its
     /// C original is an `errlogPrintf` in a server.
     #[test]
-    #[serial(errlog)]
     fn our_subscribers_own_lines_go_to_the_set_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("subscriber");
         tracing::subscriber::with_default(ConsoleSubscriber, || {
             tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
@@ -3000,8 +3000,10 @@ mod tests {
     /// its worker out to get this (`errlog.c:486`), the port holds the console
     /// lock across the write instead.
     #[test]
-    #[serial(errlog)]
     fn a_swap_stops_writing_the_stream_it_replaced() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("first");
         console.log("to the first\n");
         console.redirect("second");
@@ -3015,8 +3017,10 @@ mod tests {
     /// terminal would have kept — and giving the console back restores the
     /// answer for `stderr`.
     #[test]
-    #[serial(errlog)]
     fn the_paint_answer_follows_the_stream_that_was_installed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = errlog_console_paints();
         {
             let _console = ConsoleUnderTest::new("paints");
@@ -3036,8 +3040,10 @@ mod tests {
     /// `eltc` still owns whether a line is echoed at all. A set console says
     /// where the bytes go; it is not a decision to send them.
     #[test]
-    #[serial(errlog)]
     fn eltc_still_silences_a_set_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("gated");
         let was = eltc(false);
         console.log("suppressed\n");
@@ -3056,8 +3062,10 @@ mod tests {
     /// every `epicsThreadCreate` thread and what keeps this test off its own
     /// flush.
     #[test]
-    #[serial(errlog)]
     fn the_lost_message_line_goes_to_the_set_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("lost");
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -3097,8 +3105,10 @@ mod tests {
     /// before its line is out (`_main_` under softMain `-d`, `osdThread.c:406`)
     /// and one that may returns after it (`errlog.c:186-187`).
     #[test]
-    #[serial(errlog)]
     fn only_an_ok_to_block_poster_returns_after_its_line_is_written() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let console = ConsoleUnderTest::new("order");
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -3141,8 +3151,10 @@ mod tests {
     /// would print the `errlogPrintfNoConsole` and `eltc(0)` lines C keeps off
     /// the console. The queue alone writes it, and every listener hears it.
     #[test]
-    #[serial(errlog)]
     fn no_dispatcher_hears_errlog_and_the_queue_alone_writes_its_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn post() {
             errlog_printf("iocPause: IOC suspended\n");
             errlog_printf_no_console(format_args!("dbCa: no console\n"));
@@ -3186,7 +3198,6 @@ mod tests {
     /// destructor that runs after std's own, which destroys `CURRENT`.
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial(errlog)]
     fn the_exit_handler_drains_after_the_threads_locals_are_gone() {
         use crate::runtime::fresh_process::with_a_process_of_its_own;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -3256,8 +3267,10 @@ mod tests {
     /// of its writer is pinned by
     /// [`the_console_writes_the_callers_bytes_and_appends_nothing`].
     #[test]
-    #[serial(errlog)]
     fn the_callers_bytes_frame_every_errlog_sink() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&heard);
         let id = errlog_add_listener(move |m| sink.lock().expect("sink").push(m.to_string()));
@@ -3282,8 +3295,10 @@ mod tests {
     /// message. Delivery is on the errlog worker thread, so the test flushes
     /// the way C's `errlogFlush` does before looking.
     #[test]
-    #[serial(errlog)]
     fn a_registered_listener_receives_every_message_after_a_flush() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&seen);
         let id = errlog_add_listener(move |m| sink.lock().expect("sink").push(m.to_string()));
@@ -3302,8 +3317,10 @@ mod tests {
     /// matched; a token matches at most one, so a second removal answers
     /// false and nothing further is delivered.
     #[test]
-    #[serial(errlog)]
     fn a_removed_listener_stops_receiving_and_cannot_be_removed_twice() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&seen);
         let id = errlog_add_listener(move |m| sink.lock().expect("sink").push(m.to_string()));
@@ -3325,8 +3342,10 @@ mod tests {
     /// Boundary: the listener sees the message with its ANSI stripped, which
     /// is what C does before the listener loop (`errlog.c:678-681`).
     #[test]
-    #[serial(errlog)]
     fn a_listener_sees_the_message_with_its_escapes_removed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&seen);
         let id = errlog_add_listener(move |m| sink.lock().expect("sink").push(m.to_string()));
@@ -3342,8 +3361,10 @@ mod tests {
     /// C's `active`/`removed` flags: the call cannot deadlock on the
     /// recursive list lock, and the removal takes effect on the next message.
     #[test]
-    #[serial(errlog)]
     fn a_listener_can_remove_itself_from_inside_its_own_callback() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slot: std::sync::Arc<std::sync::Mutex<Option<ErrlogListenerId>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3373,8 +3394,10 @@ mod tests {
     /// setting so a caller can restore it, and the setting itself is what
     /// gates the console.
     #[test]
-    #[serial(errlog)]
     fn eltc_reports_the_previous_setting_and_gates_the_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(errlog_to_console(), "C initialises pvt.toConsole to TRUE");
         assert!(eltc(false), "the previous setting comes back");
         assert!(!errlog_to_console());
@@ -3415,6 +3438,7 @@ mod tests {
 
     impl HeldWorker {
         fn new() -> Self {
+            own_process::assert_alone("a held errlog worker");
             // `eltc` flushes, so it goes before the worker can be held.
             let eltc_was = eltc(true);
             let ok_to_block_was = crate::runtime::task::thread_is_ok_to_block();
@@ -3463,8 +3487,10 @@ mod tests {
     /// the capture is attached, as a plain listener added at the same point
     /// shows, and the capture still leaves it out.
     #[test]
-    #[serial(errlog)]
     fn a_capture_leaves_out_a_line_queued_before_it_started() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut held = HeldWorker::new();
         held.hold_on("held\n");
         errlog_printf_no_console(format_args!("stale\n"));
@@ -3484,8 +3510,10 @@ mod tests {
     /// Boundary: a line posted inside whose delivery comes after `finish`
     /// has begun waiting for it.
     #[test]
-    #[serial(errlog)]
     fn a_capture_keeps_a_line_posted_inside_and_delivered_late() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut held = HeldWorker::new();
         let capture = ErrlogCapture::start();
         held.hold_on("held\n");
@@ -3517,8 +3545,10 @@ mod tests {
     /// Boundary: `lines` keeps what it read and `take` ends one stretch and
     /// starts the next.
     #[test]
-    #[serial(errlog)]
     fn lines_keeps_and_take_splits_the_capture_at_the_call() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut capture = ErrlogCapture::start();
         errlog_printf_no_console(format_args!("first\n"));
         assert_eq!(capture.lines(), ["first\n"]);
@@ -3530,8 +3560,10 @@ mod tests {
 
     /// Boundary: a capture dropped by a panic takes its listener with it.
     #[test]
-    #[serial(errlog)]
     fn a_panic_inside_a_capture_removes_its_listener() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let before = errlog_listener_count();
         let mut id = None;
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -10,6 +10,7 @@ use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
 use asyn_rs::user::AsynUser;
 
 use ad_core_rs::driver::acquire_task::AcquireTask;
+use ad_core_rs::driver::write_tail::{OwnList, WriteTail};
 use ad_core_rs::driver::{ADDriver, ADDriverBase, ImageMode};
 use ad_core_rs::ndarray_pool::DriverPool;
 use ad_core_rs::params::ADBaseParams;
@@ -170,18 +171,23 @@ impl PortDriver for SimDetector {
     }
 
     fn write_float64(&mut self, user: &mut AsynUser, value: f64) -> AsynResult<()> {
-        let reason = user.reason;
-        self.ad
-            .port_base
-            .set_float64_param(reason, user.addr, value)?;
-        // simDetector.cpp:977-980.
-        if reason == self.ad.params.gain || reason >= self.sim_params.gain_x {
-            self.ad
-                .port_base
-                .set_int32_param(self.sim_params.reset_image, 0, 1)?;
-        }
-        self.ad.port_base.call_param_callback(0, reason)?;
-        Ok(())
+        const TAIL: WriteTail = WriteTail {
+            error: "simDetector:writeFloat64 error, ",
+            done: "simDetector:writeFloat64: ",
+            list: OwnList::Zero,
+        };
+        TAIL.write_float64(self, user, value, |det, user, _| {
+            let reason = user.reason;
+            if reason == det.ad.params.gain || reason >= det.sim_params.gain_x {
+                det.ad
+                    .port_base
+                    .set_int32_param(det.sim_params.reset_image, 0, 1)
+            } else {
+                // ADDriver and asynNDArrayDriver leave writeFloat64 to
+                // asynPortDriver.
+                det.ad.port_base.write_float64_param(user, value)
+            }
+        })
     }
 }
 
@@ -326,6 +332,57 @@ mod tests {
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);
+    }
+
+    /// A base-class Float64 parameter reaches ADDriver::writeFloat64
+    /// (simDetector.cpp:977-981), which is asynPortDriver's; Gain and the
+    /// sim parameters reset the image instead.
+    #[test]
+    fn test_write_float64_hands_a_base_param_to_ad_driver() {
+        use asyn_rs::services::PortServices;
+        use asyn_rs::trace::{TraceFile, TraceMask};
+        use asyn_rs::user::UserTrace;
+
+        let port = "SIM_FLOAT_BASE";
+        let (acq_tx, _acq_rx) = rt::command_channel(1);
+        let mut det =
+            SimDetector::new(port, 8, 8, NDDataType::UInt8 as i32, 1_000_000, acq_tx).unwrap();
+        let manager = PortServices::global().trace().clone();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        manager.set_trace_file(
+            Some(port),
+            TraceFile::File(Arc::new(std::sync::Mutex::new(log.reopen().unwrap()))),
+        );
+        manager.set_trace_mask(Some(port), TraceMask::ERROR | TraceMask::IO_DRIVER);
+        let (acquire_time, gain, reset) = (
+            det.ad.params.acquire_time,
+            det.ad.params.gain,
+            det.sim_params.reset_image,
+        );
+        let mut user = AsynUser::new(acquire_time);
+        user.trace = Some(UserTrace {
+            manager,
+            port: port.into(),
+        });
+        det.ad.port_base.set_int32_param(reset, 0, 0).unwrap();
+        det.write_float64(&mut user, 0.25).unwrap();
+        assert_eq!(det.ad.port_base.get_int32_param(reset, 0).unwrap(), 0);
+        user.reason = gain;
+        det.write_float64(&mut user, 2.0).unwrap();
+        assert_eq!(det.ad.port_base.get_int32_param(reset, 0).unwrap(), 1);
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let base_line = |reason| format!("asynPortDriver:writeFloat64: function={reason},");
+        assert!(text.contains(&base_line(acquire_time)), "{text}");
+        assert!(!text.contains(&base_line(gain)), "{text}");
+        for (reason, value) in [(acquire_time, "0.250000"), (gain, "2.000000")] {
+            assert!(
+                text.contains(&format!(
+                    "simDetector:writeFloat64: function={reason}, value={value}\n"
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]

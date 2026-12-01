@@ -148,24 +148,37 @@ loop {
         Err(_) => break, // EPICS_CAS_INACTIVITY_TMO expired
     };
     if n == 0 { break }                         // EOF
-    accumulated.extend_from_slice(&buf[..n]);
-    if accumulated.len() > max_accumulated() { break } // DoS guard
-
-    // Frame and dispatch as many full messages as we can.
-    while let Some(msg) = parse_frame(&accumulated, &mut offset) {
-        dispatch_message(...).await?;
+    match accumulated.accept(&buf[..n]) {       // the only growth point
+        Admit::Parse => {}
+        Admit::Draining => continue,            // bytes of a refused message
+        Admit::Overflow(_) => break,            // DoS guard
     }
-    accumulated.drain(..offset);
+
+    // Gate and dispatch as many full messages as we can.
+    loop {
+        match accumulated.next_message(client_minor) {
+            Gate::NeedMore => break,
+            Gate::Deliver { hdr, payload } => dispatch_message(...).await?,
+            Gate::Refuse(err) => report_gate_error(...),  // circuit kept
+            Gate::TearDown { .. } => /* reply if any, then close */,
+            ...
+        }
+    }
 }
 ```
 
-`max_accumulated()` mirrors the client-side cap and prevents a hostile
-or buggy client from declaring a huge `postsize` and streaming nothing
-else (which would otherwise grow the Vec without bound). It is sized at
-`max_payload_size()` (default 16 MB, honours `EPICS_CA_MAX_ARRAY_BYTES`)
-plus the extended header and a 64 KiB slack, so it never rejects a
-legal large waveform — the cap is strictly above the largest frame the
-protocol can carry.
+`accumulated` is a `RecvAccumulator` (`server/recv.rs`), which the
+blocking driver's loop uses too. `accept` will not grow the buffer past
+`accumulation_ceiling()` — one maximum body
+(`RecvAccumulator::body_ceiling`) plus the 24-byte extended header and
+64 KiB of slack — so a client that streams without ever completing a
+message cannot grow it without bound, and a legal large waveform never
+trips it. `next_message` runs C's `camessage.c` gates in C's order; a
+declared body over `body_ceiling` is answered `ECA_TOLARGE` and its
+bytes drained with the circuit kept, as C does. `body_ceiling` is
+`protocol::max_frame_body_bytes`: `EPICS_CA_MAX_ARRAY_BYTES` plus
+header room with `EPICS_CA_AUTO_ARRAY_BYTES` off, and
+`MAX_FRAME_BODY_BYTES` (16 MiB) with it on, C's default.
 
 `inactivity_timeout()` reads `EPICS_CAS_INACTIVITY_TMO` (default
 600 s, minimum 30 s). 0 disables it.
@@ -245,17 +258,12 @@ loop {
 }
 ```
 
-### `local_ip_for(remote)`
+### Server address in a SEARCH reply
 
-To populate the `cid` field of a SEARCH reply with our routable IP,
-we open a temporary unconnected UDP socket and call `connect(remote)`.
-The OS picks an outgoing interface based on routing; we read back
-`local_addr()` and use that. If anything fails we fall back to
-`0.0.0.0`, in which case clients use the UDP packet's source address
-(which is what `cid==0` signals).
-
-This is the equivalent of libca's
-`epicsSocketEnumerateInterfaces` heuristic for the reply IP.
+The reply's `cid` field, which can carry the server's IP, is always
+`~0` (`INADDR_BROADCAST`): the client takes the server's address from
+the reply datagram's source, which is the address it reached. C's
+`search_reply_udp` sends the same (`camessage.c:2193-2197` at R7.0.10).
 
 ## Beacon emitter (`beacon.rs`)
 
@@ -352,7 +360,7 @@ on the current value. `07-flow-control.md` gives both rules.
 | Guard | Default | Variable |
 |-------|---------|----------|
 | Inactivity timeout | 600 s (0 disables) | `EPICS_CAS_INACTIVITY_TMO` |
-| Accumulated buffer cap | `max_payload_size()` + 64 KiB | `EPICS_CA_MAX_ARRAY_BYTES` |
+| Accumulated buffer cap | `RecvAccumulator::accumulation_ceiling` (16 MiB + 24 B + 64 KiB) | `EPICS_CA_AUTO_ARRAY_BYTES`, `EPICS_CA_MAX_ARRAY_BYTES` |
 | Max channels per client | unbounded (opt-in) | `EPICS_CAS_MAX_CHANNELS` |
 | Max subscriptions per channel | unbounded (opt-in) | `EPICS_CAS_MAX_SUBS_PER_CHAN` |
 

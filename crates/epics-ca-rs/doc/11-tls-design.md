@@ -284,28 +284,32 @@ takes a `CaClientConfig { tls: Option<TlsConfig>, ... }`.
 
 ### Stream type
 
-The transport manager currently operates over `tokio::net::TcpStream`
-directly. To carry TLS, the read/write loops switch to a generic
-form:
+The circuit's read and write loops are generic over the stream halves:
 
 ```rust
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(reader: R, ...) {}
 async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(writer: W, ...) {}
 ```
 
-`connect_server` then dispatches:
+`connect_server` dials with `dial_ca`, then splits the stream one of
+two ways and hands the halves to the same two loops:
 
 ```rust
-let tcp = TcpStream::connect(addr).await?;
-let stream = match tls_config {
-    Some(c) => StreamKind::Tls(TlsConnector::from(c).connect(server_name, tcp).await?),
-    None    => StreamKind::Plain(tcp),
-};
+let (stream, _) = dial_ca(server_addr, conn_tmo).await?;
+if let Some(cfg) = tls {
+    // bounded by tls_handshake_tmo
+    let tls_stream = TlsConnector::from(cfg).connect(server_name, stream).await?;
+    let (reader, writer) = tokio::io::split(tls_stream);
+    // read_loop(reader, ..), write_loop(writer, ..)
+} else {
+    let (reader, writer, watchdog) = split_circuit(stream, conn_tmo);
+    // read_loop(reader, ..), write_loop(writer, ..)
+}
 ```
 
-`StreamKind` is a wrapper enum that implements AsyncRead + AsyncWrite
-by dispatching to the active variant. Same pattern on the server side
-in `handle_client`.
+There is no wrapper enum: each branch instantiates the loops for its own
+halves. The server does the same with `handle_client<S>`, generic over
+the accepted stream.
 
 ### Identity propagation (mTLS)
 

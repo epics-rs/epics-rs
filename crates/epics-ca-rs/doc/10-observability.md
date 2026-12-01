@@ -1,7 +1,7 @@
 # 10 — Observability: tracing and metrics
 
 `epics-ca-rs` emits structured `tracing` events and `metrics` (the
-facade crate) counters/gauges/histograms throughout the CA stack. By
+facade crate) counters and gauges throughout the CA stack. By
 default both are zero-overhead — they only do work when a subscriber
 is installed. Consumers either:
 
@@ -56,7 +56,6 @@ INFO  channel reconnected pv=MOTOR:X:VAL cid=1 sid=8 server=10.0.0.5:5064
 | `ca_client_unresponsive_total` | counter | `server` | Circuit marked unresponsive by an echo timeout or send stall; socket kept |
 | `ca_client_beacon_anomalies_total` | counter | `server` | beacon ID skip / fast period |
 | `ca_client_search_responses_total` | counter | (none) | Total SEARCH replies received |
-| `ca_client_search_rtt_seconds` | histogram | `server` | UDP search RTT, per destination |
 | `ca_client_channels_connected` | gauge | (none) | Currently-connected channels |
 
 ### Server-side metrics
@@ -180,7 +179,6 @@ The hot paths (per-monitor delivery, per-search packet) emit at
 |---------|------------------------|
 | Channels keep flapping | `ca_client_disconnections_total` rate, log `channel reconnected` events |
 | Monitor latency growing | `ca_client_unresponsive_total` |
-| Slow PV search | `ca_client_search_rtt_seconds` p99 |
 | Server overloaded | `ca_server_clients_active` gauge, `ca_server_accepts_total` rate |
 | IOC unstable | `ca_client_beacon_anomalies_total` per server |
 

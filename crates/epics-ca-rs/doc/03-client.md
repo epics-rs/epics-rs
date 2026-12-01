@@ -84,13 +84,15 @@ A single `tokio::select!` multiplexes three input streams:
 |---------|----------|--------|
 | `RegisterChannel` | `create_channel` | Insert `ChannelInner`, drain any early `pending_*` |
 | `WaitConnected` | `wait_connected` | Resolve immediately if already Connected, else stash reply oneshot |
-| `GetChannelInfo` | `get/put/subscribe` | Return current `ChannelSnapshot` |
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
-| `MonitorConsumed` | `MonitorHandle::recv` | Decrement per-server outstanding for flow control |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |
 | `Shutdown` | `CaClient::drop`-time helper | Send ClearChannel for all live channels, exit loop |
-| `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel; echo-probe live circuits |
+| `ForceRescanServer` | beacon monitor | Re-search every `Disconnected`/`Searching` channel |
+
+Gets and puts send no `CoordRequest`: they read the channel's
+`ChannelSnapshotPublic` from the `ChannelSnapshots` map the coordinator
+publishes (`CaChannel::with_snapshot`) and write to its circuit.
 
 ### Which circuit a channel rides
 
@@ -140,9 +142,10 @@ duplicate (libca `tcpiiu::connectNotify`). Otherwise:
 
 1. Update sid, native_type, element_count, server_addr,
    access_rights, last_connected_at
-2. Wake all `connect_waiters`
-3. Broadcast `AccessRightsChanged` + `Connected`
-4. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
+2. Broadcast `AccessRightsChanged` + `Connected`
+   (`ChannelInner::announce_connected`); sending `Connected` wakes the
+   `wait_connected` callers held in the channel's `ConnEvents`
+3. `subscriptions.restore_for_channel(cid, sid, ...)` re-issues
    EVENT_ADD for every subscription whose receiver is still alive,
    purges the rest as stale
 
@@ -230,12 +233,15 @@ Source: `search.rs::run_nameserver_connection` and
 
 Establishes a new TCP connection (`client/transport.rs::connect_server`):
 
-1. `TcpStream::connect` with 5 s timeout
+1. `dial_ca`: `TcpStream::connect` with no application deadline, as C
+   `tcpRecvThread::connect` issues a blocking `connect()` the OS bounds
 2. `set_nodelay(true)`
-3. OS keepalive: 15 s idle, 5 s probe interval (`socket2`)
-4. Build initial handshake frame: VERSION + HOST_NAME + CLIENT_NAME
-5. Spawn a write task and a read task
-6. Return `ServerConnection { write_tx, pending_frames, echo_probe, ... }`
+3. OS keepalive: 15 s idle, 5 s probe interval (`set_circuit_keepalive`)
+4. Build initial handshake frame: VERSION + CLIENT_NAME + HOST_NAME
+5. Build the read and write pumps (`close::Pumps`)
+6. Return `DialedCircuit { write_tx, pending_frames, close, pumps, ... }`;
+   `close::store` starts the pumps and files the circuit as a
+   `ServerConnection`
 
 ### Read loop (`read_loop`)
 
@@ -256,19 +262,21 @@ Source: `client/transport.rs::read_loop`. Implements:
 - On EOF, an I/O error or a malformed frame it returns; it never emits
   `TcpClosed` itself (see the write loop)
 
-Per-opcode handling (just emits TransportEvent for the coordinator):
+Per-opcode handling. Gets and put-callbacks complete here, claimed from
+the circuit's `CircuitIo`; the rest go to the coordinator as a
+`TransportEvent`:
 
-| In | Out (TransportEvent) |
-|----|----------------------|
+| In | Out |
+|----|-----|
 | VERSION | (sets the circuit's minor, `CircuitIo::set_server_minor`, read by every request framed for it and by ECHO vs READ_SYNC) |
 | ACCESS_RIGHTS | `AccessRightsChanged` |
 | CREATE_CHAN | `ChannelCreated` |
-| READ_NOTIFY | `ReadResponse` or `ReadError` (depending on cid==ECA_NORMAL) |
-| WRITE_NOTIFY | `WriteResponse` |
+| READ_NOTIFY | Completes the get `io.claim_read(ioid)` returns, with the value or `CaError::ServerError(cid)`; a subscription's recovery re-read becomes `MonitorData` or `MonitorStatusError` |
+| WRITE_NOTIFY | Completes the put-callback `io.claim_write(ioid)` returns |
 | EVENT_ADD | `MonitorData` |
 | ECHO / READ_SYNC | (just resets liveness, no event) |
 | CREATE_CH_FAIL | `ChannelCreateFailed` |
-| ERROR | `ServerError` |
+| ERROR | Fails the echoed request's get or put-callback, or sends `MonitorStatusError` for an EVENT_ADD; then `raise_server_exception` |
 | SERVER_DISCONN | `ServerDisconnect` |
 
 ### Write loop (`write_loop`)
@@ -291,39 +299,40 @@ bound). This is the same threshold C libca uses.
 ## Subscription registry (`subscription.rs`)
 
 ```rust
-pub struct SubscriptionRegistry {
+pub(crate) struct SubscriptionRegistry {
     subscriptions: HashMap<u32, SubscriptionRecord>,
+    next_subid: AtomicU32,
 }
 
-pub struct SubscriptionRecord {
+pub(crate) struct SubscriptionRecord {
     pub subid: u32,
     pub cid: u32,
-    pub data_type: Option<u16>,
-    pub count: Option<u32>,
+    pub kind: SubscribeType,
     pub mask: u16,
     pub server_addr: SocketAddr,
-    pub callback_tx: mpsc::Sender<CaResult<Snapshot>>,   // bounded!
+    pub priority: u8,
+    pub consumer: Consumer,   // Handle { tx (bounded), slot } or Callback
     pub needs_restore: bool,
     pub deadband: f64,
     pub last_value: Option<f64>,
-    pub pending_deliveries: usize,
+    pub nreplace: u64,
 }
 ```
 
-`callback_tx` capacity is `EPICS_CA_MONITOR_QUEUE` (default 256).
-`on_monitor_data` does a `try_send`; on `Full` the value goes to the
-coalesce slot (`Slotted`), and on `Closed` (the application dropped its
-`MonitorHandle`) it returns `ConsumerGone` and the coordinator cancels
-the subscription.
+A `Consumer::Handle`'s `tx` capacity is `EPICS_CA_MONITOR_QUEUE`
+(default 256). `on_monitor_data` does a `try_send`; on `Full` the value
+goes to the coalesce slot (`Slotted`), and on `Closed` (the application
+dropped its `MonitorHandle`) it returns `ConsumerGone` and the
+coordinator cancels the subscription.
 
 Client-side deadband (`deadband > 0`) suppresses scalar updates whose
 absolute change is below the threshold. Disabled (0.0) by default.
 
-`mark_disconnected(&[cid])` sets `needs_restore = true` and drains
-each record's `pending_deliveries` (so flow-control accounting
-resets). `restore_for_channel(cid, sid, ...)` re-issues EVENT_ADD for
-every still-live subscription on that cid; entries with closed
-`callback_tx` are purged as stale.
+`mark_disconnected(&[cid])` sets `needs_restore = true` and hands each
+record's consumer the disconnect (`Consumer::disconnected`).
+`restore_for_channel(cid, sid, ...)` re-issues EVENT_ADD for every
+still-live subscription on that cid; entries whose consumer is gone
+are purged as stale.
 
 ## Beacon monitor (`beacon_monitor.rs`)
 
@@ -340,13 +349,13 @@ repeater (in case the repeater was restarted).
 `actual_interval < period_estimate / 3 && count > 3`.
 
 Anomaly action: send `CoordRequest::ForceRescanServer` to the
-coordinator. The coordinator:
-
-- Re-searches every `Disconnected`/`Searching` channel (regardless of
-  which server triggered the anomaly — beacons may use INADDR_ANY)
-- Sends `TransportCommand::EchoProbe` to every connected server
-  (deduplicated per address) so dead TCP circuits are detected within
-  the 5 s echo window instead of the 30 s idle window.
+coordinator, which re-searches every `Disconnected`/`Searching` channel
+(regardless of which server triggered the anomaly — beacons may use
+INADDR_ANY). The circuit watchdog hears of the beacon separately:
+`CoordRequest::BeaconArrival` reaches each circuit to that server as
+`TransportCommand::BeaconArrivalNotify`, and an anomalous one sets the
+sticky flag that stops beacons refreshing its deadline. No echo is sent
+early (libca `tcpRecvWatchdog::beaconAnomalyNotify`).
 
 ## State module (`state.rs`)
 
@@ -366,15 +375,15 @@ pub enum ChannelState {
 ```rust
 pub(crate) struct ChannelInner {
     pub cid: u32,
-    pub pv_name: String,
-    pub state: ChannelState,
+    pub pv_name: PvString,
+    pub priority: u8,
+    pub link: Link,            // state() derives ChannelState from it
     pub sid: u32,
-    pub native_type: Option<DbFieldType>,
+    pub last_native: Option<DbFieldType>,
     pub element_count: u32,
     pub server_addr: Option<SocketAddr>,
     pub access_rights: AccessRights,
-    pub connect_waiters: Vec<oneshot::Sender<()>>,
-    pub conn_tx: broadcast::Sender<ConnectionEvent>,
+    pub conn_tx: ConnEvents,   // event broadcast + wait_connected callers
     pub reconnect_count: u32,
     pub last_connected_at: Option<Instant>,
 }

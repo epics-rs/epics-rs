@@ -118,9 +118,9 @@ SearchRequest::Schedule
    │
    ▼ UDP broadcast
 SEARCH(cid, name)                ─────▶  parse, db.has_name? yes
-                                          local_ip_for(src)
                                           build VERSION + SEARCH reply
-SEARCH reply (cid → server_ip)   ◀─────  unicast UDP
+                                          (address field ~0)
+SEARCH reply (server = source)   ◀─────  unicast UDP
    │
    ▼ Found
 TransportCommand::CreateChannel
@@ -153,26 +153,22 @@ Client                                    Server
 ──────                                    ──────
 ch.get_with_timeout(t)
    │
-   ▼ CoordRequest::GetChannelInfo
-   │ → snapshot {sid, native_type, ...}
+   ▼ with_snapshot → ChannelSnapshotPublic {sid, native_type, writer, ...}
+   │ writer.io.register_read(...) → ioid
    ▼
-CoordRequest::ReadNotify { ioid }
-TransportCommand::ReadNotify
 READ_NOTIFY(sid, dbr, n, ioid)   ─────▶  channel_access[sid] check
-                                          encode_dbr(snapshot)
+                                          encode_dbr_into(frame, snapshot)
 READ_NOTIFY(ECA_NORMAL, payload) ◀─────
    │
-   ▼ TransportEvent::ReadResponse
-   │ read_waiters.remove(ioid)
+   ▼ circuit read_loop: io.claim_read(ioid)
    │ waiter.send(Ok(...))
    ▼
 ch.get_with_timeout returns Ok((dtype, value))
 ```
 
-On an error path the server sends `READ_NOTIFY` with `cid =
-ECA_BADCHID` (or similar) and an empty payload. The client emits
-`TransportEvent::ReadError { ioid, eca_status }` and the waiter gets
-`Err(CaError::Protocol(...))`.
+On an error path the server answers `READ_NOTIFY` with the ECA status
+in `cid`. The read loop claims the ioid the same way and `fail_read`
+hands the waiter `Err(CaError::ServerError(eca_status))`.
 
 ## Write sequence
 
@@ -180,7 +176,7 @@ Identical structure with `WRITE_NOTIFY` replacing `READ_NOTIFY`.
 Special cases:
 
 - `put_nowait` uses `CA_PROTO_WRITE` (cmd=4). Server does **not** send
-  any reply; the client doesn't allocate a write_waiter.
+  any reply; the client registers nothing in the circuit's `CircuitIo`.
 - `put` with `data_type ∈ {DBR_PUT_ACKT, DBR_PUT_ACKS}` is routed by
   the server to the record's ACKT/ACKS field via
   `db.put_record_field_from_ca` — never to the channel's normal write
@@ -312,12 +308,12 @@ Unresponsive on the kept socket with no re-search, as C
 
 `handle_disconnect` always:
 
-- Resets per-server flow control state
+- Fails the circuit's in-flight gets and put-callbacks
+  (`CircuitIo::close`)
 - Marks affected channels as Disconnected, broadcasts events
-- Resets `pending_deliveries` on each affected subscription
+- Marks each affected subscription `needs_restore`
+  (`SubscriptionRegistry::mark_disconnected`)
 - Schedules re-search with backoff
-- Fails in-flight `read_waiters` and `write_waiters` with
-  `CaError::Disconnected`
 
 Code: `client/mod.rs::handle_disconnect`.
 
@@ -352,9 +348,9 @@ beacon_reset.notify_one()    ← so clients see departure quickly
 A few invariants worth explicitly stating:
 
 1. **Coordinator ownership**: only the coordinator task mutates
-   `channels`, `subscriptions`, `read_waiters`, `write_waiters`,
-   `flow_control`. There is no shared-mutable state between client
-   tasks; all coordination is via mpsc/oneshot.
+   `channels` and `subscriptions`. In-flight gets and put-callbacks
+   live in each circuit's `CircuitIo`, which the caller registers into
+   and that circuit's read loop claims from.
 
 2. **Bounded memory**: every per-channel structure has a fixed
    upper bound. Per-subscription mpsc is bounded (256). Per-server
@@ -363,8 +359,8 @@ A few invariants worth explicitly stating:
 
 3. **In-flight failure**: every operation that produces a future
    (read/write/subscribe/wait_connected) returns `Err(Disconnected)`
-   or `Err(Timeout)` rather than hanging. This is enforced at
-   `handle_disconnect` for read/write_waiters; subscriptions emit no
+   or `Err(Timeout)` rather than hanging. This is enforced by
+   `CircuitIo::close` for gets and put-callbacks; subscriptions emit no
    events while disconnected.
 
 4. **Reconnection idempotency**: re-search after disconnect uses the
@@ -374,9 +370,9 @@ A few invariants worth explicitly stating:
    there's no risk of an old reply being misrouted to a fresh
    waiter.
 
-5. **No leaks across IOC restart**: `ManagedIoc::Drop` (test harness)
-   plus `pv.remove_subscriber` in cleanup ensures both sides release
-   resources promptly. Observable as `Disconnections == Reconnections`
+5. **No leaks across IOC restart**: `c_ca_tools::ManagedIoc`'s `Drop`
+   (test harness) plus `pv.remove_subscriber` in cleanup ensures both
+   sides release resources promptly. Observable as `Disconnections == Reconnections`
    in `CaDiagnostics` after a soak run.
 
 These invariants are exercised by the `stress_load` and

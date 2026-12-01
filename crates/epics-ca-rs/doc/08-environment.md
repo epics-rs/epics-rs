@@ -251,7 +251,8 @@ strike is recorded.
 
 ### `EPICS_CAS_RATE_LIMIT_BURST` (rust-only)
 
-Per-client burst capacity. Default: `4 × MSGS_PER_SEC`. Sized to
+Per-client burst capacity. Default: four times
+`EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC` (`RateLimitConfig::from_env`). Sized to
 absorb short bursts (channel-create storm at IOC startup) without
 penalizing the well-behaved.
 

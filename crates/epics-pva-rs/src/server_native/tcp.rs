@@ -6953,7 +6953,7 @@ async fn handle_op(
                         kind,
                         ioid,
                         subcmd,
-                        Status::error(format!("invalid pvRequest mask: {e}")),
+                        Status::error(e.to_string()),
                         order,
                     )
                     .await?;
@@ -21970,6 +21970,11 @@ mod tests {
         assert!(
             !status.is_success(),
             "INIT negotiation failure carries an error status"
+        );
+        // pvxs pvrequest.cpp:62 request2mask()
+        assert_eq!(
+            status.message(),
+            Some("pvRequest must select at least one field")
         );
     }
 

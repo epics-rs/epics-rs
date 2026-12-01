@@ -101,10 +101,9 @@ pub(crate) fn check_path_bytes(file_path: &mut Vec<u8>) -> bool {
 /// Each attribute is pushed onto `out` as it is read: C adds each to its
 /// list before reading the next and returns at the first bad one
 /// (:401-473), so those before it stay loaded.
-/// The `type` attribute selects the [`NDAttrSource`]; C++
-/// `NDAttribute::attrSourceString` defines the canonical uppercase names
-/// `PARAM`, `EPICS_PV`, `FUNCTION`, `CONST` — the match is case-insensitive so
-/// historic lowercase forms still parse.
+/// The `type` attribute selects the [`NDAttrSource`]; C `strcmp`s it against
+/// `NDAttribute::attrSourceString` (`PARAM`, `EPICS_PV`, `FUNCTION`, `CONST`)
+/// and refuses any other spelling (asynNDArrayDriver.cpp:418-473).
 ///
 /// G10: live attributes are built with concrete [`crate::attributes::NDAttributeSource`]
 /// backends:
@@ -169,7 +168,7 @@ fn parse_attributes_xml(
         // C++ default attribute type is EPICS_PV.
         let attr_type = kind.unwrap_or("EPICS_PV");
 
-        let attr = match attr_type.to_ascii_uppercase().as_str() {
+        let attr = match attr_type {
             "EPICS_PV" => {
                 // C parses `dbrtype` here and returns asynError on a name that
                 // is not one of its nine (asynNDArrayDriver.cpp:421-436), so a
@@ -3335,8 +3334,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let xml = r#"<Attributes>
-            <Attribute name="Gain" type="param" source="GAIN" description="detector gain"/>
-            <Attribute name="Comment" type="const" source="hello"/>
+            <Attribute name="Gain" type="PARAM" source="GAIN" description="detector gain"/>
+            <Attribute name="Comment" type="CONST" source="hello"/>
             <Attribute name="Temp" type="EPICS_PV" source="$(P)Temp"/>
         </Attributes>"#;
         drv.port_base
@@ -3532,6 +3531,15 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(err.contains("not well-formed"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_attributes_xml_refuses_a_type_in_another_case() {
+        let err = attribute_names(
+            r#"<Attributes><Attribute name="A" type="const" source="x"/></Attributes>"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown attribute type 'const'"), "{err}");
     }
 
     /// C hands the whole buffer, NULs too, to `xmlReadMemory`
@@ -3743,7 +3751,7 @@ pub(crate) mod tests {
                 drv.params.attributes_file,
                 0,
                 r#"<Attributes>
-                    <Attribute name="Comment" type="const" source="hello"/>
+                    <Attribute name="Comment" type="CONST" source="hello"/>
                 </Attributes>"#,
             )
             .unwrap();

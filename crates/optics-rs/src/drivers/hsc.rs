@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use asyn_rs::error::AsynResult;
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{PortDriverBase, PortFlags};
@@ -177,7 +177,23 @@ impl AxisSetpoints {
             plus: gap / 2.0 + center,
         }
     }
+
+    /// The soft limits `xiahsc.st:555-574` derives from a blade's travel,
+    /// tested as `:899-905` tests them.
+    fn within_limits(&self) -> bool {
+        let blade = BLADE_LO..=BLADE_HI;
+        blade.contains(&self.minus)
+            && blade.contains(&self.plus)
+            && ((BLADE_LO - BLADE_HI) / 2.0..=(BLADE_HI - BLADE_LO) / 2.0).contains(&self.center)
+            && (BLADE_LO.max(0.0)..=2.0 * BLADE_HI).contains(&self.gap)
+    }
 }
+
+/// A blade's travel in mm: steps 0 to the outer limit, counted from the
+/// origin at 400 steps/mm, with the HSC-1 defaults (`xiahsc.st:239`, `:310`,
+/// `:376-377`).
+const BLADE_LO: f64 = (0.0 - 400.0) / 400.0;
+const BLADE_HI: f64 = (4400.0 - 400.0) / 400.0;
 
 // ---------------------------------------------------------------------------
 // SimHsc — in-memory blade simulation
@@ -468,6 +484,16 @@ impl asyn_rs::port::PortDriver for HscDriver {
         match self.params.axis_of(reason) {
             Some(ax) => {
                 let sp = self.axis_setpoints(&ax, reason, addr, value)?;
+                if !sp.within_limits() {
+                    // Repost the unchanged setpoint so its record reverts, as
+                    // `xiahsc.st:906-911` puts the old value back.
+                    self.base.mark_param_changed(reason, addr)?;
+                    self.base.call_param_callbacks(addr)?;
+                    return Err(AsynError::Status {
+                        status: AsynStatus::Error,
+                        message: format!("{:?} soft limits exceeded", ax.axis),
+                    });
+                }
                 for (index, v) in [
                     (ax.gap, sp.gap),
                     (ax.center, sp.center),
@@ -913,6 +939,46 @@ mod tests {
         let s = sim.lock().unwrap();
         assert_eq!((s.left.target, s.right.target), (1.5, 2.5));
         assert_eq!((s.top.target, s.bottom.target), (2.0, 1.5));
+    }
+
+    /// A write that would take its axis past a soft limit moves nothing and
+    /// changes no setpoint (`xiahsc.st:899-913`); a blade at its travel's
+    /// end is within it.
+    #[test]
+    fn test_hsc_driver_refuses_setpoints_past_soft_limits() {
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let mut driver = registered("test_hsc_limits", sim.clone());
+        let p = driver.params;
+        write(&mut driver, p.h_gap, 4.0).unwrap();
+        write(&mut driver, p.h_center, 0.5).unwrap();
+        let before = setpoints(&driver);
+
+        for (reason, value, axis) in [
+            (p.h_gap, 1e6, "H"),
+            // Gap at its limit, but the right blade lands at 10.5.
+            (p.h_gap, 20.0, "H"),
+            (p.left, 11.0, "H"),
+            (p.h_center, f64::NAN, "H"),
+            // Both blades within travel, gap below 0.
+            (p.bottom, -0.5, "V"),
+        ] {
+            match write(&mut driver, reason, value) {
+                Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message,
+                }) => assert_eq!(message, format!("{axis} soft limits exceeded")),
+                other => panic!("write {value} to {reason}: {other:?}"),
+            }
+            assert_eq!(setpoints(&driver), before, "write {value} to {reason}");
+        }
+        {
+            let s = sim.lock().unwrap();
+            assert_eq!((s.left.target, s.right.target), (1.5, 2.5));
+            assert_eq!((s.top.target, s.bottom.target), (0.0, 0.0));
+        }
+
+        write(&mut driver, p.right, 10.0).unwrap();
+        assert_eq!(sim.lock().unwrap().right.target, 10.0);
     }
 
     #[test]

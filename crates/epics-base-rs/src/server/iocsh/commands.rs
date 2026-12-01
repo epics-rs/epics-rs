@@ -15893,6 +15893,9 @@ Total 3 records, 2 aliases
     /// empty.
     #[test]
     fn db_state_show_stays_on_the_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = crate::server::iocsh::tests::make_shell();
         shell.execute_line("dbStateCreate tstdout_x").unwrap();
         assert_eq!(

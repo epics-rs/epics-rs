@@ -89,9 +89,10 @@ impl SimMotorHolder {
                     _ => return Err("pollMs must be an integer".into()),
                 };
 
-                let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(
-                    Mutex::new(SimMotor::new().with_limits(low_limit, high_limit)),
-                );
+                let sim = Arc::new(Mutex::new(
+                    SimMotor::new().with_limits(low_limit, high_limit),
+                ));
+                let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = sim.clone();
 
                 let crate::builder::AxisSetup {
                     axis,
@@ -115,6 +116,7 @@ impl SimMotorHolder {
 
                 // The motorPoller thread, as C startPoller creates it.
                 poll_loop.start();
+                SimMotor::start_task(&sim, &poll_cmd_tx);
 
                 holder
                     .poll_senders

@@ -955,7 +955,7 @@ pub fn first_polls_pending_in_process() -> usize {
 
 /// C `epicsThreadCreate`'s report of a refused `pthread_create`
 /// (osdThread.c:675, `checkStatusOnce`); the WIN32 port prints nothing.
-fn thread_create_refused(e: &std::io::Error) {
+pub(crate) fn thread_create_refused(e: &std::io::Error) {
     #[cfg(unix)]
     if let Some(errno) = e.raw_os_error() {
         // SAFETY: `strerror` returns a NUL-terminated string valid until the

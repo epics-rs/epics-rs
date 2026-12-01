@@ -38,7 +38,8 @@ impl SeqThreadId {
 
 /// `seq(&prog, "macros", stackSize)`: start an instance of `prog` whose pv
 /// names resolve through `db`'s CA client context. `None` when the start
-/// is refused (the table fails [`SeqProgram::validate`], or no thread).
+/// is refused (the table fails [`SeqProgram::validate`], `db` is not the
+/// database the process's pv system is bound to, or no thread).
 pub fn seq<V: ProgramVars>(
     prog: &'static SeqProgram<V>,
     macro_def: &str,
@@ -64,6 +65,18 @@ pub fn seq<V: ProgramVars>(
     }
     let init = InitProg::new(prog, SeqMacros::new(prog.params, macro_def))?;
     let (name, priority, stack_size) = thread_params(&init.macros, prog.prog_name, stack_size);
+    // C attaches on the program's thread; here attaching is not per thread,
+    // and only before the spawn can a refused database fail `seq`.
+    let pv_sys = match create_or_attach_pv_system(db) {
+        Ok(pv_sys) => pv_sys,
+        Err(e) => {
+            errlog_sev_vprintf(
+                ErrlogSevEnum::Fatal,
+                format_args!("seq: program {}: {e}\n", prog.prog_name),
+            );
+            return None;
+        }
+    };
 
     let (started, wait) = start_latch();
     let tid = Arc::new(OnceLock::new());
@@ -78,7 +91,6 @@ pub fn seq<V: ProgramVars>(
     .try_spawn_sized(StackSpec::Bytes(stack_size as usize), move || {
         let _ = started_tid.set(SeqThreadId::current());
         drop(started);
-        let pv_sys = create_or_attach_pv_system(&db);
         init.build(pv_sys, db, priority, stack_size)
             .sequencer(&thread_name);
     });

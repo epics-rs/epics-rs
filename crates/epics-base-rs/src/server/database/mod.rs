@@ -1672,6 +1672,11 @@ impl PvDatabase {
         }
     }
 
+    /// Whether `self` and `other` are handles to one database.
+    pub fn ptr_eq(&self, other: &PvDatabase) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// C `dbPutAttribute` (`dbAccess.c:436-460`) minus its shell wrapper:
     /// set or create one attribute of one record type.
     ///

@@ -61,7 +61,8 @@ struct SequencerProgram {
 struct Globals {
     /// The latest registration first.
     programs: Vec<SequencerProgram>,
-    pv_sys: Option<PvSystem>,
+    /// The process's one pv system and the database it was created on.
+    pv_sys: Option<(PvDatabase, PvSystem)>,
 }
 
 static GLOBALS: Mutex<Globals> = Mutex::new(Globals {
@@ -99,16 +100,19 @@ pub fn traverse_sequencer_programs(
         .any(|sp| f(sp.prog, &mut sp.instances))
 }
 
-/// `createOrAttachPvSystem`: the IOC's one [`PvSystem`], created by the
-/// first program to start and attached to by the rest.
-pub fn create_or_attach_pv_system(db: &PvDatabase) -> PvSystem {
+/// `createOrAttachPvSystem`: the process's one [`PvSystem`], created on
+/// `db` by the first program to start and attached to by the rest. A
+/// program on any other database is refused, as its pvs would resolve
+/// through the first one's.
+pub fn create_or_attach_pv_system(db: &PvDatabase) -> Result<PvSystem, String> {
     let pv_sys = &mut GLOBALS.lock().pv_sys;
     match pv_sys {
-        Some(sys) => {
+        Some((bound, sys)) if bound.ptr_eq(db) => {
             sys.attach();
-            sys.clone()
+            Ok(sys.clone())
         }
-        None => pv_sys.insert(PvSystem::create(db)).clone(),
+        Some(_) => Err("the pv system is bound to another database".into()),
+        None => Ok(pv_sys.insert((db.clone(), PvSystem::create(db))).1.clone()),
     }
 }
 

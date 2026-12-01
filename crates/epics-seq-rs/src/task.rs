@@ -625,10 +625,14 @@ mod tests {
         })
     }
 
-    /// Each program's state sets reach the database `seq` started it on,
-    /// not the one the IOC's shared pv system was made over.
+    /// The process's pv system is bound to the database of the first `seq`:
+    /// a `seq` on another database is refused with a Fatal line naming the
+    /// program, and the programs on the first one still run.
     #[test]
-    fn a_state_set_reaches_the_database_seq_started_its_program_on() {
+    fn a_seq_on_a_second_database_is_refused_and_the_first_runs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static SEEN: parking_lot::Mutex<Vec<(&str, bool)>> = parking_lot::Mutex::new(Vec::new());
         fn look(ss: &StateSet<Vars>) {
             let served = ss.database().get_pv("d1:n").is_ok();
@@ -644,8 +648,13 @@ mod tests {
         };
         let other = live_db();
         other.mark_pini_done();
-        crate::seq::seq(on("onServed"), "", 0, served_db()).expect("onServed starts");
-        crate::seq::seq(on("onOther"), "", 0, &other).expect("onOther starts");
+        assert!(crate::seq::seq(on("onServed"), "", 0, served_db()).is_some());
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        assert_eq!(crate::seq::seq(on("onOther"), "", 0, &other), None);
+        let heard = errlog.finish();
+        let line = "sevr=fatal seq: program onOther: the pv system is bound to another database";
+        assert!(heard.iter().any(|m| m.trim_end() == line), "{heard:?}");
+        assert!(crate::seq::seq(on("onServedAgain"), "", 0, served_db()).is_some());
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while SEEN.lock().len() < 2 {
             assert!(std::time::Instant::now() < deadline, "{:?}", SEEN.lock());
@@ -653,7 +662,7 @@ mod tests {
         }
         let mut seen = SEEN.lock().clone();
         seen.sort();
-        assert_eq!(seen, [("onOther", false), ("onServed", true)]);
+        assert_eq!(seen, [("onServed", true), ("onServedAgain", true)]);
     }
 
     /// `sequencer` to its end over a one-state program named `pv`, found

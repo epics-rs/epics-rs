@@ -1040,6 +1040,7 @@ impl ReadEntry {
     }
 
     /// An entry lending `buf`, whatever its contents, to the read.
+    #[cfg(feature = "epics")]
     pub(crate) fn with(buf: Vec<u8>) -> Self {
         Self(buf)
     }

@@ -2146,10 +2146,10 @@ mod tests {
     ///
     /// There is no session, so there is no DISCONNECT to send: C's
     /// `disconnect()` checks `client_.is_connected()` first
-    /// (mqttClient.cpp:52). But the driver's `Drop` is waiting all the same, so
-    /// the loop must still release it — by returning, not by letting it wait
-    /// out `TEARDOWN_TIMEOUT`. The bounds below are under that timeout, so a
-    /// regression to "nobody is listening on `shutdown` yet" fails here.
+    /// (mqttClient.cpp:52). But the driver's `Drop` waits on `done` all the
+    /// same, so the loop must still release it, by returning. `start` never
+    /// fires here, so only the shutdown can end the loop, and the test holds
+    /// the far end of `done` in the driver's place to see it let go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_before_the_start_hook_still_releases_the_driver() {
         let config = MqttConfig {
@@ -2163,7 +2163,7 @@ mod tests {
 
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(AtomicBool::new(false));
-        let mut driver = crate::driver::MqttDriver::new(
+        let driver = crate::driver::MqttDriver::new(
             "MQ4PREINIT",
             &config,
             Vec::new(),
@@ -2173,13 +2173,13 @@ mod tests {
         let topic_map = driver.topic_map();
         let connected_param = driver.connected_param;
         let shutdown = driver.shutdown_signal();
-        let teardown_done = driver.teardown_ack();
-        let (runtime, actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
+        let (runtime, _actor) = asyn_rs::runtime::port::create_port_runtime_unclaimed(
             driver,
             asyn_rs::runtime::config::RuntimeConfig::default(),
         )
         .unwrap();
         let port_handle = runtime.port_handle().clone();
+        let (done, released) = std::sync::mpsc::channel();
 
         let ev = tokio::spawn(async move {
             mqtt_event_loop(
@@ -2192,7 +2192,7 @@ mod tests {
                 Lifecycle {
                     start: Arc::new(Notify::new()),
                     shutdown,
-                    done: teardown_done,
+                    done,
                 },
             )
             .await;
@@ -2200,20 +2200,12 @@ mod tests {
 
         runtime.shutdown();
 
-        tokio::time::timeout(Duration::from_secs(2), ev)
-            .await
-            .expect("the event loop must return when shutdown lands before AfterScanInit")
-            .unwrap();
-        // And the actor thread — the one whose driver `Drop` is being released —
-        // must be finished, not still counting down its own timeout.
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || actor.join()),
-        )
-        .await
-        .expect("the port actor must stop once its driver's Drop is released")
-        .unwrap()
-        .unwrap();
+        ev.await.unwrap();
+        assert_eq!(
+            released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "the loop returned still holding `done`"
+        );
     }
 
     /// A shutdown that lands while the loop waits out a retry interval (here

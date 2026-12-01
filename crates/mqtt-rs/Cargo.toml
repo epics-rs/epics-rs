@@ -29,6 +29,7 @@ libc = "0.2"
 
 [dev-dependencies]
 asyn-rs = { workspace = true, features = ["test-support"] }
+fact-budget = { path = "../fact-budget" }
 tokio = { version = "1", features = ["full", "test-util"] }
 # `SO_REUSEPORT` for the tests' `BrokerPort`.
 socket2 = { version = "0.6", features = ["all"] }

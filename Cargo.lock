@@ -2486,6 +2486,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "fact-budget",
  "libc",
  "rumqttc-v5-next",
  "serde_json",

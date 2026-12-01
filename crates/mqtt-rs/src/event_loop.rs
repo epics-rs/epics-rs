@@ -67,6 +67,40 @@ pub async fn mqtt_event_loop(
     connected: Arc<AtomicBool>,
     lifecycle: Lifecycle,
 ) {
+    run::<RuntimeTimer>(
+        config,
+        topic_map,
+        port_handle,
+        publish_rx,
+        connected_param,
+        connected,
+        lifecycle,
+    )
+    .await
+}
+
+/// The clock the loop waits out a reconnect interval on.
+trait RetryTimer {
+    fn sleep_until(at: Instant) -> impl Future<Output = ()> + Send;
+}
+
+struct RuntimeTimer;
+
+impl RetryTimer for RuntimeTimer {
+    fn sleep_until(at: Instant) -> impl Future<Output = ()> + Send {
+        sleep_until(at)
+    }
+}
+
+async fn run<T: RetryTimer>(
+    config: MqttConfig,
+    topic_map: SharedTopicMap,
+    port_handle: PortHandle,
+    publish_rx: mpsc::UnboundedReceiver<PublishRequest>,
+    connected_param: usize,
+    connected: Arc<AtomicBool>,
+    lifecycle: Lifecycle,
+) {
     let Lifecycle {
         start,
         shutdown,
@@ -319,7 +353,7 @@ pub async fn mqtt_event_loop(
                 // `poll()` is not running, so this `select!` drops nothing
                 // half-done; a shutdown cannot wait out a 72 s retry.
                 tokio::select! {
-                    _ = sleep_until(retry_at) => {}
+                    _ = T::sleep_until(retry_at) => {}
                     _ = abort.notified() => {
                         tracing::info!("MQTT event loop exiting while disconnected");
                         break;
@@ -1193,6 +1227,7 @@ async fn handle_incoming_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fact_budget::FACT_BUDGET;
 
     fn addr(topic: &str) -> TopicAddress {
         TopicAddress::parse(&format!("FLAT:INT {topic}")).unwrap()
@@ -2208,16 +2243,29 @@ mod tests {
         );
     }
 
-    /// A shutdown that lands while the loop waits out a retry interval (here
-    /// the third, at least 3 s) releases the driver at once, not after the
-    /// wait.
+    /// A retry wait that never ends on its own, and reports when the loop
+    /// starts it.
+    struct HeldTimer;
+
+    static HELD: std::sync::LazyLock<Notify> = std::sync::LazyLock::new(Notify::new);
+
+    impl RetryTimer for HeldTimer {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            HELD.notify_one();
+            std::future::pending()
+        }
+    }
+
+    /// A shutdown that lands while the loop waits out a retry interval
+    /// releases the driver without the wait ending: the wait here never
+    /// ends, so only the shutdown can.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_during_a_retry_wait_releases_the_driver() {
-        // Every attempt is accepted and dropped before a CONNACK.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Every attempt is refused.
+        let port = BrokerPort::new();
         let config = MqttConfig {
             broker_host: "127.0.0.1".into(),
-            broker_port: listener.local_addr().unwrap().port(),
+            broker_port: port.addr.port(),
             client_id: "mq-backoff-exit".into(),
             ..MqttConfig::default()
         };
@@ -2243,7 +2291,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<HeldTimer>(
                 config,
                 topic_map,
                 port_handle,
@@ -2260,20 +2308,13 @@ mod tests {
         });
         start.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            for _ in 0..3 {
-                drop(listener.accept().await.unwrap());
-            }
-        })
-        .await
-        .expect("three failed attempts");
-        // Let the third failure reach the loop, which then waits.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        runtime.shutdown();
-        tokio::time::timeout(Duration::from_secs(2), ev)
+        tokio::time::timeout(FACT_BUDGET, HELD.notified())
             .await
-            .expect("the event loop must not wait out the retry interval")
+            .expect("the loop never started a retry wait");
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("the event loop waited out the retry interval")
             .unwrap();
     }
 

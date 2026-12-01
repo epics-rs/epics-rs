@@ -1425,6 +1425,9 @@ mod tests {
     /// the argument list is empty, whether or not a level was consumed.
     #[test]
     fn epics_thread_show_without_a_thread_is_show_all() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let (finish, join) = parked_ioc_thread("cbShowBare");
 

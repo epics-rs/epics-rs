@@ -333,6 +333,9 @@ mod tests {
     /// exactly as C never joins `bkptCont`.
     #[test]
     fn dbb_puts_its_continuation_thread_on_the_thread_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // RTEMS-EXEC-MODEL-ALLOW(1): a sync test that hand-builds its own tokio runtime; runs and passes in the exec-backend suite.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let db = Arc::new(PvDatabase::new());

@@ -1,75 +1,82 @@
 # Unsafe Code Audit
 
-A complete inventory of every `unsafe` block / impl in the EPICS Rust
-crates this repository ships, with the invariants each one relies on
-and how those invariants are upheld. Audited 2026-04-28.
+Every `unsafe` in `epics-ca-rs` (`src/`, `tests/`, `benches/`), with the
+invariant it relies on and how that invariant is upheld. Audited
+2026-12-02 against `rg 'unsafe' crates/epics-ca-rs`.
 
 ## Scope
 
-`epics-ca-rs` and `epics-base-rs`. Other crates in the workspace
-(`epics-pva-rs`, `epics-bridge-rs`, `optics-rs`, etc.) inherit safety
-from these and from third-party `unsafe` in `tokio` / `rustls` /
-`hickory` / `socket2`, which we trust transitively.
+This crate only. The `unsafe` of the crates it builds on
+(`epics-base-rs`, `epics-libcom-rs`, `epics-rtems-boot`, `own-process`)
+is theirs to account for; where a site here calls an `unsafe fn` of
+theirs, the contract that fn states is given with the site. Third-party
+`unsafe` is covered at the end.
 
-`grep -rn 'unsafe ' crates/{epics-ca-rs,epics-base-rs}/src/` returns
-~23 hits at audit time. They cluster into three categories described
-below.
+## Category 1 — environment writes
 
-## Category 1 — `std::env::set_var` / `remove_var` (Rust 2024 edition)
+Rust 2024 marks `std::env::set_var` and `remove_var` `unsafe`. Reads
+and writes through `std::env` are ordered by std's environment lock; a
+`getenv` inside the C library on another thread (glibc's resolver reads
+`RES_OPTIONS`, `tzset` reads `TZ`) is not, and that race is the
+unsafety.
 
-Rust 2024 marked these `unsafe` because POSIX `setenv` is not safe to
-call from one thread while another reads `getenv`. The race is real
-but we side-step it by only calling these helpers from one of two
-contexts:
+No production write goes through a helper: each site below calls
+`std::env::set_var` itself, and its context is what keeps it sound.
 
-- **IOC startup**, before any worker thread exists. Setting defaults
-  via `runtime::env::set_default` happens on the main thread before
-  `tokio::main` starts the runtime.
-- **The IOC shell** (`epicsEnvSet`, `iocsh::commands::cmd_epics_env_set`),
-  which is a single reader-writer thread interacting with the user.
+| Site | Writes | Context |
+|------|--------|---------|
+| `server::tcp::announce_tcp_port` | `RSRV_SERVER_PORT` | Server startup, from `bind_tcp_listeners` and `BlockingRsrvSockets::bind` once the listeners are bound. Other threads may already run (runtime workers, a client or database in the same process); only their `std::env` reads are ordered with the write. C's `rsrv_init` writes the variable at the same point with `epicsEnvSet` (`caservertask.c:594` at R7.0.10). |
+| `bin/realtime-ca-ioc.rs`, `ioc::main` | `EPICS_CA_NAME_SERVERS`, `EPICS_CA_ADDR_LIST`, `EPICS_CA_AUTO_ADDR_LIST`, each only when unset; `bringup-probes` builds booted with no arguments | Entry thread, before the IOC build starts a thread. |
+| `bin/realtime-ca-ioc.rs`, `ioc::main`, calling `epics_rtems_boot::boot_args::apply_boot_env` | the boot command line's assignments | Same thread and point. The `unsafe fn` requires that it run on the entry thread before anything has been spawned. |
 
-Every call site:
+Test code writes the environment through
+`own_process::set_in_own_process`, which panics in any process other
+than the one `own_process::rerun_with_env` started for the calling test
+alone; its contract is that no thread of that process reads the
+environment meanwhile except through `std::env`. Every `unsafe` call of
+it in this crate's `#[cfg(test)]` modules and `tests/` relies on that
+and nothing else. `own-process` is a dev-dependency, so production code
+cannot reach it. One test-side write does not use it:
 
-| Site | What | Context |
-|------|------|---------|
-| `epics-libcom-rs/src/runtime/env.rs::set_default` | startup default helper | Single-thread startup |
-| `epics-libcom-rs/src/runtime/net.rs::tests` | port tests | `#[cfg(test)]` only |
-| `epics-libcom-rs/src/runtime/env.rs::tests` | env unit tests | `#[cfg(test)]` only |
-| `epics-libcom-rs/src/runtime/env.rs::set` | `epicsEnvSet`, called from `cmd_epics_env_set` | Single shell thread |
+| Site | Writes | Context |
+|------|--------|---------|
+| `benches/end_to_end_bench.rs::point_addr_list_at` | `EPICS_CA_ADDR_LIST`, `EPICS_CA_AUTO_ADDR_LIST`, `EPICS_CA_SERVER_PORT` | After the bench's server runs on a multi-thread runtime and before its client is built; criterion runs one bench at a time in the process. Only `std::env` reads of the server are ordered with the write. |
 
-The runtime lives in `epics-libcom-rs` and is re-exported as
-`epics_base_rs::runtime`. The registry tests no longer set the
-environment.
+## Category 2 — socket and process FFI
 
-Tests that mutate the environment are `#[serial(epics_env)]`, so the
-unsafety doesn't materialize. Production uses are documented and fenced to startup /
-shell.
+| Site | Calls | Invariant |
+|------|-------|-----------|
+| `client::transport::set_circuit_keepalive::set_opt` (RTEMS) | `setsockopt` | The fd is the caller's open `TcpStream`'s for the whole call; the value is a `c_int` that outlives it, passed with its size. |
+| `server::blocking::set_reuse_opt` (unix) | `setsockopt` | The same, on the search socket being bound. |
+| `server::blocking::bind_udp_search_socket` (unix) | `mem::zeroed::<sockaddr_in>`, `bind` | All-zero is a valid `sockaddr_in`; the length passed is its size. |
+| `hostname::resolve_ptr` (unix and Windows) | `getnameinfo`, `CStr::from_ptr` | The `SockAddr` reports its own length; the buffer is 256 writable bytes; the name is read only after a 0 return, which leaves it NUL-terminated in the buffer. |
+| `repeater::spawn_detached` (Windows) | `mem::zeroed` of `STARTUPINFOW` and `PROCESS_INFORMATION`, `CreateProcessW`, `CloseHandle` | Both structs are valid all-zero; the application name and command line are NUL-terminated and outlive the call; each returned handle is closed once. |
+| `repeater::spawn_detached` (unix) | `sysconf`, `CommandExt::pre_exec` | The hook runs in the forked child and calls only `fcntl` and, on Linux, `sched_setscheduler` with a `sched_param` built before the fork: no allocation, no lock. |
+| `bin/ca-repeater-rs.rs::detach_stdio` (unix) | `open`, `dup2`, `close` | The path is NUL-terminated; the fd `open` returned is the one duplicated onto 0, 1 and 2, and is closed unless it is one of them. Called from `main` before the runtime starts. |
 
-The risk we accept: a future contributor adding a `set_var` call
-inside an async task. Mitigation: all production set sites go through
-`runtime::env::set_default`, which has a SAFETY comment explaining the
-"call before threads spawn" requirement. CI reviewers must reject any
-new direct `std::env::set_var` calls in non-test code.
+## Category 3 — thread-local client pointers
 
-## Category 2 — Raw FD borrow for socket-option tweaks
+`server::current_client::client_initiating_current_thread` dereferences
+the `*const [u8]` pair in the thread-local `CURRENT`. Only an `Attach`
+writes it: `Attach::new` stores borrows of the `'a` that the
+`Attach<'a>` cannot outlive, and its drop puts the previous pair back
+on the same thread. `attached` makes one per poll. The slices are copied into
+the returned `String` before the closure ends.
 
-`epics-ca-rs` no longer borrows a raw fd for socket options in
-production: those sites take `socket2::SockRef::from(&socket)` through
-`AsFd`, which is safe. The remaining `BorrowedFd::borrow_raw` calls
-are `epics-libcom-rs/src/runtime/socket.rs::sys::OwnedFd::as_fd`
-(the fd stays open until the `OwnedFd` drops, which the borrow cannot
-outlive) and the Linux test helper
-`client/transport.rs::circuit_keepalive_tests::keepalive_of`, which
-issues only getsockname/getpeername/getsockopt on fds it finds in
-`/proc/self/fd`. The unsafety is that the borrowed fd must not outlive
-the owning socket; neither site stores or returns the borrow.
+## Category 4 — test-only FFI
 
-## Category 3 — `unsafe impl Send` + raw pointer Drop guard in record processing
-
-Gone. `ProcessGuard` lived in
-`epics-base-rs/src/server/record/record_instance.rs` and was deleted
-with `RecordInstance::process_local` (5b36da4b79); no raw-pointer
-guard remains in record processing.
+| Site | Calls | Invariant |
+|------|-------|-----------|
+| `client::transport::circuit_keepalive_tests::keepalive_of` (Linux) | `BorrowedFd::borrow_raw` on each `/proc/self/fd` entry | Only getsockname, getpeername and getsockopt are issued; an fd closed during the scan fails them, a reused one fails the address match. The borrow is not kept. |
+| `tests/integration/the_ca_servers_set_tcp_nodelay_on_the_accepted_socket.rs::server_end_nodelay` | `BorrowedFd::borrow_raw` | Borrowed only for `try_clone_to_owned`; an fd that closed meanwhile fails the duplicate and is skipped. |
+| `repeater_clients::tests::sock_err_string_renders_what_c_strerror_renders` | `CStr::from_ptr(strerror(..))` | Copied before anything else can call `strerror`. |
+| `repeater::tests::a_detached_daemon_holds_no_descriptor_past_stdio` | `pipe`, `close`, `poll` | The test's own two fds and one `pollfd`. |
+| `repeater::tests::a_daemon_started_from_a_fifo_thread_runs_sched_other` | `mem::zeroed::<sched_param>`, `pthread_setschedparam` | The calling thread, with a stack-local param. |
+| `repeater::tests::a_client_runtime_keeps_running_while_the_daemon_starts` | `getrlimit`, `setrlimit` | Raises the soft `RLIMIT_NOFILE` to the hard one, process-wide, in a process `own_process::rerun_with_env` started for this test alone. |
+| `server::blocking::tests::a_stop_with_no_descriptor_left_frees_the_port` | `setrlimit` | Lowers `RLIMIT_NOFILE` to 64 in a process `fresh_process::with_a_process_of_its_own` started for this test alone. |
+| `server::delivery_alloc_tests::Counting` | `unsafe impl GlobalAlloc` | Every call is forwarded to `System` unchanged; the per-thread counter is a const-initialised `Cell`, which never allocates. It is the lib test binary's `#[global_allocator]`. |
+| `tests/integration/ca_signal_exit.rs::spawn_child` and `::kill` | `CommandExt::pre_exec` running `signal(.., SIG_IGN)`; `kill` | `signal` is async-signal-safe; `kill` targets the test's own child. |
+| `tests/integration/softioc_errlog_reports_lost_messages.rs::console_of_a_stalled_pass`, `tests/integration/softioc_a_ca_put_never_waits_on_the_console.rs::puts_past_a_stalled_console` | `fcntl(F_SETPIPE_SZ)` | On a pipe the test owns. |
 
 ## Out-of-scope third-party `unsafe`
 
@@ -81,10 +88,12 @@ These crates contain `unsafe` we trust without re-auditing:
 - `hickory-resolver` / `hickory-client` — DNS plumbing
 - `mdns-sd` — discovery primitives
 - `ed25519-dalek` — Ed25519 crypto for cap_tokens / signed beacons
-- `ring` (transitive via `rustls`) — cryptographic primitives
+- `ring` (transitive via `rustls` and `hickory-proto`) — cryptographic
+  primitives
 
 If a CVE lands against any of these we treat it like any other dep
-upgrade. Cargo `audit` (run in CI) flags advisories.
+upgrade. No CI job runs `cargo audit`, so an advisory is caught only by
+running it by hand.
 
 ## Maintenance
 
@@ -92,8 +101,8 @@ When adding new `unsafe`:
 
 1. Add a `// SAFETY: …` comment at the call site explaining what
    invariants make the operation sound.
-2. Update the "Category" table above so this file remains a complete
-   inventory.
+2. Add the site to its category above so this file remains a complete
+   inventory of the crate.
 3. Ask whether the unsafety can be avoided. If a safe equivalent
    exists (e.g. `std::os::fd::AsFd` instead of a raw fd dance), use
    it.

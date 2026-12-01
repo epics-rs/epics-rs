@@ -93,6 +93,9 @@ fn handed() -> Vec<WallTime> {
 
 #[epics_macros_rs::epics_test]
 async fn the_asking_pass_is_handed_its_stamp_before_it_posts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let mut val_rx = db
         .get_record("P")
@@ -121,6 +124,9 @@ async fn the_asking_pass_is_handed_its_stamp_before_it_posts() {
 
 #[epics_macros_rs::epics_test]
 async fn a_time_tsel_is_applied_before_the_record_is_handed_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.process_record("SRC").await.unwrap();
     let src = time(&db, "SRC");
@@ -134,6 +140,9 @@ async fn a_time_tsel_is_applied_before_the_record_is_handed_it() {
 
 #[epics_macros_rs::epics_test]
 async fn a_pass_that_asks_and_waits_is_handed_its_stamp() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     handed();
     ASK.store(true, Ordering::SeqCst);

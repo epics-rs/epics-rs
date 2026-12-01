@@ -77,6 +77,9 @@ fn time(db: &PvDatabase, name: &str) -> WallTime {
 
 #[epics_macros_rs::epics_test]
 async fn only_a_pass_that_asks_moves_time() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let before = time(&db, "P");
     ASK.store(false, Ordering::SeqCst);
@@ -97,6 +100,9 @@ async fn only_a_pass_that_asks_moves_time() {
 
 #[epics_macros_rs::epics_test]
 async fn tsel_is_read_only_on_a_pass_that_asks() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let tse = || db.get_record("Q").unwrap().read().common.tse();
     ASK.store(false, Ordering::SeqCst);
@@ -111,6 +117,9 @@ async fn tsel_is_read_only_on_a_pass_that_asks() {
 
 #[epics_macros_rs::epics_test]
 async fn a_pass_that_asks_and_waits_is_stamped_before_it_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let before = time(&db, "P");
     ASK.store(true, Ordering::SeqCst);

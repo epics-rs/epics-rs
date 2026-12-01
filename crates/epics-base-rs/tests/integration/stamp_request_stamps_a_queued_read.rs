@@ -123,6 +123,9 @@ fn pact(db: &PvDatabase, name: &str) -> bool {
 
 #[epics_macros_rs::epics_test]
 async fn a_queued_read_that_asked_is_stamped_before_it_waits() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     handed();
     let before = time(&db, "P");
@@ -136,6 +139,9 @@ async fn a_queued_read_that_asked_is_stamped_before_it_waits() {
 
 #[epics_macros_rs::epics_test]
 async fn a_queued_read_that_did_not_ask_is_not_stamped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     handed();
     let before = time(&db, "P");
@@ -148,6 +154,9 @@ async fn a_queued_read_that_did_not_ask_is_not_stamped() {
 
 #[epics_macros_rs::epics_test]
 async fn a_queued_read_takes_its_time_tsel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.process_record("SRC").await.unwrap();
     let src = time(&db, "SRC");

@@ -1997,6 +1997,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_prompt_after_the_main_one_returns_without_reading() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut fds = [0; 2];
         // SAFETY: `fds` is a two-int out-param; dup2 onto 0 replaces this
         // test process's stdin with the pipe's read end, kept open by `fds[1]`.

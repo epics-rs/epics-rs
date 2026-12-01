@@ -3864,6 +3864,26 @@ mod tests {
         );
     }
 
+    /// Socket buffers for the name-server tests that preload 32 MiB of
+    /// searches, pinned far below it on both ends so the pump blocks when the
+    /// peer stops reading. Left to the kernel they grow with the traffic
+    /// (Windows' dynamic send backlog, Darwin's autotuning), and on Windows
+    /// Server 2025 and macOS x86_64 the scripted stall never came.
+    const PINNED_BUFFER: usize = 64 << 10;
+
+    /// A mock name server's listener, its receive buffer pinned before
+    /// `listen` so the accepted socket inherits it.
+    fn pinned_name_server() -> std::net::TcpListener {
+        let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("mock name-server socket");
+        sock.set_recv_buffer_size(PINNED_BUFFER)
+            .expect("pin the peer's receive buffer");
+        sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("mock name-server listener bind");
+        sock.listen(1).expect("mock name-server listen");
+        sock.into()
+    }
+
     /// A send stall on the name-service circuit puts its receive watchdog on
     /// the echo window and requests a probe then, as C's
     /// `tcpRecvWatchdog::sendTimeoutNotify` does (`tcpRecvWatchdog.cpp:
@@ -3883,8 +3903,7 @@ mod tests {
         use std::io::{Read, Write};
 
         let conn_tmo = Duration::from_secs(3);
-        let ns_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_listener = pinned_name_server();
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
 
         // The peer's verdict: when the ECHO arrived, and the idle deadline the
@@ -3946,8 +3965,7 @@ mod tests {
             }
         });
 
-        // More than loopback's send and receive buffers hold, so the pump
-        // stalls; 0xFF never occurs in an ECHO header.
+        // 0xFF never occurs in an ECHO header.
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
         for _ in 0..32 {
             outgoing_tx
@@ -3962,6 +3980,7 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
+            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
             serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
@@ -3999,11 +4018,9 @@ mod tests {
         use epics_base_rs::runtime::task::{Reactor, timeout};
 
         let conn_tmo = Duration::from_secs(1);
-        let ns_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_listener = pinned_name_server();
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
 
-        // More than loopback's send and receive buffers hold.
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
         for _ in 0..32 {
             outgoing_tx
@@ -4017,6 +4034,7 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
+            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
             serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
@@ -4053,11 +4071,9 @@ mod tests {
         use std::io::Read;
 
         let conn_tmo = Duration::from_secs(1);
-        let ns_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
+        let ns_listener = pinned_name_server();
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
 
-        // Three times what loopback's send and receive buffers can hold.
         const BACKLOG: usize = 32 << 20;
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
         for _ in 0..BACKLOG >> 20 {
@@ -4072,6 +4088,7 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
+            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
             let end = serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,

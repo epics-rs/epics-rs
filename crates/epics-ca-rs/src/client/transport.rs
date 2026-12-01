@@ -407,6 +407,21 @@ pub(super) type CaCircuit = TcpStream;
 #[cfg(any(exec_backend, ca_blocking_client))]
 pub(super) type CaCircuit = PumpedCircuit;
 
+/// Pins a test circuit's send buffer, so whether a bulk send blocks on a slow
+/// peer is the test's choice: left to the kernel the buffer grows with the
+/// traffic (Windows' dynamic send backlog, Darwin's autotuning).
+#[cfg(all(test, not(any(exec_backend, ca_blocking_client))))]
+pub(super) fn pin_send_buffer(stream: &CaCircuit, bytes: usize) {
+    socket2::SockRef::from(stream)
+        .set_send_buffer_size(bytes)
+        .expect("pin the circuit's send buffer");
+}
+
+/// The pumped transport keeps its socket inside its pumps, so there only the
+/// peer's receive buffer is pinned.
+#[cfg(all(test, any(exec_backend, ca_blocking_client)))]
+pub(super) fn pin_send_buffer(_: &CaCircuit, _: usize) {}
+
 /// Split a dialled circuit into the halves `read_loop` / `write_loop` take, and
 /// the [`CircuitWatchdog`] that decides when its peer has stopped answering.
 ///
@@ -9808,9 +9823,9 @@ mod send_timeout_watchdog_tests {
     }
 
     /// The same over a real socket and both backends' writers: one 16 MiB put
-    /// to a peer that reads it in about seven seconds and never answers. The
-    /// kernel buffers hold at most a few MiB of it, so the 2.5 s echo window
-    /// holds only if the put's own progress restarts it.
+    /// to a peer that reads it in about seven seconds and never answers. Both
+    /// ends' buffers are pinned at 64 KiB, so the 2.5 s echo window holds only
+    /// if the put's own progress restarts it.
     #[cfg(not(target_os = "rtems"))]
     #[epics_macros_rs::epics_test]
     async fn one_large_put_over_a_real_circuit_keeps_it_responsive() {
@@ -9843,6 +9858,7 @@ mod send_timeout_watchdog_tests {
             }
         });
         let (stream, probe) = dial_ca(server_addr, TEST_CONN_TMO).await.expect("dialled");
+        pin_send_buffer(&stream, 64 << 10);
         let (client_r, client_w, _) = split_circuit(stream, TEST_CONN_TMO);
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();

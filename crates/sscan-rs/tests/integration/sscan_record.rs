@@ -606,6 +606,9 @@ fn logged(errlog: &mut epics_base_rs::runtime::log::ErrlogCapture, what: &str) -
 
 #[epics_base_rs::epics_test]
 async fn a_pv_name_written_during_a_connect_that_never_lands_waits_it_out() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(r#"record(sscan, "S") {}"#).await;
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     put(&db, "S.D01PV", EpicsValue::String("NOBODY".into())).await;
@@ -620,6 +623,9 @@ async fn a_pv_name_written_during_a_connect_that_never_lands_waits_it_out() {
 
 #[epics_base_rs::epics_test]
 async fn a_pv_name_written_during_a_connect_waits_for_it_to_land() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(r#"record(sscan, "S") {}"#).await;
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     put(&db, "S.P1PV", EpicsValue::String("M".into())).await;

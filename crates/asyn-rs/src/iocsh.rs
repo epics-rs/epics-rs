@@ -3321,6 +3321,9 @@ mod tests {
     /// short for a slow device and was the reason C exposes the knob.
     #[test]
     fn iocsh_set_auto_connect_timeout_rewrites_the_registration_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert_eq!(
             RuntimeConfig::default().auto_connect_timeout,
             Duration::from_millis(500),

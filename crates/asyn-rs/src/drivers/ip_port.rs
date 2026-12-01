@@ -4150,6 +4150,9 @@ mod tests {
     #[test]
     fn a_tcp_connect_expires_at_the_auto_connect_timeout_in_c_s_words() {
         use crate::runtime::config::set_auto_connect_timeout;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         let held = named_port::HeldPort::unanswered_tcp();
         let device = format!("127.0.0.1:{}", held.port);
@@ -4172,7 +4175,6 @@ mod tests {
 
         set_auto_connect_timeout(1.0);
         let (took, err) = attempt();
-        set_auto_connect_timeout(0.5);
         assert!(
             took >= Duration::from_millis(950) && took < Duration::from_millis(1400),
             "asynSetAutoConnectTimeout 1 bounds the connect at 1 s, took {took:?}"
@@ -4186,7 +4188,6 @@ mod tests {
         // WSAPoll may end that 1 ms at 386 us (fork run 40470677640).
         set_auto_connect_timeout(0.0005);
         let (_took, err) = attempt();
-        set_auto_connect_timeout(0.5);
         #[cfg(unix)]
         assert!(
             _took >= Duration::from_millis(1),

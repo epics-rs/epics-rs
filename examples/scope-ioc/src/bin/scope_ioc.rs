@@ -176,6 +176,8 @@ async fn main() -> CaResult<()> {
     // EPICS_CAS_SERVER_PORT / EPICS_CA_SERVER_PORT through C
     // `envGetInetPortConfigParam` (`runtime::net::cas_server_port`).
     let mut app = IocApplication::new();
+    let (asyn_name, asyn_factory) = asyn_rs::asyn_record::asyn_record_factory();
+    app = app.register_record_type(asyn_name, move || asyn_factory());
 
     // Register universal asyn device support (lowest priority — registered first)
     app = asyn_rs::adapter::register_asyn_device_support(app);

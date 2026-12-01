@@ -4,7 +4,7 @@
 //! A group PV combines fields from multiple EPICS database records
 //! into a single PvStructure.
 
-// RTEMS-EXEC-MODEL-ALLOW(35): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;
@@ -4417,6 +4417,7 @@ mod tests {
         );
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.
     /// pvxs fails a group PUT "No fields changed" on
     /// `!didSomething && value.isMarked(true, true)` (groupsource.cpp:656-659):
     /// a mark no member maps (`alarm.*` on a root meta member without
@@ -4471,6 +4472,8 @@ mod tests {
         }
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(29): checked - these run and pass in the exec-backend
+    // suite.
     /// A group member
     /// mapped under `record.*` (e.g. `record.status`) must survive
     /// alongside the built-in `record._options` branch in both the

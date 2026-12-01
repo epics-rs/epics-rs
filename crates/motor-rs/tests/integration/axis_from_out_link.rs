@@ -353,14 +353,13 @@ record(motor, "I:m2") { field(DTYP, "TestSim") field(OUT, "@asyn(X,0)") }
 /// The text an unconnected asynUser prints on the global trace while `fut`
 /// runs, each line without its timestamp.
 async fn global_trace_of<T>(
+    own: &OwnProcess,
     tag: &str,
     fut: impl std::future::Future<Output = T>,
 ) -> (T, Vec<String>) {
     let path = std::env::temp_dir().join(format!("motor-{tag}-{}", std::process::id()));
     let file = std::fs::File::create(&path).unwrap();
-    PortManager::global()
-        .trace_manager()
-        .set_trace_file(None, TraceFile::File(Arc::new(Mutex::new(file))));
+    own.set_global_trace_file(TraceFile::File(Arc::new(Mutex::new(file))));
     let out = fut.await;
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
@@ -383,7 +382,11 @@ fn unqueued(name: &str) -> String {
 /// unconnected user's (global) trace, and is left with PACT set.
 #[tokio::test]
 async fn an_asyn_record_whose_port_was_never_created_loads_and_dies_at_init() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     let (db, trace) = global_trace_of(
+        &own,
         "noport",
         boot(
             r##"
@@ -411,6 +414,7 @@ async fn an_asyn_record_with_a_bad_link_says_so_and_dies_at_init() {
         return;
     };
     let ((db, lines), trace) = global_trace_of(
+        &own,
         "badlink",
         errlog_of(
             &own,

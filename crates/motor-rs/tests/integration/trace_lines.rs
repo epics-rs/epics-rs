@@ -11,6 +11,8 @@ use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{execute_commands, execute_model1_commands};
 use motor_rs::trace::{MotorTrace, TraceUser};
 
+use crate::common::own::OwnProcess;
+
 /// An axis whose controller dropped the connection: every write fails the way
 /// the XPS move socket does while asyn holds off its reconnect.
 struct Disconnected;
@@ -405,12 +407,10 @@ fn an_init_that_loads_no_position_says_so_under_flow() {
 }
 
 /// `user`'s lines for a refused stop, from the port file and the default one.
-fn stop_traced(user: TraceUser) -> Vec<String> {
+fn stop_traced(own: &OwnProcess, user: TraceUser) -> Vec<String> {
     let path = std::env::temp_dir().join(format!("motor-trace-default-{}", std::process::id()));
     let file = std::fs::File::create(&path).unwrap();
-    PortManager::global()
-        .trace_manager()
-        .set_trace_file(None, TraceFile::File(Arc::new(Mutex::new(file))));
+    own.set_global_trace_file(TraceFile::File(Arc::new(Mutex::new(file))));
     let mut lines = traced_by("traceLinesModel1", || {
         let trace = MotorTrace::with_user(user);
         trace.set_record("PIC844:m1");
@@ -433,19 +433,28 @@ fn stop_traced(user: TraceUser) -> Vec<String> {
 
 #[test]
 fn a_model1_axis_prints_nothing_for_a_refused_command() {
+    let Some(own) = OwnProcess::rerun() else {
+        return;
+    };
     assert!(
-        !stop_traced(TraceUser::Asyn {
-            port: "traceLinesModel1".into(),
-            addr: 0
-        })
+        !stop_traced(
+            &own,
+            TraceUser::Asyn {
+                port: "traceLinesModel1".into(),
+                addr: 0
+            }
+        )
         .is_empty()
     );
     assert!(
-        stop_traced(TraceUser::Model1 {
-            device: "traceLinesModel1",
-            card: 0,
-            signal: 0,
-        })
+        stop_traced(
+            &own,
+            TraceUser::Model1 {
+                device: "traceLinesModel1",
+                card: 0,
+                signal: 0,
+            }
+        )
         .is_empty()
     );
 }

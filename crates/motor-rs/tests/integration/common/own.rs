@@ -1,7 +1,10 @@
-//! The errlog is the process's, as C's is: a capture reads every line any
-//! test posts. Only the [`OwnProcess`] a test rerun in a process of its own
-//! holds starts one.
+//! The errlog and asyn's global trace file are the process's, as C's are: a
+//! capture reads every line any test posts, and the file takes every line an
+//! unconnected asynUser prints. Only the [`OwnProcess`] a test rerun in a
+//! process of its own holds reads either.
 
+use asyn_rs::manager::PortManager;
+use asyn_rs::trace::TraceFile;
 use epics_base_rs::runtime::log::ErrlogCapture;
 
 pub struct OwnProcess(());
@@ -15,5 +18,12 @@ impl OwnProcess {
 
     pub fn errlog(&self) -> ErrlogCapture {
         ErrlogCapture::start()
+    }
+
+    /// `asynSetTraceFile` with no port.
+    pub fn set_global_trace_file(&self, file: TraceFile) {
+        PortManager::global()
+            .trace_manager()
+            .set_trace_file(None, file);
     }
 }

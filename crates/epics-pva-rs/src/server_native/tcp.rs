@@ -1059,12 +1059,12 @@ struct MonitorFinished {
     op_id: u64,
 }
 
-/// RAII finalizer held as a single local at the top of the
-/// MONITOR subscriber task body. Its `Drop` reports completion to the
-/// read-loop owner on EVERY task exit — the normal source-close FINISH,
-/// an early `return` for an ACL-deny / descriptor-change / filter-
-/// mismatch / raw re-encode terminal, a panic, or an `AbortOnDrop`-driven
-/// cancellation (DESTROY / channel teardown / disconnect). Because it is
+/// RAII finalizer built before, and captured by, the MONITOR subscriber
+/// future. Its `Drop` reports completion to the read-loop owner on EVERY
+/// task exit — the normal source-close FINISH, an early `return` for an
+/// ACL-deny / descriptor-change / filter-mismatch / raw re-encode terminal,
+/// a panic, or an `AbortOnDrop`-driven cancellation (DESTROY / channel
+/// teardown / disconnect), even one that lands before the first poll. Because it is
 /// one local that no path can step around, the op-removal invariant holds
 /// by construction rather than by remembering to signal on each exit
 /// (see CLAUDE.md "Strong state transitions").
@@ -2708,8 +2708,8 @@ struct MonitorSubscriberArgs {
 /// ([`SrvTx::send_hosting`]), and the op's `monitor_abort` [`HostedAbort`]
 /// ends it; dropping the `OpState` (DESTROY / channel destroy / disconnect —
 /// including DESTROY-before-START and never-START) drops the future, `rx` and
-/// the source subscription handle, releasing the upstream. The `MonitorFinishGuard` installed as the first
-/// statement reports terminal removal on every exit.
+/// the source subscription handle, releasing the upstream. The `MonitorFinishGuard` the future
+/// captures reports terminal removal on every exit.
 fn monitor_subscriber(
     args: MonitorSubscriberArgs,
 ) -> (
@@ -2776,8 +2776,8 @@ fn monitor_subscriber(
     // loop now owns directly.
     let loop_exec_rx = monitor_exec_rx;
 
+    let mut fin_guard = MonitorFinishGuard::new(mon_fin_tx, mon_fin);
     let task = async move {
-        let mut fin_guard = MonitorFinishGuard::new(mon_fin_tx, mon_fin);
         let err_tx = tx_clone.clone();
         let err_order = out_order_mon.clone();
         let err_pv = pv_name.clone();
@@ -13069,8 +13069,6 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        // Let the task subscribe and install its `MonitorFinishGuard`.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
         assert!(
             mon_fin_rx.try_recv().is_err(),
             "the subscriber is alive (Idle) before DESTROY — no finish yet"
@@ -13133,8 +13131,6 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        // Let the task subscribe and install its guard before teardown.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         // Connection torn down before any START.
         drop(channels);

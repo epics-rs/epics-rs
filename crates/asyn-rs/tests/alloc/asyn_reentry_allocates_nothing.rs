@@ -66,6 +66,11 @@ async fn cycle(db: &PvDatabase, n: i32) {
 
 #[epics_base_rs::epics_test]
 async fn a_blocking_port_reentry_allocates_nothing() {
+    // The callback bands serve every IOC of the process, and their count
+    // must be this test's alone.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let base = PortDriverBase::new(
         PORT,
         1,

@@ -10,7 +10,9 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{
     StackSizeClass, ThreadPriority, block_on_sync, sleep_background, spawn_dedicated_thread,
 };
-use epics_base_rs::runtime::time::{deadline_after, deadline_from_now, thread_sleep_quantum};
+use epics_base_rs::runtime::time::{
+    deadline_after, deadline_from_now, duration_from_secs, thread_sleep_quantum,
+};
 use epics_libcom_rs::cfmt::CFloat;
 use tokio::sync::{mpsc, oneshot};
 
@@ -830,7 +832,7 @@ struct StatusDelay {
 
 impl StatusDelay {
     fn new(update_delay: Duration) -> Self {
-        let quantum = Duration::from_secs_f64(thread_sleep_quantum());
+        let quantum = duration_from_secs(thread_sleep_quantum());
         Self {
             sent: None,
             max: stale_data_max_delay(update_delay, quantum),

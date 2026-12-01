@@ -660,7 +660,7 @@ impl DriverPool {
     }
 
     /// Take an array this pool allocated through a helper that works on the
-    /// plain [`NDArrayPool`], such as [`crate::roi::crop_roi`]; `None` for
+    /// plain [`NDArrayPool`], such as [`NDArrayPool::convert`]; `None` for
     /// any other array.
     pub fn adopt(&self, array: NDArray) -> Option<DriverArray> {
         let charged = matches!(array.pool_tie(), Some(PoolTie::Charged(_)));

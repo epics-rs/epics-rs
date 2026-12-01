@@ -638,10 +638,6 @@ impl<'a> NDDataMut<'a> {
     pub fn fill_from_f64(&mut self, values: &[f64]) {
         self.0.fill_from_f64(values);
     }
-
-    pub(crate) fn copy_from(&mut self, src: &NDDataBuffer) {
-        self.0.copy_from(src);
-    }
 }
 
 impl std::ops::Deref for NDDataMut<'_> {

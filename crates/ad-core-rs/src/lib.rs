@@ -73,7 +73,6 @@ pub mod ndarray_pool;
 pub mod params;
 pub mod pixel_cast;
 pub mod plugin;
-pub mod roi;
 pub mod runtime;
 #[cfg(feature = "simd")]
 pub mod simd;

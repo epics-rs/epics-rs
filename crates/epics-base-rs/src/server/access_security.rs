@@ -3911,29 +3911,8 @@ mod tests {
         items.iter().map(|s| s.as_bytes().to_vec()).collect()
     }
 
-    /// [`AS_CHECK_CLIENT_IP`] is a process-global flag, mirroring C's
-    /// global IOC variable — every `parse_acf` call whose ACF has a
-    /// `HAG(...)` block reads it via [`hag_members`]. Rust's default test
-    /// runner runs every `#[test]` fn in this module concurrently on its
-    /// own thread, so without serialization a test that never touches the
-    /// flag can still observe a value flipped mid-flight by a sibling
-    /// test's `set_as_check_client_ip(true)` / `(false)` window — that
-    /// race is what turned `"host1"` into `"unresolved:host1"` under plain
-    /// `cargo test`. Every test that reads or writes the flag (directly,
-    /// or by parsing an ACF containing a `HAG` block) takes this lock for
-    /// its whole body so at most one such test runs at a time; poisoning
-    /// is ignored so one test's panic doesn't cascade-fail its siblings.
-    static AS_CHECK_CLIENT_IP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_as_check_client_ip() -> std::sync::MutexGuard<'static, ()> {
-        AS_CHECK_CLIENT_IP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn test_parse_acf_basic() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 UAG(admins) { user1, user2 }
 HAG(operators) { host1, host2 }
@@ -3957,7 +3936,6 @@ ASG(DEFAULT) {
 
     #[test]
     fn test_parse_acf_hag_uag() {
-        let _guard = lock_as_check_client_ip();
         // Use `.invalid` so DNS resolution is guaranteed to fail
         // (RFC 6761 — every resolver returns NXDOMAIN). This isolates
         // the test from `expand_hag_members`' soft-DNS path: the
@@ -3989,7 +3967,9 @@ ASG(SECURE) {
     /// server keyed ACF on the peer IP. Both halves are C's now.
     #[test]
     fn hag_stores_names_by_default() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(false);
         let acf = r#"
 HAG(local) { LocalHost }
@@ -4020,7 +4000,9 @@ ASG(DEFAULT) {
     /// on the peer IP.
     #[test]
     fn hag_stores_resolved_ips_under_as_check_client_ip() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let acf = r#"
 HAG(local) { localhost }
@@ -4047,7 +4029,9 @@ ASG(DEFAULT) {
     /// bare number is a raw address.
     #[test]
     fn hag_host_under_as_check_client_ip_is_c_a_to_ip_addr() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(lab) { \"010.0.0.1\", \"1.2.3.4:5\", \"16909061\" }\n");
         set_as_check_client_ip(false);
@@ -4062,7 +4046,9 @@ ASG(DEFAULT) {
     /// sentinel that simply never matches.
     #[test]
     fn hag_unresolvable_under_as_check_client_ip_becomes_sentinel() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let capture = crate::runtime::log::ErrlogCapture::start();
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(lab) { lab-pc1.invalid }\n").unwrap();
@@ -4083,7 +4069,6 @@ ASG(DEFAULT) {
     /// errlogs each repeat within one group; a failed parse never gets there.
     #[test]
     fn duplicated_members_are_c_s_errlog_lines() {
-        let _guard = lock_as_check_client_ip();
         let capture = crate::runtime::log::ErrlogCapture::start();
         let acf = "HAG(h) {dupHost-q, DUPHOST-Q, other}\n\
                    UAG(u) {dupuser-q, b, dupuser-q, dupuser-q}\n\
@@ -4107,7 +4092,6 @@ ASG(DEFAULT) {
 
     #[test]
     fn hag_unresolvable_name_does_not_abort_parser() {
-        let _guard = lock_as_check_client_ip();
         // `.invalid` TLD guarantees NXDOMAIN (RFC 6761). Pre-fix
         // upstream would `abort()` here; we keep the literal entries
         // verbatim — no resolved IPs are appended and the parser
@@ -4136,7 +4120,9 @@ ASG(DEFAULT) {
     /// over the raw spellings — the periodic refresher's engine.
     #[test]
     fn with_refreshed_hags_recovers_a_stale_resolution() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let mut config = parse_acf("HAG(local) { localhost }\n").unwrap();
         assert_eq!(config.hag_raw[b"local".as_slice()], bs(&["localhost"]));
@@ -4162,7 +4148,9 @@ ASG(DEFAULT) {
     /// movement.
     #[test]
     fn with_refreshed_hags_is_none_when_resolution_is_unchanged() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(true);
         let config = parse_acf("HAG(local) { localhost }\n").unwrap();
         let idempotent = config.with_refreshed_hags();
@@ -4177,10 +4165,12 @@ ASG(DEFAULT) {
     /// lookups block, and publishes what they return.
     #[test]
     fn a_hag_refresh_tick_leaves_cb_medium_free() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::task::{CallbackPriority, spawn_background};
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let _guard = lock_as_check_client_ip();
         set_as_check_client_ip(true);
         let cell = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }\n").unwrap()));
         let weak = std::sync::Arc::downgrade(&cell.0);
@@ -4215,10 +4205,12 @@ ASG(DEFAULT) {
     /// derived from the policy the reload replaced, is dropped.
     #[test]
     fn a_reload_during_a_hag_lookup_is_not_overwritten() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::task::{CallbackPriority, spawn_background};
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let _guard = lock_as_check_client_ip();
         set_as_check_client_ip(true);
         let cell = new_acf_cell(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }\n").unwrap()));
         let weak = std::sync::Arc::downgrade(&cell.0);
@@ -4255,7 +4247,9 @@ ASG(DEFAULT) {
     /// hold on its own for direct callers).
     #[test]
     fn with_refreshed_hags_is_none_in_name_mode() {
-        let _guard = lock_as_check_client_ip();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         set_as_check_client_ip(false);
         let config = parse_acf("HAG(local) { LocalHost }\n").unwrap();
         assert_eq!(config.hag_raw[b"local".as_slice()], bs(&["LocalHost"]));
@@ -4299,7 +4293,6 @@ ASG(READONLY) {
     /// user matches only its own bytes, never its U+FFFD rendering.
     #[test]
     fn a_uag_member_matches_the_user_s_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = "UAG(ops) { \"op\u{fffd}\", \"op\u{e9}\" }\nASG(G) {\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
         let config = parse_acf(acf).unwrap();
         assert_eq!(
@@ -4316,7 +4309,6 @@ ASG(READONLY) {
     /// `.` rule wherever it stands, as `ascheck` reports it.
     #[test]
     fn a_form_feed_is_an_invalid_character_not_whitespace() {
-        let _guard = lock_as_check_client_ip();
         for acf in [
             b"UAG(u) {a,\x0cb}\n".as_slice(),
             b"ASG(DEFAULT) {\x0c RULE(1,READ) }\n",
@@ -4337,7 +4329,6 @@ ASG(READONLY) {
     /// 8-bit `yytext` is unsigned, so no byte sign-extends to `0xffffff..`.
     #[test]
     fn a_high_byte_is_reported_as_ascheck_prints_it() {
-        let _guard = lock_as_check_client_ip();
         for (acf, want) in [
             (b"UAG(u) {a,\xffb}\n".as_slice(), "Invalid character 0xff"),
             (b"UAG(u) {a,\x80b}\n", "Invalid character 0x80"),
@@ -4351,7 +4342,6 @@ ASG(READONLY) {
 
     #[test]
     fn an_empty_quoted_member_is_kept_and_matches_an_empty_user() {
-        let _guard = lock_as_check_client_ip();
         let acf = "UAG(u) { a, \"\", b }\nHAG(h) { \"\" }\n\
                    ASG(G) {\n    RULE(1, WRITE) { UAG(u) }\n}\n";
         let config = parse_acf(acf).unwrap();
@@ -4364,7 +4354,6 @@ ASG(READONLY) {
     /// accepts the file.
     #[test]
     fn a_bare_group_head_is_an_empty_group() {
-        let _guard = lock_as_check_client_ip();
         let config = parse_acf("UAG(e)\nHAG(h)\nASG(G)\nASG(DEFAULT) { RULE(1,READ) }\n").unwrap();
         assert!(config.uag[b"e".as_slice()].is_empty());
         assert!(config.hag[b"h".as_slice()].is_empty());
@@ -4375,7 +4364,6 @@ ASG(READONLY) {
 
     #[test]
     fn a_non_utf8_uag_member_keeps_its_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = b"UAG(ops) { \"op\xff\" }\nASG(G) {\n    RULE(1, WRITE) { UAG(ops) }\n}\n";
         let config = parse_acf(acf).unwrap();
         assert_eq!(config.uag[b"ops".as_slice()], [b"op\xff".to_vec()]);
@@ -4395,7 +4383,6 @@ ASG(READONLY) {
     /// ASCII letters (`asLibRoutines.c:1233-1236`, `:378-381`).
     #[test]
     fn non_utf8_group_names_and_hosts_keep_their_bytes() {
-        let _guard = lock_as_check_client_ip();
         let acf = b"HAG(\"h\xff\") { \"Lab\xc0pc\" }\n\
                     ASG(\"g\xff\") {\n    RULE(1, WRITE) { HAG(\"h\xff\") }\n}\n";
         let config = parse_acf(acf).unwrap();
@@ -4418,7 +4405,6 @@ ASG(READONLY) {
     /// in every position a quoted token can take.
     #[test]
     fn quoted_tokens_keep_their_escapes_verbatim() {
-        let _guard = lock_as_check_client_ip();
         let acf = br#"UAG("u\"g") { "op\"x", "a\\b" }
 HAG(h) { "lab\-pc" }
 ASG(G) {
@@ -4640,7 +4626,6 @@ ASG(G) {
 
     #[test]
     fn test_check_access_hag_uag_match() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 UAG(ops) { alice }
 HAG(lab) { lab-pc1 }
@@ -4955,7 +4940,6 @@ ASG(MIXED_CASE) {
     /// denies, matching a C IOC whose only ASG is the empty DEFAULT.
     #[test]
     fn empty_acf_denies_all_access() {
-        let _guard = lock_as_check_client_ip();
         for acf in ["", "# just a comment\n", "UAG(ops){alice}\nHAG(h){pc1}\n"] {
             let config = parse_acf(acf).unwrap();
             assert_eq!(
@@ -5391,7 +5375,6 @@ ASG(DEFAULT) { RULE(1, READ) }
 
     #[test]
     fn hag_host_match_is_case_insensitive() {
-        let _guard = lock_as_check_client_ip();
         let acf = r#"
 HAG(lab) { LabPC1.invalid }
 ASG(C) {

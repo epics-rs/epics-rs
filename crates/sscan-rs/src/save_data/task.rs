@@ -291,7 +291,7 @@ impl Ca {
     /// `ca_pend_io` over channels just searched: whether each connected
     /// within `secs`. A channel is pended once, on its first state.
     fn pend(&self, chans: &[Option<&Chan>], secs: f64) -> Vec<bool> {
-        let d = Duration::from_secs_f64(secs);
+        let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         self.run(join_all(chans.iter().map(|ch| async move {
             let Some(ch) = ch else { return false };
             timeout(d, async {
@@ -320,7 +320,7 @@ impl Ca {
     /// failed at once (a disconnected channel), which leaves C's buffer as
     /// it was without failing the pend.
     fn gets(&self, reqs: &[(&Chan, u16, u32)], secs: f64) -> Option<Vec<Option<Snapshot>>> {
-        let d = Duration::from_secs_f64(secs);
+        let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         let out = self.run(join_all(reqs.iter().map(|&(ch, t, n)| async move {
             match timeout(d, ch.get(t, n)).await {
                 Ok(Ok(s)) => Ok(Some(s)),

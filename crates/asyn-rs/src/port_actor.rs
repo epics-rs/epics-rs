@@ -929,8 +929,9 @@ impl ActorMessage {
     }
 }
 
-/// Connect-retry timers the idle wait has armed, and the waits they ended;
-/// process-wide (nextest runs each test in its own process).
+/// Connect-retry timers the idle wait has armed, and the waits they ended,
+/// by every port of the process: a test that reads them runs in a process of
+/// its own.
 #[cfg(test)]
 static RETRY_TIMERS_ARMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
@@ -7392,6 +7393,10 @@ mod tests {
     fn a_pass_that_keeps_the_retry_deadline_arms_no_timer() {
         use std::sync::atomic::Ordering;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         // Registration's failed attempt re-arms once, for the whole test.
         let (tx, _calls, _up) = spawn_retrying_port(usize::MAX, Duration::from_secs(3600));
 
@@ -7424,6 +7429,10 @@ mod tests {
     fn a_spent_retry_timer_follows_the_moved_deadline() {
         use std::sync::atomic::Ordering;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+
         let (_tx, calls, _up) = spawn_retrying_port(usize::MAX, Duration::from_millis(20));
         // From the second timer retry on, each waited on a deadline the one
         // before it moved.
@@ -7451,6 +7460,10 @@ mod tests {
     #[test]
     fn a_disarmed_retry_timer_is_dropped() {
         use std::sync::atomic::Ordering;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         // Registration's attempts fail, so a timer retry brings the link up.
         let (tx, _calls, up) = spawn_retrying_port(2, Duration::from_millis(20));

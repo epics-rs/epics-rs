@@ -154,9 +154,29 @@ impl MotorDset {
     }
 }
 
-/// The database a record's callbacks take `dbScanLock(pmr)` in.
+/// The database a record's callbacks take `dbScanLock(pmr)` in. Held as
+/// `dyn` so that proving the record's state `Send` stops here: walking the
+/// whole database from `MotorAxis` exceeds the trait solver's depth limit.
 #[derive(Clone)]
-struct RecordDb(AsyncDbHandle);
+struct RecordDb(Arc<dyn BoundDatabase>);
+
+trait BoundDatabase: Send + Sync {
+    fn handle(&self) -> &AsyncDbHandle;
+}
+
+impl BoundDatabase for AsyncDbHandle {
+    fn handle(&self) -> &AsyncDbHandle {
+        self
+    }
+}
+
+impl std::ops::Deref for RecordDb {
+    type Target = AsyncDbHandle;
+
+    fn deref(&self) -> &AsyncDbHandle {
+        self.0.handle()
+    }
+}
 
 impl std::fmt::Debug for RecordDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -178,7 +198,7 @@ pub(crate) fn call_back(
     let db = state.lock().ok().and_then(|ds| ds.callbacks.db.clone());
     let held = state.clone();
     let run = db.map_or(IoIntrRun::Refused, |db| {
-        db.0.run_io_intr_callback_with(record, move |_| {
+        db.run_io_intr_callback_with(record, move |_| {
             held.lock()
                 .map_or(IoIntrAction::Skip, |mut ds| locked(&mut ds))
         })
@@ -199,7 +219,7 @@ fn run_motor_callback(state: SharedDeviceState, trace: Arc<MotorTrace>, seq: u64
         return;
     };
     let held_trace = trace.clone();
-    db.0.run_io_intr_callback_with(trace.record(), move |held| {
+    db.run_io_intr_callback_with(trace.record(), move |held| {
         let pass = state.lock().is_ok_and(|mut ds| ds.motor_callback(seq));
         if pass {
             let _ = held.db_process(held_trace.record());
@@ -225,12 +245,12 @@ pub(crate) fn request_callback_after(
     let bound =
         |state: &SharedDeviceState| state.lock().ok().and_then(|ds| ds.callbacks.db.clone());
     match bound(state) {
-        Some(db) => db.0.spawn_callback_after(priority, delay, task),
+        Some(db) => db.spawn_callback_after(priority, delay, task),
         None => {
             let state = state.clone();
             let expiry = async move {
                 match bound(&state) {
-                    Some(db) => db.0.spawn_callback(priority, task),
+                    Some(db) => db.spawn_callback(priority, task),
                     None => task.await,
                 }
             };
@@ -284,7 +304,7 @@ impl CallbackBody for SettleExpiry {
             return;
         };
         let bound = ds.callbacks.db.as_ref();
-        if bound.is_some_and(|db| !db.0.admits_callback_request()) {
+        if bound.is_some_and(|db| !db.admits_callback_request()) {
             return;
         }
         if ds.delay_expired(id) {
@@ -472,7 +492,7 @@ impl MotorDeviceState {
 
     /// The record's database, which its callbacks lock it in.
     pub fn bind_database(&mut self, db: AsyncDbHandle) {
-        self.callbacks.db = Some(RecordDb(db));
+        self.callbacks.db = Some(RecordDb(Arc::new(db)));
     }
 
     /// The axis' cached status, as `readGenericPointer` returns it at bind.
@@ -660,7 +680,7 @@ impl Bound {
                 let state = self.device_state.clone();
                 let trace = self.trace.clone();
                 let seq = status.seq;
-                db.0.spawn_callback(
+                db.spawn_callback(
                     epics_base_rs::runtime::task::CallbackPriority::Medium,
                     async move { run_motor_callback(state, trace, seq) },
                 );

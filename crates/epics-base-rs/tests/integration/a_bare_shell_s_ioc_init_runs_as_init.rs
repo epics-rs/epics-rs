@@ -14,7 +14,7 @@ use epics_base_rs::server::access_security::{AccessLevel, AcfCell, parse_acf};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::{IocState, get_ioc_state};
 use epics_base_rs::server::iocsh::IocShell;
-use epics_base_rs::server::iocsh::registry::CommandOutcome;
+use epics_base_rs::server::iocsh::registry::{CommandOutcome, escape_arg};
 
 const ACF: &str =
     "UAG(ops) { alice }\nASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) { UAG(ops) } }\n";
@@ -33,6 +33,14 @@ fn run(db: &Arc<PvDatabase>, lines: Vec<String>) -> Vec<bool> {
     })
     .join()
     .unwrap()
+}
+
+/// The `asSetFilename` line naming `path` as one word.
+fn as_set_filename_line(path: impl AsRef<std::path::Path>) -> String {
+    format!(
+        "asSetFilename {}",
+        escape_arg(path.as_ref().to_str().unwrap())
+    )
 }
 
 fn acf_file(text: &str) -> tempfile::NamedTempFile {
@@ -56,10 +64,7 @@ async fn ioc_init_loads_the_acf_the_script_named() {
     let db = Arc::new(PvDatabase::new());
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "iocInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "iocInit".into()],
     );
     assert_eq!(ok, [true, true]);
     let policy = db
@@ -85,7 +90,7 @@ async fn an_unreadable_acf_fails_ioc_init() {
     let ok = run(
         &db,
         vec![
-            format!("asSetFilename {}", dir.path().join("absent.acf").display()),
+            as_set_filename_line(dir.path().join("absent.acf")),
             "iocInit".into(),
         ],
     );
@@ -107,7 +112,7 @@ async fn an_acf_named_after_ioc_init_is_not_enabled() {
         &db,
         vec![
             "iocInit".into(),
-            format!("asSetFilename {}", file.path().display()),
+            as_set_filename_line(file.path()),
             "asInit".into(),
         ],
     );
@@ -131,7 +136,7 @@ async fn a_policy_loaded_before_ioc_init_is_re_inited() {
         &db,
         vec![
             "iocInit".into(),
-            format!("asSetFilename {}", file.path().display()),
+            as_set_filename_line(file.path()),
             "asInit".into(),
         ],
     );
@@ -155,10 +160,7 @@ async fn another_database_s_first_as_init_does_not_refuse_this_ioc() {
         .store(Some(Arc::new(parse_acf(READ_ONLY).unwrap())));
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "iocInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "iocInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(db.acf()), AccessLevel::ReadWrite);
@@ -173,19 +175,13 @@ async fn a_policy_cleared_after_as_init_is_re_inited_by_the_next() {
     let db = Arc::new(PvDatabase::new());
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", first.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(first.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     db.acf().store(None);
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", second.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(second.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(db.acf()), AccessLevel::ReadWrite);
@@ -200,10 +196,7 @@ async fn another_database_s_first_as_init_does_not_load_this_ioc_s_file() {
     let db = Arc::new(PvDatabase::new());
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(db.acf()), AccessLevel::ReadWrite);
@@ -217,21 +210,12 @@ async fn another_database_s_first_as_init_does_not_load_this_ioc_s_file() {
 async fn another_database_s_filename_does_not_redirect_this_ioc_s_reload() {
     let (own, others) = (acf_file(ACF), acf_file(READ_ONLY));
     let db = Arc::new(PvDatabase::new());
-    let ok = run(
-        &db,
-        vec![
-            format!("asSetFilename {}", own.path().display()),
-            "asInit".into(),
-        ],
-    );
+    let ok = run(&db, vec![as_set_filename_line(own.path()), "asInit".into()]);
     assert_eq!(ok, [true, true]);
     let other = Arc::new(PvDatabase::new());
     let ok = run(
         &other,
-        vec![
-            format!("asSetFilename {}", others.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(others.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(run(&db, vec!["asInit".into()]), [true]);
@@ -258,7 +242,7 @@ async fn a_policy_cleared_before_ioc_init_is_re_inited_after_it() {
         &db,
         vec![
             "iocInit".into(),
-            format!("asSetFilename {}", file.path().display()),
+            as_set_filename_line(file.path()),
             "asInit".into(),
         ],
     );
@@ -276,10 +260,7 @@ async fn a_clear_of_a_cell_that_never_held_a_policy_does_not_turn_it_on() {
     db.acf().store(None);
     let ok = run(
         &db,
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, false]);
     assert!(db.acf().load_full().is_none());

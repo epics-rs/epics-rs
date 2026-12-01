@@ -14,7 +14,7 @@ use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
-use epics_base_rs::server::iocsh::registry::CommandOutcome;
+use epics_base_rs::server::iocsh::registry::{CommandOutcome, escape_arg};
 use epics_ca_rs::client::{CaChannel, CaClient};
 use epics_ca_rs::server::CaServerBuilder;
 
@@ -88,7 +88,10 @@ async fn a_second_shell_s_as_init_reaches_the_ca_server() {
     let ok = run(
         &db,
         vec![
-            format!("asSetFilename {}", read_only.path().display()),
+            format!(
+                "asSetFilename {}",
+                escape_arg(read_only.path().to_str().unwrap())
+            ),
             "asInit".into(),
         ],
     );

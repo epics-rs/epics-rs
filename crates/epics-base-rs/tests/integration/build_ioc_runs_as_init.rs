@@ -14,11 +14,19 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::{IocState, get_ioc_state};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
-use epics_base_rs::server::iocsh::registry::CommandOutcome;
+use epics_base_rs::server::iocsh::registry::{CommandOutcome, escape_arg};
 
 const ACF: &str =
     "UAG(ops) { alice }\nASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) { UAG(ops) } }\n";
 const READ_ONLY: &str = "ASG(DEFAULT) { RULE(1, READ) }\n";
+
+/// The `asSetFilename` line naming `path` as one word.
+fn as_set_filename_line(path: impl AsRef<std::path::Path>) -> String {
+    format!(
+        "asSetFilename {}",
+        escape_arg(path.as_ref().to_str().unwrap())
+    )
+}
 
 fn acf_file(text: &str) -> tempfile::NamedTempFile {
     let file = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
@@ -100,10 +108,7 @@ async fn an_acf_named_after_build_ioc_is_not_enabled() {
     let ioc = IocBuilder::new().build_ioc().await.unwrap();
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, false]);
     assert!(ioc.database().acf().load_full().is_none());
@@ -125,10 +130,7 @@ async fn a_shell_as_init_reloads_the_build_s_cell() {
     assert_eq!(alice(ioc.database().acf()), AccessLevel::ReadWrite);
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", second.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(second.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(ioc.database().acf()), AccessLevel::Read);
@@ -150,10 +152,7 @@ async fn a_policy_loaded_after_the_build_is_re_inited() {
     assert_eq!(alice(cell), AccessLevel::Read);
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(cell), AccessLevel::ReadWrite);
@@ -174,10 +173,7 @@ async fn a_loaded_policy_on_another_database_does_not_re_init_an_ioc_that_never_
         .store(Some(Arc::new(parse_acf(READ_ONLY).unwrap())));
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", file.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(file.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, false]);
     assert!(ioc.database().acf().load_full().is_none());
@@ -202,10 +198,7 @@ async fn another_database_s_refused_cell_does_not_refuse_an_ioc_that_turned_on()
         .unwrap();
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", second.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(second.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(ioc.database().acf()), AccessLevel::Read);
@@ -273,10 +266,7 @@ async fn a_second_shell_s_as_init_reaches_the_ioc_s_servers() {
     assert_eq!(alice(&served), AccessLevel::ReadWrite);
     let ok = run(
         ioc.database(),
-        vec![
-            format!("asSetFilename {}", second.path().display()),
-            "asInit".into(),
-        ],
+        vec![as_set_filename_line(second.path()), "asInit".into()],
     );
     assert_eq!(ok, [true, true]);
     assert_eq!(alice(&served), AccessLevel::Read);

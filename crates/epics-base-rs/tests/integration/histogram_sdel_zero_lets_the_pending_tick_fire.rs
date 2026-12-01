@@ -34,7 +34,7 @@ async fn histogram_sdel_zero_lets_the_pending_tick_fire() {
         .await
         .unwrap();
 
-    epics_base_rs::runtime::task::timeout(std::time::Duration::from_secs(5), val_rx.recv())
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, val_rx.recv())
         .await
         .expect("the tick pending at the SDEL=0 put still fires once")
         .expect("subscription alive");

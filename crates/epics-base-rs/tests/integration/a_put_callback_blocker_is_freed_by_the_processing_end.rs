@@ -33,7 +33,7 @@ async fn open() -> (Arc<PvDatabase>, Arc<dyn ClientChannel>) {
 
 /// Wait for a std thread without blocking the runtime it needs.
 async fn join<T>(t: std::thread::JoinHandle<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
     while !t.is_finished() {
         assert!(Instant::now() < deadline, "thread never finished");
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
@@ -188,7 +188,7 @@ async fn a_facility_thread_put_behind_a_driven_put_callback_lands_in_order() {
         (second, third)
     });
     first.await.unwrap().expect("first completion");
-    let (second, third) = epics_base_rs::runtime::task::timeout(Duration::from_secs(60), bg)
+    let (second, third) = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, bg)
         .await
         .expect("facility future never ended")
         .expect("facility join");

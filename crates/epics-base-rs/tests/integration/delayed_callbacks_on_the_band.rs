@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+use epics_base_rs::runtime::task::{
+    CallbackPriority, spawn_background, spawn_background_after_admitted,
+};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -18,6 +20,27 @@ async fn build(db: &str) -> std::sync::Arc<PvDatabase> {
         .await
         .unwrap()
         .0
+}
+
+/// Wait until the delayed-callback timer has fired every entry due within
+/// `delay` of now: its one thread fires in deadline order, ties in submission
+/// order, so a probe started now with `delay` fires after them.
+async fn timer_passes(delay: Duration) {
+    let (fired, rx) = epics_base_rs::runtime::sync::oneshot::channel::<()>();
+    let probe = spawn_background_after_admitted(
+        CallbackPriority::Low,
+        delay,
+        move || {
+            let _ = fired.send(());
+            false
+        },
+        async {},
+    );
+    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+        .await
+        .expect("the timer never reached the probe")
+        .unwrap();
+    drop(probe);
 }
 
 fn val(db: &PvDatabase, rec: &str) -> Option<f64> {
@@ -80,12 +103,12 @@ record(ao, "A") { field(VAL, "5") field(SIMM, "YES") field(SIOL, "S") field(SDLY
         started_tx.send(()).unwrap();
         let _ = held.recv();
     }));
-    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
     db.process_record_with_links("A", &mut ProcStack::new())
         .await
         .unwrap();
-    epics_base_rs::runtime::task::sleep(SDLY * 2).await;
+    timer_passes(SDLY).await;
     let probe = db.clone();
     let seen = spawn_background(CallbackPriority::Low, async move { val(&probe, "S") });
     release.send(()).unwrap();
@@ -112,12 +135,12 @@ async fn a_bo_rearm_after_its_fire_leaves_the_reset_queued() {
         started_tx.send(()).unwrap();
         let _ = held.recv();
     }));
-    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
     db.put_record_field_from_ca("B", "VAL", EpicsValue::Enum(1))
         .await
         .unwrap();
-    epics_base_rs::runtime::task::sleep(HIGH * 4).await;
+    timer_passes(HIGH).await;
     // The re-request's timer lapses long after the test's budget.
     db.put_record_field_from_ca("B", "HIGH", EpicsValue::Double(1e5))
         .await

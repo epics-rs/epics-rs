@@ -1761,7 +1761,7 @@ mod tests {
 
     /// An event loop for a broker at `addr`, its port tracing ERROR and
     /// IO_DRIVER into `file`, started, and the driver's publish channel.
-    fn spawn_traced_loop(
+    fn spawn_traced_loop<T: RetryTimer>(
         port: &str,
         addr: SocketAddr,
         file: std::fs::File,
@@ -1814,7 +1814,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            mqtt_event_loop(
+            run::<T>(
                 config,
                 topic_map,
                 port_handle,
@@ -1831,6 +1831,39 @@ mod tests {
         });
         start.notify_one();
         (runtime, ev, publish_tx)
+    }
+
+    /// A retry wait that ends when the test calls `end_retry_wait`, counting
+    /// the waits the loop starts: the loop starts one only after it has
+    /// printed what its error arm prints. The count is process-wide, so one
+    /// test only.
+    struct SteppedTimer;
+
+    static STEPS: std::sync::LazyLock<(tokio::sync::watch::Sender<usize>, tokio::sync::Semaphore)> =
+        std::sync::LazyLock::new(|| {
+            (
+                tokio::sync::watch::Sender::new(0),
+                tokio::sync::Semaphore::new(0),
+            )
+        });
+
+    impl RetryTimer for SteppedTimer {
+        fn sleep_until(_: Instant) -> impl Future<Output = ()> + Send {
+            STEPS.0.send_modify(|n| *n += 1);
+            async { STEPS.1.acquire().await.unwrap().forget() }
+        }
+    }
+
+    async fn retry_waits_reach(n: usize) {
+        let mut waits = STEPS.0.subscribe();
+        tokio::time::timeout(FACT_BUDGET, waits.wait_for(|&w| w >= n))
+            .await
+            .unwrap_or_else(|_| panic!("the loop did not start retry wait {n}"))
+            .unwrap();
+    }
+
+    fn end_retry_wait() {
+        STEPS.1.add_permits(1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1857,15 +1890,17 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("no '{needle}' in:\n{}", seen()));
         }
-        let (runtime, ev, _) = spawn_traced_loop("MQEDGE", addr, file);
+        let (runtime, ev, _) = spawn_traced_loop::<SteppedTimer>("MQEDGE", addr, file);
 
         // The first failed attempt is reported, the retries are not.
         wait_for(&path, "onFailCb: MQTT Operation error: 'Error: ").await;
-        // Past the retry on the 3 s tick.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        // A retry, refused, and its error arm done.
+        end_retry_wait();
+        retry_waits_reach(2).await;
 
         // First session, then the broker goes away entirely.
         let listener = port.listen();
+        end_retry_wait();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         wait_for(&path, CONNACK_ARM_DONE).await;
@@ -1886,11 +1921,13 @@ mod tests {
         drop(listener);
         drop(sock);
         wait_for(&path, "onDisconnectCb: Connection lost. Reconnecting...").await;
-        // The retry on the next 3 s tick is refused.
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        // The retry after the loss is refused too.
+        end_retry_wait();
+        retry_waits_reach(4).await;
 
         // The broker is back.
         let listener = port.listen();
+        end_retry_wait();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         wait_for_n(&path, CONNACK_ARM_DONE, 2).await;
@@ -1995,8 +2032,11 @@ mod tests {
         let addr = port.addr;
         let (reader, writer) = std::io::pipe().unwrap();
         let mut filler = writer.try_clone().unwrap();
-        let (runtime, ev, _) =
-            spawn_traced_loop("MQHOLD", addr, std::os::fd::OwnedFd::from(writer).into());
+        let (runtime, ev, _) = spawn_traced_loop::<RuntimeTimer>(
+            "MQHOLD",
+            addr,
+            std::os::fd::OwnedFd::from(writer).into(),
+        );
 
         // The refused boot connect spends the token, so the ConnAck after the
         // retry prints both lines.
@@ -2859,8 +2899,11 @@ mod tests {
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
-        let (runtime, ev, publish) =
-            spawn_traced_loop("MQKEEP", port.addr, std::fs::File::create(&path).unwrap());
+        let (runtime, ev, publish) = spawn_traced_loop::<RuntimeTimer>(
+            "MQKEEP",
+            port.addr,
+            std::fs::File::create(&path).unwrap(),
+        );
         let log = || std::fs::read_to_string(&path).unwrap();
         /// The topic of a PUBLISH, and its PUBACK.
         async fn read_publish(sock: &mut tokio::net::TcpStream) -> (String, [u8; 4]) {

@@ -10,8 +10,6 @@ repository.workspace = true
 [dependencies]
 async-trait = "0.1"
 thiserror = "2"
-bytes = "1"
-hostname = "0.4"
 chrono = "0.4"
 parking_lot = "0.12"
 # The record's inline subscriber list (C `mlis`): two monitors without a heap
@@ -50,9 +48,6 @@ memchr = "2"
 # covers non-interactive use, and embedded-target iocsh wiring is a later
 # increment.
 #
-# `socket2` backs the async UDP net stack (`net::async_udp_v4`); the whole `net` module is gated out on `epics_embedded_target`
-# (S1 raw-libc CA driver), so its deps go host-only too.
-#
 # tokio: the hosted build uses the full runtime; the embedded build drops the
 # `net`, `signal`, and `process` features — the ones that pull `mio`,
 # `signal-hook-registry`, and `socket2`, none of which build for
@@ -67,7 +62,6 @@ memchr = "2"
 [target.'cfg(not(target_os = "rtems"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
 rustyline = "18"
-socket2 = { version = "0.5", features = ["all"] }
 
 [target.'cfg(target_os = "rtems")'.dependencies]
 tokio = { version = "1", default-features = false, features = [

@@ -162,9 +162,8 @@ async fn run() {
     bus::register_stream_bus_interface("BoPosts", device);
     common::setup();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/bo");
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", &dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", &dir) };
     REPLIES.lock().extend(["5", "7", "0", "0", "0", "3"]);
 
     let db_text = "record(bo, \"rec\") { field(DTYP, \"stream\") field(OUT, \"@posts.proto pi P\") field(ZNAM, \"zero\") field(ONAM, \"one\") }\n";
@@ -203,5 +202,8 @@ async fn run() {
 
 #[test]
 fn an_init_run_posts_with_cs_masks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

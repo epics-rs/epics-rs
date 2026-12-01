@@ -174,6 +174,9 @@ async fn low_band_drained() {
 
 #[test]
 fn a_finish_requested_before_the_scan_stopped_ends_the_cycle() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     test_block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let db = queued_ai(dir.path()).await;
@@ -192,6 +195,9 @@ fn a_finish_requested_before_the_scan_stopped_ends_the_cycle() {
 
 #[test]
 fn a_finish_requested_after_the_scan_stopped_runs_nothing() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     test_block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let db = queued_ai(dir.path()).await;

@@ -99,6 +99,9 @@ async fn refused_lines(capture: &ProcessCapture) {
 
 #[test]
 fn a_redirect_into_a_link_field_rewires_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H7", "t2"));
     test_block_on(async {
         let db = ioc(r#"
@@ -175,6 +178,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link_mm 
 /// format and then the next command.
 #[test]
 fn the_run_goes_on_from_its_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("H9", "t2 5"));
     test_block_on(async {
         let db = ioc(r#"
@@ -195,6 +201,9 @@ record(ai, "a") { field(DTYP, "stream") field(INP, "@redirect.proto put_link_on 
 /// Two link puts in one line: the run suspends at each in turn.
 #[test]
 fn two_link_puts_in_one_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("HB", "t2 t3"));
     test_block_on(async {
         let db = ioc(r#"
@@ -327,6 +336,9 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link_on
 /// makes the put and takes the run on.
 #[test]
 fn a_link_put_from_inside_the_io_intr_start() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     ASYNC_REPLIES.lock().extend([("il", "t2"), ("il", "t3")]);
     test_block_on(async {
         let db = ioc(r#"

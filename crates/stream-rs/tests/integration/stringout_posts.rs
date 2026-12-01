@@ -130,9 +130,8 @@ fn shown(e: &MonitorEvent) -> String {
 async fn run() -> Vec<String> {
     bus::register_stream_bus_interface("Dev", dev);
     common::setup();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", oracle_dir()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", oracle_dir()) };
 
     let db_text = r#"
 record(stringout, "a") { field(DTYP, "stream") field(OUT, "@posts.proto p(a) P") field(VAL, "x") }
@@ -210,6 +209,9 @@ record(stringout, "d") { field(DTYP, "stream") field(OUT, "@posts.proto q(d) P")
 
 #[test]
 fn readdata_posts_as_c_does() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let got = epics_base_rs::runtime::task::test_block_on(run());
     let want: Vec<String> = std::fs::read_to_string(oracle_dir().join("posts.log"))
         .unwrap()

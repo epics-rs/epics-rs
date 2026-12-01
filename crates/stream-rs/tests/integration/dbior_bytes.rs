@@ -22,6 +22,9 @@ impl StreamFormatConverter for HighConverter {
 
 #[test]
 fn dbior_stream_prints_high_bytes_as_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     register_converter("HighConverter", b"\xe9", Box::new(HighConverter));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = boot::boot(

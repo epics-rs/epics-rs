@@ -28,14 +28,16 @@ impl Write for Out {
 
 #[test]
 fn aai_inits_before_add_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }
 
 async fn run() {
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
     stream_rs::debug_interface::register();
     stream_rs::error::set_stream_msg_time_stamped(0);
     stream_rs::error::set_stream_debug_colored(false);

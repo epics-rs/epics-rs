@@ -9,6 +9,9 @@ use redirect::{REPLIES, get, ioc, process};
 
 #[test]
 fn a_dollar_field_is_read_and_written_as_characters() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("Q8", "bye"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"

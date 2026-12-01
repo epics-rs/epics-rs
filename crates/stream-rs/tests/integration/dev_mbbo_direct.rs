@@ -125,9 +125,8 @@ async fn run() {
         "md { out \"W%d\"; @init { out \"I\"; in \"%d\"; } }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(1, Ordering::SeqCst);
     let rec = |name: &str, more: &str| {
@@ -192,5 +191,8 @@ async fn run() {
 
 #[test]
 fn mbbo_direct_init_posts() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

@@ -24,6 +24,9 @@ impl Write for Sink {
 
 #[test]
 fn a_double_put_shows_its_bytes() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     REPLIES.lock().push(("Q7", "1.5"));
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"

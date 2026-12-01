@@ -134,13 +134,15 @@ fn proto(dir: &Path, body: &str) {
 
 #[test]
 fn a_reply_of_a_run_the_reload_aborted_does_not_reach_the_next_protocol() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let a = "p { out \"ZA\"; in \"%*d %*d\"; }";
     let b = "p { out \"ZB\"; in \"%d\"; }";
     proto(dir.path(), a);
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
     stream_rs::asyn::register();
     let wire = Arc::new(Mutex::new(Wire::default()));
     let flags = PortFlags {

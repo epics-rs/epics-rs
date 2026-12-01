@@ -124,9 +124,8 @@ async fn run() {
          rb { out \"W%f\"; in \"%d\"; }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(5, Ordering::SeqCst);
     let db_text = "record(calcout, \"co\") { field(DTYP, \"stream\") field(OUT, \"@cp.proto w T\") \
@@ -194,5 +193,8 @@ async fn run() {
 
 #[test]
 fn an_init_rerun_posts_val_with_the_reset_mask() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

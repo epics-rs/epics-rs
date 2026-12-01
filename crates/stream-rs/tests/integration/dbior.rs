@@ -14,6 +14,9 @@ record(stringout, "R2") { field(DTYP, "stream") field(OUT, "@p.proto put dummy")
 
 #[test]
 fn dbior_stream_matches_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = boot::boot(DB).await;
         harness::assert_levels(&db, "dbior.out", "stream", &["0", "1", "2", "3", "100"]).await;

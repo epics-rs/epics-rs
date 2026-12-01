@@ -11,6 +11,9 @@ use stream_rs::error::STREAM_ERROR;
 
 #[test]
 fn stream_error_restored_after_init() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }
 

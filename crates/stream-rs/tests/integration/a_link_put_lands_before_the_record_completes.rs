@@ -17,6 +17,9 @@ use redirect::{REPLIES, WRITES, db_path, get, ioc};
 /// completion to be waiting on its set when the hold ends.
 #[test]
 fn each_record_completes_after_its_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let fill = vec!["a"; 39].join(" ");
     REPLIES.lock().extend([
         ("LX", format!("{fill} by").leak() as &str),

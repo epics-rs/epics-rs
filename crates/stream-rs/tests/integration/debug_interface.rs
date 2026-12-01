@@ -201,9 +201,6 @@ fn case(name: &str) -> Case {
 /// so the first case prints them, for each case.
 static DRV_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// One case at a time: the output and the debug level are the process's.
-static RUN: Mutex<()> = Mutex::new(());
-
 /// The fields the C run's dbgf prints.
 fn fields(db: &PvDatabase) -> Vec<String> {
     let rec = db.get_record("rec").unwrap();
@@ -293,9 +290,8 @@ async fn run_case(name: &str) {
         stream_rs::debug_interface::register();
         stream_rs::epics::register_driver();
         common::setup();
-        // SAFETY: under nextest, the repo's runner, each test runs in its own
-        // process, and this is set before any of its threads reads it.
-        unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", oracle_dir()) };
+        // SAFETY: set before any of the test's threads reads it.
+        unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", oracle_dir()) };
         stream_rs::error::set_stream_debug_file(Some(Box::new(Out)));
     });
     let case = case(name);
@@ -380,7 +376,9 @@ macro_rules! cases {
     ($($name:ident),* $(,)?) => {$(
         #[test]
         fn $name() {
-            let _run = RUN.lock();
+            if common::ran_in_own_process() {
+                return;
+            }
             epics_base_rs::runtime::task::test_block_on(run_case(stringify!($name)));
         }
     )*};

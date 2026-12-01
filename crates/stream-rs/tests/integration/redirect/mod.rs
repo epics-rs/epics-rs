@@ -163,9 +163,8 @@ pub async fn ioc(db_text: &str) -> Arc<PvDatabase> {
     stream_rs::error::set_stream_msg_time_stamped(0);
     let dir =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/redirect");
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir) };
     let ioc = stream_rs::dev::register(IocBuilder::new())
         .db_string(db_text, &HashMap::new())
         .unwrap()

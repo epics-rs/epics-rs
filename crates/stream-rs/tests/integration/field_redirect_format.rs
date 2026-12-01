@@ -9,6 +9,9 @@ use redirect::{ioc, process};
 
 #[test]
 fn field_formats_print_the_named_field() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(r#"
 record(ao, "src") { field(VAL, "7") }
@@ -36,6 +39,9 @@ record(ao, "e") { field(DTYP, "stream") field(OUT, "@redirect.proto chars R") }
 /// runs from the write's completion (StreamEpics.cc `process`).
 #[test]
 fn an_own_pact_format_prints_the_records_pact() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(async {
         let db = ioc(
             r#"record(ao, "p") { field(DTYP, "stream") field(OUT, "@redirect.proto own_pact R") }"#,

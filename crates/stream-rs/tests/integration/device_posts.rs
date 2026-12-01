@@ -186,9 +186,8 @@ async fn run() {
          mismatch { out \"W\"; in \"X%d\"; @init { out \"I\"; in \"%d\"; } }\n",
     )
     .unwrap();
-    // SAFETY: under nextest, the repo's runner, each test runs in its own
-    // process, and this is set before any of its threads reads it.
-    unsafe { std::env::set_var("STREAM_PROTOCOL_PATH", dir.path()) };
+    // SAFETY: set before any of the test's threads reads it.
+    unsafe { own_process::set_in_own_process("STREAM_PROTOCOL_PATH", dir.path()) };
 
     ANSWER.store(5, Ordering::SeqCst);
     let db_text = "record(longout, \"sync\") { field(DTYP, \"stream\") field(OUT, \"@dp.proto readback S\") }\n\
@@ -344,5 +343,8 @@ async fn run() {
 
 #[test]
 fn a_device_post_reaches_monitors_where_c_posts_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     epics_base_rs::runtime::task::test_block_on(run());
 }

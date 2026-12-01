@@ -13,6 +13,8 @@ use epics_base_rs::server::database::{LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 
+use crate::common::serve;
+
 const EXT_NC: i16 = 0;
 const EXT_OK: i16 = 1;
 
@@ -55,19 +57,17 @@ async fn a_rejected_value_leaves_ov_unchecked() {
     std_rs::register_std_dbd();
     let up = Arc::new(AtomicBool::new(false));
     let lset = up.clone();
-    let ioc = IocBuilder::new()
-        .register_record_type("throttle", || Box::new(std_rs::ThrottleRecord::default()))
-        .register_link_type("ca", |db| async move {
-            db.register_link_set("ca", Arc::new(Lset(lset))).await;
-            Vec::new()
-        })
-        .db_string(DB, &HashMap::new())
-        .unwrap()
-        .build_ioc()
-        .await
-        .unwrap();
-    let db = ioc.database().clone();
-    assert!(ioc.run().await);
+    let (db, _scan) = serve(
+        IocBuilder::new()
+            .register_record_type("throttle", || Box::new(std_rs::ThrottleRecord::default()))
+            .register_link_type("ca", |db| async move {
+                db.register_link_set("ca", Arc::new(Lset(lset))).await;
+                Vec::new()
+            })
+            .db_string(DB, &HashMap::new())
+            .unwrap(),
+    )
+    .await;
 
     // The init re-check moves OV once the link connects.
     up.store(true, Ordering::SeqCst);

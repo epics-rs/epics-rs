@@ -1446,20 +1446,19 @@ record(epid, "E") {
 }
 "#;
     let (name, factory) = std_rs::epid_record_factory();
-    let ioc = epics_base_rs::server::ioc_builder::IocBuilder::new()
-        .register_record_type(name, factory)
-        .register_link_type("ca", |db| async move {
-            db.register_link_set("ca", std::sync::Arc::new(Up)).await;
-            Vec::new()
-        })
-        .db_string(db_str, &HashMap::new())
-        .unwrap()
-        .build_ioc()
-        .await
-        .unwrap();
-    let db = ioc.database().clone();
-    // `dbCaRun`: before it no CA link is connected (`dbCa.c:529-532`).
-    assert!(ioc.run().await);
+    // `dbCaRun` is past when it returns: before it no CA link is connected
+    // (`dbCa.c:529-532`).
+    let (db, _scan) = crate::common::serve(
+        epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_record_type(name, factory)
+            .register_link_type("ca", |db| async move {
+                db.register_link_set("ca", std::sync::Arc::new(Up)).await;
+                Vec::new()
+            })
+            .db_string(db_str, &HashMap::new())
+            .unwrap(),
+    )
+    .await;
     db.put_record_field_from_ca("E", "PROC", EpicsValue::Char(1))
         .await
         .unwrap();

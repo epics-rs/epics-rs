@@ -2,6 +2,8 @@ use asyn_rs::param::ParamValue;
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_libcom_rs::runtime::time::duration_from_secs;
+
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -220,7 +222,7 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
             // Exposure time delay with stop interruption
             let elapsed = start_time.elapsed().as_secs_f64();
             let delay = (config.acquire_time - elapsed).max(MIN_DELAY_SECS);
-            match wait_for_stop(&mut ctx.acq_rx, Duration::from_secs_f64(delay)).await {
+            match wait_for_stop(&mut ctx.acq_rx, duration_from_secs(delay)).await {
                 WaitOutcome::Stop => {
                     ctx.end_acquisition().await;
                     break;
@@ -324,7 +326,7 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
             let total_elapsed = start_time.elapsed().as_secs_f64();
             let period_delay = config.acquire_period - total_elapsed;
             if period_delay > 0.0 {
-                match wait_for_stop(&mut ctx.acq_rx, Duration::from_secs_f64(period_delay)).await {
+                match wait_for_stop(&mut ctx.acq_rx, duration_from_secs(period_delay)).await {
                     WaitOutcome::Stop => {
                         ctx.end_acquisition().await;
                         break;
@@ -421,5 +423,55 @@ mod tests {
         };
         let first = image();
         assert_eq!([image(), image()], [first; 2]);
+    }
+
+    /// `caput AcquireTime inf` and `caput AcquirePeriod inf` are doubles the
+    /// driver stores. The exposure and period waits panicked converting them,
+    /// killing the task, so a stop never brought the detector back to Idle.
+    /// Each now waits for the stop.
+    #[test]
+    fn an_infinite_exposure_or_period_waits_for_the_stop() {
+        use ad_core_rs::plugin::channel::NDArrayOutput;
+        for (port, acquire_time, acquire_period) in [
+            ("OPHYD_INF_EXPOSURE", f64::INFINITY, 0.0),
+            ("OPHYD_INF_PERIOD", 0.001, f64::INFINITY),
+        ] {
+            let rt = crate::sim_detector::create_moving_dot(
+                &asyn_rs::registry::claim_port(port).unwrap(),
+                8,
+                8,
+                1_000_000,
+                NDArrayOutput::new(),
+            )
+            .unwrap();
+            let h = rt.port_handle();
+            let p = rt.ad_params;
+            h.write_int32_blocking(p.image_mode, 0, ImageMode::Continuous as i32)
+                .unwrap();
+            h.write_float64_blocking(p.acquire_time, 0, acquire_time)
+                .unwrap();
+            h.write_float64_blocking(p.acquire_period, 0, acquire_period)
+                .unwrap();
+            h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+            let waiting = |n: i32| {
+                h.read_int32_blocking(p.status, 0).unwrap() == ADStatus::Acquire as i32
+                    && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= n
+            };
+            let want = i32::from(acquire_time.is_finite());
+            while !waiting(want) {
+                assert!(std::time::Instant::now() < deadline, "{port}: never waited");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.write_int32_blocking(p.acquire, 0, 0).unwrap();
+            while h.read_int32_blocking(p.status, 0).unwrap() != ADStatus::Idle as i32 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{port}: the stop did not end the wait"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }

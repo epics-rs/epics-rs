@@ -6483,6 +6483,9 @@ mod as_ca_task_tests {
     /// absence-only test would also pass if the entry were simply never taken.
     #[epics_macros_rs::epics_test]
     async fn the_as_ca_task_row_tracks_the_loaded_policy() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {

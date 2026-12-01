@@ -1254,6 +1254,9 @@ mod tests {
     /// comparison.
     #[test]
     fn the_task_table_appears_exactly_when_cs_level_is_true() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let watched = crate::runtime::taskwd::taskwd_insert(
             "cbTaskwdCmd",

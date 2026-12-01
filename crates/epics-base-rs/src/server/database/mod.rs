@@ -5833,6 +5833,9 @@ mod tests {
     // one. Green on the exec backend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ioc_init_starts_the_ca_link_owner() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn table() -> String {
             let out = std::cell::RefCell::new(String::new());
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -5867,6 +5870,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ca_link_init_returns_with_the_owner_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         assert!(db.ca_link_init(), "precondition: a captured reactor");
         let out = std::cell::RefCell::new(String::new());
@@ -5887,6 +5893,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rebuild_after_ca_link_shutdown_gets_a_fresh_worker() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         fn up() -> bool {
             let up = std::cell::Cell::new(false);
             crate::runtime::taskwd::taskwd_show(1, &|line| {
@@ -5914,6 +5923,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn ca_link_init_starts_nothing_without_a_reactor() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         assert!(
             !db.ca_link_init(),

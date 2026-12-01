@@ -1642,6 +1642,11 @@ mod tests {
     /// so its other member keeps no subscription.
     #[epics_base_rs::epics_test]
     async fn a_full_subscriber_cap_refuses_single_and_group_monitors_with_pvxss_line() {
+        // The errlog is the process's one: in a shared process the capture
+        // below also hears every other test's lines.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::records::ai::AiRecord;
         use epics_pva_rs::server_native::ChannelSource;

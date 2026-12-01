@@ -1383,7 +1383,9 @@ mod tests {
         resolve_db_channel(&db, &member("GRP:AI")).expect("the unfiltered member still resolves");
     }
 
-    /// The errlog lines `f` produced.
+    /// The errlog lines posted while `f` ran. The errlog is the process's
+    /// one, so a caller runs in a process of its own: in a shared one it
+    /// also hears every other test's lines.
     async fn errlog_of(f: impl std::future::Future<Output = ()>) -> Vec<String> {
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
         f.await;
@@ -1396,6 +1398,9 @@ mod tests {
     /// once per create of `Y.VAL{"bad":{}}` and refuses it.
     #[tokio::test]
     async fn a_single_channel_with_an_unknown_filter_prints_the_line_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::records::ai::AiRecord;
         let db = Arc::new(PvDatabase::new());
         db.add_record("Y", Box::new(AiRecord::new(2.0)))
@@ -1515,6 +1520,9 @@ mod tests {
     /// ```
     #[tokio::test]
     async fn an_unknown_group_member_filter_drops_the_group() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use epics_base_rs::server::records::ai::AiRecord;
         let db = PvDatabase::new();
         db.add_record("Y", Box::new(AiRecord::new(0.0)))

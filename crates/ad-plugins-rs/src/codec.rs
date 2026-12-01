@@ -2994,26 +2994,35 @@ mod tests {
 
     /// A frame's runs copy out on the pool that compressed them, whatever
     /// pool the copying thread's domain has by then: with that pool's one
-    /// worker held, the copy waits for it.
+    /// worker in a job, the copy is the work the job finds when it yields.
     #[cfg(feature = "parallel")]
     #[test]
     fn bslz4_copies_its_runs_out_on_the_pool_that_compressed_them() {
         use std::sync::mpsc::channel;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         let pool: &'static rayon::ThreadPool = Box::leak(Box::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .build()
                 .unwrap(),
         ));
-        let (release, held) = channel::<()>();
         let (holding, hold) = channel();
+        let (ran, copy_ran) = channel();
         pool.spawn(move || {
             holding.send(()).unwrap();
-            held.recv().ok();
+            let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+            let executed = loop {
+                if pool.yield_now() == Some(rayon::Yield::Executed) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            ran.send(executed).unwrap();
         });
         hold.recv().unwrap();
-        let (done, copied) = channel();
         let copier = std::thread::spawn(move || {
             let staging: Vec<u8> = (0..16).collect();
             let runs = Runs {
@@ -3022,18 +3031,16 @@ mod tests {
             };
             let mut dst = vec![0; 10];
             bslz4_write_runs(&staging, &runs, &[0xee, 0xff], &mut dst);
-            done.send(dst).unwrap();
+            dst
         });
         assert!(
-            copied.recv_timeout(Duration::from_millis(200)).is_err(),
+            copy_ran.recv().unwrap(),
             "the copy ran off the pool that compressed"
         );
-        release.send(()).unwrap();
         assert_eq!(
-            copied.recv_timeout(Duration::from_secs(10)).unwrap(),
+            copier.join().unwrap(),
             [0, 1, 2, 8, 9, 10, 11, 12, 0xee, 0xff]
         );
-        copier.join().unwrap();
     }
 
     /// BSLZ4 stages its frames off the pool, in the thread's buffer that

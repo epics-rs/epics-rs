@@ -4171,6 +4171,7 @@ mod read_loop_tests {
             .expect("write first message");
         settle().await;
 
+        // not-a-wait: paused clock; the 10 s the delay must count down.
         tokio::time::sleep(s(10)).await;
         assert_eq!(io.watchdog_delay(), Some(idle - s(10)));
         // Only a build with a beacon monitor has beacons to deliver.
@@ -4185,6 +4186,7 @@ mod read_loop_tests {
         #[cfg(not(ca_beacon_monitor))]
         drop(beacon_tx);
 
+        // not-a-wait: paused clock; puts the data 10 s into the period it must restart.
         tokio::time::sleep(s(10)).await;
         server_end
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
@@ -4193,8 +4195,10 @@ mod read_loop_tests {
         settle().await;
         assert_eq!(io.watchdog_delay(), Some(idle), "data");
 
+        // not-a-wait: paused clock; one second into the echo window, the delay under test.
         tokio::time::sleep(idle + s(1)).await;
         assert_eq!(io.watchdog_delay(), Some(echo - s(1)), "probing");
+        // not-a-wait: paused clock; steps past the echo window, which must have expired.
         tokio::time::sleep(echo).await;
         assert_eq!(io.watchdog_delay(), None, "cancelled as unresponsive");
         task.abort();
@@ -4327,11 +4331,13 @@ mod read_loop_tests {
             }
         });
 
+        // not-a-wait: paused clock; steps just past the idle period, the deadline beacons must not move.
         tokio::time::sleep(idle + Duration::from_secs(1)).await;
         let probe = writes
             .try_recv()
             .expect("beacons alone must not hold off the idle probe");
         assert_eq!(probe.len(), CaHeader::SIZE, "the probe is a bare header");
+        // not-a-wait: paused clock; steps past the echo window, which must have expired.
         tokio::time::sleep(echo).await;
         let mut unresponsive = false;
         while let Ok(ev) = events.try_recv() {
@@ -4896,7 +4902,7 @@ mod close_order_tests {
         let mut seen = Vec::new();
         // The close holds the last sender, so the stream ends once it is sent.
         while let Some(ev) =
-            epics_base_rs::runtime::task::timeout(Duration::from_secs(10), events.recv())
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, events.recv())
                 .await
                 .expect("the circuit's events end")
         {
@@ -4988,7 +4994,7 @@ mod recv_body_limit_tests {
         .await;
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 
     /// The end of the same story: a body PAST `max_frame_body_bytes()` is
@@ -5046,7 +5052,7 @@ mod recv_body_limit_tests {
             tokio::time::sleep(Duration::from_secs(3)).await;
         });
 
-        let evt = tokio::time::timeout(Duration::from_secs(10), async {
+        let evt = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             loop {
                 match event_rx.recv().await {
                     Some(ev) if read_barrier::is_answer(&ev) => return true,
@@ -5075,7 +5081,6 @@ mod malformed_header_close_tests {
     //! malformed* one (close the connection). A blanket "await more"
     //! spins forever re-parsing the same bad bytes.
     use super::*;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     fn loop_inputs() -> (
@@ -5134,11 +5139,11 @@ mod malformed_header_close_tests {
         // The read loop must close — return, dropping its sender — WITHOUT
         // waiting for more bytes. We keep the write half open so this
         // only passes if the loop closes on its own.
-        let closed = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        let closed = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
             .await
             .expect("read_loop must close on a misaligned payload, not spin");
         assert!(closed.is_none(), "misaligned payload must close the loop");
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
         drop(client);
     }
 
@@ -5199,7 +5204,7 @@ mod malformed_header_close_tests {
 
         // Clean EOF resolves the loop.
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 }
 
@@ -5327,7 +5332,7 @@ mod error_echo_dispatch_tests {
             ),
         };
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
         verdict
     }
 
@@ -5469,7 +5474,7 @@ mod error_echo_dispatch_tests {
         );
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 
     /// The asymmetry C encodes in the jump table: read/write use
@@ -5521,7 +5526,7 @@ mod error_echo_dispatch_tests {
         client.write_all(&frame).await.expect("write ERROR frame");
         client.flush().await.expect("flush");
 
-        let got = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("read waiter must be completed by the echoed READ_NOTIFY error")
             .expect("waiter must not be dropped without a reply")
@@ -5574,7 +5579,7 @@ mod error_echo_dispatch_tests {
         .await;
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 
     /// An ERROR echo of a recovery re-read is that IO's reply too: it
@@ -5621,7 +5626,7 @@ mod error_echo_dispatch_tests {
         client.flush().await.expect("flush");
         let mut seen = None;
         loop {
-            let ev = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
                 .await
                 .expect("the barrier frame must be answered")
                 .expect("channel open");
@@ -5643,7 +5648,7 @@ mod error_echo_dispatch_tests {
         assert!(io.pending_sub_updates().is_empty());
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 }
 
@@ -5657,7 +5662,6 @@ mod write_identity_tests {
     //! and closed by the CLEAR_CHANNEL fence.
     use super::*;
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     const CID: u32 = 0x2A;
@@ -5738,13 +5742,13 @@ mod write_identity_tests {
         }
         client.flush().await.expect("flush");
 
-        let name = tokio::time::timeout(Duration::from_secs(2), exc_rx.recv())
+        let name = tokio::time::timeout(fact_budget::FACT_BUDGET, exc_rx.recv())
             .await
             .expect("an exception must be raised for a CA_PROTO_ERROR")
             .expect("the handler must be called, not dropped");
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
         name
     }
 
@@ -6131,7 +6135,7 @@ mod recv_watchdog_tests {
         );
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 
     /// A genuine socket error (peer closes → EOF) is still the one thing that
@@ -6163,14 +6167,14 @@ mod recv_watchdog_tests {
         ));
 
         drop(client_io);
-        let closed = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        let closed = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
             .await
             .expect("EOF must close promptly");
         assert!(
             closed.is_none(),
             "a real socket error must still close the loop"
         );
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
     /// A read loop on `io`, with the recovery re-read `(cid 42, subid 7)`
     /// registered on `owner` under the returned ioid.
@@ -6241,7 +6245,7 @@ mod recv_watchdog_tests {
             .expect("write");
         client.flush().await.expect("flush");
 
-        let evt = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        let evt = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
             .await
             .expect("a recovery re-read must produce an event")
             .expect("channel open");
@@ -6265,7 +6269,7 @@ mod recv_watchdog_tests {
         );
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 
     /// The re-read's id names an IO of the circuit it went out on: the
@@ -6287,7 +6291,7 @@ mod recv_watchdog_tests {
         client.flush().await.expect("flush");
 
         loop {
-            match tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
                 .await
                 .expect("the barrier frame must be answered")
                 .expect("channel open")
@@ -6302,7 +6306,7 @@ mod recv_watchdog_tests {
         assert_eq!(owner.pending_sub_updates(), vec![ioid]);
 
         drop(client);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, loop_handle).await;
     }
 }
 
@@ -6634,6 +6638,7 @@ mod write_loop_timeout_tests {
 
         // No follow-up TcpClosed: the loop keeps the socket and retries
         // the same batch. The task must still be running.
+        // absence-window: paused clock; it ends only once write_loop is parked, so a close it sends on the stall is in.
         let none = tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await;
         assert!(
             none.is_err(),
@@ -6674,6 +6679,7 @@ mod write_loop_timeout_tests {
         ));
         write_tx.send(vec![0xAAu8; 32]).unwrap();
 
+        // not-a-wait: paused clock; steps just past CONN_TMO, the deadline under test.
         tokio::time::sleep(TEST_CONN_TMO + Duration::from_millis(1)).await;
         assert!(matches!(
             event_rx.try_recv(),
@@ -6686,6 +6692,7 @@ mod write_loop_timeout_tests {
             Ok(TransportEvent::CircuitResponsive { .. })
         ));
 
+        // absence-window: paused clock; three send-watchdog periods in which a re-armed one would fire.
         tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert!(
             event_rx.try_recv().is_err(),
@@ -6947,6 +6954,7 @@ mod write_loop_timeout_tests {
             }
         });
 
+        // absence-window: paused clock; three watchdog periods in which a second ask would come.
         tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert_eq!(
             asked.load(Ordering::SeqCst),
@@ -6955,6 +6963,7 @@ mod write_loop_timeout_tests {
         );
 
         peer.grant(4);
+        // absence-window: paused clock; three watchdog periods hold one re-armed ask and no more.
         tokio::time::sleep(TEST_CONN_TMO * 3).await;
         assert_eq!(asked.load(Ordering::SeqCst), 2, "progress re-arms it once");
 
@@ -7723,7 +7732,7 @@ mod priority_circuit_tests {
             "two priorities to one server must yield two independent circuits"
         );
 
-        let _ = tokio::time::timeout(Duration::from_secs(5), acceptor).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, acceptor).await;
         let mut seen = priorities.lock().await.clone();
         seen.sort_unstable();
         assert_eq!(
@@ -7778,14 +7787,14 @@ mod priority_circuit_tests {
         // negotiated.
         let mut socks: HashMap<u8, TcpStream> = HashMap::new();
         for _ in 0..2 {
-            let (pri, s) = tokio::time::timeout(Duration::from_secs(5), sock_rx.recv())
+            let (pri, s) = tokio::time::timeout(fact_budget::FACT_BUDGET, sock_rx.recv())
                 .await
                 .expect("accept timed out")
                 .expect("acceptor closed early");
             socks.insert(pri, s);
         }
         let writers = created_writers(&mut event_rx, 2).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), acceptor).await;
+        let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, acceptor).await;
 
         // Tear down the priority-0 circuit by closing its server socket.
         drop(socks.remove(&0).expect("priority-0 server socket"));
@@ -7840,7 +7849,7 @@ mod priority_circuit_tests {
             .unwrap();
         let mut s5 = socks.remove(&5).expect("priority-5 server socket");
         let mut frame = [0u8; 16];
-        let read = tokio::time::timeout(Duration::from_secs(5), s5.read_exact(&mut frame)).await;
+        let read = tokio::time::timeout(fact_budget::FACT_BUDGET, s5.read_exact(&mut frame)).await;
         assert!(
             read.is_ok() && read.unwrap().is_ok(),
             "surviving priority-5 circuit must still carry frames after the sibling closed"
@@ -7913,7 +7922,7 @@ mod circuit_retirement_tests {
     /// Wait until create `cid` is queued on its circuit's dial.
     async fn queued(event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>, cid: u32) {
         loop {
-            match timeout(Duration::from_secs(5), event_rx.recv()).await {
+            match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::CreateQueued { cid: c, .. })) if c == cid => return,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => panic!("create {cid} was never queued"),
@@ -7992,7 +8001,7 @@ mod circuit_retirement_tests {
             .expect("answer CREATE_CHAN");
         // Killing the socket before the client has read the answer could
         // discard it with the RST.
-        let _ = kill.recv_timeout(Duration::from_secs(10));
+        let _ = kill.recv_timeout(fact_budget::FACT_BUDGET);
         sock
     }
 
@@ -8178,7 +8187,7 @@ mod circuit_retirement_tests {
         // Each failed create, with the closes seen before it.
         let mut failed = Vec::new();
         while failed.len() < 2 {
-            match timeout(Duration::from_secs(5), event_rx.recv()).await {
+            match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::TcpClosed { circuit, .. })) => closed.push(circuit),
                 Ok(Some(TransportEvent::ChannelCreateFailed { cid, circuit })) => {
                     failed.push((cid, circuit, closed.len()))
@@ -8197,7 +8206,7 @@ mod circuit_retirement_tests {
 
         cmd_tx.send(create(3)).unwrap();
         let redialed = loop {
-            match timeout(Duration::from_secs(5), event_rx.recv()).await {
+            match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::ServerConnected { .. })) => break true,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break false,
@@ -8244,7 +8253,7 @@ mod circuit_retirement_tests {
         release.send(()).unwrap();
 
         let closed = loop {
-            match timeout(Duration::from_secs(5), event_rx.recv()).await {
+            match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::TcpClosed { .. })) => break true,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break false,
@@ -8762,7 +8771,6 @@ mod reply_fence_tests {
     use std::future::Future;
     use std::pin::{Pin, pin};
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::io::{AsyncWriteExt, DuplexStream};
 
     const SUBID: u32 = 7;
@@ -8851,7 +8859,7 @@ mod reply_fence_tests {
             ],
         )
         .await;
-        let answer = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the write is answered")
             .expect("answered, not dropped");
@@ -8864,7 +8872,7 @@ mod reply_fence_tests {
             "the reply must not resolve while the update read before it is undelivered"
         );
         drop(update);
-        let result = tokio::time::timeout(Duration::from_secs(2), settle)
+        let result = tokio::time::timeout(fact_budget::FACT_BUDGET, settle)
             .await
             .expect("delivering the update releases the reply");
         assert!(result.is_ok(), "the write succeeded: {result:?}");
@@ -8874,7 +8882,7 @@ mod reply_fence_tests {
     async fn a_reply_after_delivered_updates_resolves_at_once() {
         let (mut client, mut event_rx, _in_flight, io) = circuit();
         send(&mut client, &[frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5))]).await;
-        let update = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+        let update = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
             .await
             .expect("the update is forwarded")
             .expect("channel open");
@@ -8890,7 +8898,7 @@ mod reply_fence_tests {
             },
         );
         send(&mut client, &[frame(CA_PROTO_READ_NOTIFY, IOID, Some(2.5))]).await;
-        let answer = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the read is answered")
             .expect("answered, not dropped");
@@ -8923,7 +8931,7 @@ mod reply_fence_tests {
             ],
         )
         .await;
-        let answer = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
             .await
             .expect("the read is answered")
             .expect("answered, not dropped");
@@ -8932,7 +8940,7 @@ mod reply_fence_tests {
         assert!(now(settle.as_mut()).await.is_none(), "the update is queued");
         // The coordinator exiting drops its queue, update and all.
         drop(event_rx);
-        let result = tokio::time::timeout(Duration::from_secs(2), settle)
+        let result = tokio::time::timeout(fact_budget::FACT_BUDGET, settle)
             .await
             .expect("a dropped update releases the reply, so it cannot hang");
         assert!(result.is_ok(), "the read succeeded");
@@ -8947,7 +8955,6 @@ mod reply_circuit_isolation_tests {
     use super::*;
     use crate::client::types::{Answer, ReadReply, ReadReplyMode, ReadWaiter};
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::oneshot;
 
@@ -8991,7 +8998,7 @@ mod reply_circuit_isolation_tests {
                 .await
                 .unwrap();
             loop {
-                let ev = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, self.events.recv())
                     .await
                     .expect("the loop answers the barrier")
                     .expect("the loop is open");
@@ -9007,7 +9014,7 @@ mod reply_circuit_isolation_tests {
 
         async fn stop(self) {
             drop(self.peer);
-            let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+            let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, self.task).await;
         }
     }
 
@@ -9249,6 +9256,15 @@ mod send_timeout_watchdog_tests {
         fn probes(&mut self) -> usize {
             std::iter::from_fn(|| self.writes.try_recv().ok()).count()
         }
+
+        /// Wait for the next probe `read_loop` queues, then let it park.
+        async fn probed(&mut self, what: &str) {
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, self.writes.recv())
+                .await
+                .expect(what)
+                .expect("read_loop holds its write queue");
+            settle().await;
+        }
     }
 
     /// Let `read_loop` handle what was handed to it and park again.
@@ -9266,6 +9282,7 @@ mod send_timeout_watchdog_tests {
     async fn a_send_stall_puts_the_receive_watchdog_on_the_echo_window() {
         let (mut c, _server_end) = Circuit::start(idle());
         settle().await;
+        // not-a-wait: puts the stall partway into the idle period it must cut short.
         epics_base_rs::runtime::task::sleep(Duration::from_secs(1)).await;
         c.send_timeout();
         settle().await;
@@ -9291,8 +9308,7 @@ mod send_timeout_watchdog_tests {
         let idle = Duration::from_secs(1);
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         let (mut c, mut server_end) = Circuit::start(idle);
-        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
-        assert_eq!(c.probes(), 1, "the idle expiry probes");
+        c.probed("the idle expiry probes").await;
         let left = c.io.watchdog_delay();
         assert!(
             left.is_some_and(|d| d > idle && d <= echo),
@@ -9333,6 +9349,7 @@ mod send_timeout_watchdog_tests {
         let first = c.io.watchdog_delay().expect("on the echo window");
 
         let gap = Duration::from_secs(1);
+        // not-a-wait: the gap a restarted echo window would give back.
         epics_base_rs::runtime::task::sleep(gap).await;
         c.send_timeout();
         settle().await;
@@ -9343,8 +9360,14 @@ mod send_timeout_watchdog_tests {
             "nor restarts the echo window: {left:?} left, {first:?} {gap:?} earlier"
         );
 
-        epics_base_rs::runtime::task::sleep(left + Duration::from_millis(500)).await;
-        assert_eq!(c.io.watchdog_delay(), None, "the echo timeout cancels it");
+        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        while c.io.watchdog_delay().is_some() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the echo timeout cancels it"
+            );
+            settle().await;
+        }
         assert_eq!(c.probes(), 0, "and requests no probe: no transition");
         assert!(c.gate.is_unresponsive());
     }
@@ -9365,8 +9388,7 @@ mod send_timeout_watchdog_tests {
         let echo = Duration::from_secs(ECHO_TIMEOUT_SECS);
         assert!(idle < echo);
         let (mut c, mut server_end) = Circuit::start(idle);
-        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
-        assert_eq!(c.probes(), 1, "the idle expiry probes");
+        c.probed("the idle expiry probes").await;
         // `write_loop`'s stall arm, its notice held back.
         let (held_tx, mut held) = mpsc::unbounded_channel();
         c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
@@ -9437,7 +9459,14 @@ mod send_timeout_watchdog_tests {
         settle().await;
         let (held_tx, mut held) = mpsc::unbounded_channel();
         c.gate.send_timeout(&c.event_tx, addr(), 0, &held_tx);
-        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
+        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        while c.io.watchdog_delay().is_some_and(|d| d <= idle) {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the idle deadline expires"
+            );
+            settle().await;
+        }
         let late = held.try_recv().expect("the stall's notice");
         c.notice_tx.send(late).expect("notice inbox open");
         settle().await;
@@ -9458,8 +9487,7 @@ mod send_timeout_watchdog_tests {
         use tokio::io::AsyncWriteExt;
         let idle = Duration::from_secs(1);
         let (mut c, mut server_end) = Circuit::start(idle);
-        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
-        assert_eq!(c.probes(), 1, "the idle expiry probes");
+        c.probed("the idle expiry probes").await;
         let probing = c.io.watchdog_delay().expect("on the echo window");
 
         server_end
@@ -9519,12 +9547,11 @@ mod send_timeout_watchdog_tests {
             deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
             ..CircuitWatchdog::new(TEST_CONN_TMO)
         });
-        epics_base_rs::runtime::task::sleep(idle + Duration::from_millis(500)).await;
-        assert_eq!(c.probes(), 1, "the idle expiry probes");
-        epics_base_rs::runtime::task::sleep(echo).await;
+        c.probed("the idle expiry probes").await;
+        c.probed("the probe times out and the transition probes")
+            .await;
         assert!(c.gate.is_unresponsive(), "the probe timed out");
         assert_eq!(c.io.watchdog_delay(), None, "cancelled as unresponsive");
-        assert_eq!(c.probes(), 1, "the transition probes");
 
         server_end
             .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())

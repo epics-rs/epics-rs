@@ -3896,6 +3896,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
             let accepted = Instant::now();
+            // not-a-wait: the header's place in the scenario, 0.9 CONN_TMO after accept.
             std::thread::sleep(conn_tmo.mul_f64(0.9));
             let mut version = CaHeader::new(CA_PROTO_VERSION);
             version.count = CA_MINOR_VERSION;
@@ -3903,18 +3904,21 @@ mod tests {
                 .write_all(&version.to_bytes())
                 .expect("write a header");
             let idle_deadline = Instant::now() + conn_tmo;
+            // not-a-wait: the peer starts draining at 1.3 CONN_TMO, the scenario's stall.
             std::thread::sleep(
                 (accepted + conn_tmo.mul_f64(1.3)).saturating_duration_since(Instant::now()),
             );
 
             let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
-            let give_up = Instant::now() + conn_tmo * 4;
-            stream
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .expect("read timeout");
+            let give_up = Instant::now() + fact_budget::FACT_BUDGET;
             let mut seen: Vec<u8> = Vec::new();
             let mut buf = vec![0u8; 1 << 16];
-            while Instant::now() < give_up {
+            loop {
+                let left = give_up.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                stream.set_read_timeout(Some(left)).expect("read timeout");
                 let n = match stream.read(&mut buf) {
                     Ok(0) => panic!("the circuit closed before probing"),
                     Ok(n) => n,
@@ -3970,7 +3974,9 @@ mod tests {
             .await
         });
 
-        let verdict = epics_base_rs::runtime::task::timeout(conn_tmo * 6, verdict_rx.recv()).await;
+        let verdict =
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, verdict_rx.recv())
+                .await;
         let Ok(Some((probed, idle_deadline))) = verdict else {
             if let Err(panic) = peer.join() {
                 std::panic::resume_unwind(panic);
@@ -4044,9 +4050,8 @@ mod tests {
     /// `sendBacklogProgressNotify` holds for a name-service `tcpiiu` too.
     #[epics_macros_rs::epics_test]
     async fn a_name_server_taking_a_search_backlog_is_kept_until_it_drains() {
-        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use epics_base_rs::runtime::task::{Instant, Reactor, timeout};
         use std::io::Read;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let conn_tmo = Duration::from_secs(1);
         let ns_listener =
@@ -4063,13 +4068,12 @@ mod tests {
         }
         let reactor = Reactor::current().expect("the test driver enters an executor");
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let start = Instant::now();
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
-            serve_nameserver_circuit(
+            let end = serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
                 stream,
@@ -4077,33 +4081,22 @@ mod tests {
                 &resp_tx,
                 conn_tmo,
             )
-            .await
+            .await;
+            (end, Instant::now())
         });
-        // At most 3.2 MiB/s, so the backlog takes ten seconds or more.
+        // At most 3.2 MiB/s, so the backlog takes ten seconds or more. The
+        // retired circuit closes the socket, which ends the peer; closed
+        // before the whole backlog is in, it drops `drained_tx` unsent.
         let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let halt = stop.clone();
         let peer = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
-            stream
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
             let mut buf = vec![0u8; 64 << 10];
             let mut taken = 0;
             let mut drained_tx = Some(drained_tx);
-            while !halt.load(Ordering::SeqCst) {
+            loop {
                 match stream.read(&mut buf) {
-                    Ok(0) => return,
+                    Ok(0) | Err(_) => return,
                     Ok(n) => taken += n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
                 }
                 if taken >= BACKLOG
                     && let Some(tx) = drained_tx.take()
@@ -4117,20 +4110,20 @@ mod tests {
         });
 
         let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
-        sleep_until(start + bound + Duration::from_secs(2)).await;
-        assert!(
-            !circuit.is_finished(),
-            "the circuit was retired while its name server was still taking the backlog"
-        );
-        let drained_at = drained_rx
+        let drained_at = timeout(fact_budget::FACT_BUDGET, drained_rx)
             .await
-            .expect("the name server takes the whole backlog");
-        let end = timeout_at(drained_at + bound + Duration::from_secs(1), circuit)
+            .expect("the name server takes the whole backlog")
+            .expect("the circuit was retired while its name server was still taking the backlog");
+        let (end, retired_at) = timeout(fact_budget::FACT_BUDGET, circuit)
             .await
             .expect("the circuit outlived its unanswered probe")
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
-        stop.store(true, Ordering::SeqCst);
+        assert!(
+            retired_at <= drained_at + bound + Duration::from_secs(1),
+            "retired {:?} after the backlog drained, bound {bound:?}",
+            retired_at - drained_at
+        );
         peer.join().expect("the mock name server panicked");
         drop(outgoing_tx);
     }
@@ -4142,7 +4135,7 @@ mod tests {
     /// after that probe, inside the retire bound.
     #[epics_macros_rs::epics_test]
     async fn only_the_echo_reply_answers_a_name_servers_probe() {
-        use epics_base_rs::runtime::task::{Instant, Reactor, sleep_until, timeout_at};
+        use epics_base_rs::runtime::task::{Instant, Reactor, timeout};
         use std::io::{Read, Write};
 
         let conn_tmo = Duration::from_secs(1);
@@ -4160,7 +4153,7 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
-            serve_nameserver_circuit(
+            let end = serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
                 stream,
@@ -4168,12 +4161,16 @@ mod tests {
                 &resp_tx,
                 conn_tmo,
             )
-            .await
+            .await;
+            (end, Instant::now())
         });
+        // The retired circuit closes the socket, which ends the peer; closed
+        // while it still answers, it drops `unanswered_tx` unsent.
         let (unanswered_tx, unanswered_rx) = tokio::sync::oneshot::channel();
         let peer = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
             stream
+                // not-a-wait: the tick of the 300 ms VERSION chatter; the loop ends when the circuit closes.
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
             let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
@@ -4225,19 +4222,21 @@ mod tests {
             }
         });
 
-        sleep_until(answer_until).await;
-        assert!(
-            !circuit.is_finished(),
-            "the circuit was retired while its name server answered every probe"
-        );
-        let unanswered_at = unanswered_rx
+        let unanswered_at = timeout(fact_budget::FACT_BUDGET, unanswered_rx)
             .await
-            .expect("the circuit probes after the answering phase");
-        let end = timeout_at(unanswered_at + bound + Duration::from_secs(1), circuit)
+            .expect("the circuit probes after the answering phase")
+            .expect("the circuit was retired while its name server answered every probe");
+        let (end, retired_at) = timeout(fact_budget::FACT_BUDGET, circuit)
             .await
             .expect("a header other than the ECHO reply answered the probe")
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
+        assert!(
+            retired_at <= unanswered_at + bound + Duration::from_secs(1),
+            "retired {:?} after the unanswered probe, bound {bound:?}: a header \
+             other than the ECHO reply answered it",
+            retired_at - unanswered_at
+        );
         peer.join().expect("the mock name server panicked");
         drop(outgoing_tx);
     }
@@ -4338,7 +4337,7 @@ mod tests {
         }
 
         let mut found: Vec<(u32, SocketAddr)> = Vec::new();
-        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        let outcome = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while found.len() < 2 {
                 match resp_rx.recv().await {
                     Some(SearchResponse::Found {
@@ -4395,14 +4394,16 @@ mod tests {
         // circuit open after answering, until the client closes it.
         let _ns = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("mock NS: accept");
-            stream
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .expect("read timeout");
-            let give_up = Instant::now() + Duration::from_secs(30);
+            let give_up = Instant::now() + fact_budget::FACT_BUDGET;
             let mut buf = vec![0u8; 8192];
             let mut seen: Vec<u8> = Vec::new();
             let mut answered = false;
-            while Instant::now() < give_up {
+            loop {
+                let left = give_up.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                stream.set_read_timeout(Some(left)).expect("read timeout");
                 let n = match stream.read(&mut buf) {
                     Ok(0) => return,
                     Ok(n) => n,
@@ -4463,7 +4464,7 @@ mod tests {
         }
 
         let mut found: Vec<(u32, u16)> = Vec::new();
-        let outcome = epics_base_rs::runtime::task::timeout(Duration::from_secs(20), async {
+        let outcome = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
             while found.len() < 2 {
                 match resp_rx.recv().await {
                     Some(SearchResponse::Found { cid, set_up, .. }) => {

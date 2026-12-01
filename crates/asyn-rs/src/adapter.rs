@@ -15,7 +15,7 @@ use epics_base_rs::server::device_support::{
 };
 use epics_base_rs::server::device_support::{IoIntrAction, ReadStart, WriteStart};
 use epics_base_rs::server::record::{
-    CommonFields, DevSup, OwnFrame, OwnRecord, RawReadback, Record, ScanType,
+    CommonFields, DevSup, Ftype, OwnFrame, OwnRecord, RawReadback, Record, ScanType,
 };
 use epics_base_rs::types::EpicsValue;
 use epics_base_rs::types::c_parse::{long_to_int, strtol_errno, strtoul_errno, ulong_to_uint};
@@ -3225,7 +3225,9 @@ impl AsynDeviceSupport {
             }),
             ("asynEnum", EpicsValue::Long(v)) => Some(RequestOp::EnumWrite { index: *v as usize }),
             ("asynEnum", EpicsValue::Enum(v)) => Some(RequestOp::EnumWrite { index: *v as usize }),
-            ("asynInt8Array", EpicsValue::CharArray(data)) => {
+            // The unsigned FTVL each array dset also takes (`array_ftvls`) is
+            // the same bytes as its signed type, as C passes `bptr`.
+            ("asynInt8Array", EpicsValue::CharArray(data) | EpicsValue::UCharArray(data)) => {
                 let mut buf = self.recycled();
                 buf.extend(data.iter().map(|&x| x as i8));
                 Some(RequestOp::Int8ArrayWrite { data: buf })
@@ -3235,12 +3237,32 @@ impl AsynDeviceSupport {
                 buf.extend_from_slice(data);
                 Some(RequestOp::Int16ArrayWrite { data: buf })
             }
+            ("asynInt16Array", EpicsValue::UShortArray(data)) => {
+                let mut buf = self.recycled();
+                buf.extend(data.iter().map(|&x| x as i16));
+                Some(RequestOp::Int16ArrayWrite { data: buf })
+            }
             ("asynInt32Array", EpicsValue::LongArray(data)) => {
                 let mut buf = self.recycled();
                 buf.extend_from_slice(data);
                 Some(RequestOp::Int32ArrayWrite { data: buf })
             }
+            ("asynInt32Array", EpicsValue::ULongArray(data)) => {
+                let mut buf = self.recycled();
+                buf.extend(data.iter().map(|&x| x as i32));
+                Some(RequestOp::Int32ArrayWrite { data: buf })
+            }
             ("asynInt64Array", EpicsValue::LongArray(data)) => {
+                let mut buf = self.recycled();
+                buf.extend(data.iter().map(|&x| x as i64));
+                Some(RequestOp::Int64ArrayWrite { data: buf })
+            }
+            ("asynInt64Array", EpicsValue::Int64Array(data)) => {
+                let mut buf = self.recycled();
+                buf.extend_from_slice(data);
+                Some(RequestOp::Int64ArrayWrite { data: buf })
+            }
+            ("asynInt64Array", EpicsValue::UInt64Array(data)) => {
                 let mut buf = self.recycled();
                 buf.extend(data.iter().map(|&x| x as i64));
                 Some(RequestOp::Int64ArrayWrite { data: buf })
@@ -4339,7 +4361,10 @@ impl DeviceSupport for AsynDeviceSupport {
         self.dset = self.bound_dset(record.record_type());
         self.readback = ReadbackFields::of(record);
         self.settle_ring();
-        let ts_buf = match self.dset.check_ftvl(&self.record_name, record) {
+        let ts_buf = match self
+            .dset
+            .check_ftvl(&self.iface_type, &self.record_name, record)
+        {
             Ok(buf) => buf,
             Err(dead) => return Ok(dead),
         };
@@ -5231,6 +5256,20 @@ impl ReadbackFields {
     }
 }
 
+/// The FTVLs an array interface's dset takes: its SIGNED_TYPE and
+/// UNSIGNED_TYPE (devAsynXXXArray.cpp:509-592).
+fn array_ftvls(iface: &str) -> Option<[Ftype; 2]> {
+    Some(match iface {
+        "asynInt8Array" => [Ftype::Char, Ftype::UChar],
+        "asynInt16Array" => [Ftype::Short, Ftype::UShort],
+        "asynInt32Array" => [Ftype::Long, Ftype::ULong],
+        "asynInt64Array" => [Ftype::Int64, Ftype::UInt64],
+        "asynFloat32Array" => [Ftype::Float, Ftype::Float],
+        "asynFloat64Array" => [Ftype::Double, Ftype::Double],
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dset {
     /// devAsynInt32.c:220-230 and devBusyAsyn.c:158-167: `parseLink`, then
@@ -5363,22 +5402,35 @@ impl Dset {
         }
     }
 
-    /// A time-series record's buffer for its FTVL. C checks FTVL first in
-    /// `initRecord` (devAsynXXXTimeSeries.h:73-77): the signed or unsigned
-    /// type of the interface, else errlog and `goto bad`. menuFtype indices:
-    /// LONG=5, ULONG=6, INT64=7, UINT64=8, DOUBLE=10. `Ok(None)` for every
-    /// other dset.
+    /// The record's FTVL against the interface `iface`, checked before the
+    /// link: C's time-series `initRecord` (devAsynXXXTimeSeries.h:73-77) and
+    /// array constructor (devAsynXXXArray.cpp:124-129) take only the
+    /// interface's signed or unsigned type, else errlog and `goto bad`.
+    /// `Ok(Some)` is a time-series record's buffer; menuFtype indices:
+    /// LONG=5, ULONG=6, INT64=7, UINT64=8, DOUBLE=10.
     fn check_ftvl(
         self,
+        iface: &str,
         name: &str,
         record: &dyn Record,
     ) -> Result<Option<TsBuf>, DeviceInitOutcome> {
-        let Self::TimeSeries(driver) = self else {
-            return Ok(None);
-        };
         let ftvl = match record.get_field("FTVL") {
             Some(EpicsValue::Short(v)) => v,
             _ => -1,
+        };
+        let driver = match self {
+            Self::TimeSeries(driver) => driver,
+            Self::Array => {
+                if array_ftvls(iface).is_some_and(|types| types.iter().any(|t| t.index() == ftvl)) {
+                    return Ok(None);
+                }
+                epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                    "devAsynXXXArray::devAsynXXXArray, {name} field type must be \
+                     SIGNED_TYPE or UNSIGNED_TYPE\n"
+                ));
+                return Err(self.bad());
+            }
+            _ => return Ok(None),
         };
         let buf = match (driver, ftvl) {
             ("devAsynInt32TimeSeries", 5 | 6) => TsBuf::Long(Vec::new()),
@@ -5545,7 +5597,8 @@ impl DeviceSupport for BadLink {
     }
 
     fn init(&mut self, record: &mut dyn Record) -> CaResult<DeviceInitOutcome> {
-        if let Err(dead) = self.dset.check_ftvl(&self.record, record) {
+        let iface = normalize_asyn_dtyp(&self.dtyp);
+        if let Err(dead) = self.dset.check_ftvl(&iface, &self.record, record) {
             return Ok(dead);
         }
         self.dset.report(&self.record, &self.refusal);
@@ -6513,8 +6566,8 @@ mod tests {
             let mut dev = universal_asyn_factory(&ctx).expect("the dset binds");
             assert_eq!(dev.dtyp(), dtyp);
             dev.set_record_info("R", ScanType::Passive);
-            let mut rec = epics_base_rs::server::records::ai::AiRecord::default();
-            let outcome = dev.init(&mut rec).unwrap();
+            let mut rec = link_test_record(record_type, dtyp);
+            let outcome = dev.init(rec.as_mut()).unwrap();
             let want = if dtyp.ends_with("TimeSeries") {
                 DeviceInitOutcome::dead()
             } else {
@@ -6924,6 +6977,108 @@ mod tests {
         assert!(seen.iter().any(|m| m.trim_end() == line), "{seen:?}");
     }
 
+    /// devAsynXXXArray.cpp:124-129: an array record whose FTVL is neither of
+    /// its interface's types errlogs C's line and dies in LINK/INVALID.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_array_record_with_the_wrong_ftvl_is_refused_at_init() {
+        use epics_base_rs::runtime::log::ErrlogCapture;
+        use epics_base_rs::server::ioc_app::DeviceSupportContext;
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+
+        // The errlog buffer is the process's, and a full one drops this
+        // test's line.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = PortActor::new(Box::new(TestPort::new()), rx);
+        let actor_link = actor.link();
+        std::thread::spawn(actor.registered());
+        let handle = PortHandle::new(
+            tx,
+            "du_aftvl".into(),
+            Arc::new(InterruptManager::new()),
+            actor_link,
+            Arc::new(crate::trace::TraceManager::new()),
+        );
+        crate::asyn_record::register_port("du_aftvl", handle, &crate::registry::open_owner())
+            .unwrap();
+        let errlog = ErrlogCapture::start();
+
+        let ctx = DeviceSupportContext {
+            record_type: "waveform",
+            dtyp: "asynInt32ArrayOut",
+            inp: "@asyn(du_aftvl,0)VAL",
+            out: "",
+        };
+        let mut dev = universal_asyn_factory(&ctx).expect("the dset binds");
+        dev.set_record_info("DU:AFTVL", ScanType::Passive);
+        let mut rec = WaveformRecord::new(4, DbFieldType::Double);
+        assert_eq!(
+            dev.init(&mut rec).unwrap(),
+            DeviceInitOutcome::dead_with_alarm(
+                epics_base_rs::server::recgbl::alarm_status::LINK_ALARM,
+                epics_base_rs::server::record::AlarmSeverity::Invalid,
+            )
+        );
+        let line = "devAsynXXXArray::devAsynXXXArray, DU:AFTVL field type must be \
+                    SIGNED_TYPE or UNSIGNED_TYPE";
+        let seen = errlog.finish();
+        assert!(seen.iter().any(|m| m.trim_end() == line), "{seen:?}");
+    }
+
+    /// Every FTVL an array dset takes at init builds its interface's write,
+    /// so no loaded record's put falls through `write_op`.
+    #[test]
+    fn every_ftvl_an_array_dset_takes_builds_its_write() {
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        for iface in [
+            "asynInt8Array",
+            "asynInt16Array",
+            "asynInt32Array",
+            "asynInt64Array",
+            "asynFloat32Array",
+            "asynFloat64Array",
+        ] {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = PortHandle::new(
+                tx,
+                "p".into(),
+                Arc::new(InterruptManager::new()),
+                ActorLink::unowned(),
+                Arc::new(crate::trace::TraceManager::new()),
+            );
+            let link = AsynLink {
+                port_name: "p".into(),
+                addr: 0,
+                timeout: Some(Duration::from_secs(1)),
+                drv_info: "VAL".into(),
+            };
+            let ads = AsynDeviceSupport::from_handle(handle, link, iface);
+            for ftvl in array_ftvls(iface).unwrap() {
+                let val = WaveformRecord::new(2, ftvl.element_type()).val().unwrap();
+                let op = ads.write_op(&val);
+                let built = matches!(
+                    (iface, &op),
+                    ("asynInt8Array", Some(RequestOp::Int8ArrayWrite { .. }))
+                        | ("asynInt16Array", Some(RequestOp::Int16ArrayWrite { .. }))
+                        | ("asynInt32Array", Some(RequestOp::Int32ArrayWrite { .. }))
+                        | ("asynInt64Array", Some(RequestOp::Int64ArrayWrite { .. }))
+                        | (
+                            "asynFloat32Array",
+                            Some(RequestOp::Float32ArrayWrite { .. })
+                        )
+                        | (
+                            "asynFloat64Array",
+                            Some(RequestOp::Float64ArrayWrite { .. })
+                        )
+                );
+                assert!(built, "{iface} FTVL {ftvl:?}: {op:?}");
+            }
+        }
+    }
+
     /// devAsynXXXTimeSeries.h:73-77 checks FTVL before it parses the link,
     /// connects or calls `drvUserCreate`: a bad FTVL prints only its line.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7059,8 +7214,8 @@ mod tests {
             };
             let mut dev = universal_asyn_factory(&ctx).expect("the dset binds");
             dev.set_record_info("R", ScanType::Passive);
-            let mut rec = epics_base_rs::server::records::ai::AiRecord::default();
-            let outcome = dev.init(&mut rec).unwrap();
+            let mut rec = link_test_record(record_type, dtyp);
+            let outcome = dev.init(rec.as_mut()).unwrap();
             let want = if dtyp.ends_with("TimeSeries") {
                 DeviceInitOutcome::dead()
             } else {
@@ -7070,6 +7225,18 @@ mod tests {
                 )
             };
             assert_eq!(outcome, want, "{dtyp}");
+        }
+    }
+
+    /// A record for a link-refusal case: a waveform carries an FTVL its dset
+    /// takes, so init reaches the link rather than the FTVL check.
+    fn link_test_record(record_type: &str, dtyp: &str) -> Box<dyn Record> {
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+        match (record_type, dtyp.ends_with("TimeSeries")) {
+            ("waveform", true) => Box::new(WaveformRecord::new(1, DbFieldType::Long)),
+            ("waveform", false) => Box::new(WaveformRecord::new(1, DbFieldType::Char)),
+            _ => Box::new(epics_base_rs::server::records::ai::AiRecord::default()),
         }
     }
 

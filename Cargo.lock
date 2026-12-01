@@ -3632,6 +3632,7 @@ version = "0.35.0"
 dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
+ "own-process",
  "record-seam-gate",
  "tokio",
  "tracing",

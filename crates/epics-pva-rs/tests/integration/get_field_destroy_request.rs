@@ -25,11 +25,10 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
-/// How long the server keeps recording after the client has its result.
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -162,14 +161,12 @@ fn client(addr: std::net::SocketAddr) -> PvaClient {
         .build()
 }
 
-/// Every frame the server records within [`WINDOW`].
-async fn frames_within_window(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
-    let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        frames.push(ev);
-    }
-    frames
+/// The next frame the server records.
+async fn next_frame(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Option<Seen> {
+    tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// A GET_FIELD dropped by its caller while the server holds it.
@@ -192,15 +189,16 @@ async fn a_cancelled_get_field_destroys_its_op() {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), wait)
+        tokio::time::timeout(FACT_BUDGET, wait)
             .await
             .expect("the client sent no GET_FIELD")
     };
-    let frames = frames_within_window(&mut seen).await;
-    assert!(
-        frames.contains(&Seen::Destroy { sid: SID, ioid }),
+    let next = next_frame(&mut seen).await;
+    assert_eq!(
+        next,
+        Some(Seen::Destroy { sid: SID, ioid }),
         "the cancelled GET_FIELD {ioid:#x} sent no DESTROY_REQUEST (pvxs _cancel from \
-         Waiting, clientintrospect.cpp:61-62): {frames:?}"
+         Waiting, clientintrospect.cpp:61-62)"
     );
 }
 
@@ -212,18 +210,20 @@ async fn a_timed_out_get_field_destroys_its_op() {
         .server_addr(addr)
         .timeout(Duration::from_secs(1))
         .build();
-    let got = tokio::time::timeout(Duration::from_secs(10), client.pvinfo("B24:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("B24:PV"))
         .await
         .expect("pvinfo outlived its op timeout");
     assert!(got.is_err(), "the unanswered GET_FIELD returned: {got:?}");
-    let frames = frames_within_window(&mut seen).await;
-    let Some(&Seen::GetField { ioid }) = frames.first() else {
-        panic!("the server saw no GET_FIELD: {frames:?}");
+    let first = next_frame(&mut seen).await;
+    let Some(Seen::GetField { ioid }) = first else {
+        panic!("the server saw no GET_FIELD: {first:?}");
     };
-    assert!(
-        frames.contains(&Seen::Destroy { sid: SID, ioid }),
+    let next = next_frame(&mut seen).await;
+    assert_eq!(
+        next,
+        Some(Seen::Destroy { sid: SID, ioid }),
         "the timed-out GET_FIELD {ioid:#x} sent no DESTROY_REQUEST (pvxs _cancel from \
-         Waiting, clientintrospect.cpp:61-62, :223): {frames:?}"
+         Waiting, clientintrospect.cpp:61-62, :223)"
     );
 }
 
@@ -232,18 +232,30 @@ async fn a_timed_out_get_field_destroys_its_op() {
 async fn an_answered_get_field_sends_no_destroy() {
     let (addr, mut seen) = spawn_server(|_| Reply::Desc).await;
     let client = client(addr);
-    let got = tokio::time::timeout(Duration::from_secs(10), client.pvinfo("B21:PV"))
-        .await
-        .expect("pvinfo timed out");
-    assert!(got.is_ok(), "pvinfo: {got:?}");
-    let frames = frames_within_window(&mut seen).await;
+    for _ in 0..2 {
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("B21:PV"))
+            .await
+            .expect("pvinfo timed out");
+        assert!(got.is_ok(), "pvinfo: {got:?}");
+    }
+    let first = next_frame(&mut seen).await;
     assert!(
-        matches!(frames.first(), Some(Seen::GetField { .. })),
-        "the server saw no GET_FIELD: {frames:?}"
+        matches!(first, Some(Seen::GetField { .. })),
+        "the server saw no GET_FIELD: {first:?}"
     );
-    assert!(
-        !frames.iter().any(|f| matches!(f, Seen::Destroy { .. })),
+    // The circuit is FIFO, so a DESTROY the first op's end queued reaches
+    // the server ahead of the second op's GET_FIELD.
+    fact_budget::barrier::until_async(
         "an answered GET_FIELD sent DESTROY_REQUEST (pvxs ends it on the reply, \
-         clientintrospect.cpp:149-150): {frames:?}"
-    );
+         clientintrospect.cpp:149-150)",
+        |f| matches!(f, Seen::Destroy { .. }),
+        |f| matches!(f, Seen::GetField { .. }),
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
 }

@@ -49,10 +49,13 @@ between stimuli.
 ## Why a ratchet
 
 Test code held 2823 fixed waits at 451531667 (1339 under `tests/`, 1484
-under `src/`). The gate compares the waits the changed files' test code holds
-at the merge base with what it holds now, matched
-by callee and duration, so moving or re-indenting one passes, and a new one or
-a new number fails.
+under `src/`). The gate compares the waits each changed file's test code holds
+with what the same file held at the merge base, matched by callee and
+duration, so moving or re-indenting one within its file passes, and a new one
+or a new number fails. A file git reports as renamed (`git diff -M`) is
+compared with its path at the merge base, and a file new in the change starts
+from none. A file is never offset by another, so a wait moved to a different
+file is new there unless it carries one of the marks below.
 
 A window whose only job is to prove nothing happens may stay when its line, or
 the comment directly above it, says why:

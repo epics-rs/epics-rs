@@ -846,7 +846,13 @@ fn a_change_adds_only_what_the_merge_base_lacked() {
         change("t/tests/a.rs", one, ""),
         change("t/tests/common/mod.rs", "", one),
     ];
-    assert_eq!(added(&moved), []);
+    assert_eq!(
+        added(&moved)
+            .iter()
+            .map(|a| (a.path.as_str(), a.line, a.at_base, a.now))
+            .collect::<Vec<_>>(),
+        [("t/tests/common/mod.rs", 2, 0, 1)]
+    );
 
     let retuned = one.replace("50", "500");
     let got = added(&[change("t/tests/a.rs", one, &retuned)]);
@@ -1054,6 +1060,92 @@ fn the_gate_reads_test_code_under_src_and_leaves_production_alone() {
         "{out}"
     );
     assert!(!out.contains("wire.rs"), "{out}");
+}
+
+#[test]
+fn a_wait_one_file_drops_does_not_offset_one_another_adds() {
+    const NONE: &str = "fn t() {\n    poll();\n}\n";
+    let repo = Repo::new();
+    repo.write("crates/x/tests/a.rs", BASE);
+    repo.write("crates/x/tests/b.rs", NONE);
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("crates/x/tests/a.rs", NONE);
+    repo.write("crates/x/tests/b.rs", BASE);
+    repo.commit("moves the sleep to b.rs");
+    let (code, out) = repo.gate();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(
+            "crates/x/tests/b.rs:2  sleep(Duration::from_millis(50))  (0 at the merge base, 1 now)"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_renamed_file_is_compared_with_its_path_at_the_merge_base() {
+    // Long enough that git still pairs it with its old path after a line is
+    // added.
+    let body: String = (0..20)
+        .map(|i| format!("fn helper_{i}() {{\n    poll({i});\n}}\n"))
+        .collect();
+    let repo = Repo::new();
+    repo.write("crates/x/tests/old.rs", &format!("{BASE}{body}"));
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.git(&["mv", "crates/x/tests/old.rs", "crates/x/tests/new.rs"]);
+    let (code, out) = repo.gate();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("(1 files with test code changed)"), "{out}");
+    repo.commit("renames it");
+    let (code, out) = repo.gate();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("(1 files with test code changed)"), "{out}");
+
+    repo.write("crates/x/tests/new.rs", &format!("{ADDS}{body}"));
+    repo.commit("adds a sleep to the renamed file");
+    let (code, out) = repo.gate();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(
+            "crates/x/tests/new.rs:3  sleep(Duration::from_millis(800))  (0 at the merge base, 1 now)"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("from_millis(50)"), "{out}");
+}
+
+#[test]
+fn a_file_new_in_the_change_starts_from_no_waits() {
+    let repo = Repo::new();
+    repo.write("crates/x/tests/t.rs", BASE);
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("crates/x/tests/new.rs", BASE);
+    repo.commit("adds a test file");
+    let (code, out) = repo.gate();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(
+            "crates/x/tests/new.rs:2  sleep(Duration::from_millis(50))  (0 at the merge base, 1 now)"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_file_holding_as_many_of_each_wait_as_at_the_merge_base_passes() {
+    const MOVED: &str = "fn t() {\n    poll();\n    if x {\n        sleep(Duration::from_millis(800));\n    }\n}\n\nfn u() {\n    sleep(Duration::from_millis(50));\n}\n";
+    let repo = Repo::new();
+    repo.write("crates/x/tests/t.rs", ADDS);
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("crates/x/tests/t.rs", MOVED);
+    repo.commit("moves its waits");
+    let (code, out) = repo.gate();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("(1 files with test code changed)"), "{out}");
 }
 
 #[test]

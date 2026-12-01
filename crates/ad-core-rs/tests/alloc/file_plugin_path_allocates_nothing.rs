@@ -3,8 +3,8 @@
 //! parameter library in place and build the file name in stack buffers
 //! (NDPluginFile.cpp:201-364, :715-789).
 //!
-//! Each test counts every thread but libtest's, so they take [`SERIAL`] in
-//! turn; frames are published as `plugin_path_allocates_nothing` publishes
+//! Each test counts every thread but libtest's of a process it has to
+//! itself; frames are published as `plugin_path_allocates_nothing` publishes
 //! them.
 
 use std::path::Path;
@@ -34,8 +34,6 @@ use asyn_rs::port::{InterfaceMask, PortDriverBase};
 use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 use parking_lot::Mutex;
-
-static SERIAL: Mutex<()> = Mutex::new(());
 
 /// libtest's `main`, which only waits for the test's thread, apart from
 /// every other thread.
@@ -415,7 +413,9 @@ fn steady_allocs(
 
 #[test]
 fn reading_a_frames_begin_sets_allocates_nothing() {
-    let _serial = exempt(|| SERIAL.lock());
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let reason = Arc::new(AtomicUsize::new(usize::MAX));
     let read = Arc::new(AtomicI32::new(0));
     let plugin = plugin(
@@ -438,7 +438,9 @@ fn reading_a_frames_begin_sets_allocates_nothing() {
 
 #[test]
 fn setting_a_frames_params_allocates_nothing() {
-    let _serial = exempt(|| SERIAL.lock());
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let write_message = Arc::new(AtomicUsize::new(usize::MAX));
     let num_captured = Arc::new(AtomicUsize::new(usize::MAX));
     let plugin = plugin(
@@ -464,7 +466,9 @@ fn setting_a_frames_params_allocates_nothing() {
 
 #[test]
 fn handing_a_frame_on_allocates_nothing() {
-    let _serial = exempt(|| SERIAL.lock());
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let plugin = plugin("ZALLOC_HANDON", Handing { attributes: None });
     let allocs = steady_allocs(&plugin, &[], |_| true);
     assert_eq!(allocs, 0, "{FRAMES} frames after {WARM} warm-up ones");
@@ -472,7 +476,9 @@ fn handing_a_frame_on_allocates_nothing() {
 
 #[test]
 fn evaluating_a_plugins_attributes_for_its_writer_allocates_only_the_lend() {
-    let _serial = exempt(|| SERIAL.lock());
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let num_captured = Arc::new(AtomicUsize::new(usize::MAX));
     let written = Arc::new(Mutex::new(NDAttributeList::new()));
     let plugin = plugin(
@@ -505,7 +511,9 @@ fn evaluating_a_plugins_attributes_for_its_writer_allocates_only_the_lend() {
 
 #[test]
 fn a_streamed_frame_allocates_nothing_in_the_file_plugin() {
-    let _serial = exempt(|| SERIAL.lock());
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bare = streamed("ZALLOC_STREAM", &[], None);
     assert_eq!(bare, 0, "{FRAMES} bare frames after {WARM} warm-up ones");
     let attributed = streamed("ZALLOC_ASTREAM", &DRIVER_ATTRIBUTES, None);

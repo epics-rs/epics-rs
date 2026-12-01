@@ -16,6 +16,7 @@ dependencies = [
  "fact-budget",
  "fearless_simd 1.0.0",
  "fearless_simd_macros",
+ "own-process",
  "parking_lot",
  "smallvec",
  "source-guard",

@@ -9,11 +9,12 @@
 //! hands its input on, copied into a free buffer as C's
 //! `endProcessCallbacks` copies it (NDPluginDriver.cpp:285), to a plugin
 //! that only counts. Everything the publish sets off is counted, on
-//! every thread but libtest's; only the driver's own fill of the frame is
-//! not. A frame with driver attributes allocates nothing either, where C's
-//! copy news each one (NDArrayPool.cpp:301, NDAttribute.cpp:113). A
-//! plugin with its own attributes file evaluates the set under its port
-//! lent to its thread, and that lend is all it allocates.
+//! every thread but libtest's of a process the test has to itself; only the
+//! driver's own fill of the frame is not. A frame with driver attributes
+//! allocates nothing either, where C's copy news each one
+//! (NDArrayPool.cpp:301, NDAttribute.cpp:113). A plugin with its own
+//! attributes file evaluates the set under its port lent to its thread, and
+//! that lend is all it allocates.
 //!
 //! Each frame waits for both ports to apply its posts, as C's plugin thread
 //! writes them under the port lock before it takes the next array. A port
@@ -156,6 +157,9 @@ const LEND: u64 = 3;
 
 #[test]
 fn a_steady_frame_through_two_plugins_allocates_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bare = steady_allocs(["ZALLOC_FWD", "ZALLOC_SINK"], &[], None);
     assert_eq!(bare, 0, "{FRAMES} bare frames after {WARM} warm-up ones");
     let attributed = steady_allocs(["ZALLOC_AFWD", "ZALLOC_ASINK"], &DRIVER_ATTRIBUTES, None);

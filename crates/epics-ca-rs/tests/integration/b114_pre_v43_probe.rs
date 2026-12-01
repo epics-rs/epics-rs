@@ -3,9 +3,6 @@
 //! of the ECHO and returns false (`tcpiiu.cpp:1122-1137`), so
 //! `tcpRecvWatchdog::expire` leaves `probeResponsePending` clear and only
 //! sends another READ_SYNC every `CA_ECHO_TIMEOUT` (`tcpRecvWatchdog.cpp:83-89`).
-//!
-//! It sets `EPICS_CA_CONN_TMO`, which the client reads once per process, so
-//! run it under nextest.
 
 #![cfg(feature = "client-core")]
 
@@ -19,7 +16,6 @@ use std::time::Duration;
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::client::{CaClient, ConnectionEvent};
 use epics_ca_rs::protocol::{CA_PROTO_CREATE_CHAN, CA_PROTO_READ_SYNC, CA_PROTO_SEARCH, CaHeader};
-use serial_test::serial;
 
 const MINOR: u16 = 2;
 /// The sid in the search reply's `m_cid`. It reads as 127.0.0.1, so a client
@@ -179,19 +175,22 @@ fn serve(
 /// A minor-2 circuit whose server never answers its READ_SYNC probe keeps
 /// its channel through two echo windows past the idle period.
 #[epics_macros_rs::epics_test]
-#[serial(epics_env)]
 async fn a_minor_2_circuit_outlives_its_unanswered_probe() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
+        ("EPICS_CA_CONN_TMO", Some("1")),
+        ("EPICS_CA_NAME_SERVERS", None),
+    ]) {
+        return;
+    }
     let mock = Mock::start();
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its configuration.
+    // SAFETY: nothing reads the environment before `CaClient::new` below.
     unsafe {
-        std::env::set_var(
+        own_process::set_in_own_process(
             "EPICS_CA_ADDR_LIST",
             format!("127.0.0.1:{}", mock.search_port),
         );
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
-        std::env::set_var("EPICS_CA_CONN_TMO", "1");
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", mock.circuit_port.to_string());
     }
     let client = CaClient::new().await.expect("CA client");
     let ch = client.create_channel("LEGACY:V42");
@@ -206,13 +205,6 @@ async fn a_minor_2_circuit_outlives_its_unanswered_probe() {
         kept &= !matches!(event, ConnectionEvent::Disconnected);
     }
 
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
-        std::env::remove_var("EPICS_CA_CONN_TMO");
-    }
     drop(ch);
     client.shutdown().await;
     mock.stop();

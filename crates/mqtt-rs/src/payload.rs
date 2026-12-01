@@ -1,6 +1,7 @@
 use crate::address::{PayloadFormat, TopicAddress, ValueType};
 use crate::error::{MqttError, MqttResult};
 use epics_libcom_rs::cfmt::CFloat;
+use std::borrow::Cow;
 
 /// Decoded value from an MQTT payload, ready for param store.
 #[derive(Debug, Clone, PartialEq)]
@@ -342,7 +343,7 @@ fn decode_flat(raw: &str, value_type: ValueType) -> MqttResult<DecodedValue> {
 }
 
 fn decode_json(raw: &str, value_type: ValueType, field_path: &str) -> MqttResult<DecodedValue> {
-    let json: serde_json::Value = serde_json::from_str(raw)?;
+    let json: serde_json::Value = serde_json::from_str(&integer_negative_zero(raw))?;
     let value = extract_json_field(&json, field_path)
         .ok_or_else(|| MqttError::JsonFieldNotFound(field_path.to_string()))?;
 
@@ -377,6 +378,50 @@ fn decode_json(raw: &str, value_type: ValueType, field_path: &str) -> MqttResult
         return Ok(DecodedValue::String(carrier));
     }
     decode_flat(&carrier, value_type)
+}
+
+/// nlohmann's lexer reads the integer token `-0` as the integer 0
+/// (json.hpp:8338-8352), serde_json as the float -0.0: the one number token
+/// whose class the two parsers disagree on. Blanking its sign hands serde_json
+/// C's integer and keeps the columns serde_json reports errors at.
+fn integer_negative_zero(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut signs = Vec::new();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => {
+                i += 1;
+                while let Some(&c) = bytes.get(i) {
+                    i += if c == b'\\' { 2 } else { 1 };
+                    if c == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while matches!(
+                    bytes.get(i),
+                    Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                ) {
+                    i += 1;
+                }
+                if &text[start..i] == "-0" {
+                    signs.push(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if signs.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = text.to_owned();
+    for at in signs {
+        out.replace_range(at..=at, " ");
+    }
+    Cow::Owned(out)
 }
 
 /// Serialize a JSON value the way C's `fieldAddr->dump()` does (drvMqtt.cpp:265):
@@ -924,6 +969,28 @@ mod tests {
         assert_eq!(
             val,
             DecodedValue::String(r#"[{"x":2,"y":1},{"a":4,"b":3}]"#.into())
+        );
+    }
+
+    #[test]
+    fn decode_json_negative_zero_token_is_integer_zero() {
+        let int = TopicAddress::parse("JSON:INT dev/d v").unwrap();
+        let string = TopicAddress::parse("JSON:STRING dev/d v").unwrap();
+        assert_eq!(
+            decode_payload(r#"{"v": -0}"#, &int).unwrap(),
+            DecodedValue::Int32(0)
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": -0}"#, &string).unwrap(),
+            DecodedValue::String("0".into())
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": -0.0}"#, &string).unwrap(),
+            DecodedValue::String("-0.0".into())
+        );
+        assert_eq!(
+            decode_payload(r#"{"v": [-0, "-0"]}"#, &string).unwrap(),
+            DecodedValue::String(r#"[0,"-0"]"#.into())
         );
     }
 

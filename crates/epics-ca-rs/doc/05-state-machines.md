@@ -50,8 +50,8 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 - `Connected → Unresponsive → Connected` is reversible and keeps the
   socket: when an ECHO is answered inside its window, the read loop
   emits `CircuitResponsive`.
-- Disconnect always re-searches, never gives up. Backoff via
-  `reconnect_count` (lane 1..8).
+- Disconnect always re-searches, never gives up; the search engine's
+  bucket ring paces the retries (see "Reconnection backoff").
 - `Shutdown` is a terminal state set when the user drops the channel;
   the coordinator removes the entry shortly after.
 

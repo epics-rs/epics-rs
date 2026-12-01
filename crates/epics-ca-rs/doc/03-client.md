@@ -124,11 +124,12 @@ each circuit's close owner, the transport manager, emits exactly once:
    takes only the dying iiu's channels):
    - Mark `state = Disconnected`
    - Broadcast `ConnectionEvent::Disconnected`
-   - Compute `reconnect_count` (incremented when previous connection
-     was short-lived <30 s, reset otherwise)
-   - Schedule a `SearchRequest::Schedule` with `initial_lane =
-     min(reconnect_count, 8)` so the search engine applies a backoff +
-     jitter
+   - Count short-lived connections in `reconnect_count` (incremented
+     when the previous connection lasted <30 s, reset otherwise);
+     nothing reads it
+   - Send `SearchRequest::Schedule { reason: Reconnect }`; the search
+     engine puts it in the current bucket, sent on the next tick (see
+     `05-state-machines.md`, "Reconnection backoff")
 4. Mark all subscriptions for the affected cids as `needs_restore = true`
 
 A failed dial reports its close first, then a `ChannelCreateFailed`

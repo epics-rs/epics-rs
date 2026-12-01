@@ -4584,9 +4584,6 @@ fn schedule_reconnect(
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     now: std::time::Instant,
 ) {
-    // Reconnection backoff: if the connection was short-lived (<30s),
-    // increment reconnect_count for exponential backoff. Sustained
-    // connections reset the counter.
     let sustained = ch
         .last_connected_at
         .map(|t| now.duration_since(t).as_secs() > 30)
@@ -4596,10 +4593,9 @@ fn schedule_reconnect(
     } else {
         ch.reconnect_count = ch.reconnect_count.saturating_add(1);
     }
-    // Bucket scheduler distributes Reconnect searches by cid hash
-    // across all 30 buckets — naturally prevents the reconnection
-    // storm the legacy lane scheduler had to dampen by setting
-    // `initial_lane = reconnect_count.clamp(1, 8)`.
+    // `reconnect_count` paces nothing: `placement` puts a `Reconnect` in
+    // the current bucket of the search engine's 30-bucket ring, sent on
+    // the next tick, and `cascade_smoothed_next` spreads its retries.
     let _ = search_tx.send(SearchRequest::Schedule {
         cid: ch.cid,
         pv_name: ch.pv_name.clone(),

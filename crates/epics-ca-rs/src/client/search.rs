@@ -1875,13 +1875,10 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest) -> Option<u
             }
 
             // Immediate first-attempt SEARCH only on `Initial` (typical
-            // single-channel `find()`). Skipping it for `Reconnect` is the
-            // whole point of the cid-hashed bucket spread above — without
-            // this gate a TCP-close affecting N channels would batch N
-            // immediate sends from the main loop's `try_recv` drain
-            // (`fire_searches` at the top of `run`), defeating the spread
-            // and producing the very burst the bucket scheduler exists to
-            // avoid. `BeaconAnomaly` for a NEW cid likewise relies on
+            // single-channel `find()`), whose bucket is `current+1`. A
+            // `Reconnect` sits in `current_bucket`, which the next tick
+            // sends, so firing it here too would send it twice within one
+            // tick. `BeaconAnomaly` for a NEW cid likewise relies on
             // fast-tick mode (`poke()` above) to retransmit within ~6 s
             // instead of firing right away.
             match (reason, slot) {

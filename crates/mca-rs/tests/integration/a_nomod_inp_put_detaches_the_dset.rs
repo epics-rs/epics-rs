@@ -129,6 +129,9 @@ fn build(
 
 #[test]
 fn a_nomod_inp_put_detaches_the_dset_as_in_c() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
 
     let (rt, _db, shell) = build(DB);

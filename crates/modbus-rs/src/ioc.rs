@@ -63,7 +63,9 @@ use crate::driver::{
     OctetTransport, TransportFailure,
 };
 use crate::error::{IoStatus, ModbusError, ModbusResult};
-use crate::interpose::{LinkType, MbapAccumulator, TransactionIdCounter};
+use crate::interpose::{
+    LinkRead, LinkType, MbapAccumulator, TransactionIdCounter, closed_before_reply,
+};
 
 /// `drvInfo` used by records that want the port's *default* data type — the C
 /// `MODBUS_DATA_STRING`. Records needing a different type pass the data-type
@@ -368,25 +370,22 @@ impl SyncIoTransport {
     fn frame_from(
         &mut self,
         expected: usize,
-        first: Option<Vec<u8>>,
+        first: Option<LinkRead>,
     ) -> crate::error::ModbusResult<Vec<u8>> {
         let handle = &self.handle;
         let failure = &mut self.failure;
         let mut first = first;
         let mut read_chunk = move |need: usize| match first.take() {
-            Some(buf) => Ok(buf),
+            Some(read) => Ok(read),
             None => rescue(handle.read_octet(0, need), true, failure),
         };
         match self.mbap.as_mut() {
             // Modbus/TCP: one read is a slice of the stream, not a frame.
             Some(acc) => acc.read_frame(expected, read_chunk),
-            None => {
-                let buf = read_chunk(expected)?;
-                if buf.is_empty() {
-                    return Err(ModbusError::Timeout);
-                }
-                Ok(buf)
-            }
+            None => match read_chunk(expected)? {
+                LinkRead::Closed(buf) if buf.is_empty() => Err(closed_before_reply()),
+                LinkRead::Open(buf) | LinkRead::Closed(buf) => Ok(buf),
+            },
         }
     }
 }
@@ -407,7 +406,8 @@ fn rescue(
     read: OctetRead,
     wrote: bool,
     failure: &mut Option<TransportFailure>,
-) -> crate::error::ModbusResult<Vec<u8>> {
+) -> crate::error::ModbusResult<LinkRead> {
+    let closed = read.eom().contains(EomReason::END);
     let (data, status) = read.into_parts();
     match status {
         Err(e) if data.is_empty() => {
@@ -418,7 +418,8 @@ fn rescue(
             });
             Err(from_asyn(e))
         }
-        _ => Ok(data),
+        _ if closed => Ok(LinkRead::Closed(data)),
+        _ => Ok(LinkRead::Open(data)),
     }
 }
 
@@ -524,9 +525,6 @@ impl OctetTransport for SyncIoTransport {
             false,
             &mut self.failure,
         )?;
-        if first.is_empty() {
-            return Err(ModbusError::Timeout);
-        }
         self.frame_from(expected, Some(first))
     }
 }
@@ -3054,6 +3052,74 @@ mod tests {
             err.status(),
             AsynStatus::Timeout,
             "the per-record read must report the timeout too"
+        );
+
+        runtime.shutdown();
+    }
+
+    /// An octet port whose slave has closed the TCP connection: every read
+    /// is the IP port's `recv` of 0, which it reports as a successful read of
+    /// nothing with `ASYN_EOM_END` (drvAsynIPPort.c:869-874).
+    struct ClosedByPeerOctetPort {
+        base: PortDriverBase,
+    }
+
+    impl PortDriver for ClosedByPeerOctetPort {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+            Ok(data.len())
+        }
+        fn io_read_octet(&mut self, _user: &AsynUser, _buf: &mut [u8]) -> OctetReadResult {
+            OctetReadResult::ok(0, EomReason::END)
+        }
+    }
+
+    /// A slave that closes the connection fails C's `writeRead` with
+    /// `asynError` (modbusInterpose.c:346-369 re-reads the closed socket,
+    /// drvAsynIPPort.c:776-784 refuses it), so the records alarm READ/INVALID,
+    /// not TIMEOUT.
+    #[test]
+    fn a_connection_closed_by_the_slave_reaches_the_records_as_an_error() {
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            ClosedByPeerOctetPort {
+                base: PortDriverBase::new(
+                    "MB_OCTET_CLOSED",
+                    1,
+                    PortFlags::default(),
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let sync = SyncIOHandle::from_handle(
+            runtime.port_handle().clone(),
+            0,
+            crate::driver::READ_TIMEOUT,
+            InterfaceType::Octet,
+        )
+        .unwrap();
+        let mut driver = test_driver(
+            "MB_CLOSED",
+            test_config(0, 4),
+            LinkType::Tcp,
+            Box::new(SyncIoTransport::new(sync, LinkType::Tcp)),
+        )
+        .expect("a TCP read config must build");
+
+        driver
+            .poll_cycle()
+            .expect("a failed poll is port state, not a cycle error");
+        assert_eq!(
+            driver.io_status,
+            AsynStatus::Error,
+            "a closed connection must reach the records as asynError, not a timeout"
         );
 
         runtime.shutdown();

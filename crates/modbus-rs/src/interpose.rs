@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use crate::error::{ModbusError, ModbusResult};
+use crate::error::{IoStatus, ModbusError, ModbusResult};
 use crate::protocol::{
     MAX_MODBUS_FRAME_SIZE, MBAP_HEADER_SIZE, MBAP_MIN_CMD_LENGTH, MODBUS_PROTOCOL_ID, MbapHeader,
 };
@@ -278,25 +278,47 @@ impl MbapAccumulator {
     /// the length its header declares is satisfied.
     ///
     /// `read_chunk` is given the byte count to ask the link for and returns
-    /// whatever that single read produced; an empty chunk is the underlying
-    /// port's timeout.
+    /// what that single read produced.
     pub fn read_frame(
         &mut self,
         expected: usize,
-        mut read_chunk: impl FnMut(usize) -> ModbusResult<Vec<u8>>,
+        mut read_chunk: impl FnMut(usize) -> ModbusResult<LinkRead>,
     ) -> ModbusResult<Vec<u8>> {
         loop {
             if let Some(frame) = self.next_frame()? {
                 return Ok(frame);
             }
             let need = self.next_read_len(expected)?;
-            let chunk = read_chunk(need)?;
-            if chunk.is_empty() {
-                return Err(ModbusError::Timeout);
+            match read_chunk(need)? {
+                LinkRead::Open(chunk) => self.extend(&chunk),
+                LinkRead::Closed(chunk) => {
+                    self.extend(&chunk);
+                    return self.next_frame()?.ok_or_else(closed_before_reply);
+                }
             }
-            self.extend(&chunk);
         }
     }
+}
+
+/// What one read of the link delivered. A read that ran out its timeout is
+/// `Err(ModbusError::Timeout)`, never a read of nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkRead {
+    /// Bytes from a link that stays open, possibly none.
+    Open(Vec<u8>),
+    /// The bytes, possibly none, that came before the peer closed the stream:
+    /// the octet port's `ASYN_EOM_END` (drvAsynIPPort.c:869-874).
+    Closed(Vec<u8>),
+}
+
+/// The failure of an exchange whose stream closed before a whole reply came.
+///
+/// C fails `writeRead` with `asynError`, not `asynTimeout`: the TCP arm
+/// re-reads the closed socket (modbusInterpose.c:346-369), which the IP port
+/// refuses as `disconnected` (drvAsynIPPort.c:776-784), and the RTU arm
+/// fails the CRC of what arrived (modbusInterpose.c:384-393).
+pub(crate) fn closed_before_reply() -> ModbusError {
+    ModbusError::Io(IoStatus::Error, "connection closed".into())
 }
 
 impl ModbusFramer {
@@ -705,7 +727,10 @@ mod tests {
         let got = acc
             .read_frame(frame.len(), |need| {
                 asked.push(need);
-                Ok(chunks.next().unwrap_or_default())
+                chunks
+                    .next()
+                    .map(LinkRead::Open)
+                    .ok_or(ModbusError::Timeout)
             })
             .unwrap();
 
@@ -730,7 +755,12 @@ mod tests {
         let mut chunks = vec![both].into_iter();
 
         let mut acc = MbapAccumulator::new();
-        let mut read = |_need: usize| Ok(chunks.next().unwrap_or_default());
+        let mut read = |_need: usize| {
+            chunks
+                .next()
+                .map(LinkRead::Open)
+                .ok_or(ModbusError::Timeout)
+        };
         assert_eq!(acc.read_frame(first.len(), &mut read).unwrap(), first);
         // The second frame comes out of the buffer: reading again would block
         // on a link that has already sent everything it is going to send.

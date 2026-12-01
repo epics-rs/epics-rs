@@ -14,6 +14,9 @@ record(ai, "TT_PLAIN") { field(SIMM, "YES") field(SIOL, "TT_NOSUCH") field(TSE, 
 
 #[epics_macros_rs::epics_test]
 async fn a_time_tsel_skips_the_siol_stamp_read() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = IocBuilder::new()
         .db_string(DB_TEXT, &HashMap::new())

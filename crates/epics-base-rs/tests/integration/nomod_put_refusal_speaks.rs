@@ -66,6 +66,9 @@ fn forget(sink: &mut ErrlogCapture) {
 /// The line names the record AND the field, and the value does not change.
 #[epics_macros_rs::epics_test]
 async fn a_refused_ca_put_writes_the_line_dbpf_relies_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
@@ -94,6 +97,9 @@ async fn a_refused_ca_put_writes_the_line_dbpf_relies_on() {
 /// the `SPC_NOMOD` the oracle's monitor phase already excludes.
 #[epics_macros_rs::epics_test]
 async fn a_refused_internal_put_speaks_from_the_same_gate() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);
@@ -113,6 +119,9 @@ async fn a_refused_internal_put_speaks_from_the_same_gate() {
 /// and the refusal comes from `dbChannelPut` (`:455-459`).
 #[epics_macros_rs::epics_test]
 async fn a_refused_client_put_speaks_once_in_every_mode() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::database::ProcessMode;
     let mut sink = listen();
     let db = build().await;
@@ -156,6 +165,9 @@ async fn a_refused_client_put_speaks_once_in_every_mode() {
 /// with no SNAM stays PACT (subRecord.c `init_record`), so a wait never settles.
 #[epics_macros_rs::epics_test]
 async fn a_client_put_that_writes_nothing_passes_a_nomod_field() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::database::ProcessMode;
     let mut sink = listen();
     let db = build().await;
@@ -177,6 +189,9 @@ async fn a_client_put_that_writes_nothing_passes_a_nomod_field() {
 /// route.
 #[epics_macros_rs::epics_test]
 async fn an_accepted_put_writes_no_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = build().await;
     forget(&mut sink);

@@ -4069,6 +4069,9 @@ ASG(DEFAULT) {
     /// errlogs each repeat within one group; a failed parse never gets there.
     #[test]
     fn duplicated_members_are_c_s_errlog_lines() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let capture = crate::runtime::log::ErrlogCapture::start();
         let acf = "HAG(h) {dupHost-q, DUPHOST-Q, other}\n\
                    UAG(u) {dupuser-q, b, dupuser-q, dupuser-q}\n\

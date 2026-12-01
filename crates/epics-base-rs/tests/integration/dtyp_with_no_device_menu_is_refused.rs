@@ -33,6 +33,9 @@ const LINE: &str = "recGblDbaddrError: dbFastLinkConv(cvt_st_device) Illegal cho
 
 #[epics_macros_rs::epics_test]
 async fn a_dtyp_with_no_device_menu_refuses_every_string() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

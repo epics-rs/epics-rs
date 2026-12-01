@@ -45,6 +45,9 @@ async fn build_and_process(db_content: &str, record: &str) -> AlarmSeverity {
 /// device and print VAL to the `errlog` stream, leaving the record un-alarmed.
 #[epics_macros_rs::epics_test]
 async fn stdio_stringout_prints_val_to_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = ErrlogCapture::start();
     let sevr = build_and_process(
         r#"record(stringout, "SO_ERR") {
@@ -74,6 +77,9 @@ async fn stdio_stringout_prints_val_to_errlog() {
 /// VAL never reaches the `errlog` sink.
 #[epics_macros_rs::epics_test]
 async fn stdio_lso_prints_char_array_val_to_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .db_string(
@@ -124,6 +130,9 @@ async fn stdio_lso_prints_char_array_val_to_errlog() {
 /// `can_device_write()` and so never reaches `dev.write()`.
 #[epics_macros_rs::epics_test]
 async fn stdio_printf_routes_to_dev_write_and_prints_to_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = ErrlogCapture::start();
     let sevr = build_and_process(
         r#"record(printf, "PF_ERR") {

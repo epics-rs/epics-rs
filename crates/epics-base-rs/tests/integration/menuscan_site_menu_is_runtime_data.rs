@@ -31,6 +31,9 @@ menu(menuScan) {
 
 #[test]
 fn a_site_menuscan_replaces_the_rates_the_ioc_scans_at() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // Registered BEFORE the table is frozen: C reports a rate it cannot keep
     // from inside `initPeriodic` itself (`dbScan.c:912`), so the message is
     // emitted at the freeze and there is no second chance to hear it.

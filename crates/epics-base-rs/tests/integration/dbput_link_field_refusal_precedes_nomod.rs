@@ -39,6 +39,9 @@ fn line(pv: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_link_field_is_refused_as_a_bad_dbrtype_before_nomod() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(
             r#"

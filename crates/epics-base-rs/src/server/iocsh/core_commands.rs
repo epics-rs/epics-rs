@@ -1898,6 +1898,9 @@ mod tests {
     /// ```
     #[test]
     fn errlog_show_reports_the_three_level_bands() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -1949,6 +1952,9 @@ mod tests {
     /// a listener has already seen the line when the command comes back.
     #[test]
     fn errlog_from_the_shell_reaches_a_listener_with_a_trailing_newline() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);

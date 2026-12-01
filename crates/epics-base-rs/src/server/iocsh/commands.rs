@@ -10299,6 +10299,9 @@ record(lso, "SOD") { field(SIZV, "128") }
     /// after it belongs to `dbConvertJSON.c`'s port.
     #[test]
     fn a_refused_json_array_answers_on_the_errlog_and_leaves_the_field() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         load_records(
             &ctx,
@@ -10340,6 +10343,9 @@ record(lso, "SOD") { field(SIZV, "128") }
     /// crate's, because C's would name a file this binary lacks.
     #[test]
     fn astac_on_an_unknown_record_answers_on_errlog_in_c_s_shape() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         let capture = crate::runtime::log::ErrlogCapture::start();
         let printed = run_cmd(&ctx, "astac", &["NOSUCH:REC", "user", "host"]);
@@ -12162,6 +12168,9 @@ record(stringin, "P") { field(INP, "SRC.DESC") }"#,
     /// (8f5015b66) on this database and these commands.
     #[test]
     fn a_refused_subl_put_removes_the_link() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let mut errlog = crate::runtime::log::ErrlogCapture::start();
         let mut no_mod_lines = || {
             errlog
@@ -13270,6 +13279,9 @@ record(ai, "SIM:C") { field(VAL, "1") }
     /// `recGblRecSupError: … stringin::put_enum_str PV: S:SI.VAL`.
     #[test]
     fn dbtgf_reads_a_string_field_as_enum_through_cvt_st_e() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         load_records(
             &ctx,

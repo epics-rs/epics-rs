@@ -70,6 +70,9 @@ async fn ioc(db_text: &str) -> Arc<PvDatabase> {
 /// is scanned, because `dbProcess` turns every later entry away.
 #[epics_macros_rs::epics_test]
 async fn the_first_cycle_refuses_and_the_record_stays_active() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc(
         "record(ao, \"T:A\") { field(DTYP,\"asynInt32\") field(OUT,\"T:B\") }\n\
@@ -106,6 +109,9 @@ async fn the_first_cycle_refuses_and_the_record_stays_active() {
 /// no dset check anywhere, so a nonsense DTYP must not make it inert.
 #[epics_macros_rs::epics_test]
 async fn a_record_type_with_no_dset_check_still_processes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"T:C\") { field(DTYP,\"asynInt32\") field(CALC,\"7\") }\n").await;
 

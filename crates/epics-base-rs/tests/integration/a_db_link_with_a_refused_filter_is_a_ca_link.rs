@@ -37,6 +37,9 @@ record(ai, "T") { field(INP, "F.{]") }
 
 #[epics_macros_rs::epics_test]
 async fn both_refusals_print_and_the_link_stays_unconnected() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = ErrlogCapture::start();
     let mut heard = || {
         errlog

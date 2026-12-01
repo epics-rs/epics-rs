@@ -58,6 +58,9 @@ const C_PINS: &[(&str, &str, &str, Option<&str>, u16)] = &[
 
 #[epics_macros_rs::epics_test]
 async fn dbpf_sel_selm_space_mask_prints_recgbldbaddrerror_cvt_st_menu() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())

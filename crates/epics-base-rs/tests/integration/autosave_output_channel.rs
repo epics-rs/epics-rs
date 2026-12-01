@@ -31,6 +31,9 @@ fn set_config(dir: &std::path::Path) -> SaveSetConfig {
 /// A boot restore that cannot read its file (dbrestore.c:827-828).
 #[epics_macros_rs::epics_test]
 async fn a_failed_boot_restore_is_on_the_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), "# R1.9\nT:A 1\n").unwrap();
@@ -52,6 +55,9 @@ async fn a_failed_boot_restore_is_on_the_errlog() {
 /// A value the record refuses (dbrestore.c:982-983).
 #[epics_macros_rs::epics_test]
 async fn a_failed_restore_put_is_on_the_errlog() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), "# h\nT:C.CALC 1+(\n<END>\n").unwrap();
@@ -80,6 +86,9 @@ async fn a_failed_restore_put_is_on_the_errlog() {
 /// the errlog.
 #[epics_macros_rs::epics_test]
 async fn a_listing_is_the_shells_and_an_error_the_errlogs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log = ErrlogCapture::start();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(PvDatabase::new());

@@ -53,6 +53,9 @@ async fn put_inp(db: &PvDatabase, rec: &str, text: &str) -> bool {
 
 #[epics_macros_rs::epics_test]
 async fn a_missing_target_is_refused_at_init_and_on_a_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc().await;
     assert_eq!(
@@ -110,6 +113,9 @@ async fn a_missing_target_is_refused_at_init_and_on_a_put() {
 /// takes it.
 #[epics_macros_rs::epics_test]
 async fn a_filtered_target_is_created_as_a_channel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc().await;
     drain(&mut sink);

@@ -152,6 +152,9 @@ async fn methods_named_after_ioc_init_join_the_running_set() {
 
 #[epics_macros_rs::epics_test]
 async fn a_method_twice_is_refused_with_cs_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let holder = holder(&dir);
     let db = db().await;
@@ -185,6 +188,9 @@ async fn different_request_files_are_different_sets() {
 /// builds the list.
 #[epics_macros_rs::epics_test]
 async fn a_set_that_did_not_build_is_not_kept() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let holder = holder(&dir);
     let db = db().await;

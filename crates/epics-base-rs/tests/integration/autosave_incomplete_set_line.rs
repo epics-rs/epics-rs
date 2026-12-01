@@ -157,6 +157,9 @@ async fn restore_reports_what_the_file_could_not_save() {
 /// past `LONG_MAX` the 64-bit row is the oracle's, the 32-bit one derived.
 #[epics_macros_rs::epics_test]
 async fn a_boot_restore_counts_the_line_as_c_atol() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::runtime::log::ErrlogCapture;
     use epics_base_rs::server::autosave::save_set::{RestorePass, restore_boot_file};
     use epics_base_rs::server::autosave::settings::SrSettings;

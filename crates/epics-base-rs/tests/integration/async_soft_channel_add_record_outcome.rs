@@ -75,6 +75,9 @@ fn refusal(dset_error: &str, name: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_refused_inp_is_never_read_devaisoftcallback_c_171() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = processed(&["A4", "A5", "A6"]).await;
     assert!(
         log.contains(&refusal("Illegal INP field Illegal field value", "A4")),
@@ -90,6 +93,9 @@ async fn a_refused_inp_is_never_read_devaisoftcallback_c_171() {
 
 #[epics_macros_rs::epics_test]
 async fn a_pv_name_opens_a_local_channel_devaisoftcallback_c_95() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = processed(&["A1", "A2", "A3"]).await;
     for name in ["A2", "A3"] {
         assert!(
@@ -107,6 +113,9 @@ async fn a_pv_name_opens_a_local_channel_devaisoftcallback_c_95() {
 
 #[epics_macros_rs::epics_test]
 async fn a_ca_flagged_pv_name_reads_the_local_record_devaisoftcallback_c_95() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = processed(&["A1"]).await;
     assert_eq!(state(&db, "A1"), (5.0, 0.0, 0.0, 0.0));
 }

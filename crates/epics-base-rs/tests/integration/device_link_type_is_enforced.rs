@@ -385,6 +385,9 @@ async fn a_device_link_of_a_type_without_device_support_is_held_to_constant() {
 /// refusal lines go through errlog, so an errlog listener receives each one.
 #[epics_macros_rs::epics_test]
 async fn the_refusals_print_through_errlog_at_ioc_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::runtime::log::{ErrlogCapture, errlog_strip_ansi};
 
     let errlog = ErrlogCapture::start();
@@ -435,6 +438,9 @@ record(ai,"T:A2"){ field(DTYP,"Soft Channel")   field(INP,"5")           }
 /// below prints, after the load's own six CP lines, exactly `want`.
 #[epics_macros_rs::epics_test]
 async fn the_ioc_init_lines_follow_cs_record_type_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::runtime::log::{ErrlogCapture, errlog_strip_ansi};
 
     let errlog = ErrlogCapture::start();

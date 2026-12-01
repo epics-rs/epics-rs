@@ -4721,6 +4721,9 @@ mod tests {
     /// `epicsInt16`, so `caput X.TSE -3` reaches this path.
     #[test]
     fn apply_timestamp_below_best_time_keeps_the_stale_stamp_and_errlogs() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::CommonFields;
         use std::time::Duration;
 

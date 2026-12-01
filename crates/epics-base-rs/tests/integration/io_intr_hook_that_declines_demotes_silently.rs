@@ -65,6 +65,9 @@ record(ai, "NOLIST") { field(DTYP, "No List") field(INP, "@x") field(SCAN, "I/O 
 
 #[epics_macros_rs::epics_test]
 async fn a_declining_hook_demotes_without_a_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = ErrlogCapture::start();
     let (db, _) = IocBuilder::new()
         .register_device_support("ai", &DECLINES, || Box::new(NoList("Hook Declines")))

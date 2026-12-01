@@ -7014,6 +7014,9 @@ record(ai, "SRC") {}
     /// is gone.
     #[epics_macros_rs::epics_test]
     async fn a_link_put_that_loses_its_record_parses_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::runtime::log::{errlog_add_listener, errlog_flush, errlog_remove_listener};
         use crate::server::record::Record;
         let ao = || -> Box<dyn Record> { Box::new(crate::server::records::ao::AoRecord::new(0.0)) };

@@ -16,6 +16,9 @@ use epics_base_rs::server::ioc_app::IocApplication;
 
 #[epics_macros_rs::epics_test]
 async fn a_boot_prints_starting_iocinit() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
 
     IocApplication::new()

@@ -70,6 +70,9 @@ async fn ioc(db_text: &str) -> Arc<PvDatabase> {
 /// still built, exactly as C builds it.
 #[epics_macros_rs::epics_test]
 async fn a_record_type_that_needs_a_dset_reports_the_missing_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(ai, \"T:A\") { field(DTYP,\"asynInt32\") }\n").await;
 
@@ -89,6 +92,9 @@ async fn a_record_type_that_needs_a_dset_reports_the_missing_one() {
 /// and nothing that claims to be C's.
 #[epics_macros_rs::epics_test]
 async fn a_record_type_that_needs_no_dset_stays_silent() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let _db = ioc("record(calc, \"T:C\") { field(DTYP,\"asynInt32\") }\n").await;
 
@@ -106,6 +112,9 @@ async fn a_record_type_that_needs_no_dset_stays_silent() {
 /// testErrors:AaoInt8Out` lines for a single record.
 #[epics_macros_rs::epics_test]
 async fn the_two_array_types_report_once_per_init_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let _db = ioc(concat!(
         "record(aao, \"T:AAO\") { field(DTYP,\"nobodyRegisteredThis\") }\n",

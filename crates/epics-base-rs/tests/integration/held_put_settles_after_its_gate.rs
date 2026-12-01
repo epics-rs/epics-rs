@@ -59,6 +59,9 @@ fn val(db: &PvDatabase, pv: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn a_held_refusal_is_reported_once_its_gate_drops() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = connected_ioc().await;
     let mut said = listen();
     said();

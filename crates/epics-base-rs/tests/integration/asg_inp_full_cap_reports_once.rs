@@ -15,6 +15,9 @@ use epics_base_rs::types::DbFieldType;
 
 #[epics_macros_rs::epics_test]
 async fn a_full_cap_on_an_asg_input_prints_ascas_exception_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = Arc::new(PvDatabase::new());
     db.add_record("CAPR", Box::new(AiRecord::new(0.0)))
         .await

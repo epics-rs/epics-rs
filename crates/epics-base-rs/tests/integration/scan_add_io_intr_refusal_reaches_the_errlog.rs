@@ -58,6 +58,9 @@ async fn ioc(db_text: &str) -> Arc<PvDatabase> {
 /// byte, and the demotion it announces.
 #[epics_macros_rs::epics_test]
 async fn a_record_with_no_dset_is_refused_through_recgbl_record_error() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"T:A\") { field(SCAN,\"I/O Intr\") }\n").await;
 
@@ -81,6 +84,9 @@ async fn a_record_with_no_dset_is_refused_through_recgbl_record_error() {
 /// order. softIoc R7.0.10 on the DB below prints A1, A2, B1, L1.
 #[epics_macros_rs::epics_test]
 async fn the_refusals_come_out_in_cs_record_type_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     ioc(r#"
 record(longin, "L1") { field(SCAN, "I/O Intr") }

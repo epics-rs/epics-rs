@@ -49,6 +49,9 @@ const C_PINS: &[(&str, &str, Option<&str>, u16)] = &[
 
 #[epics_macros_rs::epics_test]
 async fn dbpf_mbbi_val_1_without_states_prints_recglbrecorderror_1_illegal_choice_pv_mn() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())

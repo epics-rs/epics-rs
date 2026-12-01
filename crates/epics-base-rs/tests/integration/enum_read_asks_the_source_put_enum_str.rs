@@ -177,6 +177,9 @@ async fn a_source_without_put_enum_str_fails() {
 /// ```
 #[epics_macros_rs::epics_test]
 async fn a_refused_read_prints_cvt_st_es_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
     for (rtype, source, line) in [
         (

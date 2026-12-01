@@ -106,6 +106,9 @@ fn calc_of(db: &PvDatabase, pv: &str) -> String {
 /// The put path. Both records, the real PV name in both, and the put refused.
 #[epics_macros_rs::epics_test]
 async fn a_refused_calc_put_writes_both_of_cs_errlog_records() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"P:C\") { field(CALC,\"A+B\") }\n").await;
 
@@ -133,6 +136,9 @@ async fn a_refused_calc_put_writes_both_of_cs_errlog_records() {
 /// the assertion above passes on a hard-coded "P:C" too.
 #[epics_macros_rs::epics_test]
 async fn each_record_is_named_by_its_own_pv_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"A:ONE\") { field(CALC,\"A+B\") }\n\
                   record(calc, \"B:TWO\") { field(CALC,\"A+B\") }\n")
@@ -167,6 +173,9 @@ async fn each_record_is_named_by_its_own_pv_name() {
 /// unconditional and every test above would still pass.
 #[epics_macros_rs::epics_test]
 async fn a_calc_that_compiles_says_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"P:OK\") { field(CALC,\"A+B\") }\n").await;
 
@@ -191,6 +200,9 @@ async fn a_calc_that_compiles_says_nothing() {
 /// R7.0.10-146-g8f5015b66 prints both, in that order, for `CALC="A+"`.
 #[epics_macros_rs::epics_test]
 async fn a_bad_calc_from_the_db_file_reports_at_init_without_refusing_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::iocsh::IocShell;
 
     let mut sink = listen();
@@ -243,6 +255,9 @@ async fn the_refused_expression_stays_stored() {
 /// nothing to do.
 #[epics_macros_rs::epics_test]
 async fn an_emptied_calc_is_reported_like_any_other_failure() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc("record(calc, \"P:C\") { field(CALC,\"A+B\") }\n").await;
 
@@ -265,6 +280,9 @@ async fn an_emptied_calc_is_reported_like_any_other_failure() {
 /// OCLV -1.
 #[epics_macros_rs::epics_test]
 async fn calcout_init_reports_a_bad_calc_and_a_used_bad_ocal() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = IocBuilder::new()
         .boot_past_failed_loads()
@@ -602,6 +620,9 @@ async fn transform_cav_holds_each_clc_compile_status() {
 /// bytes, CAV 0, nothing on stderr.
 #[epics_macros_rs::epics_test]
 async fn transform_over_long_clc_put_compiles_its_first_119_bytes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::records::transform::TransformRecord;
     let mut sink = listen();
     let db = IocBuilder::new()

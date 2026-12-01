@@ -19,6 +19,9 @@ use epics_base_rs::server::records::ao::AoRecord;
 /// opened.
 #[epics_macros_rs::epics_test]
 async fn an_unopenable_destination_is_named_as_c() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let good = "# autosave-rs V1.0\nTEMP 1.0\n<END>\n";
     std::fs::write(dir.path().join("set.sav"), good).unwrap();

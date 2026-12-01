@@ -2033,10 +2033,7 @@ fn convert_param_array_to_iface(
         )),
         "asynInt16Array" => Some(EpicsValue::ShortArray(cast_vec!(i16))),
         "asynInt32Array" => Some(EpicsValue::LongArray(cast_vec!(i32))),
-        // i64 then down-cast to i32, matching result_to_value's asynInt64Array mapping.
-        "asynInt64Array" => Some(EpicsValue::LongArray(
-            cast_vec!(i64).into_iter().map(|x| x as i32).collect(),
-        )),
+        "asynInt64Array" => Some(EpicsValue::Int64Array(cast_vec!(i64))),
         "asynFloat32Array" => Some(EpicsValue::FloatArray(cast_vec!(f32))),
         "asynFloat64Array" => Some(EpicsValue::DoubleArray(cast_vec!(f64))),
         _ => None,
@@ -3072,17 +3069,14 @@ impl AsynDeviceSupport {
             // One copy each, straight into the shared buffer: cloning the
             // `Vec` first would copy it a second time on the way in.
             // The driver's read buffer becomes the record's: same element
-            // type shares it, a cast (i8 -> u8, i64 -> i32) copies once.
+            // type shares it, a cast (i8 -> u8) copies once.
             "asynInt8Array" => result
                 .int8_array
                 .as_ref()
                 .map(|v| EpicsValue::CharArray(v.iter().map(|&x| x as u8).collect())),
             "asynInt16Array" => result.int16_array.clone().map(EpicsValue::ShortArray),
             "asynInt32Array" => result.int32_array.clone().map(EpicsValue::LongArray),
-            "asynInt64Array" => result
-                .int64_array
-                .as_ref()
-                .map(|v| EpicsValue::LongArray(v.iter().map(|&x| x as i32).collect())),
+            "asynInt64Array" => result.int64_array.clone().map(EpicsValue::Int64Array),
             "asynFloat32Array" => result.float32_array.clone().map(EpicsValue::FloatArray),
             "asynFloat64Array" => result.float64_array.clone().map(EpicsValue::DoubleArray),
             _ => None,
@@ -7544,6 +7538,12 @@ mod tests {
         assert_eq!(
             convert_param_array_to_iface("asynInt8Array", &over),
             Some(EpicsValue::CharArray(vec![127].into())),
+        );
+
+        let i64arr = ParamValue::Int64Array(std::sync::Arc::from([1i64 << 40].as_slice()));
+        assert_eq!(
+            convert_param_array_to_iface("asynInt64Array", &i64arr),
+            Some(EpicsValue::Int64Array(vec![1 << 40].into())),
         );
 
         // Scalar interfaces are not array interfaces: returns None so the caller
@@ -12310,6 +12310,10 @@ mod tests {
             buf[0] = -1;
             Ok(3)
         }
+        fn read_int64_array(&mut self, _user: &AsynUser, buf: &mut [i64]) -> AsynResult<usize> {
+            buf[0] = 1 << 40;
+            Ok(3)
+        }
     }
 
     fn draw_port_adapter(iface: &str, param: ParamType) -> AsynDeviceSupport {
@@ -12317,7 +12321,10 @@ mod tests {
             "draw",
             1,
             PortFlags::default(),
-            InterfaceMask::INT8_ARRAY | InterfaceMask::INT32_ARRAY | InterfaceMask::DRV_USER,
+            InterfaceMask::INT8_ARRAY
+                | InterfaceMask::INT32_ARRAY
+                | InterfaceMask::INT64_ARRAY
+                | InterfaceMask::DRV_USER,
             InterfaceMask::NONE,
         );
         base.create_param("VAL", param).unwrap();
@@ -12375,6 +12382,23 @@ mod tests {
         assert_eq!(
             rec.val(),
             Some(EpicsValue::CharArray(vec![255, 2, 3].into()))
+        );
+    }
+
+    /// An asynInt64Array read lands in an INT64 waveform at full width.
+    #[test]
+    fn an_int64_array_read_keeps_values_beyond_i32() {
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+        let mut ads = draw_port_adapter("asynInt64Array", ParamType::Int64Array);
+        let mut rec = WaveformRecord::new(4, DbFieldType::Int64);
+        ads.init(&mut rec).unwrap();
+        rec.put_field("VAL", EpicsValue::Int64Array(vec![1, 2, 3].into()))
+            .unwrap();
+        ads.read(&mut rec).unwrap();
+        assert_eq!(
+            rec.val(),
+            Some(EpicsValue::Int64Array(vec![1 << 40, 2, 3].into()))
         );
     }
 

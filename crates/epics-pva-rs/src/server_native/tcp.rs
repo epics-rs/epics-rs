@@ -12685,6 +12685,76 @@ mod tests {
         matches!(cur.get_u8(), Ok(0x10))
     }
 
+    #[cfg(test)]
+    const PVX61_WAIT: Duration = Duration::from_secs(10);
+
+    /// Field-`a` of the marker a test posts after its expected frames, so a
+    /// surplus frame arrives ahead of the marker and is caught.
+    #[cfg(test)]
+    const PVX61_END: i32 = -1;
+
+    #[cfg(test)]
+    async fn pvx61_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + PVX61_WAIT;
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} never happened"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Field-`a` of the DATA frames ahead of the `PVX61_END` marker, which
+    /// `post_end` posts once `n` have arrived; a timeout returns what came.
+    #[cfg(test)]
+    async fn pvx61_take_data_a(
+        rx: &mut TestRx,
+        intro: &FieldDesc,
+        order: ByteOrder,
+        n: usize,
+        post_end: impl FnOnce(),
+    ) -> Vec<i32> {
+        let mut post_end = Some(post_end);
+        let mut out = Vec::new();
+        loop {
+            if out.len() >= n
+                && let Some(post_end) = post_end.take()
+            {
+                post_end();
+            }
+            let Ok(Some(buf)) = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv()).await
+            else {
+                return out;
+            };
+            match pvx61_decode_data_a(&buf, intro, order) {
+                Some(PVX61_END) => return out,
+                Some(a) => out.push(a),
+                None => {}
+            }
+        }
+    }
+
+    /// Field-`a` of the DATA frames up to FINISH, and whether FINISH came.
+    #[cfg(test)]
+    async fn pvx61_take_until_finish(
+        rx: &mut TestRx,
+        intro: &FieldDesc,
+        order: ByteOrder,
+    ) -> (Vec<i32>, bool) {
+        let mut out = Vec::new();
+        while let Ok(Some(buf)) = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv()).await
+        {
+            if pvx61_is_finish(&buf, order) {
+                return (out, true);
+            }
+            if let Some(a) = pvx61_decode_data_a(&buf, intro, order) {
+                out.push(a);
+            }
+        }
+        (out, false)
+    }
+
     /// INIT->START accrual + ordering. Posts B, C, D arriving in the
     /// INIT->START window are delivered in order (A(seed), B, C, D) at the
     /// first START. Pre-fix the subscriber spawned only at START, so the
@@ -12718,13 +12788,12 @@ mod tests {
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
 
-        // Let the subscriber task subscribe and capture the seed (0,0,0)
-        // BEFORE any post arrives.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        // The subscriber captures the seed (0,0,0) as it subscribes, so it
+        // must subscribe BEFORE any post arrives.
+        pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
         // Posts arrive while the monitor is Idle (INIT->START window).
         for i in 1..=3 {
             pusher.try_post(three_field_value(i, 0, 0));
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
         }
         epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
         // Invariant: an Idle monitor emits nothing before START.
@@ -12747,9 +12816,11 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0, 1, 2, 3],
@@ -12788,15 +12859,13 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
 
         // Five posts while Idle — the FIFO (seed + queueSize-1 tail) must
         // bound them to 2 total.
         for i in 1..=5 {
             pusher.try_post(three_field_value(i, 0, 0));
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(15)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -12811,9 +12880,11 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(
             seq.len(),
             2,
@@ -12835,7 +12906,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (3u32, 702u32);
         let intro = three_field_intro();
-        let (mut channels, _source, _pusher) = pvx61_channels(sid, &intro);
+        let (mut channels, _source, pusher) = pvx61_channels(sid, &intro);
         let (tx, mut rx) = test_srv_tx(64);
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
@@ -12856,7 +12927,6 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -12871,9 +12941,11 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 1, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0],
@@ -12909,10 +12981,9 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
 
         pusher.try_post(three_field_value(1, 0, 0));
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -12927,9 +12998,11 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0, 1],
@@ -12967,7 +13040,6 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         // First START drains the seed.
         pvx61_drive(
@@ -12983,8 +13055,10 @@ mod tests {
         )
         .await
         .expect("first MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
-        let seed = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seed = pvx61_take_data_a(&mut rx, &intro, order, 1, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(seed, vec![0], "first START delivers the seed; got {seed:?}");
 
         // STOP → Idle. Posts during the pause accrue.
@@ -13001,10 +13075,8 @@ mod tests {
         )
         .await
         .expect("MONITOR STOP ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
         for i in 1..=3 {
             pusher.try_post(three_field_value(i, 0, 0));
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
         }
         epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
         // Still Idle — nothing emitted during the pause.
@@ -13027,9 +13099,11 @@ mod tests {
         )
         .await
         .expect("second MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 3, || {
+            pusher.try_post(three_field_value(PVX61_END, 0, 0));
+        })
+        .await;
         assert_eq!(
             seq,
             vec![1, 2, 3],
@@ -13089,9 +13163,9 @@ mod tests {
         .await
         .expect("MONITOR DESTROY ok");
 
-        let fin = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), mon_fin_rx.recv())
+        let fin = epics_base_rs::runtime::task::timeout(PVX61_WAIT, mon_fin_rx.recv())
             .await
-            .expect("teardown fires within 2s")
+            .expect("teardown fires")
             .expect("MonitorFinished");
         assert_eq!(fin.ioid, ioid, "the torn-down op is the DESTROYed one");
         assert!(
@@ -13135,9 +13209,9 @@ mod tests {
         // Connection torn down before any START.
         drop(channels);
 
-        let fin = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), mon_fin_rx.recv())
+        let fin = epics_base_rs::runtime::task::timeout(PVX61_WAIT, mon_fin_rx.recv())
             .await
-            .expect("teardown fires within 2s")
+            .expect("teardown fires")
             .expect("MonitorFinished");
         assert_eq!(fin.ioid, ioid, "the never-started op is torn down on drop");
     }
@@ -13175,14 +13249,12 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
 
         // Posts arrive while the monitor is Idle (INIT->START window).
         for i in 1..=3 {
             pusher.try_post(three_field_value(i, 0, 0));
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
 
         // The PV closes while the monitor is STILL Idle (never STARTed): the
         // subscriber's source channel ends but no START has arrived.
@@ -13212,23 +13284,9 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        // Classify every drained frame in order: DATA field-`a` values, and
-        // whether the terminal FINISH followed the whole backlog.
-        let mut data = Vec::new();
-        let mut saw_finish = false;
-        let mut finish_after_all_data = true;
-        while let Ok(buf) = rx.try_recv() {
-            if let Some(a) = pvx61_decode_data_a(&buf, &intro, order) {
-                if saw_finish {
-                    finish_after_all_data = false; // DATA after FINISH — wrong order
-                }
-                data.push(a);
-            } else if pvx61_is_finish(&buf, order) {
-                saw_finish = true;
-            }
-        }
+        let (data, saw_finish) = pvx61_take_until_finish(&mut rx, &intro, order).await;
+        let after_finish = pvx61_drain_data_a(&mut rx, &intro, order);
         assert_eq!(
             data,
             vec![0, 1, 2, 3],
@@ -13241,8 +13299,9 @@ mod tests {
              closed and the monitor reaches Executing"
         );
         assert!(
-            finish_after_all_data,
-            "FINISH must arrive AFTER the whole backlog, not interleaved"
+            after_finish.is_empty(),
+            "FINISH must arrive AFTER the whole backlog, not interleaved; \
+             DATA after it: {after_finish:?}"
         );
     }
 
@@ -13374,14 +13433,12 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         for i in 1..=3 {
             raw_tx
                 .send(pvx61_raw_event(i, order))
                 .await
                 .expect("raw event queued");
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
         }
         epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
         assert!(
@@ -13402,9 +13459,13 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
+            raw_tx
+                .try_send(pvx61_raw_event(PVX61_END, order))
+                .expect("end marker queued");
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0, 1, 2, 3],
@@ -13442,16 +13503,13 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         for i in 1..=5 {
             raw_tx
                 .send(pvx61_raw_event(i, order))
                 .await
                 .expect("raw event queued");
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(15)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
@@ -13466,9 +13524,13 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(250)).await;
 
-        let seq = pvx61_drain_data_a(&mut rx, &intro, order);
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
+            raw_tx
+                .try_send(pvx61_raw_event(PVX61_END, order))
+                .expect("end marker queued");
+        })
+        .await;
         assert_eq!(
             seq.len(),
             2,
@@ -13520,26 +13582,28 @@ mod tests {
             .expect(what);
             if what == "MONITOR INIT" {
                 let _ = rx.recv().await.expect("INIT introspection reply");
+                raw_tx
+                    .send(pvx61_raw_event(1, order))
+                    .await
+                    .expect("raw event queued");
             }
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
-        for i in 1..=6 {
+        // The seed and post 1 leave in one pass, so the seed in the slot
+        // means post 1's send is blocked behind it until the test reads.
+        pvx61_until("the seed is queued", || rx.len() == 1).await;
+        for i in 2..=6 {
             raw_tx
                 .send(pvx61_raw_event(i, order))
                 .await
                 .expect("raw event queued");
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(15)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
-        let mut seq = Vec::new();
-        while let Ok(Some(buf)) =
-            epics_base_rs::runtime::task::timeout(Duration::from_millis(300), rx.recv()).await
-        {
-            if let Some(a) = pvx61_decode_data_a(&buf, &intro, order) {
-                seq.push(a);
-            }
-        }
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
+            raw_tx
+                .try_send(pvx61_raw_event(PVX61_END, order))
+                .expect("end marker queued");
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0, 1, 2, 6],
@@ -13632,6 +13696,9 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
+        post.send(three_field_value(1, 0, 0))
+            .await
+            .expect("update queued");
         pvx61_drive(
             &pvx61_ctrl_frame(sid, ioid, 0x44, order),
             &tx,
@@ -13645,23 +13712,18 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
-        for i in 1..=6 {
+        pvx61_until("the seed is queued", || rx.len() == 1).await;
+        for i in 2..=6 {
             post.send(three_field_value(i, 0, 0))
                 .await
                 .expect("update queued");
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(15)).await;
         }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
 
-        let mut seq = Vec::new();
-        while let Ok(Some(buf)) =
-            epics_base_rs::runtime::task::timeout(Duration::from_millis(300), rx.recv()).await
-        {
-            if let Some(a) = pvx61_decode_data_a(&buf, &intro, order) {
-                seq.push(a);
-            }
-        }
+        let seq = pvx61_take_data_a(&mut rx, &intro, order, 4, || {
+            post.try_send(three_field_value(PVX61_END, 0, 0))
+                .expect("end marker queued");
+        })
+        .await;
         assert_eq!(
             seq,
             vec![0, 1, 2, 6],
@@ -13738,7 +13800,11 @@ mod tests {
             .expect("MONITOR op ok");
         }
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("the seed takes the credit")
+            .expect("reply channel open");
+        assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
         for i in 1..=2 {
             post.send(three_field_value(i, 0, 0))
                 .await
@@ -13747,10 +13813,9 @@ mod tests {
         drop(post);
         epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
         let before = pvx61_drain_data_a(&mut rx, &intro, order);
-        assert_eq!(
-            before,
-            vec![0],
-            "a finished monitor with an empty window waits for credit"
+        assert!(
+            before.is_empty(),
+            "a finished monitor with an empty window waits for credit; got {before:?}"
         );
 
         pvx61_drive(
@@ -13766,19 +13831,8 @@ mod tests {
         )
         .await
         .expect("MONITOR ACK ok");
-        let mut data = Vec::new();
-        let mut finished = false;
-        while let Ok(Some(buf)) =
-            epics_base_rs::runtime::task::timeout(Duration::from_millis(300), rx.recv()).await
-        {
-            if let Some(a) = pvx61_decode_data_a(&buf, &intro, order) {
-                data.push(a);
-            } else if pvx61_is_finish(&buf, order) {
-                finished = true;
-            }
-        }
         assert_eq!(
-            (data, finished),
+            pvx61_take_until_finish(&mut rx, &intro, order).await,
             (vec![1, 2], true),
             "one ACK starts the reply; the rest and FINISH follow without credit"
         );
@@ -13848,14 +13902,17 @@ mod tests {
             .expect("MONITOR op ok");
         }
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
-        assert_eq!(pvx61_drain_data_a(&mut rx, &intro, order), vec![0]);
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("the seed takes the credit")
+            .expect("reply channel open");
+        assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
 
         *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
         post.send(three_field_value(1, 0, 0))
             .await
             .expect("update queued");
-        let buf = epics_base_rs::runtime::task::timeout(Duration::from_millis(500), rx.recv())
+        let buf = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
             .await
             .expect("the ACK in the window wakes the parked monitor")
             .expect("reply channel open");
@@ -13934,19 +13991,15 @@ mod tests {
             .expect("MONITOR op ok");
         }
         let _ = rx.recv().await.expect("INIT introspection reply");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
+            .await
+            .expect("the seed takes the credit")
+            .expect("reply channel open");
+        assert_eq!(pvx61_decode_data_a(&seed, &intro, order), Some(0));
         drop(post);
         epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
-        let mut before = Vec::new();
-        while let Ok(buf) = rx.try_recv() {
-            before.push((
-                pvx61_decode_data_a(&buf, &intro, order),
-                pvx61_is_finish(&buf, order),
-            ));
-        }
-        assert_eq!(
-            before,
-            vec![(Some(0), false)],
+        assert!(
+            rx.try_recv().is_err(),
             "the seed only: the FINISH waits for the ACK"
         );
 
@@ -13963,7 +14016,7 @@ mod tests {
         )
         .await
         .expect("MONITOR ACK ok");
-        let buf = epics_base_rs::runtime::task::timeout(Duration::from_millis(500), rx.recv())
+        let buf = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
             .await
             .expect("FINISH after the ACK")
             .expect("reply channel open");
@@ -14037,12 +14090,13 @@ mod tests {
         let gate = AccessGate::required_with_version(cell.clone(), resolver, version.clone());
 
         let (_raw_tx, raw_rx) = mpsc::channel::<crate::server_native::RawMonitorEvent>(64);
-        let source: DynSource = Arc::new(FlipRawSeedSource {
+        let flip = Arc::new(FlipRawSeedSource {
             intro: intro.clone(),
             seed: three_field_value(0, 0, 0),
             raw_rx: std::sync::Mutex::new(Some(raw_rx.into())),
             gate,
         });
+        let source: DynSource = flip.clone();
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -14076,8 +14130,12 @@ mod tests {
         .await
         .expect("MONITOR INIT ok");
         let _ = rx.recv().await.expect("INIT introspection reply");
-        // Let the raw subscriber capture the seed under the permissive gate.
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(150)).await;
+        // The raw subscriber checks access before it takes the stream, so a
+        // taken stream means it subscribed under the permissive gate.
+        pvx61_until("the monitor subscribes", || {
+            flip.raw_rx.lock().unwrap().is_none()
+        })
+        .await;
 
         // ACL reload during the idle window: READ is revoked, version bumped.
         let deny = parse_acf(
@@ -14089,7 +14147,6 @@ mod tests {
         .expect("acf");
         cell.store(Some(std::sync::Arc::new(deny)));
         version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
 
         // START: the raw seed emit rechecks ACL, sees the deny, and emits
         // FINISH instead of the seed DATA frame.
@@ -14106,17 +14163,8 @@ mod tests {
         )
         .await
         .expect("MONITOR START ok");
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
 
-        let mut data = Vec::new();
-        let mut saw_finish = false;
-        while let Ok(buf) = rx.try_recv() {
-            if let Some(a) = pvx61_decode_data_a(&buf, &intro, order) {
-                data.push(a);
-            } else if pvx61_is_finish(&buf, order) {
-                saw_finish = true;
-            }
-        }
+        let (data, saw_finish) = pvx61_take_until_finish(&mut rx, &intro, order).await;
         assert!(
             data.is_empty(),
             "the raw seed must be suppressed once READ is revoked mid-window; \
@@ -14244,9 +14292,9 @@ mod tests {
 
         // The subscribe is denied AT INIT: the subscriber task returns
         // immediately, firing its terminal MonitorFinished.
-        let fin = epics_base_rs::runtime::task::timeout(Duration::from_secs(2), mon_fin_rx.recv())
+        let fin = epics_base_rs::runtime::task::timeout(PVX61_WAIT, mon_fin_rx.recv())
             .await
-            .expect("ACL deny tears the subscriber down at INIT within 2s")
+            .expect("ACL deny tears the subscriber down at INIT")
             .expect("MonitorFinished");
         assert_eq!(fin.ioid, ioid, "the denied op tore down at INIT");
 
@@ -14282,7 +14330,7 @@ mod tests {
         let order = ByteOrder::Little;
         let (sid, ioid) = (2u32, 713u32);
         let intro = three_field_intro();
-        let (mut channels, _source, _pusher) = pvx61_channels(sid, &intro);
+        let (mut channels, _source, pusher) = pvx61_channels(sid, &intro);
         let (tx, mut rx) = test_srv_tx(64);
         let config = PvaServerConfig::default();
         let mut encode_cache = crate::pvdata::encode::EncodeTypeCache::new();
@@ -14313,6 +14361,7 @@ mod tests {
         ];
         for (i, frame) in frames.iter().enumerate() {
             if i == 2 {
+                pvx61_until("the monitor subscribes", || pusher.subscriber_count() == 1).await;
                 epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
                 assert!(
                     rx.try_recv().is_err(),
@@ -14336,7 +14385,7 @@ mod tests {
                 let _ = rx.recv().await.expect("INIT introspection reply");
             }
         }
-        let seed = epics_base_rs::runtime::task::timeout(Duration::from_millis(500), rx.recv())
+        let seed = epics_base_rs::runtime::task::timeout(PVX61_WAIT, rx.recv())
             .await
             .expect("the ACK wakes the parked subscriber")
             .expect("writer open");
@@ -15906,7 +15955,7 @@ mod tests {
 
         // Now drop the OpState (simulating DESTROY); the subscriber must end.
         drop(channels);
-        let outcome = epics_base_rs::runtime::task::timeout(Duration::from_millis(500), ended)
+        let outcome = epics_base_rs::runtime::task::timeout(PVX61_WAIT, ended)
             .await
             .expect("an ended subscriber is dropped quickly");
         assert!(
@@ -20450,13 +20499,13 @@ mod tests {
         let ctl = MonitorStartControl::new(src.clone(), "dut".into(), bfr12_anon_ctx(), exec_tx);
 
         async fn wait_len(log: &Arc<parking_lot::Mutex<Vec<bool>>>, n: usize) {
-            for _ in 0..200 {
-                if log.lock().len() >= n {
-                    return;
+            let deadline = std::time::Instant::now() + PVX61_WAIT;
+            while log.lock().len() < n {
+                if std::time::Instant::now() >= deadline {
+                    panic!("gate log never reached {n} entries: {:?}", log.lock());
                 }
                 epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
             }
-            panic!("gate log never reached {n} entries: {:?}", log.lock());
         }
 
         // Initial: the driver applies the watch's starting state (Idle =

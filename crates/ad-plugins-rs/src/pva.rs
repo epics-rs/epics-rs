@@ -22,8 +22,8 @@ use asyn_rs::trace::TraceMask;
 use parking_lot::Mutex;
 
 use epics_pva_rs::nt::nd_array::{
-    NdAlarm, NdArrayBuffer, NdAttribute, NdCodec, NdDimension, NdTimeStamp, NtNdArray,
-    nt_nd_array_desc, nt_nd_array_value,
+    NdAlarm, NdArrayBuffer, NdAttribute, NdCodec, NdDimension, NdDisplay, NdTimeStamp, NtNdArray,
+    NtNdArrayLayout,
 };
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pvdata::encode::default_value_for;
@@ -57,6 +57,16 @@ enum Marking {
     FromArray(BitSet),
 }
 
+impl Marking {
+    /// NDPluginPva builds on normativeTypesCPP, NDPluginPvxs on pvxs.
+    fn layout(&self) -> NtNdArrayLayout {
+        match self {
+            Self::Whole => NtNdArrayLayout::NormativeTypes,
+            Self::FromArray(_) => NtNdArrayLayout::Pvxs,
+        }
+    }
+}
+
 /// PVA plugin processor: captures the latest NDArray, converts it to an
 /// NTNDArray [`PvField`], and posts it to its [`SharedPV`], which the IOC
 /// adds to the PVA server's `__builtin` store as NDPluginPvxs does
@@ -76,11 +86,11 @@ impl PvaProcessor {
     /// `NDPluginPvxs` serves the same NTNDArray under its own PluginType
     /// (NDPluginPvxs.cpp:139).
     pub fn with_plugin_type(pv_name: String, plugin_type: &'static str) -> Self {
-        // Opened on an empty NTNDArray, as C's `NTNDArray{}.build().create()`
-        // (NDPluginPvxs.cpp:41-52).
         let pv = SharedPV::build_readonly();
-        let desc = nt_nd_array_desc();
         let marking = if plugin_type == "NDPluginPvxs" {
+            // Opened on an empty NTNDArray, as C's `NTNDArray{}.build().create()`
+            // (NDPluginPvxs.cpp:41-52).
+            let desc = NtNdArrayLayout::Pvxs.desc();
             let mut marks = BitSet::new();
             for path in FROM_ARRAY {
                 marks.set(desc.bit_for_path(path).expect("an NTNDArray field"));
@@ -89,6 +99,8 @@ impl PvaProcessor {
                 .expect("an empty NTNDArray fits its descriptor");
             Marking::FromArray(marks)
         } else {
+            // NDPluginPva.cpp:49-50.
+            let desc = NtNdArrayLayout::NormativeTypes.desc();
             let empty = default_value_for(&desc);
             pv.open(desc, empty)
                 .expect("an empty NTNDArray fits its descriptor");
@@ -135,7 +147,7 @@ impl NDPluginProcess for PvaProcessor {
                 ..ProcessResult::forward(array, vec![])
             };
         }
-        let payload = ndarray_to_pv_field(array);
+        let payload = ndarray_to_pv_field(array, self.marking.layout());
 
         // A frame that does not fit the NTNDArray descriptor keeps the last
         // good value and reaches no monitor (pvxs `SharedPV::post`).
@@ -188,7 +200,7 @@ impl NDPluginProcess for PvaProcessor {
 // NDArray → PvField conversion
 // ---------------------------------------------------------------------------
 
-fn ndarray_to_pv_field(array: &Arc<NDArray>) -> PvField {
+fn ndarray_to_pv_field(array: &Arc<NDArray>, layout: NtNdArrayLayout) -> PvField {
     // C ADCore's NTNDArray converter (ntndArrayConverter.cpp:396-453) applies a
     // uniform rule to compressed and uncompressed arrays: `uncompressedSize` is
     // always the ORIGINAL byte count (NDArrayInfo::totalBytes = nElements *
@@ -295,8 +307,11 @@ fn ndarray_to_pv_field(array: &Arc<NDArray>) -> PvField {
             message: "NO_ALARM".into(),
         },
         time_stamp,
+        // `fromArray` never writes these (ntndArrayConverter.cpp:221-233).
+        descriptor: String::new(),
+        display: NdDisplay::default(),
     };
-    nt_nd_array_value(&nt)
+    layout.value(&nt)
 }
 
 /// The frame itself, published as the owner of its pixel slice. C wraps
@@ -471,7 +486,7 @@ mod tests {
             }
         }
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         match &payload {
             PvField::Structure(s) => {
                 assert_eq!(s.struct_id, "epics:nt/NTNDArray:1.0");
@@ -496,7 +511,7 @@ mod tests {
         };
         let frame_ptr = pixels.as_ptr();
 
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         assert_eq!(Arc::strong_count(&arr), 2, "the payload holds the frame");
         let PvField::Structure(s) = &payload else {
             panic!("expected structure");
@@ -521,7 +536,7 @@ mod tests {
         let arr = Arc::new(crate::codec::compress_lz4(&arr).unwrap());
         let frame_ptr = arr.data().as_u8_slice().as_ptr();
 
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure");
         };
@@ -545,7 +560,7 @@ mod tests {
         let arr = NDArray::new(vec![dim], NDDataType::UInt8);
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -590,7 +605,7 @@ mod tests {
         );
 
         let compressed = Arc::new(compressed);
-        let payload = ndarray_to_pv_field(&compressed);
+        let payload = ndarray_to_pv_field(&compressed, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -677,7 +692,7 @@ mod tests {
         assert!(arr.codec.is_none());
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -734,7 +749,7 @@ mod tests {
         );
 
         let compressed = Arc::new(compressed);
-        let payload = ndarray_to_pv_field(&compressed);
+        let payload = ndarray_to_pv_field(&compressed, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -850,7 +865,7 @@ mod tests {
         assert_eq!(served_marks(proc.pv()), None);
     }
 
-    /// A real NDArray frame must fit the `nt_nd_array_desc()` the PV is
+    /// A real NDArray frame must fit the NTNDArray descriptor the PV is
     /// opened with, or every frame is refused and the PV keeps serving the
     /// empty NTNDArray it opened on.
     #[test]
@@ -1045,7 +1060,7 @@ mod tests {
         ));
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -1102,7 +1117,7 @@ mod tests {
         ));
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::Pvxs);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -1194,7 +1209,7 @@ mod tests {
         ));
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
@@ -1256,7 +1271,7 @@ mod tests {
         arr.timestamp.nsec = 42;
 
         let arr = Arc::new(arr);
-        let payload = ndarray_to_pv_field(&arr);
+        let payload = ndarray_to_pv_field(&arr, NtNdArrayLayout::NormativeTypes);
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };

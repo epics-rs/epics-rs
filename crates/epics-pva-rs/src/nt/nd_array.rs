@@ -1,10 +1,10 @@
 //! `epics:nt/NTNDArray:1.0` — areaDetector image PV.
 //!
-//! Mirrors the layout from pvxs `nt.h::NTNDArray` and the C++ areaDetector
-//! `NDPluginPva` plugin. Produces both a [`FieldDesc`] introspection and a
+//! areaDetector serves two shapes of this type, one per C++ builder; see
+//! [`NtNdArrayLayout`]. Produces both a [`FieldDesc`] introspection and a
 //! [`PvField`] value composed entirely of native types.
 //!
-//! Structure:
+//! pvxs structure ([`NtNdArrayLayout::Pvxs`]):
 //!
 //! ```text
 //! epics:nt/NTNDArray:1.0
@@ -42,10 +42,32 @@
 //!     int      sourceType
 //!     string   source
 //! ```
+//!
+//! normativeTypesCPP structure ([`NtNdArrayLayout::NormativeTypes`]):
+//!
+//! ```text
+//! epics:nt/NTNDArray:1.0
+//!   union value           // same 11 arms as above
+//!   codec_t codec
+//!   long compressedSize
+//!   long uncompressedSize
+//!   dimension_t[] dimension
+//!   int uniqueId
+//!   time_t dataTimeStamp
+//!   epics:nt/NTAttribute:1.0[] attribute
+//!     string name
+//!     any    value
+//!     string descriptor
+//!     int    sourceType
+//!     string source
+//!   string descriptor
+//!   alarm_t alarm
+//!   time_t timeStamp
+//!   display_t display
+//!     double limitLow, limitHigh
+//!     string description, format, units
+//! ```
 
-// the module-doc layout block above is kept in sync with
-// nt_nd_array_desc()/pvxs nt.cpp:196-251 — it had drifted to a stale
-// pre-fix shape (trailing descriptor+display, 5-field attribute).
 use crate::pvdata::{
     FieldDesc, PvArray, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray,
     VariantValue,
@@ -230,9 +252,8 @@ pub struct NdAttribute {
     /// schema rather than scalars only. Use [`NdAttribute::scalar`] for
     /// the common scalar case.
     pub value: VariantValue,
-    /// Per pvxs `nt.cpp:240` NTAttribute element layout includes
-    /// a `tags` StringArray between `value` and `descriptor`. Empty
-    /// by default; expose to users that need to populate it.
+    /// `tags`, `alarm` and `time_stamp` exist only in the
+    /// [`NtNdArrayLayout::Pvxs`] attribute (`nt.cpp:238-247`).
     pub tags: Vec<String>,
     pub descriptor: String,
     pub alarm: NdAlarm,
@@ -295,26 +316,271 @@ pub struct NdCodec {
     pub parameters: Option<VariantValue>,
 }
 
-/// Field order mirrors pvxs `nt.cpp:196-251` `NTNDArray::build()` so the
-/// wire descriptor produced by [`nt_nd_array_desc`] is byte-identical to
-/// what pvxs's `NTNDArray::build()` emits. Pre-fix Rust had `descriptor`
-/// and `display` trailing fields absent from the pvxs schema, and the
-/// remaining fields were reordered, so a strict NTNDArray-aware pvxs
-/// consumer (e.g. an areaDetector plugin doing
-/// `value["uniqueId"].as<int32_t>()`) got a different field position
-/// from what its `nt::NTNDArray::create()` expects.
+/// pvData `standardField->display()` (`StandardField.cpp:63-69`).
+#[derive(Debug, Clone, Default)]
+pub struct NdDisplay {
+    pub limit_low: f64,
+    pub limit_high: f64,
+    pub description: String,
+    pub format: String,
+    pub units: String,
+}
+
+/// Every member either layout serves; [`NtNdArrayLayout`] picks which and in
+/// what order.
 #[derive(Debug, Clone)]
 pub struct NtNdArray {
     pub value: NdArrayBuffer,
     pub codec: NdCodec,
     pub compressed_size: i64,
     pub uncompressed_size: i64,
+    pub dimension: Vec<NdDimension>,
     pub unique_id: i32,
     pub data_time_stamp: NdTimeStamp,
+    pub attribute: Vec<NdAttribute>,
+    /// `descriptor` and `display` exist only in
+    /// [`NtNdArrayLayout::NormativeTypes`].
+    pub descriptor: String,
     pub alarm: NdAlarm,
     pub time_stamp: NdTimeStamp,
-    pub dimension: Vec<NdDimension>,
-    pub attribute: Vec<NdAttribute>,
+    pub display: NdDisplay,
+}
+
+/// The C++ builder whose NTNDArray shape is served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NtNdArrayLayout {
+    /// pvxs `nt::NTNDArray{}.build()` (`nt.cpp:196-251`), which NDPluginPvxs
+    /// serves.
+    Pvxs,
+    /// normativeTypesCPP `NTNDArray::createBuilder()` with `addDescriptor()`,
+    /// `addTimeStamp()`, `addAlarm()` and `addDisplay()`
+    /// (`ntndarray.cpp:31-130`; attribute `ntndarrayAttribute.cpp`), which
+    /// NDPluginPva serves (`NDPluginPva.cpp:49-50`).
+    NormativeTypes,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Member {
+    Value,
+    Codec,
+    CompressedSize,
+    UncompressedSize,
+    Dimension,
+    UniqueId,
+    DataTimeStamp,
+    Attribute,
+    Descriptor,
+    Alarm,
+    TimeStamp,
+    Display,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AttrMember {
+    Name,
+    Value,
+    Tags,
+    Descriptor,
+    Alarm,
+    TimeStamp,
+    SourceType,
+    Source,
+}
+
+impl NtNdArrayLayout {
+    fn members(self) -> &'static [Member] {
+        use Member::*;
+        match self {
+            Self::Pvxs => &[
+                Value,
+                Codec,
+                CompressedSize,
+                UncompressedSize,
+                UniqueId,
+                DataTimeStamp,
+                Alarm,
+                TimeStamp,
+                Dimension,
+                Attribute,
+            ],
+            Self::NormativeTypes => &[
+                Value,
+                Codec,
+                CompressedSize,
+                UncompressedSize,
+                Dimension,
+                UniqueId,
+                DataTimeStamp,
+                Attribute,
+                Descriptor,
+                Alarm,
+                TimeStamp,
+                Display,
+            ],
+        }
+    }
+
+    fn attribute_members(self) -> &'static [AttrMember] {
+        use AttrMember::*;
+        match self {
+            Self::Pvxs => &[
+                Name, Value, Tags, Descriptor, Alarm, TimeStamp, SourceType, Source,
+            ],
+            Self::NormativeTypes => &[Name, Value, Descriptor, SourceType, Source],
+        }
+    }
+
+    pub fn desc(self) -> FieldDesc {
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTNDArray:1.0".into(),
+            fields: self
+                .members()
+                .iter()
+                .map(|m| (m.name().into(), m.desc(self)))
+                .collect::<Vec<_>>()
+                .into(),
+        }
+    }
+
+    /// `nt` shaped according to [`Self::desc`].
+    pub fn value(self, nt: &NtNdArray) -> PvField {
+        let mut s = PvStructure::new("epics:nt/NTNDArray:1.0");
+        for m in self.members() {
+            s.fields.push((m.name().into(), m.value(self, nt)));
+        }
+        PvField::Structure(s)
+    }
+
+    fn attribute_desc(self) -> FieldDesc {
+        FieldDesc::StructureArray {
+            struct_id: "epics:nt/NTAttribute:1.0".into(),
+            fields: self
+                .attribute_members()
+                .iter()
+                .map(|m| (m.name().into(), m.desc()))
+                .collect::<Vec<_>>()
+                .into(),
+        }
+    }
+
+    fn attribute_value(self, attrs: &[NdAttribute]) -> PvField {
+        PvField::StructureArray(
+            attrs
+                .iter()
+                .map(|a| {
+                    let mut s = PvStructure::new("epics:nt/NTAttribute:1.0");
+                    for m in self.attribute_members() {
+                        s.fields.push((m.name().into(), m.value(a)));
+                    }
+                    Some(s)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Member {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Value => "value",
+            Self::Codec => "codec",
+            Self::CompressedSize => "compressedSize",
+            Self::UncompressedSize => "uncompressedSize",
+            Self::Dimension => "dimension",
+            Self::UniqueId => "uniqueId",
+            Self::DataTimeStamp => "dataTimeStamp",
+            Self::Attribute => "attribute",
+            Self::Descriptor => "descriptor",
+            Self::Alarm => "alarm",
+            Self::TimeStamp => "timeStamp",
+            Self::Display => "display",
+        }
+    }
+
+    fn desc(self, layout: NtNdArrayLayout) -> FieldDesc {
+        match self {
+            Self::Value => value_union_desc(),
+            Self::Codec => codec_desc(),
+            Self::CompressedSize | Self::UncompressedSize => FieldDesc::Scalar(ScalarType::Long),
+            Self::Dimension => dimension_desc(),
+            Self::UniqueId => FieldDesc::Scalar(ScalarType::Int),
+            Self::DataTimeStamp | Self::TimeStamp => time_t_desc(),
+            Self::Attribute => layout.attribute_desc(),
+            Self::Descriptor => FieldDesc::Scalar(ScalarType::String),
+            Self::Alarm => alarm_desc(),
+            Self::Display => display_desc(),
+        }
+    }
+
+    fn value(self, layout: NtNdArrayLayout, nt: &NtNdArray) -> PvField {
+        match self {
+            // `to_scalar_array` shares the `PvArray` buffer, so building the
+            // union costs one reference count bump, not a frame copy.
+            Self::Value => PvField::Union {
+                selector: nt.value.selector(),
+                variant_name: nt.value.variant_name().to_string(),
+                value: Box::new(nt.value.to_scalar_array()),
+            },
+            Self::Codec => codec_value(&nt.codec),
+            Self::CompressedSize => PvField::Scalar(ScalarValue::Long(nt.compressed_size)),
+            Self::UncompressedSize => PvField::Scalar(ScalarValue::Long(nt.uncompressed_size)),
+            Self::Dimension => dimension_value(&nt.dimension),
+            Self::UniqueId => PvField::Scalar(ScalarValue::Int(nt.unique_id)),
+            Self::DataTimeStamp => time_t_value(&nt.data_time_stamp),
+            Self::Attribute => layout.attribute_value(&nt.attribute),
+            Self::Descriptor => PvField::Scalar(ScalarValue::String(nt.descriptor.clone().into())),
+            Self::Alarm => alarm_value(&nt.alarm),
+            Self::TimeStamp => time_t_value(&nt.time_stamp),
+            Self::Display => display_value(&nt.display),
+        }
+    }
+}
+
+impl AttrMember {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Value => "value",
+            Self::Tags => "tags",
+            Self::Descriptor => "descriptor",
+            Self::Alarm => "alarm",
+            Self::TimeStamp => "timeStamp",
+            Self::SourceType => "sourceType",
+            Self::Source => "source",
+        }
+    }
+
+    fn desc(self) -> FieldDesc {
+        match self {
+            Self::Name | Self::Descriptor | Self::Source => FieldDesc::Scalar(ScalarType::String),
+            Self::Value => FieldDesc::Variant,
+            Self::Tags => FieldDesc::ScalarArray(ScalarType::String),
+            Self::Alarm => alarm_desc(),
+            Self::TimeStamp => time_t_desc(),
+            Self::SourceType => FieldDesc::Scalar(ScalarType::Int),
+        }
+    }
+
+    fn value(self, a: &NdAttribute) -> PvField {
+        let string = |s: &String| PvField::Scalar(ScalarValue::String(s.clone().into()));
+        match self {
+            Self::Name => string(&a.name),
+            // The `any` slot carries the caller's variant verbatim, so a
+            // scalar-array, structure, union, or null value reaches the wire.
+            Self::Value => PvField::Variant(Box::new(a.value.clone())),
+            Self::Tags => PvField::ScalarArray(
+                a.tags
+                    .iter()
+                    .map(|t| ScalarValue::String(t.clone().into()))
+                    .collect(),
+            ),
+            Self::Descriptor => string(&a.descriptor),
+            Self::Alarm => alarm_value(&a.alarm),
+            Self::TimeStamp => time_t_value(&a.time_stamp),
+            Self::SourceType => PvField::Scalar(ScalarValue::Int(a.source_type)),
+            Self::Source => string(&a.source),
+        }
+    }
 }
 
 // ── Descriptors ─────────────────────────────────────────────────────────
@@ -363,20 +629,15 @@ fn dimension_desc() -> FieldDesc {
     }
 }
 
-fn attribute_desc() -> FieldDesc {
-    // pvxs `nt.cpp:238-247` field order. Pre-fix Rust omitted
-    // `tags`, `alarm`, `timeStamp`.
-    FieldDesc::StructureArray {
-        struct_id: "epics:nt/NTAttribute:1.0".into(),
+fn display_desc() -> FieldDesc {
+    FieldDesc::Structure {
+        struct_id: "display_t".into(),
         fields: vec![
-            ("name".into(), FieldDesc::Scalar(ScalarType::String)),
-            ("value".into(), FieldDesc::Variant),
-            ("tags".into(), FieldDesc::ScalarArray(ScalarType::String)),
-            ("descriptor".into(), FieldDesc::Scalar(ScalarType::String)),
-            ("alarm".into(), alarm_desc()),
-            ("timeStamp".into(), time_t_desc()),
-            ("sourceType".into(), FieldDesc::Scalar(ScalarType::Int)),
-            ("source".into(), FieldDesc::Scalar(ScalarType::String)),
+            ("limitLow".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ("limitHigh".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ("description".into(), FieldDesc::Scalar(ScalarType::String)),
+            ("format".into(), FieldDesc::Scalar(ScalarType::String)),
+            ("units".into(), FieldDesc::Scalar(ScalarType::String)),
         ]
         .into(),
     }
@@ -440,27 +701,9 @@ pub fn value_union_desc() -> FieldDesc {
     }
 }
 
+/// [`NtNdArrayLayout::Pvxs`]'s descriptor.
 pub fn nt_nd_array_desc() -> FieldDesc {
-    // Field order mirrors pvxs `nt.cpp:196-251` (`NTNDArray::build`).
-    FieldDesc::Structure {
-        struct_id: "epics:nt/NTNDArray:1.0".into(),
-        fields: vec![
-            ("value".into(), value_union_desc()),
-            ("codec".into(), codec_desc()),
-            ("compressedSize".into(), FieldDesc::Scalar(ScalarType::Long)),
-            (
-                "uncompressedSize".into(),
-                FieldDesc::Scalar(ScalarType::Long),
-            ),
-            ("uniqueId".into(), FieldDesc::Scalar(ScalarType::Int)),
-            ("dataTimeStamp".into(), time_t_desc()),
-            ("alarm".into(), alarm_desc()),
-            ("timeStamp".into(), time_t_desc()),
-            ("dimension".into(), dimension_desc()),
-            ("attribute".into(), attribute_desc()),
-        ]
-        .into(),
-    }
+    NtNdArrayLayout::Pvxs.desc()
 }
 
 // ── Value builders ──────────────────────────────────────────────────────
@@ -526,50 +769,27 @@ fn dimension_value(dims: &[NdDimension]) -> PvField {
     )
 }
 
-fn attribute_value(attrs: &[NdAttribute]) -> PvField {
-    PvField::StructureArray(
-        attrs
-            .iter()
-            .map(|a| {
-                let mut s = PvStructure::new("epics:nt/NTAttribute:1.0");
-                s.fields.push((
-                    "name".into(),
-                    PvField::Scalar(ScalarValue::String(a.name.clone().into())),
-                ));
-                // The attribute `value` is the advertised `any` slot: emit
-                // the caller's variant verbatim so a scalar-array,
-                // structure, union, or null value reaches the wire intact
-                // (pvxs `Any("value")`, nt.cpp:240).
-                s.fields
-                    .push(("value".into(), PvField::Variant(Box::new(a.value.clone()))));
-                s.fields.push((
-                    "tags".into(),
-                    PvField::ScalarArray(
-                        a.tags
-                            .iter()
-                            .map(|t| ScalarValue::String(t.clone().into()))
-                            .collect(),
-                    ),
-                ));
-                s.fields.push((
-                    "descriptor".into(),
-                    PvField::Scalar(ScalarValue::String(a.descriptor.clone().into())),
-                ));
-                s.fields.push(("alarm".into(), alarm_value(&a.alarm)));
-                s.fields
-                    .push(("timeStamp".into(), time_t_value(&a.time_stamp)));
-                s.fields.push((
-                    "sourceType".into(),
-                    PvField::Scalar(ScalarValue::Int(a.source_type)),
-                ));
-                s.fields.push((
-                    "source".into(),
-                    PvField::Scalar(ScalarValue::String(a.source.clone().into())),
-                ));
-                Some(s)
-            })
-            .collect(),
-    )
+fn display_value(d: &NdDisplay) -> PvField {
+    let mut s = PvStructure::new("display_t");
+    s.fields.push((
+        "limitLow".into(),
+        PvField::Scalar(ScalarValue::Double(d.limit_low)),
+    ));
+    s.fields.push((
+        "limitHigh".into(),
+        PvField::Scalar(ScalarValue::Double(d.limit_high)),
+    ));
+    for (name, text) in [
+        ("description", &d.description),
+        ("format", &d.format),
+        ("units", &d.units),
+    ] {
+        s.fields.push((
+            name.into(),
+            PvField::Scalar(ScalarValue::String(text.clone().into())),
+        ));
+    }
+    PvField::Structure(s)
 }
 
 fn codec_value(c: &NdCodec) -> PvField {
@@ -589,41 +809,9 @@ fn codec_value(c: &NdCodec) -> PvField {
     PvField::Structure(s)
 }
 
-/// Convert an [`NtNdArray`] into a `PvField::Structure` shaped according to
-/// [`nt_nd_array_desc`]. Field order mirrors pvxs `nt.cpp:196-251`.
+/// [`NtNdArrayLayout::Pvxs`]'s value of `nt`.
 pub fn nt_nd_array_value(nt: &NtNdArray) -> PvField {
-    let mut s = PvStructure::new("epics:nt/NTNDArray:1.0");
-    // `to_scalar_array` shares the `PvArray` buffer, so building the union
-    // costs one reference count bump, not a frame copy.
-    let union = PvField::Union {
-        selector: nt.value.selector(),
-        variant_name: nt.value.variant_name().to_string(),
-        value: Box::new(nt.value.to_scalar_array()),
-    };
-    s.fields.push(("value".into(), union));
-    s.fields.push(("codec".into(), codec_value(&nt.codec)));
-    s.fields.push((
-        "compressedSize".into(),
-        PvField::Scalar(ScalarValue::Long(nt.compressed_size)),
-    ));
-    s.fields.push((
-        "uncompressedSize".into(),
-        PvField::Scalar(ScalarValue::Long(nt.uncompressed_size)),
-    ));
-    s.fields.push((
-        "uniqueId".into(),
-        PvField::Scalar(ScalarValue::Int(nt.unique_id)),
-    ));
-    s.fields
-        .push(("dataTimeStamp".into(), time_t_value(&nt.data_time_stamp)));
-    s.fields.push(("alarm".into(), alarm_value(&nt.alarm)));
-    s.fields
-        .push(("timeStamp".into(), time_t_value(&nt.time_stamp)));
-    s.fields
-        .push(("dimension".into(), dimension_value(&nt.dimension)));
-    s.fields
-        .push(("attribute".into(), attribute_value(&nt.attribute)));
-    PvField::Structure(s)
+    NtNdArrayLayout::Pvxs.value(nt)
 }
 
 #[cfg(test)]
@@ -661,6 +849,83 @@ mod tests {
         }
     }
 
+    /// The tree `pvxinfo` prints for a C NDPluginPva image PV.
+    #[test]
+    fn normative_types_layout_orders_fields_as_ndpluginpva() {
+        fn names(d: &FieldDesc) -> Vec<&str> {
+            match d {
+                FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => {
+                    fields.iter().map(|(n, _)| n.as_str()).collect()
+                }
+                other => panic!("expected a structure, got {other:?}"),
+            }
+        }
+        fn member<'a>(d: &'a FieldDesc, name: &str) -> &'a FieldDesc {
+            let FieldDesc::Structure { fields, .. } = d else {
+                panic!("expected a structure, got {d:?}");
+            };
+            &fields.iter().find(|(n, _)| n == name).expect(name).1
+        }
+        fn value_names(v: &PvField) -> Vec<&str> {
+            let PvField::Structure(s) = v else {
+                panic!("expected a structure, got {v:?}");
+            };
+            s.fields.iter().map(|(n, _)| n.as_str()).collect()
+        }
+
+        let top = [
+            "value",
+            "codec",
+            "compressedSize",
+            "uncompressedSize",
+            "dimension",
+            "uniqueId",
+            "dataTimeStamp",
+            "attribute",
+            "descriptor",
+            "alarm",
+            "timeStamp",
+            "display",
+        ];
+        let attribute = ["name", "value", "descriptor", "sourceType", "source"];
+        let layout = NtNdArrayLayout::NormativeTypes;
+        let desc = layout.desc();
+        assert_eq!(names(&desc), top);
+        assert_eq!(names(member(&desc, "attribute")), attribute);
+        assert_eq!(
+            names(member(&desc, "display")),
+            ["limitLow", "limitHigh", "description", "format", "units"]
+        );
+
+        let nt = NtNdArray {
+            value: NdArrayBuffer::UByte(vec![0].into()),
+            codec: NdCodec::default(),
+            compressed_size: 1,
+            uncompressed_size: 1,
+            dimension: Vec::new(),
+            unique_id: 1,
+            data_time_stamp: NdTimeStamp::default(),
+            attribute: vec![NdAttribute::scalar("a", ScalarValue::Int(1))],
+            descriptor: String::new(),
+            alarm: NdAlarm::default(),
+            time_stamp: NdTimeStamp::default(),
+            display: NdDisplay::default(),
+        };
+        let value = layout.value(&nt);
+        assert_eq!(value_names(&value), top);
+        let PvField::Structure(s) = &value else {
+            unreachable!()
+        };
+        let Some(PvField::StructureArray(attrs)) = s.get_field("attribute") else {
+            panic!("expected the attribute structure array");
+        };
+        let a0 = attrs[0]
+            .clone()
+            .map(PvField::Structure)
+            .expect("attribute 0");
+        assert_eq!(value_names(&a0), attribute);
+    }
+
     #[test]
     fn value_round_trips_through_encode() {
         use crate::proto::ByteOrder;
@@ -681,6 +946,8 @@ mod tests {
             alarm: NdAlarm::default(),
             time_stamp: NdTimeStamp::default(),
             attribute: Vec::new(),
+            descriptor: String::new(),
+            display: NdDisplay::default(),
         };
         let value = nt_nd_array_value(&nt);
         let desc = nt_nd_array_desc();
@@ -748,6 +1015,8 @@ mod tests {
                 // Scalar convenience constructor still works.
                 NdAttribute::scalar("scalar", ScalarValue::Int(3)),
             ],
+            descriptor: String::new(),
+            display: NdDisplay::default(),
         };
 
         let desc = nt_nd_array_desc();

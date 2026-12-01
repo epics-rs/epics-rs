@@ -99,6 +99,7 @@ finds them; only the parameters `HscDriver` implements appear.
 | `mini:hsc1:r` / `rRB` | Right blade setpoint / readback (mm) |
 | `mini:hsc1:busy` | Done / Moving — any blade in motion |
 | `mini:hsc1:power` / `powerRB` | Drive power level 0-2 |
+| `mini:hsc1:error` / `errMsg` | Error code / message — 15 and "H/V soft limits exceeded" on a refused move, 0 and "no error" on an accepted one |
 
 ### Quad BPM
 

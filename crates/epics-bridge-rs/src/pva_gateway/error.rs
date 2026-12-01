@@ -1,5 +1,6 @@
 //! Errors raised by the PVA gateway internals.
 
+use epics_pva_rs::server_native::source::OpError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -23,3 +24,15 @@ pub enum GwError {
 }
 
 pub type GwResult<T> = Result<T, GwError>;
+
+/// p4p `GWChan::onPut` (`pvxs_gw.cpp:543`): the one refusal p4p sends for a
+/// downstream PUT the gateway does not permit, whether by `readOnly` or by
+/// the ACF; who was refused on what stays in the gateway's log.
+pub(crate) fn put_denied() -> OpError {
+    OpError::denied("Put permission denied by gateway")
+}
+
+/// p4p `GWChan::onRPC` (`pvxs_gw.cpp:172`), as [`put_denied`].
+pub(crate) fn rpc_denied() -> OpError {
+    OpError::denied("RPC permission denied by gateway")
+}

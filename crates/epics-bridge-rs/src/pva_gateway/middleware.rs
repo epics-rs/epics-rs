@@ -106,7 +106,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         self.inner.get_value(name).await
     }
     async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
-        Err(OpError::denied("read-only mode: PUT rejected"))
+        Err(super::error::put_denied())
     }
     async fn put_value_checked(
         &self,
@@ -114,7 +114,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         _value: PvField,
         _ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        Err(OpError::denied("read-only mode: PUT rejected"))
+        Err(super::error::put_denied())
     }
     // A BitSet-delta PUT is still a PUT. Reject it here exactly the
     // way `put_value_checked` does — without this override the trait
@@ -130,7 +130,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         _delta: &PvField,
         _ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        Err(OpError::denied("read-only mode: PUT rejected"))
+        Err(super::error::put_denied())
     }
     async fn is_writable(&self, _name: &[u8]) -> bool {
         false
@@ -246,7 +246,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         _request_desc: FieldDesc,
         _request_value: PvField,
     ) -> Result<RpcReply, OpError> {
-        Err(OpError::denied("read-only mode: RPC rejected"))
+        Err(super::error::rpc_denied())
     }
     async fn rpc_checked(
         &self,
@@ -255,7 +255,7 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         _request_value: PvField,
         _ctx: ChannelContext,
     ) -> Result<RpcReply, OpError> {
-        Err(OpError::denied("read-only mode: RPC rejected"))
+        Err(super::error::rpc_denied())
     }
     // forward the per-PV watermark levels so the inner
     // gateway source's `monitor_watermarks` override is reachable
@@ -2024,7 +2024,7 @@ mod tests {
             "MOTOR:VAL",
             "",
             "",
-            &Err(OpError::denied("read-only mode: PUT rejected")),
+            &Err(crate::pva_gateway::error::put_denied()),
         );
         assert_eq!(read_only.result, AuditResult::Denied);
 

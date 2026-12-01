@@ -10,17 +10,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::CaServer;
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_siml_is_one_connected_ca_link() {
@@ -42,10 +33,10 @@ async fn a_remote_siml_is_one_connected_ca_link() {
     let _remote = tokio::spawn(async move { remote.run().await });
 
     let (name, factory) = mca_rs::mca_record_factory();
-    register_device_row("mca", &SOFT_MCA);
     let local = CaServer::builder()
         .port(0)
         .register_record_type(name, factory)
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(
             r#"
 record(waveform, "WF") { field(NELM, "4") field(FTVL, "LONG") }

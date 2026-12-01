@@ -49,7 +49,7 @@ use std::sync::Arc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
-use epics_base_rs::server::record::{AlarmSeverity, DbLinkType, DevSup, Dset};
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
 
 /// Every record reads its simulation value from a SIOL that resolves, so no
@@ -87,19 +87,11 @@ record(longin, "LI:INVALID") {
 }
 "#;
 
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
-
 async fn build(text: &str) -> Arc<PvDatabase> {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(text, &HashMap::new())
         .unwrap()
         .build()

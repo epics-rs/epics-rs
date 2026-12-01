@@ -24,15 +24,7 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::database::filters::{FilteredMonitorEvent, SubscriptionFilter};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
 use epics_base_rs::types::{DbFieldType, EpicsValue};
-
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(mca, "M") {
@@ -168,7 +160,7 @@ async fn mca_posts_what_its_cycle_marked_as_the_oracle_does() {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()

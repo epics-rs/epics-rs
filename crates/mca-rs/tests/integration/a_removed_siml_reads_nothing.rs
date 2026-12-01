@@ -23,16 +23,7 @@
 use std::collections::HashMap;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
 use epics_base_rs::types::EpicsValue;
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(waveform, "WF") { field(NELM, "4") field(FTVL, "LONG") }
@@ -48,9 +39,9 @@ record(mca, "MA") {
 #[tokio::test]
 async fn a_removed_siml_is_a_silent_failed_read() {
     let (name, factory) = mca_rs::mca_record_factory();
-    register_device_row("mca", &SOFT_MCA);
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()

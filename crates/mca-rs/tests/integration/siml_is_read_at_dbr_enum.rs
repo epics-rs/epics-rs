@@ -23,16 +23,8 @@ use std::collections::HashMap;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
-use epics_base_rs::server::record::{AlarmSeverity, DbLinkType, DevSup, Dset};
+use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::EpicsValue;
-
-/// `mcaSupport.dbd`'s `device(mca,CONSTANT,devMCA_soft,"Soft Channel")`.
-static SOFT_MCA: DevSup = DevSup {
-    name: "devMCA_soft",
-    choice: "Soft Channel",
-    link_type: DbLinkType::Constant,
-    dset: Dset::new(6, &[2, 4, 5], false),
-};
 
 const DB: &str = r#"
 record(waveform, "W") { field(FTVL, "LONG") field(NELM, "4") }
@@ -53,7 +45,7 @@ async fn a_read_cycle_reads_siml_at_dbr_enum() {
     let (name, factory) = mca_rs::mca_record_factory();
     let (db, _) = IocBuilder::new()
         .register_record_type(name, factory)
-        .register_device_support("mca", &SOFT_MCA, || Box::new(mca_rs::SoftMca))
+        .register_device_support("mca", &mca_rs::DEV_MCA_SOFT, || Box::new(mca_rs::SoftMca))
         .db_string(DB, &HashMap::new())
         .unwrap()
         .build()

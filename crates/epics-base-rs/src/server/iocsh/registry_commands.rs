@@ -580,6 +580,9 @@ mod tests {
     /// header.
     #[test]
     fn registry_dump_names_every_id_and_totals_them() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let ctx = make_ctx();
         let out = run(&ctx, "registryDump", &[]);
         for id in [

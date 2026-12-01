@@ -2576,15 +2576,13 @@ mod tests {
     /// up to C's 60 s lower bound. `normal_tick` is the consumer:
     /// `tick = period / N_SEARCH_BUCKETS`.
     #[test]
-    #[serial_test::serial]
     fn ex_r2_max_search_period_matches_c_default_and_lower_bound() {
-        // SAFETY: serial_test::serial guarantees no concurrent env
-        // access; mutations are confined to this test.
-        let restore = std::env::var("EPICS_CA_MAX_SEARCH_PERIOD").ok();
+        if own_process::rerun_with_env(&[("EPICS_CA_MAX_SEARCH_PERIOD", None)]) {
+            return;
+        }
 
         // Unset → documented C default of 300 s (NOT the pre-fix
         // historical Rust 30 s). tick = 300/30 = 10 s.
-        unsafe { std::env::remove_var("EPICS_CA_MAX_SEARCH_PERIOD") };
         assert_eq!(
             resolve_max_search_period_secs(),
             300.0,
@@ -2597,7 +2595,9 @@ mod tests {
 
         // Configured value below the 60 s lower limit → clamped up
         // to 60 s (C `maxPeriod < maxSearchPeriodLowerLimit`).
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "45") };
+        // SAFETY: this test's own process, which reads no env on another
+        // thread.
+        unsafe { own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "45") };
         assert_eq!(
             resolve_max_search_period_secs(),
             60.0,
@@ -2609,7 +2609,7 @@ mod tests {
         );
 
         // Configured value at/above the lower limit → honoured.
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "120") };
+        unsafe { own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "120") };
         assert_eq!(resolve_max_search_period_secs(), 120.0);
         assert_eq!(
             normal_tick_for(resolve_max_search_period_secs()).get(),
@@ -2617,11 +2617,11 @@ mod tests {
         );
 
         // The documented C default expressed explicitly.
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "300") };
+        unsafe { own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "300") };
         assert_eq!(resolve_max_search_period_secs(), 300.0);
 
         // Non-numeric value → C keeps the default (longStatus != 0).
-        unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", "not-a-number") };
+        unsafe { own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", "not-a-number") };
         assert_eq!(
             resolve_max_search_period_secs(),
             300.0,
@@ -2632,18 +2632,12 @@ mod tests {
         // `finite(maxPeriod) && maxPeriod > 0.0` gate (`udpiiu.cpp:77`) and
         // reset to the default, not to the lower bound.
         for value in ["-5", "0", "nan", "inf", "-inf"] {
-            unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", value) };
+            unsafe { own_process::set_in_own_process("EPICS_CA_MAX_SEARCH_PERIOD", value) };
             assert_eq!(
                 resolve_max_search_period_secs(),
                 300.0,
                 "{value} must fall back to the 300 s default"
             );
-        }
-
-        // Restore the environment for any later serial test.
-        match restore {
-            Some(v) => unsafe { std::env::set_var("EPICS_CA_MAX_SEARCH_PERIOD", v) },
-            None => unsafe { std::env::remove_var("EPICS_CA_MAX_SEARCH_PERIOD") },
         }
     }
 
@@ -3561,18 +3555,16 @@ mod tests {
 
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
     async fn stage_c1_name_servers_only_resolves_without_binding_udp() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // C's documented UDP-free configuration. SAFETY: serial_test::serial
-        // guarantees no concurrent env access; both vars are restored below.
-        let restore_list = std::env::var("EPICS_CA_ADDR_LIST").ok();
-        let restore_auto = std::env::var("EPICS_CA_AUTO_ADDR_LIST").ok();
-        unsafe {
-            std::env::set_var("EPICS_CA_ADDR_LIST", "");
-            std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
+        // C's documented UDP-free configuration.
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_ADDR_LIST", ""),
+            ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+        ]) {
+            return;
         }
 
         let addr_list =
@@ -3660,16 +3652,6 @@ mod tests {
 
         engine_handle.abort();
         ns_handle.abort();
-
-        // Restore the environment for any later serial test.
-        match restore_list {
-            Some(v) => unsafe { std::env::set_var("EPICS_CA_ADDR_LIST", v) },
-            None => unsafe { std::env::remove_var("EPICS_CA_ADDR_LIST") },
-        }
-        match restore_auto {
-            Some(v) => unsafe { std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", v) },
-            None => unsafe { std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST") },
-        }
 
         match resolved.expect("resolution must complete within 10 s with no UDP socket bound") {
             Some(SearchResponse::Found {

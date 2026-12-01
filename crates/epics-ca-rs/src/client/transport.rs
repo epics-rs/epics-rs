@@ -7508,20 +7508,15 @@ mod priority_circuit_tests {
     /// libca sends the passwd name; `$USER` does not reach the wire.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(epics_env)]
     fn client_name_is_the_passwd_name_not_user() {
         use std::os::unix::ffi::OsStrExt;
-        let saved = std::env::var_os("USER");
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var("USER", std::ffi::OsStr::from_bytes(b"op\xff")) };
-        let identity = crate::client::types::ClientIdentity::from_os();
-        // SAFETY: same serial group.
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("USER", v),
-                None => std::env::remove_var("USER"),
-            }
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
         }
+        // SAFETY: this test's own process, which reads no env on another
+        // thread.
+        unsafe { own_process::set_in_own_process("USER", std::ffi::OsStr::from_bytes(b"op\xff")) };
+        let identity = crate::client::types::ClientIdentity::from_os();
         let pw_name = epics_base_rs::runtime::env::user_name().expect("passwd entry");
         assert_eq!(identity.user, pw_name);
         let frame = build_identity_frame(crate::protocol::CA_PROTO_CLIENT_NAME, &identity.user);
@@ -8301,66 +8296,51 @@ mod conn_tmo_env_tests {
     use super::resolve_connection_timeout;
     use std::time::Duration;
 
-    /// SAFETY: gated by `serial_test::serial`; restored before return.
-    fn with_env(value: Option<&str>, f: impl FnOnce()) {
-        let saved = std::env::var("EPICS_CA_CONN_TMO").ok();
-        unsafe {
-            match value {
-                Some(v) => std::env::set_var("EPICS_CA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_CA_CONN_TMO"),
-            }
-        }
-        f();
-        unsafe {
-            match saved {
-                Some(v) => std::env::set_var("EPICS_CA_CONN_TMO", v),
-                None => std::env::remove_var("EPICS_CA_CONN_TMO"),
-            }
-        }
-    }
-
     #[test]
-    #[serial_test::serial]
     fn conn_tmo_boundaries() {
+        if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", None)]) {
+            return;
+        }
         let default = Duration::from_secs(30);
-        let cases: &[(Option<&str>, Duration)] = &[
-            // Unset and empty are both "use the compiled default" in C
-            // (`envGetConfigParamPtr` folds "" back to unset).
-            (None, default),
-            (Some(""), default),
+        // Unset and empty are both "use the compiled default" in C
+        // (`envGetConfigParamPtr` folds "" back to unset).
+        assert_eq!(resolve_connection_timeout(), default, "unset");
+        let cases: &[(&str, Duration)] = &[
+            ("", default),
             // Valid, including sub-second and whitespace padding.
-            (Some("10.5"), Duration::from_millis(10_500)),
-            (Some(" 10.5 "), Duration::from_millis(10_500)),
-            (Some("0.5"), Duration::from_millis(500)),
+            ("10.5", Duration::from_millis(10_500)),
+            (" 10.5 ", Duration::from_millis(10_500)),
+            ("0.5", Duration::from_millis(500)),
             // strtod takes C99 hex floats.
-            (Some("0x10"), Duration::from_secs(16)),
+            ("0x10", Duration::from_secs(16)),
             // `inf` parses (errno stays clear) but fails C's own
             // `finite()` guard since `a8180003e`, so it defaults.
-            (Some("inf"), default),
-            (Some("-inf"), default),
+            ("inf", default),
+            ("-inf", default),
             // Finite and enormous passes `finite()`, so C accepts it; its
             // epicsTimer wraps the delay and fires at once, Rust waits.
-            (Some("1e300"), epics_base_rs::runtime::time::FAR_FUTURE),
+            ("1e300", epics_base_rs::runtime::time::FAR_FUTURE),
             // ERANGE / no-conversion / extraneous → C's default branch.
-            (Some("1e400"), default),
-            (Some("abc"), default),
-            (Some("10x"), default),
-            (Some("   "), default),
+            ("1e400", default),
+            ("abc", default),
+            ("10x", default),
+            ("   ", default),
             // NaN and non-positive values fail C's `connTMO <= 0.0` /
             // `finite()` guard (`cac.cpp:189-195` @`a8180003e`), which
             // defaults and says so on stderr.
-            (Some("nan"), default),
-            (Some("0"), default),
-            (Some("-5"), default),
+            ("nan", default),
+            ("0", default),
+            ("-5", default),
         ];
         for (raw, want) in cases {
-            with_env(*raw, || {
-                assert_eq!(
-                    resolve_connection_timeout(),
-                    *want,
-                    "EPICS_CA_CONN_TMO={raw:?} must resolve to {want:?}"
-                );
-            });
+            // SAFETY: this test's own process, which reads no env on another
+            // thread.
+            unsafe { own_process::set_in_own_process("EPICS_CA_CONN_TMO", raw) };
+            assert_eq!(
+                resolve_connection_timeout(),
+                *want,
+                "EPICS_CA_CONN_TMO={raw:?} must resolve to {want:?}"
+            );
         }
     }
 

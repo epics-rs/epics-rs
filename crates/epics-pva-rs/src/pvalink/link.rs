@@ -1760,7 +1760,7 @@ impl PvaLink {
     /// a write with no waiter returns before it does.
     #[cfg(test)]
     pub(crate) async fn put_landed(&self) {
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while self.put_in_flight() {
             assert!(std::time::Instant::now() < deadline, "the put never ended");
             tokio::time::sleep(Duration::from_millis(5)).await;

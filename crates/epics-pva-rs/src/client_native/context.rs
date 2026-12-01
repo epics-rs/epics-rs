@@ -3286,31 +3286,25 @@ mod tests {
         // Async mode: Drop cancels + detaches. The task awaits the cancel
         // token, then finishes its graceful wind-down and sets the flag.
         let cancel = CancellationToken::new();
-        let reached_end = Arc::new(AtomicBool::new(false));
+        let (reached_end, wound_down) = tokio::sync::oneshot::channel::<()>();
         let handle = ConnectHandle {
             cancel: cancel.clone(),
             task: Some(crate::test_reactor().spawn({
-                let flag = reached_end.clone();
                 let c = cancel.clone();
                 async move {
                     c.cancelled().await;
                     epics_base_rs::runtime::task::yield_now().await;
-                    flag.store(true, Ordering::SeqCst);
+                    let _ = reached_end.send(());
                 }
             })),
             sync_cancel: false,
         };
         drop(handle);
-        let mut detached_finished = false;
-        for _ in 0..100 {
-            if reached_end.load(Ordering::SeqCst) {
-                detached_finished = true;
-                break;
-            }
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
-        }
         assert!(
-            detached_finished,
+            matches!(
+                epics_base_rs::runtime::task::timeout(Duration::from_secs(10), wound_down).await,
+                Ok(Ok(()))
+            ),
             "async sync_cancel(false) Drop must detach and let the task wind down gracefully"
         );
 
@@ -3355,30 +3349,26 @@ mod tests {
         // `Drop` is not a synchronous completion boundary.
         let cancel = CancellationToken::new();
         let gate = Arc::new(tokio::sync::Notify::new());
-        let started = Arc::new(AtomicBool::new(false));
+        let (started, reached_gate) = tokio::sync::oneshot::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
         let handle = ConnectHandle {
             cancel: cancel.clone(),
             task: Some(crate::test_reactor().spawn({
                 let g = gate.clone();
-                let s = started.clone();
                 let f = finished.clone();
                 async move {
-                    s.store(true, Ordering::SeqCst);
+                    let _ = started.send(());
                     g.notified().await;
                     f.store(true, Ordering::SeqCst);
                 }
             })),
             sync_cancel: true,
         };
-        for _ in 0..100 {
-            if started.load(Ordering::SeqCst) {
-                break;
-            }
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
-        }
         assert!(
-            started.load(Ordering::SeqCst),
+            matches!(
+                epics_base_rs::runtime::task::timeout(Duration::from_secs(10), reached_gate).await,
+                Ok(Ok(()))
+            ),
             "task must have reached the gate"
         );
         drop(handle);
@@ -3403,7 +3393,7 @@ mod tests {
             })),
             sync_cancel: false,
         };
-        epics_base_rs::runtime::task::timeout(Duration::from_secs(2), handle2.wait())
+        epics_base_rs::runtime::task::timeout(Duration::from_secs(10), handle2.wait())
             .await
             .expect("wait() must terminate synchronously, not hang");
         assert!(

@@ -620,12 +620,18 @@ mod tests {
             h.write_int32_blocking(p.acquire, 0, 1).unwrap();
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
-            let waiting = |n: i32| {
-                h.read_int32_blocking(p.status, 0).unwrap() == ADStatus::Acquire as i32
-                    && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= n
+            // Exposing until the stop, or waiting out the period after a
+            // frame (simDetector.cpp:855-860).
+            let (status, frames) = if acquire_time.is_finite() {
+                (ADStatus::Waiting, 1)
+            } else {
+                (ADStatus::Acquire, 0)
             };
-            let want = i32::from(acquire_time.is_finite());
-            while !waiting(want) {
+            let waiting = || {
+                h.read_int32_blocking(p.status, 0).unwrap() == status as i32
+                    && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= frames
+            };
+            while !waiting() {
                 assert!(std::time::Instant::now() < deadline, "{port}: never waited");
                 std::thread::sleep(Duration::from_millis(5));
             }

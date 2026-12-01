@@ -68,7 +68,7 @@ pub async fn mqtt_event_loop(
     connected: Arc<AtomicBool>,
     lifecycle: Lifecycle,
 ) {
-    run::<RuntimeTimer>(
+    run::<RuntimeTimer, NoProbe>(
         config,
         topic_map,
         port_handle,
@@ -93,7 +93,16 @@ impl RetryTimer for RuntimeTimer {
     }
 }
 
-async fn run<T: RetryTimer>(
+/// Told each time `publish_task` has queued a request on [`Commands`].
+trait QueueProbe: 'static {
+    fn queued() {}
+}
+
+struct NoProbe;
+
+impl QueueProbe for NoProbe {}
+
+async fn run<T: RetryTimer, P: QueueProbe>(
     config: MqttConfig,
     topic_map: SharedTopicMap,
     port_handle: PortHandle,
@@ -130,7 +139,7 @@ async fn run<T: RetryTimer>(
     let (acks, ack_rx) = mpsc::unbounded_channel();
     tokio::spawn(ack_task(ack_rx, port_handle.clone()));
     let commands = Commands::new(client.clone(), acks.clone(), port_handle.clone());
-    tokio::spawn(publish_task(commands.clone(), publish_rx));
+    tokio::spawn(publish_task::<P>(commands.clone(), publish_rx));
 
     // MQ4 shutdown. C's `~MqttClient` calls `disconnect()`
     // (mqttClient.cpp:37-41), which sends a DISCONNECT and waits for the packet
@@ -945,9 +954,13 @@ async fn mark_connected(port_handle: &PortHandle, connected_param: usize, connec
 /// Queue the publish requests of EPICS writes as [`Commands`]. Runs on its
 /// own task so the main event-loop task can own `poll()` exclusively without
 /// cancel-safety hazards.
-async fn publish_task(commands: Commands, mut publish_rx: mpsc::UnboundedReceiver<PublishRequest>) {
+async fn publish_task<P: QueueProbe>(
+    commands: Commands,
+    mut publish_rx: mpsc::UnboundedReceiver<PublishRequest>,
+) {
     while let Some(req) = publish_rx.recv().await {
         commands.push(Command::Publish(req));
+        P::queued();
     }
 }
 
@@ -1761,7 +1774,7 @@ mod tests {
 
     /// An event loop for a broker at `addr`, its port tracing ERROR and
     /// IO_DRIVER into `file`, started, and the driver's publish channel.
-    fn spawn_traced_loop<T: RetryTimer>(
+    fn spawn_traced_loop<T: RetryTimer, P: QueueProbe>(
         port: &str,
         addr: SocketAddr,
         file: std::fs::File,
@@ -1814,7 +1827,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<T>(
+            run::<T, P>(
                 config,
                 topic_map,
                 port_handle,
@@ -1866,6 +1879,19 @@ mod tests {
         STEPS.1.add_permits(1);
     }
 
+    /// Counts the requests `publish_task` has queued. Process-wide, so one
+    /// test only.
+    struct QueueCount;
+
+    static QUEUED: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+        std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+    impl QueueProbe for QueueCount {
+        fn queued() {
+            QUEUED.send_modify(|n| *n += 1);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_edges_print_c_s_trace_lines() {
         use tokio::io::AsyncWriteExt;
@@ -1890,7 +1916,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("no '{needle}' in:\n{}", seen()));
         }
-        let (runtime, ev, _) = spawn_traced_loop::<SteppedTimer>("MQEDGE", addr, file);
+        let (runtime, ev, _) = spawn_traced_loop::<SteppedTimer, NoProbe>("MQEDGE", addr, file);
 
         // The first failed attempt is reported, the retries are not.
         wait_for(&path, "onFailCb: MQTT Operation error: 'Error: ").await;
@@ -2032,7 +2058,7 @@ mod tests {
         let addr = port.addr;
         let (reader, writer) = std::io::pipe().unwrap();
         let mut filler = writer.try_clone().unwrap();
-        let (runtime, ev, _) = spawn_traced_loop::<RuntimeTimer>(
+        let (runtime, ev, _) = spawn_traced_loop::<RuntimeTimer, NoProbe>(
             "MQHOLD",
             addr,
             std::os::fd::OwnedFd::from(writer).into(),
@@ -2327,7 +2353,7 @@ mod tests {
         let start = Arc::new(Notify::new());
         let loop_start = start.clone();
         let ev = tokio::spawn(async move {
-            run::<HeldTimer>(
+            run::<HeldTimer, NoProbe>(
                 config,
                 topic_map,
                 port_handle,
@@ -2899,7 +2925,7 @@ mod tests {
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
-        let (runtime, ev, publish) = spawn_traced_loop::<RuntimeTimer>(
+        let (runtime, ev, publish) = spawn_traced_loop::<RuntimeTimer, QueueCount>(
             "MQKEEP",
             port.addr,
             std::fs::File::create(&path).unwrap(),
@@ -2931,12 +2957,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(read_publish(&mut sock).await.0, "dev/a");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), read_packet(&mut sock))
-                .await
-                .is_err(),
-            "a second PUBLISH inside Receive Maximum 1"
-        );
+        // rumqttc yields a's Outgoing event before the loss's error, so with
+        // b and c queued each meets the window with a unacked, and a publish
+        // handed past it is failed with a.
+        let mut queued = QUEUED.subscribe();
+        tokio::time::timeout(FACT_BUDGET, queued.wait_for(|&n| n >= 3))
+            .await
+            .expect("publish_task did not queue dev/b and dev/c")
+            .unwrap();
         drop((listener, sock));
 
         let listener = port.listen();
@@ -2956,7 +2984,11 @@ mod tests {
         .unwrap_or_else(|_| panic!("dev/c not acked in:\n{}", log()));
 
         let text = log();
-        assert_eq!(text.matches(FAIL).count(), 1, "{text}");
+        assert_eq!(
+            text.matches(FAIL).count(),
+            1,
+            "the loss failed more than dev/a:\n{text}"
+        );
         assert!(
             text.find(FAIL).unwrap() < text.find("Connection lost").unwrap(),
             "{text}"

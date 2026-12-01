@@ -667,7 +667,7 @@ fn not_a_wait_keeps_a_duration_that_waits_for_nothing_but_not_a_poll() {
     let src = r#"
 async fn t() {
     let client = PvaClient::builder()
-        .timeout(Duration::from_secs_f64(1e19)) // not-a-wait: the unbounded timeout is under test
+        .timeout(Duration::from_secs(10_000_000_000_000_000_000)) // not-a-wait: the unbounded timeout is under test
         .build();
     for v in [1.0, 2.0] {
         pv.put(v);

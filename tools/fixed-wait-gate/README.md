@@ -71,7 +71,7 @@ between stimuli, may stay marked the same way:
 
 ```rust
 let client = PvaClient::builder()
-    .timeout(Duration::from_secs_f64(1e19)) // not-a-wait: the unbounded timeout is under test
+    .timeout(Duration::from_secs(10_000_000_000_000_000_000)) // not-a-wait: the unbounded timeout is under test
     .build();
 ```
 

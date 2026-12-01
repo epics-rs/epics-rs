@@ -314,6 +314,9 @@ async fn an_event_posted_after_the_scan_stopped_scans_nothing() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_once_queued_before_the_scan_stopped_processes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let busy = Busy::scan_once();
     db.scan_once(b"C");
@@ -324,6 +327,9 @@ async fn a_scan_once_queued_before_the_scan_stopped_processes() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_once_requested_after_the_scan_stopped_processes_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.scan_control().stop();
     db.scan_once(b"C");

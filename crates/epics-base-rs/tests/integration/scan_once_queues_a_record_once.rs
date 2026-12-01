@@ -82,6 +82,9 @@ async fn ring_drained() {
 
 #[epics_macros_rs::epics_test]
 async fn requests_made_while_the_record_waits_give_it_one_process() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(A_AND_B).await;
     let hold = hold_scan_once();
     db.scan_once(b"A");
@@ -93,6 +96,9 @@ async fn requests_made_while_the_record_waits_give_it_one_process() {
 
 #[epics_macros_rs::epics_test]
 async fn one_records_repeated_requests_leave_room_for_another() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(A_AND_B).await;
     let hold = hold_scan_once();
     let size = background_scan_once_stats(false).unwrap().size;
@@ -110,6 +116,9 @@ static RUNS: AtomicU32 = AtomicU32::new(0);
 /// A request made by the record's own process is not merged into it.
 #[epics_macros_rs::epics_test]
 async fn a_request_made_while_the_record_processes_gives_another_process() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .register_context_subroutine(
             "again",
@@ -141,6 +150,9 @@ async fn a_request_made_while_the_record_processes_gives_another_process() {
 /// The ring full of other callers' requests does not refuse a record's.
 #[epics_macros_rs::epics_test]
 async fn a_full_ring_does_not_refuse_a_records_request() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(A_AND_B).await;
     let hold = hold_scan_once();
     let size = background_scan_once_stats(false).unwrap().size;
@@ -156,6 +168,9 @@ async fn a_full_ring_does_not_refuse_a_records_request() {
 /// A waiting record's request takes no place another caller's needs.
 #[epics_macros_rs::epics_test]
 async fn a_waiting_records_request_leaves_the_whole_ring_to_other_callers() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(A_AND_B).await;
     let hold = hold_scan_once();
     db.scan_once(b"A");
@@ -173,6 +188,9 @@ async fn a_waiting_records_request_leaves_the_whole_ring_to_other_callers() {
 /// as both go on C's one `onceQ`.
 #[epics_macros_rs::epics_test]
 async fn a_records_request_runs_before_a_later_callers_request() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(A_AND_B).await;
     let hold = hold_scan_once();
     db.scan_once(b"A");

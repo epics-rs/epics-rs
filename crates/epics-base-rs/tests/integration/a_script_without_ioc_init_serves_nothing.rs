@@ -41,6 +41,9 @@ async fn served(lines: Option<&[&str]>) -> RunOutcome {
 
 #[epics_macros_rs::epics_test]
 async fn a_script_that_never_says_ioc_init_serves_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         served(Some(&["epicsEnvSet A 1"])).await,
         RunOutcome::NeverInitialised

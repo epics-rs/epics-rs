@@ -3599,9 +3599,10 @@ mod subscriber_list_consumer_tests {
     /// frees its place.
     #[test]
     fn an_add_at_the_cap_is_refused_until_a_row_closes() {
-        // SAFETY: nextest runs each test in its own process.
         // 8 is the floor `max_subscribers_per_pv` applies.
-        unsafe { std::env::set_var("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8") };
+        if own_process::rerun_with_env(&[("EPICS_CAS_MAX_SUBSCRIBERS_PER_PV", "8")]) {
+            return;
+        }
         let pv = pv();
         let mut held: Vec<_> = (0..8)
             .map(|sid| pv.add_subscriber(sid, DbFieldType::Double, DBE_VALUE))

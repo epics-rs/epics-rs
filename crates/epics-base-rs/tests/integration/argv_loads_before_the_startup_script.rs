@@ -20,6 +20,9 @@ fn token(p: &std::path::Path) -> String {
 /// The `-d` shape: a queued line runs, and it runs BEFORE the script.
 #[epics_macros_rs::epics_test]
 async fn a_queued_line_runs_before_the_startup_script() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("order.txt");
     let script = dir.path().join("st.cmd");

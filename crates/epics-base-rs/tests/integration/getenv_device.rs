@@ -15,9 +15,6 @@
 //! Db State / Soft Timestamp). getenv was the only one of the four base builtins
 //! whose siblings all had an IOC-build e2e test while it had only direct-call
 //! unit tests that bypass `IocBuilder`; this closes that asymmetry.
-//!
-//! `std::env::set_var` is race-free here: nextest runs each `#[test]` in its own
-//! process, so the variable set below is private to this test's process.
 
 use std::collections::HashMap;
 
@@ -32,10 +29,8 @@ use epics_base_rs::types::EpicsValue;
 /// empty string, so a non-empty match proves the device ran).
 #[epics_macros_rs::epics_test]
 async fn getenv_stringin_reads_env_var_through_iocbuilder() {
-    // SAFETY: nextest isolates each test in its own process (see module doc),
-    // so this set_var cannot race another test.
-    unsafe {
-        std::env::set_var("GETENV_E2E_TEST_VAR", "hello-from-env");
+    if own_process::rerun_with_env(&[("GETENV_E2E_TEST_VAR", "hello-from-env")]) {
+        return;
     }
 
     let (db, _) = IocBuilder::new()
@@ -99,10 +94,8 @@ record(ai, "GETENV_AI") {
 /// no per-cycle stderr spam.
 #[epics_macros_rs::epics_test]
 async fn getenv_unset_var_raises_udf_alarm_not_read_alarm() {
-    // SAFETY: nextest isolates each test in its own process (see module doc), so
-    // removing this variable cannot race another test.
-    unsafe {
-        std::env::remove_var("GETENV_E2E_DEFINITELY_UNSET_VAR");
+    if own_process::rerun_with_env(&[("GETENV_E2E_DEFINITELY_UNSET_VAR", None::<&str>)]) {
+        return;
     }
 
     let (db, _) = IocBuilder::new()
@@ -154,10 +147,8 @@ record(stringin, "GETENV_UNSET") {
 /// default-UDFS test above would still pass, so it cannot catch that regression).
 #[epics_macros_rs::epics_test]
 async fn getenv_unset_var_honors_user_lowered_udfs() {
-    // SAFETY: nextest isolates each test in its own process (see module doc), so
-    // removing this variable cannot race another test.
-    unsafe {
-        std::env::remove_var("GETENV_E2E_UDFS_MINOR_UNSET");
+    if own_process::rerun_with_env(&[("GETENV_E2E_UDFS_MINOR_UNSET", None::<&str>)]) {
+        return;
     }
 
     let (db, _) = IocBuilder::new()
@@ -200,9 +191,8 @@ record(stringin, "GETENV_UDFS") {
 /// softIoc R7.0.10 reads AMSG "No such ENV" on both a stringin and an lsi.
 #[epics_macros_rs::epics_test]
 async fn getenv_unset_var_sets_amsg_like_softioc() {
-    // SAFETY: nextest isolates each test in its own process (see module doc).
-    unsafe {
-        std::env::remove_var("GETENV_E2E_AMSG_UNSET");
+    if own_process::rerun_with_env(&[("GETENV_E2E_AMSG_UNSET", None::<&str>)]) {
+        return;
     }
 
     let (db, _) = IocBuilder::new()
@@ -242,10 +232,11 @@ record(lsi, "GETENV_AMSG_LSI") {
 /// (devEnviron.c:56-66, :109-117). Before the process both read UDF 1.
 #[epics_macros_rs::epics_test]
 async fn getenv_udf_and_len_match_softioc() {
-    // SAFETY: nextest isolates each test in its own process (see module doc).
-    unsafe {
-        std::env::set_var("GETENV_E2E_UDF_SET", "/opt/epics");
-        std::env::remove_var("GETENV_E2E_UDF_UNSET");
+    if own_process::rerun_with_env(&[
+        ("GETENV_E2E_UDF_SET", Some("/opt/epics")),
+        ("GETENV_E2E_UDF_UNSET", None),
+    ]) {
+        return;
     }
 
     let (db, _) = IocBuilder::new()

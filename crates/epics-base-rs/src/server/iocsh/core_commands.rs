@@ -2046,14 +2046,11 @@ mod tests {
     /// `epicsStrnGlobMatch` pattern over the NAME half, and an entry
     /// that matches nothing prints nothing at all.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn epics_env_show_glob_matches_and_is_silent_on_no_match() {
-        let ctx = make_ctx();
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe {
-            std::env::set_var("EPICS_RS_SHOW_ONE", "1");
-            std::env::set_var("EPICS_RS_SHOW_TWO", "2");
+        if own_process::rerun_with_env(&[("EPICS_RS_SHOW_ONE", "1"), ("EPICS_RS_SHOW_TWO", "2")]) {
+            return;
         }
+        let ctx = make_ctx();
 
         let globbed = String::from_utf8(run_env_show(&ctx, &["EPICS_RS_SHOW_*"])).unwrap();
         let mut lines: Vec<&str> = globbed.lines().collect();
@@ -2066,25 +2063,21 @@ mod tests {
         );
         // No match, no output — C invents no "is not set" line.
         assert!(run_env_show(&ctx, &["EPICS_RS_NO_SUCH_VAR"]).is_empty());
-
-        // SAFETY: same serial group.
-        unsafe {
-            std::env::remove_var("EPICS_RS_SHOW_ONE");
-            std::env::remove_var("EPICS_RS_SHOW_TWO");
-        }
     }
 
     /// An entry that is not UTF-8 is listed and matched by its bytes, as C
     /// prints `environ`; `std::env::vars` would panic on it.
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial(epics_env)]
     fn epics_env_show_lists_an_entry_that_is_not_utf8() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::os::unix::ffi::OsStrExt;
         let ctx = make_ctx();
-        // SAFETY: single-threaded under the `epics_env` serial group.
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
         unsafe {
-            std::env::set_var(
+            own_process::set_in_own_process(
                 "EPICS_RS_SHOW_BYTES",
                 std::ffi::OsStr::from_bytes(b"a\xffb"),
             )
@@ -2094,8 +2087,6 @@ mod tests {
             b"EPICS_RS_SHOW_BYTES=a\xffb\n"
         );
         assert!(!run_env_show(&ctx, &[]).is_empty());
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var("EPICS_RS_SHOW_BYTES") };
     }
 
     /// C `date` takes a format (`libComRegister.c:74`,
@@ -2176,16 +2167,16 @@ mod tests {
     /// `updatePWD()` at registration, so `$(PWD)` is already right on a
     /// shell that has not run a `cd` yet.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn cd_updates_pwd_and_prints_nothing() {
+        if own_process::rerun_with_env(&[("PWD", None::<&str>)]) {
+            return;
+        }
         use std::path::PathBuf;
 
         let start = std::env::current_dir().unwrap();
         let ctx = make_ctx();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().canonicalize().unwrap();
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::remove_var("PWD") };
 
         let mut reg = CommandRegistry::new();
         register(&mut reg);
@@ -2297,10 +2288,12 @@ mod tests {
 
     #[test]
     fn epics_env_unset_removes_var() {
+        if own_process::rerun_with_env(&[("_CORECMD_TEST", "x")]) {
+            return;
+        }
         let ctx = make_ctx();
         let mut reg = CommandRegistry::new();
         register(&mut reg);
-        unsafe { std::env::set_var("_CORECMD_TEST", "x") };
         let cmd = reg.get("epicsEnvUnset").unwrap();
         let args = parse_args(&["_CORECMD_TEST".into()], &cmd.args).unwrap();
         cmd.handler.call(&args, &ctx).unwrap();

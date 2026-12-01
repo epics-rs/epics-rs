@@ -371,17 +371,21 @@ mod tests {
     /// The env matcher is C's whitespace-bounded one, not `contains`.
     #[test]
     fn ignore_servers_matches_whole_names_only() {
-        // SAFETY: single-threaded test process for this variable; the two
-        // cases below are the boundaries C's strstr walk exists to separate.
-        unsafe { std::env::set_var("EPICS_IOC_IGNORE_SERVERS", "qsrv2") };
+        if own_process::rerun_with_env(&[("EPICS_IOC_IGNORE_SERVERS", None::<&str>)]) {
+            return;
+        }
+        assert!(!ignored_by_env("rsrv"));
+        // SAFETY: nothing else in this test's process reads the env meanwhile;
+        // the two cases below are the boundaries C's strstr walk exists to
+        // separate.
+        unsafe { own_process::set_in_own_process("EPICS_IOC_IGNORE_SERVERS", "qsrv2") };
         assert!(ignored_by_env("qsrv2"));
         assert!(!ignored_by_env("qsrv"), "a prefix must not be suppressed");
         assert!(!ignored_by_env("rsrv"));
-        unsafe { std::env::set_var("EPICS_IOC_IGNORE_SERVERS", "rsrv qsrv2") };
+        // SAFETY: as above.
+        unsafe { own_process::set_in_own_process("EPICS_IOC_IGNORE_SERVERS", "rsrv qsrv2") };
         assert!(ignored_by_env("rsrv"));
         assert!(ignored_by_env("qsrv2"));
-        unsafe { std::env::remove_var("EPICS_IOC_IGNORE_SERVERS") };
-        assert!(!ignored_by_env("rsrv"));
     }
 
     /// The whole of C's `dbsr` with nothing registered — one line, and NOT

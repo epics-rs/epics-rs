@@ -224,11 +224,11 @@ mod tests {
     /// C's handle has no environment.
     #[test]
     fn the_environment_is_not_read() {
-        let key = format!("AUTOSAVE_MACRO_ENV_{}", std::process::id());
-        // SAFETY: a name no other test reads.
-        unsafe { std::env::set_var(&key, "fromenv") };
-        let text = ctx(&[("Q", "x")]).expand(&format!("$({key})"));
-        assert_eq!(text, format!("$({key},undefined)"));
+        if own_process::rerun_with_env(&[("AUTOSAVE_MACRO_ENV", "fromenv")]) {
+            return;
+        }
+        let text = ctx(&[("Q", "x")]).expand("$(AUTOSAVE_MACRO_ENV)");
+        assert_eq!(text, "$(AUTOSAVE_MACRO_ENV,undefined)");
     }
 
     /// macLib leaves `$$` alone.

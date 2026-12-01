@@ -182,18 +182,18 @@ mod tests {
     /// C `read_stringin` copies `getenv`'s bytes into VAL unchecked.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(epics_env)]
     fn a_non_utf8_value_reaches_val_byte_for_byte() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::records::stringin::StringinRecord;
         use std::os::unix::ffi::OsStrExt;
         let key = "EPICS_RS_TEST_DEVENVIRON_BYTES";
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, std::ffi::OsStr::from_bytes(b"a\xffb")) };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process(key, std::ffi::OsStr::from_bytes(b"a\xffb")) };
         let mut dev = GetenvDeviceSupport::new(&format!("@{key}"));
         let mut rec = StringinRecord::new("");
         dev.read(&mut rec).unwrap();
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
         assert_eq!(rec.val.as_bytes(), b"a\xffb");
     }
 

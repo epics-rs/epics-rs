@@ -833,13 +833,15 @@ mod db_open_file_tests {
     /// already rewritten the reference to `$(TOP,undefined)`, and that
     /// placeholder is still a live reference for this pass.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn db_open_file_env_expands_the_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("common.db"), "").unwrap();
         let key = "EPICS_RS_TEST_DB_TOP";
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, super::super::macro_safe_path(dir.path())) };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process(key, super::super::macro_safe_path(dir.path())) };
 
         let raw = format!("$({key})/common.db");
         assert_eq!(
@@ -855,17 +857,16 @@ mod db_open_file_tests {
         );
         // Undefined everywhere is C's NULL return: no file, no open.
         assert!(db_open_file_located("$(NO_SUCH_VAR_HERE)/common.db", &[]).is_none());
-
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
     }
 
     /// The whole-file path: `include "$(VAR)/inc.db"` inside a `.db`
     /// reaches `dbIncludeNew`, whose `macEnvExpand` is what makes an
     /// environment-only reference resolve.
     #[test]
-    #[serial_test::serial(epics_env)]
     fn include_directive_env_expands_the_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("inc.db"),
@@ -875,8 +876,8 @@ mod db_open_file_tests {
         let main = dir.path().join("main.db");
         let key = "EPICS_RS_TEST_INC_TOP";
         std::fs::write(&main, format!("include \"$({key})/inc.db\"\n")).unwrap();
-        // SAFETY: single-threaded under the `epics_env` serial group.
-        unsafe { std::env::set_var(key, super::super::macro_safe_path(dir.path())) };
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process(key, super::super::macro_safe_path(dir.path())) };
 
         let out = expand_includes(
             &main,
@@ -886,8 +887,5 @@ mod db_open_file_tests {
         )
         .expect("include with an environment reference must resolve");
         assert!(out.contains("SIM:INC"), "expanded output was {out:?}");
-
-        // SAFETY: same serial group.
-        unsafe { std::env::remove_var(key) };
     }
 }

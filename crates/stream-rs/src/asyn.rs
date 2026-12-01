@@ -20,7 +20,7 @@ use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp,
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{CallbackPriority, background_arm, start_cell_background};
-use epics_base_rs::runtime::time::thread_sleep_quantum;
+use epics_base_rs::runtime::time::{duration_from_secs, thread_sleep_quantum};
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::Mutex;
 
@@ -828,7 +828,7 @@ impl Inner {
     /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
     /// the expiry would be refused.
     fn start_timer(&self, timeout: f64) {
-        let delay = Duration::from_secs_f64(timeout + thread_sleep_quantum() * 0.5);
+        let delay = duration_from_secs(timeout + thread_sleep_quantum() * 0.5);
         background_arm();
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
@@ -1006,7 +1006,7 @@ impl Inner {
                 OctetReadOp::Read {
                     buf_size: bytes_to_read,
                 },
-                self.user_timed(Duration::from_secs_f64(timeout)),
+                self.user_timed(duration_from_secs(timeout)),
             );
             let mut taken_back = read.taken_back();
             let mut eom_reason = read.eom();

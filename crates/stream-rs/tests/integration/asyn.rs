@@ -21,7 +21,7 @@ use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::task::{
     CallbackPriority, spawn_background, spawn_background_after, test_block_on,
 };
-use epics_libcom_rs::runtime::time::thread_sleep_quantum;
+use epics_libcom_rs::runtime::time::{duration_from_secs, thread_sleep_quantum};
 use stream_rs::bus::{self, Client, OwnedReadInput, ReadInput, StreamIoStatus};
 use stream_rs::error::{
     capture_process_stderr, capture_stderr, set_stream_debug, set_stream_msg_time_stamped,
@@ -1894,7 +1894,7 @@ fn a_request_cancels_the_poll_timer() {
     // Due after the poll timer, so the band's one worker runs it after.
     let after = spawn_background_after(
         CallbackPriority::Low,
-        Duration::from_millis(REPLY_MS) + Duration::from_secs_f64(thread_sleep_quantum()),
+        Duration::from_millis(REPLY_MS) + duration_from_secs(thread_sleep_quantum()),
         async {},
     );
     release.send(()).unwrap();

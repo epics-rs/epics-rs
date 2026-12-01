@@ -125,7 +125,13 @@ impl PortDriver for MovingDotDetector {
                 self.ad.port_base.call_param_callbacks(0)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Start);
             } else if value == 0 && acquiring != 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquisition stopped",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
+                self.ad.port_base.call_param_callbacks(0)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Stop);
             } else {
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
@@ -286,6 +292,26 @@ mod tests {
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);
+    }
+
+    /// simDetector's writeInt32 posts "Acquisition stopped" on a stop while
+    /// acquiring (simDetector.cpp:906-913).
+    #[test]
+    fn a_stop_while_acquiring_posts_acquisition_stopped() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = MovingDotDetector::new("DOT_STOPPED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        det.write_int32(&mut AsynUser::new(p.acquire), 0).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Stop)));
+        assert_eq!(
+            det.ad
+                .port_base
+                .get_string_param(p.status_message, 0)
+                .unwrap(),
+            b"Acquisition stopped"
+        );
     }
 
     #[test]

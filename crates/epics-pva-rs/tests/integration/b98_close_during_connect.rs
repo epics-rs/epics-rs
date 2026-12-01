@@ -26,6 +26,7 @@ use epics_pva_rs::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
 };
+use fact_budget::FACT_BUDGET;
 
 const ORDER: ByteOrder = ByteOrder::Little;
 /// The SID the server gives the channel.
@@ -156,7 +157,7 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
         async move { ch.ensure_active().await.map(|(_, sid)| sid) }
     });
 
-    let first = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+    let first = tokio::time::timeout(FACT_BUDGET, seen.recv())
         .await
         .expect("the client sent no CREATE_CHANNEL");
     assert!(matches!(first, Some(Seen::Create)), "{first:?}");
@@ -178,7 +179,7 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
     ch.close();
     let _ = release_tx.send(());
 
-    let got = tokio::time::timeout(Duration::from_secs(10), connect)
+    let got = tokio::time::timeout(FACT_BUDGET, connect)
         .await
         .expect("ensure_active hung")
         .expect("ensure_active task");
@@ -189,7 +190,7 @@ async fn a_close_during_create_channel_keeps_the_channel_closed() {
         state_name(&state)
     );
 
-    let destroyed = tokio::time::timeout(Duration::from_secs(5), async {
+    let destroyed = tokio::time::timeout(FACT_BUDGET, async {
         loop {
             match seen.recv().await {
                 Some(Seen::Destroy { sid }) => return Some(sid),

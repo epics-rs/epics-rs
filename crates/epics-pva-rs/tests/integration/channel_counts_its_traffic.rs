@@ -24,10 +24,10 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const PV: &str = "CC:A";
-const T: Duration = Duration::from_secs(10);
 
 /// What crossed the wire for the channel, frames' headers included: the
 /// requests the server answered (`tx`), the replies it sent that decode
@@ -241,13 +241,13 @@ async fn setup(poison: Option<Poison>) -> (PvaClient, Arc<Mutex<Wire>>, oneshot:
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
     (client, wire, kill_tx)
 }
 
 async fn pvget(client: &PvaClient) {
-    tokio::time::timeout(T, client.pvget(PV))
+    tokio::time::timeout(FACT_BUDGET, client.pvget(PV))
         .await
         .expect("pvget timed out")
         .unwrap_or_else(|e| panic!("{PV}: {e:?}"));
@@ -299,7 +299,7 @@ fn assert_rx_skips_the_bad_reply(client: &PvaClient, wire: &Arc<Mutex<Wire>>, wh
 }
 
 async fn wait_circuit_down(client: &PvaClient) {
-    tokio::time::timeout(T, async {
+    tokio::time::timeout(FACT_BUDGET, async {
         while client
             .report_zeroed(false)
             .connections
@@ -356,7 +356,7 @@ async fn a_get_field_reply_that_faults_the_circuit_is_not_counted() {
     let (client, wire, _kill) = setup(Some(Poison::GetField)).await;
     // Whether the op fails or runs again on a new circuit is not this
     // test's concern; the GET then brings the channel back up.
-    let _ = tokio::time::timeout(T, client.pvinfo(PV))
+    let _ = tokio::time::timeout(FACT_BUDGET, client.pvinfo(PV))
         .await
         .expect("pvinfo timed out");
     pvget(&client).await;
@@ -377,7 +377,7 @@ async fn a_monitor_frame_that_faults_the_circuit_is_not_counted() {
     // The bad DATA frame resets the circuit. The GET starts only once the
     // client has closed it, so no reply the client dropped with it counts
     // as sent; the second circuit leaves any new MONITOR unanswered.
-    tokio::time::timeout(T, async {
+    tokio::time::timeout(FACT_BUDGET, async {
         while wire.lock().unwrap().closed == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

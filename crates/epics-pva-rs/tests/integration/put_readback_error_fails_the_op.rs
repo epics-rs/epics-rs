@@ -28,7 +28,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -172,7 +171,7 @@ async fn serve_conn(mut sock: tokio::net::TcpStream, seen: mpsc::UnboundedSender
 fn client(addr: std::net::SocketAddr) -> PvaClient {
     PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build()
 }
 
@@ -220,7 +219,7 @@ async fn pvput_build_readback_error_fails_the_put() {
     let built_in = built.clone();
 
     let got = tokio::time::timeout(
-        Duration::from_secs(10),
+        FACT_BUDGET,
         client.pvput_build("B34:PV", move |v| {
             built_in.store(true, Ordering::SeqCst);
             if let PvField::Structure(s) = v
@@ -257,12 +256,9 @@ async fn pvput_begin_readback_error_fails_the_begin() {
     let (addr, mut seen) = spawn_server().await;
     let client = client(addr);
 
-    let got = tokio::time::timeout(
-        Duration::from_secs(10),
-        client.pvput_begin("B34:PV", None, true),
-    )
-    .await
-    .expect("pvput_begin: the begin timed out");
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput_begin("B34:PV", None, true))
+        .await
+        .expect("pvput_begin: the begin timed out");
 
     match got {
         Err(PvaError::RemoteError(s)) => {

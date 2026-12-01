@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -26,6 +25,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -208,14 +208,14 @@ async fn faulting_server(fault: Fault) -> (PvaClient, Arc<AtomicUsize>) {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
     (client, circuits)
 }
 
 async fn get_runs_again(fault: Fault, what: &str) {
     let (client, circuits) = faulting_server(fault).await;
-    let got = tokio::time::timeout(Duration::from_secs(20), client.pvget("F:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget("F:PV"))
         .await
         .unwrap_or_else(|_| panic!("{what}: the GET timed out"));
     assert!(
@@ -251,7 +251,7 @@ async fn put_runs_again(fault: Fault, what: &str, read_first: bool) {
             client.pvput("F:PV", "1.0").await
         }
     };
-    let got = tokio::time::timeout(Duration::from_secs(20), put)
+    let got = tokio::time::timeout(FACT_BUDGET, put)
         .await
         .unwrap_or_else(|_| panic!("{what}: the PUT timed out"));
     assert!(
@@ -284,7 +284,7 @@ async fn a_put_whose_exec_reply_is_of_the_wrong_kind_runs_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_rpc_whose_exec_reply_is_of_the_wrong_kind_runs_again() {
     let (client, circuits) = faulting_server(Fault::RpcExecWrongKind).await;
-    let got = tokio::time::timeout(Duration::from_secs(20), client.pvrpc_null("F:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvrpc_null("F:PV"))
         .await
         .expect("the RPC timed out");
     assert!(

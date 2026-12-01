@@ -24,6 +24,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const PV: &str = "B94:PV";
@@ -175,7 +176,7 @@ async fn a_server_destroy_reconnects_on_the_open_circuit() {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(2))
+        .timeout(FACT_BUDGET)
         .build();
 
     // OTHER keeps the first circuit in use across PV's destruction.
@@ -183,8 +184,21 @@ async fn a_server_destroy_reconnects_on_the_open_circuit() {
     assert!(other.is_ok(), "pvget {OTHER}: {other:?}");
     let first = client.pvget(PV).await;
     assert!(first.is_ok(), "first pvget: {first:?}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let second = tokio::time::timeout(Duration::from_secs(10), client.pvget(PV))
+    // The second GET starts once the client has handled the destroy: the
+    // channel leaves its circuit's report.
+    tokio::time::timeout(FACT_BUDGET, async {
+        while client
+            .report_zeroed(false)
+            .connections
+            .iter()
+            .any(|c| c.channels.iter().any(|ch| ch.name == PV))
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the client did not handle the DESTROY_CHANNEL");
+    let second = tokio::time::timeout(FACT_BUDGET, client.pvget(PV))
         .await
         .expect("pvget hung");
     assert!(second.is_ok(), "second pvget: {second:?}");

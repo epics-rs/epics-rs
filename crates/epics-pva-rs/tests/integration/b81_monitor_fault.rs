@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,6 +24,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -140,7 +140,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_resubscribes() {
     let (addr, circuits) = spawn_server().await;
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -153,7 +153,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_resubscribes() {
              circuit (pvxs clientmon.cpp:601-605 -> :379-416): {end:?}"
         ),
         got = rx.recv() => assert!(got.is_some(), "the update channel closed"),
-        _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("no update in 20 s"),
+        _ = tokio::time::sleep(FACT_BUDGET) => panic!("no update in {FACT_BUDGET:?}"),
     }
     assert_eq!(
         circuits.load(Ordering::SeqCst),
@@ -171,7 +171,7 @@ async fn a_monitor_whose_data_frame_does_not_decode_reports_the_disconnect() {
     let (addr, _circuits) = spawn_server().await;
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -198,9 +198,9 @@ async fn a_monitor_whose_data_frame_does_not_decode_reports_the_disconnect() {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), wait)
+    tokio::time::timeout(FACT_BUDGET, wait)
         .await
-        .expect("no update in 20 s");
+        .unwrap_or_else(|_| panic!("no update in {FACT_BUDGET:?}"));
     let kinds: Vec<&str> = seen
         .iter()
         .map(|ev| match ev {

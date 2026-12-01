@@ -15,8 +15,6 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
-use std::time::Duration;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -218,14 +216,14 @@ async fn held_subscription(pokes: mpsc::UnboundedReceiver<Vec<u8>>) -> Held {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
     let (entered_tx, entered) = oneshot::channel();
     let (release, held) = std::sync::mpsc::channel::<()>();
     let mut first = Some((entered_tx, held));
     let handle = tokio::time::timeout(
-        Duration::from_secs(10),
+        FACT_BUDGET,
         client.pvmonitor_handle(
             "MON:PV",
             move |_, _| {
@@ -240,7 +238,7 @@ async fn held_subscription(pokes: mpsc::UnboundedReceiver<Vec<u8>>) -> Held {
     .await
     .expect("monitor setup timed out")
     .expect("subscribe");
-    tokio::time::timeout(Duration::from_secs(10), entered)
+    tokio::time::timeout(FACT_BUDGET, entered)
         .await
         .expect("the first update never reached the callback")
         .expect("the callback was dropped");
@@ -304,7 +302,7 @@ async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), wait)
+    tokio::time::timeout(FACT_BUDGET, wait)
         .await
         .expect("the client never answered the ECHO_REQUEST after DESTROY_CHANNEL");
     h.handle.stop();

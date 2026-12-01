@@ -14,13 +14,13 @@
 #![cfg(feature = "client")]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::CacheAction;
 use epics_pva_rs::client_native::ops_v2::MonitorConnEvent;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
+use fact_budget::FACT_BUDGET;
 
 const NAME: &str = "B77:PV";
 
@@ -55,7 +55,7 @@ enum Ev {
 }
 
 async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ev>, what: &str) -> Ev {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    tokio::time::timeout(FACT_BUDGET, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
         .unwrap_or_else(|| panic!("the event channel closed before {what}"))
@@ -71,7 +71,7 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
     let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
     let client = PvaClient::builder()
         .server_addr(server.tcp_addr())
-        .timeout(Duration::from_secs(3))
+        .timeout(FACT_BUDGET)
         .build();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -106,8 +106,9 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
         .await;
 
     let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
     let reconnected = loop {
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(Ev::Conn(MonitorConnEvent::Connected { .. }))) => break true,
             Ok(Some(ev)) => events.push(ev),
             Ok(None) | Err(_) => break false,

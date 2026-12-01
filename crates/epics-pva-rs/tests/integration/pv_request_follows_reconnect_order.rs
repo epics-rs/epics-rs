@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -24,6 +23,7 @@ use epics_pva_rs::proto::{
 };
 use epics_pva_rs::pv_request::PvRequestBuilder;
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const SID: u32 = 7;
 
@@ -161,9 +161,9 @@ async fn monitor_pv_request_follows_the_reconnected_servers_byte_order() {
     };
 
     let mut next = async || {
-        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        tokio::time::timeout(FACT_BUDGET, rx.recv())
             .await
-            .expect("no MONITOR INIT within 10 s")
+            .unwrap_or_else(|_| panic!("no MONITOR INIT within {FACT_BUDGET:?}"))
             .expect("server gone")
     };
     let (first_order, first) = next().await;

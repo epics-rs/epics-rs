@@ -13,7 +13,6 @@
 #![cfg(feature = "client")]
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -23,10 +22,10 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const PVS: [&str; 2] = ["B57:A", "B57:B"];
-const T: Duration = Duration::from_secs(10);
 
 /// A frame the client sent; `len` is its length on the wire, header
 /// included.
@@ -139,7 +138,7 @@ fn chan_tx(client: &PvaClient) -> HashMap<String, u64> {
 }
 
 async fn pvget_many(client: &PvaClient) {
-    let got = tokio::time::timeout(T, client.pvget_many(&PVS))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&PVS))
         .await
         .expect("pvget_many timed out");
     for (pv, r) in PVS.iter().zip(got) {
@@ -161,7 +160,7 @@ async fn each_warm_get_of_a_pvget_many_counts_against_its_own_channel() {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
     // The cold run caches each channel's GET op for the warm path.

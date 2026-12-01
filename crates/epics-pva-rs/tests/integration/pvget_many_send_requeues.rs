@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -26,6 +25,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -135,20 +135,17 @@ async fn a_pvget_many_warm_get_whose_circuit_died_before_its_send_is_sent_again(
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
-    let cached = tokio::time::timeout(Duration::from_secs(10), client.pvget_many(&["A:PV"]))
+    let cached = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["A:PV"]))
         .await
         .expect("the first pvget_many timed out");
     assert!(cached[0].is_ok(), "the first pvget_many: {:?}", cached[0]);
 
-    let got = tokio::time::timeout(
-        Duration::from_secs(20),
-        client.pvget_many(&["A:PV", "B:PV"]),
-    )
-    .await
-    .expect("the second pvget_many timed out");
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["A:PV", "B:PV"]))
+        .await
+        .expect("the second pvget_many timed out");
     assert!(
         got[0].is_ok(),
         "A's warm GET failed with its circuit instead of being sent again (pvxs \

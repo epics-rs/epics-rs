@@ -30,13 +30,11 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const PV: &str = "D:PV";
 const ROUNDS: usize = 150;
-/// Each call's own bound, inside which a GET on a live channel finishes.
-const CALL: Duration = Duration::from_secs(10);
-
 /// A frame the client sent, by the SID it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -167,7 +165,7 @@ async fn client() -> (PvaClient, mpsc::UnboundedReceiver<Seen>) {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
     (client, rx)
 }
@@ -177,9 +175,9 @@ async fn get(client: &PvaClient) -> Result<(), String> {
         let mut got = client.pvget_many(&[PV]).await;
         got.remove(0).map(drop).map_err(|e| format!("{e:?}"))
     };
-    tokio::time::timeout(CALL, call)
+    tokio::time::timeout(FACT_BUDGET, call)
         .await
-        .map_err(|_| format!("not done in {CALL:?}"))?
+        .map_err(|_| format!("not done in {FACT_BUDGET:?}"))?
 }
 
 /// Waits until the client has handled the DESTROY_CHANNEL that followed
@@ -192,7 +190,7 @@ async fn destroy_handled(client: &PvaClient) {
             .iter()
             .any(|c| c.channels.iter().any(|ch| ch.name == PV))
     };
-    tokio::time::timeout(CALL, async {
+    tokio::time::timeout(FACT_BUDGET, async {
         while on_conn() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

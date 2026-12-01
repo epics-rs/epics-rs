@@ -37,6 +37,7 @@ use epics_pva_rs::proto::{
     encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: ByteOrder = ByteOrder::Little;
 const SID: u32 = 42;
@@ -251,7 +252,7 @@ async fn typed_monitor_delivers_the_update_carried_on_the_finish_frame() {
     let seen: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let handle = tokio::time::timeout(
-        Duration::from_secs(5),
+        FACT_BUDGET,
         client.pvmonitor_handle_from(
             "FINISH:PV",
             addr,
@@ -271,7 +272,7 @@ async fn typed_monitor_delivers_the_update_carried_on_the_finish_frame() {
 
     // The update rides on the FINISH frame, so it lands once and the stream
     // then ends; poll briefly rather than assuming callback timing.
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         if !seen.lock().expect("sink").is_empty() {
             break;
@@ -305,7 +306,7 @@ async fn raw_monitor_forwards_the_body_carried_on_the_finish_frame() {
     let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = bodies.clone();
     let handle = tokio::time::timeout(
-        Duration::from_secs(5),
+        FACT_BUDGET,
         client.pvmonitor_raw_frames_handle(
             "FINISH:PV",
             move |_desc, body, _order| {
@@ -318,7 +319,7 @@ async fn raw_monitor_forwards_the_body_carried_on_the_finish_frame() {
     .expect("raw monitor setup timed out")
     .expect("raw monitor must start");
 
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         if !bodies.lock().expect("sink").is_empty() {
             break;
@@ -344,7 +345,7 @@ async fn raw_monitor_forwards_the_body_carried_on_the_finish_frame() {
 /// Polls until the handle has counted its one delivery. Every counter is
 /// written under the same lock as `n_delivered`, so the snapshot is whole.
 async fn stats_after_one_delivery(h: &SubscriptionHandle) -> SubscriptionStat {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         let s = h.stats(false);
         if s.n_delivered == 1 {
@@ -368,14 +369,14 @@ async fn raw_and_typed_handles_count_the_finish_frame_update_alike() {
     let raw_client = PvaClient::builder().name_servers(vec![raw_addr]).build();
 
     let typed = tokio::time::timeout(
-        Duration::from_secs(5),
+        FACT_BUDGET,
         typed_client.pvmonitor_handle_from("FINISH:PV", typed_addr, |_, _| {}, |_| {}),
     )
     .await
     .expect("typed monitor setup timed out")
     .expect("typed monitor must start");
     let raw = tokio::time::timeout(
-        Duration::from_secs(5),
+        FACT_BUDGET,
         raw_client.pvmonitor_raw_frames_handle("FINISH:PV", |_, _, _| {}, |_| {}),
     )
     .await

@@ -157,7 +157,7 @@ async fn serve_conn(
 fn client(addr: std::net::SocketAddr) -> PvaClient {
     PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build()
 }
 

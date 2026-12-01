@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -186,7 +185,7 @@ struct Opened {
 /// Opens `name` with one GET, with every frame the server saw so far
 /// consumed.
 async fn open(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedReceiver<Seen>) -> Opened {
-    tokio::time::timeout(Duration::from_secs(10), client.pvget(name))
+    tokio::time::timeout(FACT_BUDGET, client.pvget(name))
         .await
         .unwrap_or_else(|_| panic!("pvget {name} timed out"))
         .unwrap_or_else(|e| panic!("pvget {name}: {e}"));
@@ -210,7 +209,7 @@ async fn open(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedReceiver
 fn client(addr: std::net::SocketAddr) -> PvaClient {
     PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build()
 }
 

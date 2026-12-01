@@ -26,10 +26,12 @@ use epics_pva_rs::proto::{
     encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: ByteOrder = ByteOrder::Little;
 const PV: &str = "B99:PV";
-/// Well inside the client's 5 s op timeout.
+// absence-window: the GET must not wait out its op timeout, FACT_BUDGET;
+// a window well inside it is the claim.
 const PROMPT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,9 +156,9 @@ async fn cached_client() -> (PvaClient, mpsc::UnboundedReceiver<Seen>) {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
-    tokio::time::timeout(Duration::from_secs(10), client.pvget(PV))
+    tokio::time::timeout(FACT_BUDGET, client.pvget(PV))
         .await
         .expect("caching pvget timed out")
         .expect("caching pvget");

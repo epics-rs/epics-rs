@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,6 +24,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -124,9 +124,9 @@ async fn a_get_field_on_a_circuit_closed_before_its_send_is_sent_again() {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
-    let got = tokio::time::timeout(Duration::from_secs(10), client.pvinfo("B20:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("B20:PV"))
         .await
         .expect("pvinfo outlived its op timeout");
     assert_eq!(

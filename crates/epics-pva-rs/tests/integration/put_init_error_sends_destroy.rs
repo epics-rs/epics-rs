@@ -29,7 +29,6 @@
 #![cfg(feature = "client")]
 
 use std::future::Future;
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -177,10 +176,10 @@ where
     // DESTROY this test waits for.
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
-    let got = tokio::time::timeout(Duration::from_secs(10), put(client.clone()))
+    let got = tokio::time::timeout(FACT_BUDGET, put(client.clone()))
         .await
         .unwrap_or_else(|_| panic!("{entry}: the PUT timed out"));
     match got {

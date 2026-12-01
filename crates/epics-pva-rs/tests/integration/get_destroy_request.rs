@@ -264,7 +264,7 @@ async fn serve_conn(
 fn client(addr: std::net::SocketAddr) -> PvaClient {
     PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build()
 }
 
@@ -330,7 +330,7 @@ async fn a_cold_get_on_a_destroyed_channel_sends_no_destroy() {
     })
     .await;
     let client = client(addr);
-    let got = tokio::time::timeout(Duration::from_secs(10), client.pvget("B23:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget("B23:PV"))
         .await
         .expect("cold pvget timed out");
     assert_no_destroy_after("cold pvget", &client, &mut seen).await;
@@ -344,7 +344,7 @@ async fn a_warm_get_on_a_destroyed_channel_sends_no_destroy() {
     let (addr, mut seen) = spawn_server(destroy_second).await;
     let client = client(addr);
     for n in 1..=2 {
-        let got = tokio::time::timeout(Duration::from_secs(10), client.pvget("B23:PV"))
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvget("B23:PV"))
             .await
             .unwrap_or_else(|_| panic!("pvget #{n} timed out"));
         assert!(got.is_ok(), "pvget #{n}: {got:?}");
@@ -359,7 +359,7 @@ async fn a_pvget_many_warm_get_on_a_destroyed_channel_sends_no_destroy() {
     let (addr, mut seen) = spawn_server(destroy_second).await;
     let client = client(addr);
     for n in 1..=2 {
-        let got = tokio::time::timeout(Duration::from_secs(10), client.pvget_many(&["B23:PV"]))
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvget_many(&["B23:PV"]))
             .await
             .unwrap_or_else(|_| panic!("pvget_many #{n} timed out"));
         assert_eq!(got.len(), 1);
@@ -395,7 +395,7 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
     let pvget = |n| {
         let client = &client;
         async move {
-            tokio::time::timeout(Duration::from_secs(10), client.pvget("B25:PV"))
+            tokio::time::timeout(FACT_BUDGET, client.pvget("B25:PV"))
                 .await
                 .unwrap_or_else(|_| panic!("pvget #{n} timed out"))
                 .unwrap_or_else(|e| panic!("pvget #{n}: {e}"))
@@ -446,7 +446,7 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
 /// Caches the op of `name`'s default GET and returns its ioid, with every
 /// frame the server saw so far consumed.
 async fn cache_op(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedReceiver<Seen>) -> u32 {
-    tokio::time::timeout(Duration::from_secs(10), client.pvget(name))
+    tokio::time::timeout(FACT_BUDGET, client.pvget(name))
         .await
         .expect("caching pvget timed out")
         .expect("caching pvget");
@@ -510,8 +510,9 @@ async fn a_cancelled_pvget_many_warm_get_destroys_its_op() {
     assert_destroyed("cancelled pvget_many", warm, &mut seen).await;
 }
 
-/// Well inside the client's 5 s op timeout, which a warm GET whose op was
-/// taken by its channel's or circuit's end used to wait out.
+// absence-window: a warm GET whose op was taken by its channel's or
+// circuit's end used to wait out its op timeout, FACT_BUDGET; a window
+// well inside it is the claim.
 const PROMPT: Duration = Duration::from_secs(2);
 
 /// The CREATE_CHANNELs among the frames the server has recorded so far.
@@ -591,7 +592,7 @@ async fn a_pvget_many_warm_get_after_its_channel_was_destroyed_runs_again_at_onc
     .await;
     let client = client(addr);
     cache_op(&client, "B51:PV", &mut seen).await;
-    tokio::time::timeout(Duration::from_secs(10), client.pvget("B51:PV"))
+    tokio::time::timeout(FACT_BUDGET, client.pvget("B51:PV"))
         .await
         .expect("pvget #2 timed out")
         .expect("pvget #2");
@@ -604,7 +605,7 @@ async fn a_pvget_many_warm_get_after_its_channel_was_destroyed_runs_again_at_onc
             .iter()
             .any(|c| c.channels.iter().any(|ch| ch.name == "B51:PV"))
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FACT_BUDGET, async {
         while on_conn(&client) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

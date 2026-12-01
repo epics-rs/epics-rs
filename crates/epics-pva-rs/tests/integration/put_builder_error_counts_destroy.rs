@@ -17,8 +17,6 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
-use std::time::Duration;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -150,7 +148,7 @@ async fn serve_conn(mut sock: tokio::net::TcpStream, seen: mpsc::UnboundedSender
 fn client(addr: std::net::SocketAddr) -> PvaClient {
     PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build()
 }
 
@@ -208,7 +206,7 @@ async fn a_one_call_put_whose_builder_fails_counts_its_destroy() {
         let client = &client;
         async move {
             tokio::time::timeout(
-                Duration::from_secs(10),
+                FACT_BUDGET,
                 client.pvput_build(PV, move |_| {
                     if fail {
                         Err("B44: builder refused".into())

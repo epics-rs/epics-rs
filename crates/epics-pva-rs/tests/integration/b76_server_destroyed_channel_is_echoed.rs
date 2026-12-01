@@ -12,8 +12,6 @@
 #![cfg(tokio_backend)]
 #![cfg(feature = "client")]
 
-use std::time::Duration;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -166,10 +164,10 @@ async fn a_channel_the_server_destroys_is_answered_with_destroy_channel() {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
 
-    let got = tokio::time::timeout(Duration::from_secs(10), client.pvget("B76:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget("B76:PV"))
         .await
         .expect("pvget timed out");
     assert!(got.is_ok(), "pvget: {got:?}");

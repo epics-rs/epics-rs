@@ -30,6 +30,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -180,7 +181,7 @@ async fn server(first: Fault, rest: Fault) -> (PvaClient, Arc<AtomicUsize>, Arc<
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
     (client, circuits, destroyed)
 }
@@ -188,7 +189,7 @@ async fn server(first: Fault, rest: Fault) -> (PvaClient, Arc<AtomicUsize>, Arc<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_field_whose_reply_does_not_decode_runs_again() {
     let (client, circuits, _) = server(Fault::GetFieldType, Fault::None).await;
-    let got = tokio::time::timeout(Duration::from_secs(20), client.pvinfo("F:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("F:PV"))
         .await
         .expect("the GET_FIELD timed out");
     assert!(
@@ -206,7 +207,7 @@ async fn a_get_field_whose_reply_does_not_decode_runs_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_channel_reply_that_does_not_decode_resets_the_circuit() {
     let (client, circuits, _) = server(Fault::CreateStatus, Fault::None).await;
-    let got = tokio::time::timeout(Duration::from_secs(20), client.pvinfo("F:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("F:PV"))
         .await
         .expect("the GET_FIELD timed out");
     assert!(
@@ -248,7 +249,7 @@ async fn assert_failed_alone(
             .any(|c| c.alive),
         "the circuit closed on a {op} reply pvxs accepts"
     );
-    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    let until = tokio::time::Instant::now() + FACT_BUDGET;
     while destroyed.load(Ordering::SeqCst) < destroys && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -259,12 +260,10 @@ async fn assert_failed_alone(
     );
 }
 
-const WITHIN: Duration = Duration::from_secs(20);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_field_with_a_null_type_fails_only_the_op() {
     let (client, circuits, destroyed) = server(Fault::NullType, Fault::NullType).await;
-    let got = tokio::time::timeout(WITHIN, client.pvinfo("F:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("F:PV"))
         .await
         .expect("the GET_FIELD timed out");
     assert_failed_alone(
@@ -281,7 +280,7 @@ async fn a_get_field_with_a_null_type_fails_only_the_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_whose_init_type_is_null_fails_only_the_op() {
     let (client, circuits, destroyed) = server(Fault::InitNullType, Fault::InitNullType).await;
-    let got = tokio::time::timeout(WITHIN, client.pvget("N:PV"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvget("N:PV"))
         .await
         .expect("the GET timed out");
     assert_failed_alone("GET", got.map(drop), &client, &circuits, &destroyed, 1).await;
@@ -290,7 +289,7 @@ async fn a_get_whose_init_type_is_null_fails_only_the_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_whose_init_type_is_null_fails_only_the_op() {
     let (client, circuits, destroyed) = server(Fault::InitNullType, Fault::InitNullType).await;
-    let got = tokio::time::timeout(WITHIN, client.pvput("N:PV", "1"))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput("N:PV", "1"))
         .await
         .expect("the PUT timed out");
     assert_failed_alone("PUT", got, &client, &circuits, &destroyed, 1).await;
@@ -299,7 +298,7 @@ async fn a_put_whose_init_type_is_null_fails_only_the_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_two_phase_put_whose_init_type_is_null_fails_only_the_op() {
     let (client, circuits, destroyed) = server(Fault::InitNullType, Fault::InitNullType).await;
-    let got = tokio::time::timeout(WITHIN, client.pvput_begin("N:PV", None, false))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput_begin("N:PV", None, false))
         .await
         .expect("the PUT INIT timed out");
     assert_failed_alone(
@@ -316,7 +315,7 @@ async fn a_two_phase_put_whose_init_type_is_null_fails_only_the_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_monitor_whose_init_type_is_null_ends_alone() {
     let (client, circuits, destroyed) = server(Fault::InitNullType, Fault::InitNullType).await;
-    let got = tokio::time::timeout(WITHIN, client.pvmonitor("N:PV", |_| {}))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvmonitor("N:PV", |_| {}))
         .await
         .expect("the MONITOR neither ended nor delivered");
     assert_failed_alone("MONITOR", got, &client, &circuits, &destroyed, 1).await;

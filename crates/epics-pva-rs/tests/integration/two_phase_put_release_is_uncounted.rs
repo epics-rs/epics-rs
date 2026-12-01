@@ -17,8 +17,6 @@
 #![cfg(test)]
 #![cfg(feature = "client")]
 
-use std::time::Duration;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -33,7 +31,6 @@ use fact_budget::FACT_BUDGET;
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
 const PV: &str = "B45:PV";
-const T: Duration = Duration::from_secs(10);
 
 /// The PUT step the server refuses.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,9 +166,9 @@ async fn setup(refuse: Refuse) -> (PvaClient, mpsc::UnboundedReceiver<Seen>) {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
-    let op = tokio::time::timeout(T, client.pvput_begin(PV, None, false))
+    let op = tokio::time::timeout(FACT_BUDGET, client.pvput_begin(PV, None, false))
         .await
         .expect("the first begin timed out")
         .expect("the first begin");
@@ -250,7 +247,7 @@ fn value(x: f64) -> [(String, PutLeaf); 1] {
 async fn a_committed_two_phase_put_leaves_its_destroy_out() {
     let (client, mut seen) = setup(Refuse::Nothing).await;
     let op = client.pvput_begin(PV, None, false).await.expect("begin");
-    tokio::time::timeout(T, op.commit_fields_typed(&value(2.0)))
+    tokio::time::timeout(FACT_BUDGET, op.commit_fields_typed(&value(2.0)))
         .await
         .expect("commit timed out")
         .expect("commit");
@@ -262,7 +259,7 @@ async fn a_committed_two_phase_put_leaves_its_destroy_out() {
 async fn a_two_phase_put_whose_exec_is_refused_leaves_its_destroy_out() {
     let (client, mut seen) = setup(Refuse::Exec).await;
     let op = client.pvput_begin(PV, None, false).await.expect("begin");
-    let got = tokio::time::timeout(T, op.commit_fields_typed(&value(2.0)))
+    let got = tokio::time::timeout(FACT_BUDGET, op.commit_fields_typed(&value(2.0)))
         .await
         .expect("commit timed out");
     assert!(got.is_err(), "the refused commit succeeded");
@@ -275,7 +272,7 @@ async fn a_two_phase_put_whose_build_fails_leaves_its_destroy_out() {
     let (client, mut seen) = setup(Refuse::Nothing).await;
     let op = client.pvput_begin(PV, None, false).await.expect("begin");
     let bad = [("no_such_field".to_string(), PutLeaf::Str("1".into()))];
-    let got = tokio::time::timeout(T, op.send_fields_typed(&bad))
+    let got = tokio::time::timeout(FACT_BUDGET, op.send_fields_typed(&bad))
         .await
         .expect("send timed out");
     assert!(got.is_err(), "a delta naming no field was sent");
@@ -287,7 +284,7 @@ async fn a_two_phase_put_whose_build_fails_leaves_its_destroy_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_two_phase_put_whose_readback_is_refused_counts_its_destroy() {
     let (client, mut seen) = setup(Refuse::Readback).await;
-    let got = tokio::time::timeout(T, client.pvput_begin(PV, None, true))
+    let got = tokio::time::timeout(FACT_BUDGET, client.pvput_begin(PV, None, true))
         .await
         .expect("begin timed out");
     assert!(got.is_err(), "the refused readback gave a PutOp");

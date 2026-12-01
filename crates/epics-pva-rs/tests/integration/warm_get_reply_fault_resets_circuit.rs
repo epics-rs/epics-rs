@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -28,6 +27,7 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 
@@ -195,7 +195,7 @@ async fn server(warm: WarmReply) -> Server {
     });
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .build();
     Server {
         client,
@@ -217,7 +217,7 @@ async fn pvget_value(client: &PvaClient, many: bool) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), call)
+    tokio::time::timeout(FACT_BUDGET, call)
         .await
         .map_err(|_| "timed out".to_string())?
 }

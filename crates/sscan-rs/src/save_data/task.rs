@@ -2663,6 +2663,9 @@ mod tests {
     /// made it 0.
     #[test]
     fn cpt_wait_keeps_milliseconds() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         save_data_set_cpt_wait_ms(100);
         assert_eq!(cpt_wait_time(), 0.1);
     }
@@ -2752,6 +2755,9 @@ mod tests {
         use epics_base_rs::runtime::sync::oneshot;
         use epics_base_rs::server::ioc_builder::IocBuilder;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, _) = IocBuilder::new()
             .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
             .unwrap()
@@ -2826,6 +2832,9 @@ mod tests {
     async fn a_cpt_value_its_full_queue_drops_holds_back_no_later_one() {
         use epics_base_rs::server::ioc_builder::IocBuilder;
 
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, _) = IocBuilder::new()
             .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
             .unwrap()

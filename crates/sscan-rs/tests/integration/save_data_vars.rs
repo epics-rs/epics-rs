@@ -10,6 +10,9 @@ use sscan_rs::save_data::{mda, task};
 
 #[epics_base_rs::epics_test]
 async fn the_save_data_variables_are_set_by_var() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let _ = sscan_rs::sscan_record_factory();
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let db = Arc::new(PvDatabase::new());

@@ -7,9 +7,10 @@ use asyn_rs::trace::TraceMask;
 
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
 use ad_core_rs::color_layout::ColorLayout;
+use ad_core_rs::driver::ColorMode;
 use ad_core_rs::driver::acquire_task::{AcquireTask, Computed, FrameIo, FrameSource, FrameTiming};
+use ad_core_rs::ndarray::NDDimension;
 use ad_core_rs::ndarray_pool::{DriverArray, DriverPool, PublishedArray};
-use ad_core_rs::roi::crop_roi;
 use ad_core_rs::runtime as rt;
 
 use crate::compute::{self, SineState};
@@ -101,13 +102,26 @@ impl TaskState {
             &mut self.rng,
         );
 
-        let min_x = config.min_x.min(config.max_size_x.saturating_sub(1));
-        let min_y = config.min_y.min(config.max_size_y.saturating_sub(1));
-        let size_x = config.size_x.min(config.max_size_x - min_x).max(1);
-        let size_y = config.size_y.min(config.max_size_y - min_y).max(1);
+        let (x_dim, y_dim) = match config.color_mode {
+            ColorMode::RGB1 => (1, 2),
+            ColorMode::RGB2 => (0, 2),
+            _ => (0, 1),
+        };
+        let mut dims_out = b.raw.dims.clone();
+        for (dim, axis) in [(x_dim, config.x), (y_dim, config.y)] {
+            dims_out[dim] = NDDimension {
+                size: axis.size,
+                offset: axis.min,
+                binning: axis.bin,
+                reverse: axis.reverse,
+            };
+        }
 
         let Some(frame) = pool.owner().replace_array(0, || {
-            let mut frame = crop_roi(pool, &b.raw, &layout, min_x, min_y, size_x, size_y).ok()?;
+            let mut frame = pool
+                .pool()
+                .convert(&b.raw, &dims_out, config.data_type)
+                .ok()?;
             // C computeImage labels every image (simDetector.cpp:171); the
             // attribute is what `NDArray::info` reads the layout from.
             frame.attributes.add(NDAttribute::new_static(
@@ -245,14 +259,119 @@ mod tests {
                 .port_base
                 .set_int32_param(det.ad.params.base.color_mode, 0, mode as i32)
                 .unwrap();
-            let config =
-                SimConfigSnapshot::read_from(&det.ad.port_base, &det.ad.params, &det.sim_params)
-                    .unwrap();
+            let config = SimConfigSnapshot::read_from(
+                &mut det.ad.port_base,
+                &det.ad.params,
+                &det.sim_params,
+            )
+            .unwrap();
             let frame = TaskState::new()
                 .compute_frame(&det.ad.pool, &config)
                 .unwrap();
             let got: Vec<usize> = frame.dims.iter().map(|d| d.size).collect();
             assert_eq!(got, dims, "{mode:?}");
+        }
+    }
+
+    /// C `computeImage` fixes the region to lie in the sensor and to whole
+    /// bins, storing each fix back (simDetector.cpp:541-590), and converts it
+    /// binned, offset and reversed (:684-699).
+    #[test]
+    fn the_frame_is_the_fitted_region_binned_and_reversed() {
+        use ad_core_rs::color_layout::ColorLayout;
+        let (acq_tx, _acq_rx) = rt::command_channel(1);
+        let mut det = crate::driver::SimDetector::new(
+            "SIM_REGION",
+            8,
+            4,
+            NDDataType::UInt8 as i32,
+            1_000_000,
+            acq_tx,
+        )
+        .unwrap();
+        let p = det.ad.params;
+        let x_params = [p.min_x, p.size_x, p.bin_x, p.reverse_x];
+        let y_params = [p.min_y, p.size_y, p.bin_y, p.reverse_y];
+        // (MinX, SizeX, BinX, ReverseX) written, then as fitted; the same for Y.
+        for (x, fit_x, y, fit_y) in [
+            ([-3, 100, 3, 1], [0, 6, 3, 1], [1, 5, 0, 1], [1, 3, 1, 1]),
+            ([9, 0, 7, 0], [7, 1, 1, 0], [2, 2, 5, 0], [2, 2, 2, 0]),
+            ([1, 7, 2, 0], [1, 6, 2, 0], [0, 4, 1, 0], [0, 4, 1, 0]),
+        ] {
+            for mode in [
+                ColorMode::Mono,
+                ColorMode::RGB1,
+                ColorMode::RGB2,
+                ColorMode::RGB3,
+            ] {
+                let base = &mut det.ad.port_base;
+                base.set_int32_param(p.base.color_mode, 0, mode as i32)
+                    .unwrap();
+                for (params, values) in [(x_params, x), (y_params, y)] {
+                    for (reason, value) in params.into_iter().zip(values) {
+                        base.set_int32_param(reason, 0, value).unwrap();
+                    }
+                }
+                let config =
+                    SimConfigSnapshot::read_from(base, &det.ad.params, &det.sim_params).unwrap();
+                for (params, fit) in [(x_params, fit_x), (y_params, fit_y)] {
+                    let stored = params.map(|r| det.ad.port_base.get_int32_param(r, 0).unwrap());
+                    assert_eq!(stored, fit, "{mode:?}");
+                }
+
+                let mut state = TaskState::new();
+                let frame = state.compute_frame(&det.ad.pool, &config).unwrap();
+                let [min_x, size_x, bin_x, rev_x] = fit_x.map(|v| v as usize);
+                let [min_y, size_y, bin_y, rev_y] = fit_y.map(|v| v as usize);
+                let (nx, ny) = (size_x / bin_x, size_y / bin_y);
+                let info = frame.info();
+                for (dim, (size, offset, binning, reverse)) in [
+                    (info.x_dim, (nx, min_x, bin_x, rev_x == 1)),
+                    (info.y_dim, (ny, min_y, bin_y, rev_y == 1)),
+                ] {
+                    let d = &frame.dims[dim];
+                    assert_eq!(
+                        (d.size, d.offset, d.binning, d.reverse),
+                        (size, offset, binning, reverse),
+                        "{mode:?}"
+                    );
+                }
+
+                let raw_layout = ColorLayout {
+                    color_mode: mode,
+                    size_x: 8,
+                    size_y: 4,
+                };
+                let out_layout = ColorLayout {
+                    color_mode: mode,
+                    size_x: nx,
+                    size_y: ny,
+                };
+                let raw = state.bufs.as_ref().unwrap().raw.data().as_u8_slice();
+                let mut want = vec![0u8; out_layout.num_elements()];
+                for oy in 0..ny {
+                    for ox in 0..nx {
+                        let sx = if rev_x == 1 { nx - 1 - ox } else { ox };
+                        let sy = if rev_y == 1 { ny - 1 - oy } else { oy };
+                        for c in 0..out_layout.num_colors() {
+                            let mut sum = 0u8;
+                            for dy in 0..bin_y {
+                                for dx in 0..bin_x {
+                                    let (rx, ry) =
+                                        (min_x + sx * bin_x + dx, min_y + sy * bin_y + dy);
+                                    sum = sum.wrapping_add(raw[raw_layout.index(rx, ry, c)]);
+                                }
+                            }
+                            want[out_layout.index(ox, oy, c)] = sum;
+                        }
+                    }
+                }
+                assert_eq!(
+                    frame.data().as_u8_slice(),
+                    &want[..],
+                    "{mode:?} {x:?} {y:?}"
+                );
+            }
         }
     }
 

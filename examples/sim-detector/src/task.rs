@@ -691,8 +691,9 @@ mod tests {
     fn each_frame_walks_simtask_s_states() {
         use asyn_rs::interrupt::InterruptFilter;
         use asyn_rs::param::ParamValue;
+        let claim = asyn_rs::registry::claim_port("SIM_STATES").unwrap();
         let rt = create_sim_detector(
-            &asyn_rs::registry::claim_port("SIM_STATES").unwrap(),
+            &claim,
             8,
             8,
             NDDataType::UInt8 as i32,
@@ -701,6 +702,10 @@ mod tests {
         )
         .unwrap();
         let h = rt.port_handle();
+        // An unpublished port's interruptAccept gate stays shut.
+        claim
+            .publish(h.clone(), &asyn_rs::registry::open_owner())
+            .unwrap();
         let p = rt.ad_params;
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let posts = log.clone();

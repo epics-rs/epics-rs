@@ -92,20 +92,24 @@ fn create(sys: &PvSystem, name: &str, events: &Events, tag: &'static str) -> PvV
 
 const NORMAL: &str = "Normal successful completion";
 
-/// Run `db_text` through iocInit with the `ca` link set installed and the
-/// CA address list at `addr_list`, then hand the database to `body`. The IOC
-/// state is the process's, as C's `iocState` is: the test runs in a process
-/// of its own.
-async fn with_ioc<F, Fut>(db_text: &str, addr_list: String, body: F)
-where
-    F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    // SAFETY: the test's own process, before its IOC starts.
+/// Point CA searches at `addr_list` alone, before the test starts anything
+/// that reads the environment.
+fn ca_addr_list(addr_list: &str) {
+    // SAFETY: the test's own process, before its IOC or a server serves.
     unsafe {
         own_process::set_in_own_process("EPICS_CA_AUTO_ADDR_LIST", "NO");
         own_process::set_in_own_process("EPICS_CA_ADDR_LIST", addr_list);
     }
+}
+
+/// Run `db_text` through iocInit with the `ca` link set installed, then hand
+/// the database to `body`. The IOC state is the process's, as C's `iocState`
+/// is: the test runs in a process of its own.
+async fn with_ioc<F, Fut>(db_text: &str, body: F)
+where
+    F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("seq.db");
     std::fs::write(&db_path, db_text).expect("write db");
@@ -141,11 +145,11 @@ async fn a_served_name_is_an_in_process_channel() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
+    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"2\") field(DRVH, \"9\") }\n\
          record(calcout, \"SEQ:CO\") { field(CALC, \"A\") field(ODLY, \"0.4\") }\n\
          record(waveform, \"SEQ:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"10\") }\n",
-        "192.0.2.1".into(),
         |db| async move {
             let sys = PvSystem::create(&db);
             assert_eq!(sys.attach(), PvStat::Ok);
@@ -280,23 +284,20 @@ async fn an_in_process_channel_is_connected_when_created() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    with_ioc(
-        "record(ao, \"SEQ:AO\") {}\n",
-        "192.0.2.1".into(),
-        |db| async move {
-            let sys = PvSystem::create(&db);
-            let mut events = Events::new();
-            let ao = create(&sys, "SEQ:AO", &events, "ao");
-            assert_eq!(ao.count(), 1);
-            assert_eq!(
-                ao.put_no_block(PvType::Double, 1, EpicsValue::Double(3.0)),
-                PvStat::Ok
-            );
-            assert_eq!(ao.message(), None, "not refused as disconnected");
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
-            assert!(events.rx.try_recv().is_err(), "no connection handler call");
-        },
-    )
+    ca_addr_list("192.0.2.1");
+    with_ioc("record(ao, \"SEQ:AO\") {}\n", |db| async move {
+        let sys = PvSystem::create(&db);
+        let mut events = Events::new();
+        let ao = create(&sys, "SEQ:AO", &events, "ao");
+        assert_eq!(ao.count(), 1);
+        assert_eq!(
+            ao.put_no_block(PvType::Double, 1, EpicsValue::Double(3.0)),
+            PvStat::Ok
+        );
+        assert_eq!(ao.message(), None, "not refused as disconnected");
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+        assert!(events.rx.try_recv().is_err(), "no connection handler call");
+    })
     .await;
 }
 
@@ -309,9 +310,9 @@ async fn an_in_process_request_completes_in_the_caller() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
+    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") { field(VAL, \"9.95\") field(DRVH, \"226\") field(DRVL, \"-229\") }\n",
-        "192.0.2.1".into(),
         |db| async move {
             let sys = PvSystem::create(&db);
             let mut events = Events::new();
@@ -376,10 +377,10 @@ async fn a_put_sends_the_variables_bits_as_its_put_type() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
+    ca_addr_list("192.0.2.1");
     with_ioc(
         "record(ao, \"SEQ:AO\") {}\n\
          record(waveform, \"SEQ:WF\") { field(FTVL, \"SHORT\") field(NELM, \"4\") }\n",
-        "192.0.2.1".into(),
         |db| async move {
             let sys = PvSystem::create(&db);
             let mut events = Events::new();
@@ -444,6 +445,7 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
     // The server runs on a runtime of its own, so dropping that runtime
     // closes its circuits: the disconnect the channels must report.
     let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -463,97 +465,93 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
                 .await
                 .expect("CA server");
             port_tx.send(server.udp_port()).unwrap();
+            // Serving reads the environment, which the test is setting.
+            go_rx.await.unwrap();
             tokio::spawn(async move { server.run().await });
             let _ = stop_rx.await;
         });
         rt.shutdown_timeout(Duration::from_secs(1));
     });
     let port = port_rx.recv().expect("server port");
-    // SAFETY: the test's own process, before its IOC starts.
-    unsafe {
-        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", port.to_string());
-    }
-    with_ioc(
-        "record(ao, \"SEQ:LOCAL\") {}\n",
-        format!("127.0.0.1:{port}"),
-        move |db| async move {
-            let sys = PvSystem::create(&db);
-            let mut events = Events::new();
-            let ai = create(&sys, "SEQNET:AI", &events, "ai");
-            assert_eq!(events.next("ai connect").await, Ev::Conn("ai", true));
-            assert!(!ai.in_process());
-            assert_eq!(ai.count(), 1);
-            ai.get_callback(PvType::TimeDouble, 1, events.done("ai"));
-            assert_eq!(
-                events.done_value("network get").await,
-                (Some(vec![3.0]), NORMAL.into())
-            );
-            ai.put_callback(
-                PvType::Double,
-                1,
-                EpicsValue::Double(6.0),
-                events.done("ai"),
-            );
-            assert_eq!(
-                events.done_value("network put callback").await,
-                (None, NORMAL.into())
-            );
-            ai.get_callback(PvType::TimeDouble, 1, events.done("ai"));
-            assert_eq!(
-                events.done_value("get after put").await,
-                (Some(vec![6.0]), NORMAL.into())
-            );
+    ca_addr_list(&format!("127.0.0.1:{port}"));
+    go_tx.send(()).unwrap();
+    with_ioc("record(ao, \"SEQ:LOCAL\") {}\n", move |db| async move {
+        let sys = PvSystem::create(&db);
+        let mut events = Events::new();
+        let ai = create(&sys, "SEQNET:AI", &events, "ai");
+        assert_eq!(events.next("ai connect").await, Ev::Conn("ai", true));
+        assert!(!ai.in_process());
+        assert_eq!(ai.count(), 1);
+        ai.get_callback(PvType::TimeDouble, 1, events.done("ai"));
+        assert_eq!(
+            events.done_value("network get").await,
+            (Some(vec![3.0]), NORMAL.into())
+        );
+        ai.put_callback(
+            PvType::Double,
+            1,
+            EpicsValue::Double(6.0),
+            events.done("ai"),
+        );
+        assert_eq!(
+            events.done_value("network put callback").await,
+            (None, NORMAL.into())
+        );
+        ai.get_callback(PvType::TimeDouble, 1, events.done("ai"));
+        assert_eq!(
+            events.done_value("get after put").await,
+            (Some(vec![6.0]), NORMAL.into())
+        );
 
-            let co = create(&sys, "SEQNET:CO.A", &events, "co");
-            assert_eq!(events.next("co connect").await, Ev::Conn("co", true));
-            co.put_callback(
-                PvType::Double,
-                1,
-                EpicsValue::Double(1.0),
-                events.done("co"),
-            );
+        let co = create(&sys, "SEQNET:CO.A", &events, "co");
+        assert_eq!(events.next("co connect").await, Ev::Conn("co", true));
+        co.put_callback(
+            PvType::Double,
+            1,
+            EpicsValue::Double(1.0),
+            events.done("co"),
+        );
 
-            stop_tx.send(()).unwrap();
-            let mut seen = Vec::new();
-            while !seen.contains(&Ev::Conn("co", false)) || !seen.contains(&Ev::Conn("ai", false)) {
-                seen.push(events.next("the disconnect was not reported").await);
-            }
-            let co_seen: Vec<_> = seen
-                .iter()
-                .filter(|e| matches!(e, Ev::Conn("co", _) | Ev::Done { pv: "co", .. }))
-                .cloned()
-                .collect();
-            assert_eq!(
-                co_seen,
-                [
-                    Ev::Done {
-                        pv: "co",
-                        evt: PvEventType::Put,
-                        count: 1,
-                        value: None,
-                        message: DISCONN.into(),
-                    },
-                    Ev::Conn("co", false),
-                ]
-            );
+        stop_tx.send(()).unwrap();
+        let mut seen = Vec::new();
+        while !seen.contains(&Ev::Conn("co", false)) || !seen.contains(&Ev::Conn("ai", false)) {
+            seen.push(events.next("the disconnect was not reported").await);
+        }
+        let co_seen: Vec<_> = seen
+            .iter()
+            .filter(|e| matches!(e, Ev::Conn("co", _) | Ev::Done { pv: "co", .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            co_seen,
+            [
+                Ev::Done {
+                    pv: "co",
+                    evt: PvEventType::Put,
+                    count: 1,
+                    value: None,
+                    message: DISCONN.into(),
+                },
+                Ev::Conn("co", false),
+            ]
+        );
 
-            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-            assert_eq!(
-                ai.get_callback(PvType::TimeDouble, 1, move |_| {
-                    let _ = tx.send(());
-                }),
-                PvStat::Ok
-            );
-            assert_eq!(ai.message().as_deref(), Some(DISCONN));
-            assert!(matches!(
-                rx.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            ));
-            assert_eq!(ai.count(), 0, "ca_element_count of a disconnected channel");
-            assert_eq!(ai.destroy(), PvStat::Ok);
-            assert_eq!(co.destroy(), PvStat::Ok);
-        },
-    )
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            ai.get_callback(PvType::TimeDouble, 1, move |_| {
+                let _ = tx.send(());
+            }),
+            PvStat::Ok
+        );
+        assert_eq!(ai.message().as_deref(), Some(DISCONN));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(ai.count(), 0, "ca_element_count of a disconnected channel");
+        assert_eq!(ai.destroy(), PvStat::Ok);
+        assert_eq!(co.destroy(), PvStat::Ok);
+    })
     .await;
     serving.join().unwrap();
 }

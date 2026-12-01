@@ -41,7 +41,7 @@ async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
     assert_eq!(outcome, RunOutcome::Served);
 }
 
-/// C `asDbLib.c:127`: a first `asInit` with no `asSetFilename` returns 0
+/// C `asDbLib.c:128`: a first `asInit` with no `asSetFilename` returns 0
 /// without a word, so an IOC that never mentions access security still
 /// builds. The boundary that keeps the call above from failing every boot.
 #[epics_macros_rs::epics_test]

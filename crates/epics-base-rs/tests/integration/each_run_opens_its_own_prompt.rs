@@ -3,7 +3,7 @@
 //! calling it twice reads at both. So a second IOC in one process gets its
 //! own prompt, and so does a `main`'s own prompt after both. The first IOC
 //! skips `iocInit` (its tail prompt), because a second build's `asInit` is
-//! refused as C's `asInitCommon` refuses it (`asDbLib.c:129-134`).
+//! refused as C's `asInitCommon` refuses it (`asDbLib.c:130-134`).
 
 #![cfg(unix)]
 

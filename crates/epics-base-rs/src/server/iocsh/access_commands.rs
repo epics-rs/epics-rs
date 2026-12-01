@@ -110,11 +110,13 @@ fn as_set_filename(
     acf.set_as_filename(path.map(<[u8]>::to_vec));
 }
 
-/// C `asDbLib.c:79-83`, for the iocsh command and
+/// C `asDbLib.c:80-83`, for the iocsh command and
 /// [`IocBuilder::as_set_filename`](crate::server::ioc_builder::IocBuilder::as_set_filename):
-/// the ONLY thing `asSetFilename` prints, and only for a path that will be
-/// resolved against the IOC's working directory at `asInit` time rather than
-/// against the startup script. `strchr(pacf, ':')` is C's, and it spares a
+/// what `asSetFilename` prints for a stored path, and only for one that will
+/// be resolved against the IOC's working directory at `asInit` time rather
+/// than against the startup script. Its other print, `:77`'s calloc-failure
+/// `errMessage`, has no counterpart: an allocation failure here aborts.
+/// `strchr(pacf, ':')` is C's, and it spares a
 /// Windows drive letter as much as a `host:path`.
 pub(crate) fn warn_of_a_relative_acf_path(path: &[u8], out: &dyn Fn(&str)) {
     if !path.starts_with(b"/") && !path.contains(&b':') {
@@ -146,7 +148,7 @@ fn cmd_as_set_substitutions() -> CommandDef {
 }
 
 /// Which of C `asInitCommon`'s four exits one `asInit` took
-/// (`asDbLib.c:118-149`).
+/// (`asDbLib.c:118-150`).
 ///
 /// A type rather than a status integer because the two callers render the
 /// same exit differently — the command through the shell's sink, the build
@@ -156,10 +158,10 @@ fn cmd_as_set_substitutions() -> CommandDef {
 pub(crate) enum AsInitOutcome {
     /// C `:141` — `asInitFile` read the ACF and it is now live.
     Loaded,
-    /// C `:127` — a first call with no `asSetFilename`. Status 0, silent:
+    /// C `:128` — a first call with no `asSetFilename`. Status 0, silent:
     /// access security "will NEVER be turned on" and the caller runs on.
     NeverEnabled,
-    /// C `:132-135` `S_asLib_asNotActive` — a RE-init of access security
+    /// C `:130-134` `S_asLib_asNotActive` — a RE-init of access security
     /// that never came up. The one case C diagnoses, with [`Self::message`].
     NotActive,
     /// C `:138` `S_asLib_badConfig` — a re-init with nothing to re-read.
@@ -193,7 +195,7 @@ impl AsInitOutcome {
     }
 }
 
-/// C `asInitCommon` (`asDbLib.c:118-149`) with no shell around it.
+/// C `asInitCommon` (`asDbLib.c:118-150`) with no shell around it.
 ///
 /// Its own function because C has TWO callers — the iocsh command
 /// (`asIocRegister.c:49`) and `iocBuild_2` (`iocInit.c:187`) — and this
@@ -884,8 +886,9 @@ mod tests {
         (outcome.unwrap(), std::fs::read_to_string(&path).unwrap())
     }
 
-    /// C `asSetFilename` (`asDbLib.c:70-88`) prints on exactly one path:
-    /// a stored path that is neither rooted nor carries a colon. Both
+    /// C `asSetFilename` (`asDbLib.c:70-89`) warns about a stored path only
+    /// when it is neither rooted nor carries a colon (`:80-83`); its other
+    /// print, `:77`'s calloc failure, has no counterpart here. Both
     /// halves of `*pacf != '/' && !strchr(pacf, ':')` are boundaries here,
     /// and the acknowledgement this used to print on every call was not a
     /// line C has anywhere.
@@ -907,7 +910,7 @@ mod tests {
         assert_eq!(printed, WARNING);
     }
 
-    /// C `asInitCommon` (`asDbLib.c:124-142`) prints one line in its whole
+    /// C `asInitCommon` (`asDbLib.c:118-150`) prints one line in its whole
     /// body, and only on a RE-init of access security that never came up.
     /// The boundaries are `wasFirstTime` and `asActive`, so both bare calls
     /// are exercised in order: the first is C's silent "will NEVER be
@@ -918,7 +921,7 @@ mod tests {
 
         let (out, printed) = run_as(&ctx, "asInit", &[]);
         assert!(matches!(out, Ok(CommandOutcome::Continue)));
-        assert_eq!(printed, "", "C `:127` returns 0 without a word");
+        assert_eq!(printed, "", "C `:128` returns 0 without a word");
 
         let (out, printed) = run_as(&ctx, "asInit", &[]);
         assert!(

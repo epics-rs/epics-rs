@@ -1,6 +1,6 @@
 // RTEMS-EXEC-MODEL-ALLOW(1): a sync test that hand-builds its own tokio runtime; runs and passes in the exec-backend suite.
 mod access_commands;
-/// C `asInit` (`asDbLib.c:151-154`) with no shell around it — `iocBuild_2`
+/// C `asInit` (`asDbLib.c:152-155`) with no shell around it — `iocBuild_2`
 /// is its other caller (`iocInit.c:187`).
 #[cfg(test)]
 pub(crate) use access_commands::AsInitOutcome;

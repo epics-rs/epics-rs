@@ -3694,7 +3694,7 @@ pub(crate) mod tests {
             } else {
                 drop(sock);
             }
-            let r = tokio::time::timeout(Duration::from_secs(2), rx).await;
+            let r = tokio::time::timeout(fact_budget::FACT_BUDGET, rx).await;
             assert!(
                 matches!(r, Ok(Err(_))),
                 "after a {what} the GET in flight still waits (circuit cancelled: {})",
@@ -3724,7 +3724,7 @@ pub(crate) mod tests {
             bytes.extend_from_slice(&[0u8; 8]);
             sock.write_all(&bytes).await.unwrap();
             let mut written = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut written))
+            let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read_to_end(&mut written))
                 .await
                 .expect("a faulted circuit ends its stream");
             if !written.is_empty() {
@@ -3812,7 +3812,7 @@ pub(crate) mod tests {
         armed.store(true, Ordering::SeqCst);
         server.write_all(&reply).await.unwrap();
         // Ok(Err): the teardown dropped the waiter unrouted.
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        match tokio::time::timeout(fact_budget::FACT_BUDGET, rx).await {
             Ok(Err(_)) => {}
             Ok(Ok(_)) => panic!("a closed circuit routed a reply it read before close"),
             Err(_) => panic!("the closed circuit kept the waiter"),
@@ -3839,8 +3839,10 @@ pub(crate) mod tests {
             bytes.put_u32(7, order);
             bytes.put_u8(0x08);
             sock.write_all(&bytes).await.unwrap();
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), rx).await {
-                routed += 1;
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, rx).await {
+                Ok(Ok(_)) => routed += 1,
+                Ok(Err(_)) => {}
+                Err(_) => panic!("the faulted circuit kept the waiter"),
             }
         }
         assert_eq!(
@@ -4208,7 +4210,7 @@ pub(crate) mod tests {
 
             // Drain the client's CONNECTION_VALIDATION reply, then validate.
             let mut drain = [0u8; 512];
-            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut drain)).await;
+            let _ = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut drain)).await;
             let mut ok = Vec::new();
             PvaHeader::application(true, order, Command::ConnectionValidated.code(), 1)
                 .write_into(&mut ok);
@@ -4877,17 +4879,57 @@ pub(crate) mod tests {
     // suite (hand-built test runtime, mock TCP server).
     #[tokio::test]
     async fn a_mid_stream_connection_validation_is_answered() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (conn, mut sock) = validated_circuit().await;
         sock.write_all(&validation_request(&["anonymous", "ca"]))
             .await
             .unwrap();
-        let auth = tokio::time::timeout(Duration::from_secs(5), read_validation_reply(&mut sock))
+        let auth = tokio::time::timeout(fact_budget::FACT_BUDGET, read_validation_reply(&mut sock))
             .await
             .expect("no reply to a mid-stream CONNECTION_VALIDATION");
         assert_eq!(auth, "ca");
-        sock.write_all(&validated(&[0xFF])).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Only a reader the CONNECTION_VALIDATED left running answers the
+        // echo behind it.
+        let mut frames = validated(&[0xFF]);
+        PvaHeader::control(
+            true,
+            ByteOrder::Little,
+            ControlCommand::EchoRequest.code(),
+            0,
+        )
+        .write_into(&mut frames);
+        sock.write_all(&frames).await.unwrap();
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Closed,
+            Frame { control: bool, command: u8 },
+        }
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+        fact_budget::barrier::until_async(
+            "a mid-stream CONNECTION_VALIDATED closed the circuit",
+            |s| *s == Seen::Closed,
+            |s| {
+                *s == Seen::Frame {
+                    control: true,
+                    command: ControlCommand::EchoResponse.code(),
+                }
+            },
+            async |remaining| loop {
+                if let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    return Some(Seen::Frame {
+                        control: frame.header.flags.is_control(),
+                        command: frame.header.command,
+                    });
+                }
+                match tokio::time::timeout(remaining, sock.read(&mut tmp)).await {
+                    Err(_) => return None,
+                    Ok(Ok(0)) | Ok(Err(_)) => return Some(Seen::Closed),
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                }
+            },
+        )
+        .await;
         assert!(conn.is_alive());
     }
 
@@ -4908,7 +4950,7 @@ pub(crate) mod tests {
             bad[4..8].copy_from_slice(&len.to_le_bytes());
             let (conn, mut sock) = validated_circuit().await;
             sock.write_all(&bad).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, async {
                 while conn.is_alive() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -4930,7 +4972,7 @@ pub(crate) mod tests {
         // The reader empties the SID map as it exits; register after that
         // so the map still holds the channel when the sends are refused.
         register(&conn, 1, &ChanStat::new("PROBE"));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while !conn.channel_reports(false).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -5001,7 +5043,7 @@ pub(crate) mod tests {
                 .writer_tx
                 .send(crate::codec::PvaCodec { big_endian: false }.build_destroy_channel(1, 2));
             let mut written = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut written))
+            tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read_to_end(&mut written))
                 .await
                 .expect("a closed circuit ends its stream")
                 .unwrap();
@@ -5035,7 +5077,7 @@ pub(crate) mod tests {
             buf
         };
         let subcmd = |reply: Reply| reply.frame.payload[4];
-        let within = |rx| tokio::time::timeout(Duration::from_secs(5), rx);
+        let within = |rx| tokio::time::timeout(fact_budget::FACT_BUDGET, rx);
 
         let (init, data) = conn.register_ioid_twoshot(1, ioid, Command::Put.code());
         sock.write_all(&put_frame(0x08)).await.unwrap();
@@ -5077,14 +5119,14 @@ pub(crate) mod tests {
         .write_into(&mut frame);
         frame.extend_from_slice(&payload);
         sock.write_all(&frame).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while !destroyed.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the client did not handle the DESTROY_CHANNEL");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while !conn.channel_reports(false).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -5111,7 +5153,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
-        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+        let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             let mut sent = Vec::new();
             loop {
                 while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
@@ -5160,7 +5202,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
-        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+        let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             let mut sent = Vec::new();
             loop {
                 while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {

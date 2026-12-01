@@ -24070,7 +24070,7 @@ mod hosted_subscriber_tests {
         let stream = TcpStream::connect(server.local_addr().expect("addr")).expect("connect");
         stream.set_nodelay(true).ok();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .unwrap();
         (Served(server), stream)
     }
@@ -24615,7 +24615,7 @@ mod hosted_subscriber_tests {
             let stream = TcpStream::connect(addr).expect("connect");
             stream.set_nodelay(true).ok();
             stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
                 .unwrap();
             stream
         }
@@ -24715,17 +24715,25 @@ mod hosted_subscriber_tests {
                 idle_timeout: Duration::from_millis(200),
                 ..isolated_config()
             };
+            let start = std::time::Instant::now();
             let (server, mut stream) = serve(Arc::default(), config);
             create_channel(&mut stream);
             assert_eq!(live(&server), 1);
-            let start = std::time::Instant::now();
+            let deadline = start + fact_budget::FACT_BUDGET;
             while live(&server) != 0 {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    std::time::Instant::now() < deadline,
                     "the connection outlived its writer"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // The first heartbeat tick, which ends a connection whose writer
+            // is gone without the waker, comes a full period after `start`.
+            assert!(
+                start.elapsed() < crate::server_native::tcp::SERVER_ECHO_PERIOD.get(),
+                "reaped after {:?}: by a tick, not the WriterClosed waker",
+                start.elapsed()
+            );
         }
 
         #[test]

@@ -3302,33 +3302,75 @@ mod tests {
         drop(handle);
         assert!(
             matches!(
-                epics_base_rs::runtime::task::timeout(Duration::from_secs(10), wound_down).await,
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wound_down).await,
                 Ok(Ok(()))
             ),
             "async sync_cancel(false) Drop must detach and let the task wind down gracefully"
         );
 
-        // Sync mode: Drop cancels + aborts. The task's pending work (a long
-        // sleep) is cancelled at the await point before it can set the flag.
-        let cancel2 = CancellationToken::new();
-        let did_complete = Arc::new(AtomicBool::new(false));
+        // Sync mode: Drop cancels + aborts. The task's pending work is a gate
+        // opened after the drop and read only on a re-poll, which an aborted
+        // task never gets: abort drops it (`Dropped`), a detach lets the work
+        // complete first (`Completed`, then `Dropped`).
+        #[derive(Debug, PartialEq)]
+        enum Ended {
+            Completed,
+            Dropped,
+        }
+        struct OnDrop(tokio::sync::mpsc::UnboundedSender<Ended>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(Ended::Dropped);
+            }
+        }
+        let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(futures_util::task::AtomicWaker::new());
+        let (parked_tx, parked) = tokio::sync::oneshot::channel::<()>();
         let handle2 = ConnectHandle {
-            cancel: cancel2.clone(),
+            cancel: CancellationToken::new(),
             task: Some(crate::test_reactor().spawn({
-                let flag = did_complete.clone();
+                let (open, gate) = (open.clone(), gate.clone());
                 async move {
-                    epics_base_rs::runtime::task::sleep(Duration::from_secs(5)).await;
-                    flag.store(true, Ordering::SeqCst);
+                    let on_drop = OnDrop(ended_tx);
+                    let mut parked_tx = Some(parked_tx);
+                    std::future::poll_fn(|cx| {
+                        gate.register(cx.waker());
+                        if let Some(tx) = parked_tx.take() {
+                            let _ = tx.send(());
+                            return std::task::Poll::Pending;
+                        }
+                        if open.load(Ordering::SeqCst) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    let _ = on_drop.0.send(Ended::Completed);
                 }
             })),
             sync_cancel: true,
         };
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, parked)
+            .await
+            .expect("the task never reached its pending work")
+            .unwrap();
         drop(handle2);
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !did_complete.load(Ordering::SeqCst),
-            "sync sync_cancel(true) Drop must abort the task before its pending work completes"
-        );
+        open.store(true, Ordering::SeqCst);
+        gate.wake();
+        fact_budget::barrier::until_async(
+            "sync sync_cancel(true) Drop must abort the task before its pending work completes",
+            |e| *e == Ended::Completed,
+            |e| *e == Ended::Dropped,
+            async |remaining| {
+                epics_base_rs::runtime::task::timeout(remaining, ended.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        )
+        .await;
     }
 
     /// pvxs `syncCancel(true)` blocks the destructor until any in-progress
@@ -3366,7 +3408,7 @@ mod tests {
         };
         assert!(
             matches!(
-                epics_base_rs::runtime::task::timeout(Duration::from_secs(10), reached_gate).await,
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reached_gate).await,
                 Ok(Ok(()))
             ),
             "task must have reached the gate"
@@ -3393,7 +3435,7 @@ mod tests {
             })),
             sync_cancel: false,
         };
-        epics_base_rs::runtime::task::timeout(Duration::from_secs(10), handle2.wait())
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, handle2.wait())
             .await
             .expect("wait() must terminate synchronously, not hang");
         assert!(

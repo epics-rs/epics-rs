@@ -6517,14 +6517,14 @@ mod tests {
             ready_rx.recv().await.unwrap();
             script(sock, response_rx).await
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             tokio::select! {
                 r = server => Ok(r),
                 r = client => Err(r),
             }
         })
         .await
-        .expect("neither the name server script nor the circuit finished in 5 s")
+        .expect("neither the name server script nor the circuit finished")
     }
 
     /// `frame` (one whole LE application frame) re-cut into a FIRST and a
@@ -6681,8 +6681,7 @@ mod tests {
         response.extend_from_slice(&body);
         let end = drive_ns_circuit(|mut sock, _response_rx| async move {
             sock.write_all(&response).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            "the circuit stayed up 2 s after an undecodable SEARCH_RESPONSE"
+            std::future::pending::<()>().await
         })
         .await;
         assert!(matches!(end, Err(Err(_))), "{end:?}");

@@ -2247,7 +2247,7 @@ mod tests {
         link.bind_scan_pass(pass);
         let (_rebound_worker, rebound, rebound_runs) = reported_pass();
         link.bind_scan_pass(rebound);
-        let wait = || runs.recv_timeout(Duration::from_secs(10)).unwrap();
+        let wait = || runs.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
         for _ in 0..3 {
             wait();
         }

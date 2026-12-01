@@ -109,6 +109,11 @@ impl PortDriver for MovingDotDetector {
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Start);
             } else if value == 0 && acquiring != 0 {
+                self.ad.port_base.set_string_param(
+                    self.ad.params.status_message,
+                    0,
+                    "Acquisition stopped",
+                )?;
                 self.ad.port_base.set_int32_param(acquire_idx, 0, value)?;
                 let _ = self.acq_tx.try_send(AcqCommand::Stop);
             } else {
@@ -252,6 +257,26 @@ pub fn create_moving_dot_with_config(
 mod tests {
     use super::*;
     use ad_core_rs::plugin::channel::NDArrayOutput;
+
+    /// simDetector's writeInt32 posts "Acquisition stopped" on a stop while
+    /// acquiring (simDetector.cpp:906-913).
+    #[test]
+    fn a_stop_while_acquiring_posts_acquisition_stopped() {
+        let (acq_tx, mut acq_rx) = rt::command_channel(1);
+        let mut det = MovingDotDetector::new("OPHYD_STOPPED", 8, 8, 1_000_000, acq_tx).unwrap();
+        let p = det.ad.params;
+        det.write_int32(&mut AsynUser::new(p.acquire), 1).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Start)));
+        det.write_int32(&mut AsynUser::new(p.acquire), 0).unwrap();
+        assert!(matches!(acq_rx.try_recv(), Ok(AcqCommand::Stop)));
+        assert_eq!(
+            det.ad
+                .port_base
+                .get_string_param(p.status_message, 0)
+                .unwrap(),
+            b"Acquisition stopped"
+        );
+    }
 
     /// simDetector's writeInt32 sets only the message on a start
     /// (simDetector.cpp:903-905); AcquireBusy follows the Acquire store and

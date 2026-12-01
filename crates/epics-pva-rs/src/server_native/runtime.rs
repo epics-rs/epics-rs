@@ -1894,21 +1894,21 @@ mod with_env_preserve_tests {
     #[test]
     fn with_env_idle_timeout_scales_by_four_thirds() {
         // not-a-wait: the configured idle_timeout under test.
-        idle_timeout_is(Some("30"), Duration::from_secs_f64(40.0));
+        idle_timeout_is(Some("30"), Duration::from_secs(40));
     }
 
     /// 1.0 × 4/3 = 1.333 → 2 s.
     #[test]
     fn with_env_idle_timeout_applies_the_floor() {
         // not-a-wait: the configured idle_timeout under test.
-        idle_timeout_is(Some("1.0"), Duration::from_secs_f64(2.0));
+        idle_timeout_is(Some("1.0"), Duration::from_secs(2));
     }
 
     /// Scaled >= time_t::max → pvxs's 40 s default.
     #[test]
     fn with_env_idle_timeout_applies_the_upper_reset() {
         // not-a-wait: the configured idle_timeout under test.
-        idle_timeout_is(Some("7e18"), Duration::from_secs_f64(40.0));
+        idle_timeout_is(Some("7e18"), Duration::from_secs(40));
     }
 
     /// `EPICS_PVAS_TLS_PORT` overrides `tls_port`; with only the shared

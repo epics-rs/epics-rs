@@ -67,7 +67,9 @@ use super::monitor_queue::{DeliveryFence, FencePoint};
 pub fn heartbeat_interval() -> Duration {
     let effective =
         crate::config::env::effective_tcp_timeout_secs(crate::config::env::conn_timeout_secs());
-    Duration::from_secs_f64(crate::config::env::echo_period_secs(effective))
+    epics_base_rs::runtime::time::duration_from_secs(crate::config::env::echo_period_secs(
+        effective,
+    ))
 }
 
 /// Maximum time we'll wait between any incoming bytes before declaring
@@ -78,7 +80,9 @@ pub fn heartbeat_interval() -> Duration {
 /// cannot drift apart on the same CONN_TMO.
 pub fn heartbeat_timeout() -> Duration {
     let configured = crate::config::env::conn_timeout_secs();
-    Duration::from_secs_f64(crate::config::env::effective_tcp_timeout_secs(configured))
+    epics_base_rs::runtime::time::duration_from_secs(
+        crate::config::env::effective_tcp_timeout_secs(configured),
+    )
 }
 
 /// Per-connection timeouts and limits threaded from the client builder
@@ -2449,7 +2453,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             heartbeat_interval(),
-            Duration::from_secs_f64(want),
+            epics_base_rs::runtime::time::duration_from_secs(want),
             "EPICS_PVA_CONN_TMO={conn_tmo}"
         );
     }
@@ -2499,7 +2503,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             heartbeat_timeout(),
-            Duration::from_secs_f64(40.0),
+            Duration::from_secs(40),
             "scaled CONN_TMO >= time_t::max must reset to pvxs's 40s default"
         );
     }
@@ -2516,7 +2520,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             heartbeat_timeout(),
-            Duration::from_secs_f64(want),
+            epics_base_rs::runtime::time::duration_from_secs(want),
             "EPICS_PVA_CONN_TMO={conn_tmo}"
         );
     }

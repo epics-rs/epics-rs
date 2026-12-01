@@ -461,9 +461,7 @@ fn parse_bool(name: &str, raw: &str) -> Option<bool> {
 
 /// Largest timeout pvxs `parse_timeout` accepts: `double(time_t::max)`
 /// (`config.cpp:218`). Anything above it is out-of-range and the
-/// destination keeps its default. This also keeps every downstream
-/// `Duration::from_secs_f64` below the `u64::MAX` seconds panic edge
-/// (~1.845e19 s) even after the 4/3 `tmoScale`.
+/// destination keeps its default.
 const TIMEOUT_SECS_MAX: f64 = i64::MAX as f64;
 
 /// The single owner of every PVA timeout/period env double, reproducing
@@ -682,7 +680,8 @@ pub fn auto_beacon_addr_list_enabled_opt() -> Option<bool> {
 /// for the burst-then-slowdown semantics. Rust extension — pvxs has no
 /// configurable beacon interval (fixed 15s/180s, `src/server.cpp:45-46`).
 ///
-/// Returns a [`Duration`] built with [`Duration::from_secs_f64`] so a
+/// Returns a [`Duration`] built with
+/// [`epics_base_rs::runtime::time::duration_from_secs`] so a
 /// sub-second positive request (`0.5`) is honored as 500ms rather than
 /// truncated to zero. The 100ms floor is applied *after* the float
 /// conversion, so every `0 < value` survives as a real delay instead of
@@ -699,18 +698,19 @@ pub fn beacon_period_opt() -> Option<Duration> {
         // Negatives, zero, NaN, infinity, and out-of-range values are
         // rejected by the shared resolver, so the conversion cannot panic.
         .and_then(|s| parse_timeout_env("EPICS_PVAS_BEACON_PERIOD", &s))
-        .map(Duration::from_secs_f64)
+        .map(epics_base_rs::runtime::time::duration_from_secs)
         .map(|d| d.max(Duration::from_millis(100)))
 }
 
 /// `EPICS_PVAS_BEACON_PERIOD_LONG` — explicit long-interval override.
 /// `None` falls back to 12× the short interval (pvxs 15→180 ratio).
-/// Sub-second precision preserved via [`Duration::from_secs_f64`] with a
+/// Sub-second precision preserved via
+/// [`epics_base_rs::runtime::time::duration_from_secs`] with a
 /// post-conversion 100ms floor, same as [`beacon_period`].
 pub fn beacon_period_long() -> Option<Duration> {
     getenv("EPICS_PVAS_BEACON_PERIOD_LONG")
         .and_then(|s| parse_timeout_env("EPICS_PVAS_BEACON_PERIOD_LONG", &s))
-        .map(Duration::from_secs_f64)
+        .map(epics_base_rs::runtime::time::duration_from_secs)
         .map(|d| d.max(Duration::from_millis(100)))
 }
 
@@ -1189,7 +1189,9 @@ pub fn echo_period_secs(tcp_timeout_secs: f64) -> f64 {
 /// is the `Period` floor.
 pub fn echo_period(tcp_timeout: Duration) -> epics_base_rs::runtime::task::Period {
     epics_base_rs::runtime::task::Period::at_least(
-        Duration::from_secs_f64(echo_period_secs(tcp_timeout.as_secs_f64())),
+        epics_base_rs::runtime::time::duration_from_secs(echo_period_secs(
+            tcp_timeout.as_secs_f64(),
+        )),
         epics_base_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::MIN),
     )
 }
@@ -1356,7 +1358,7 @@ impl Config {
     pub fn enforced_tcp_timeout(&self) -> std::time::Duration {
         let mut tmo = self.tcp_timeout;
         enforce_timeout(&mut tmo);
-        std::time::Duration::from_secs_f64(tmo)
+        epics_base_rs::runtime::time::duration_from_secs(tmo)
     }
 
     /// Seed a server-role config from the `EPICS_PVAS_*` environment
@@ -2570,7 +2572,7 @@ mod tests {
         // Anything accepted is convertible to a Duration, even after the
         // 4/3 tmoScale its owners apply — this is what closes the panic.
         let max = parse_timeout_env(N, &format!("{TIMEOUT_SECS_MAX}")).expect("time_t::max is ok");
-        let _ = Duration::from_secs_f64(max * 4.0 / 3.0);
+        assert!(Duration::try_from_secs_f64(max * 4.0 / 3.0).is_ok());
     }
 
     /// R16-32: a large-but-finite `EPICS_PVA_CONN_TMO` used to pass the
@@ -2586,7 +2588,7 @@ mod tests {
         assert_eq!(conn_timeout_secs_opt(), None, "out of range → keep default");
         assert_eq!(conn_timeout_secs(), 30.0);
         // The consumers' conversion is what panicked; exercise it.
-        let _ = Duration::from_secs_f64((conn_timeout_secs() * 4.0 / 3.0).max(2.0));
+        assert!(Duration::try_from_secs_f64((conn_timeout_secs() * 4.0 / 3.0).max(2.0)).is_ok());
     }
 
     /// pvxs stod/parseTo tolerate surrounding whitespace.

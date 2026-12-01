@@ -584,7 +584,7 @@ mod tests {
     /// completion timeout.
     #[test]
     fn wait_timeout_duration_preserves_positive_finite() {
-        assert_eq!(wait_timeout_duration(2.5), Duration::from_secs_f64(2.5));
+        assert_eq!(wait_timeout_duration(2.5), Duration::from_millis(2500));
     }
 
     /// R16-32 (same panic family as the env doubles): a huge-but-finite

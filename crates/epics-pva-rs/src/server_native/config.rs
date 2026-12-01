@@ -485,10 +485,10 @@ impl PvaServerConfig {
             self.auto_beacon = v;
         }
         if let Some(v) = env::send_timeout_secs_opt() {
-            self.send_timeout = Duration::from_secs_f64(v);
+            self.send_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
         }
         if let Some(v) = env::tls_handshake_timeout_secs_opt() {
-            self.tls_handshake_timeout = Duration::from_secs_f64(v);
+            self.tls_handshake_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
         }
         // Effective inactivity timeout = configured CONN_TMO × 4/3, then
         // pvxs `enforceTimeout` — BOTH bounds, via the single owner
@@ -498,7 +498,9 @@ impl PvaServerConfig {
         // `>= double(time_t::max)` → 40 s reset are the `enforceTimeout`
         // halves the server must not reproduce partially.
         if let Some(c) = env::conn_timeout_secs_opt() {
-            self.idle_timeout = Duration::from_secs_f64(env::effective_tcp_timeout_secs(c));
+            self.idle_timeout = epics_base_rs::runtime::time::duration_from_secs(
+                env::effective_tcp_timeout_secs(c),
+            );
         }
         Ok(self)
     }

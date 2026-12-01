@@ -29,7 +29,7 @@ async fn a_get_with_an_unbounded_timeout_returns_the_value() {
     let client = PvaClient::builder()
         .server_addr(server.tcp_addr())
         // not-a-wait: the past-the-clock operation budget under test.
-        .timeout(Duration::from_secs_f64(1e19))
+        .timeout(Duration::from_secs(10_000_000_000_000_000_000))
         .build();
 
     let got = tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget("test:unbounded"))

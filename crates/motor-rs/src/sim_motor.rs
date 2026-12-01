@@ -698,7 +698,7 @@ mod tests {
         lock(&motor)
             .move_absolute(&user(), 1.0, 0.0, 10.0, 100.0)
             .unwrap();
-        let give_up = deadline_from_now(Duration::from_secs(5));
+        let give_up = deadline_from_now(fact_budget::FACT_BUDGET);
         let mut posts: Vec<MotorStatus> = Vec::new();
         while posts.last().is_none_or(|status| !status.done) {
             assert!(Instant::now() < give_up, "{posts:?}");
@@ -711,7 +711,32 @@ mod tests {
         assert!(posts.len() >= 2 && posts[0].moving, "{posts:?}");
         let end = posts.last().unwrap();
         assert!((end.position() - 1.0).abs() < 1e-12, "{end:?}");
-        std::thread::sleep(PERIOD * 3);
-        assert!(rx.try_recv().is_err(), "an axis at rest posts nothing");
+
+        let rested = deadline_after(lock(&motor).last_step, PERIOD * 3);
+        while lock(&motor).last_step < rested {
+            assert!(Instant::now() < give_up, "the task stopped stepping");
+            std::thread::sleep(PERIOD / 4);
+        }
+        // The task sends in step order, so the next move's first post
+        // follows anything its rest steps posted.
+        lock(&motor)
+            .move_absolute(&user(), 2.0, 0.0, 10.0, 100.0)
+            .unwrap();
+        fact_budget::barrier::until(
+            "an axis at rest posts nothing",
+            |status: &MotorStatus| !status.moving,
+            |status| status.moving,
+            |remaining| {
+                let until = deadline_from_now(remaining);
+                loop {
+                    match rx.try_recv() {
+                        Ok(PollCommand::Post(status)) => return Some(status),
+                        Ok(_) => panic!("the task sends only posts"),
+                        Err(_) if Instant::now() >= until => return None,
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            },
+        );
     }
 }

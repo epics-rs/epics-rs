@@ -1,6 +1,6 @@
 //! `PvaLink` — a single live PVA link bound to a remote PV.
 
-// RTEMS-EXEC-MODEL-ALLOW(24): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(22): checked - these run and pass in the exec-backend
 // suite.
 
 use std::borrow::Cow;

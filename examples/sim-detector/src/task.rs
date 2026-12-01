@@ -851,4 +851,65 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// simTask reads NDArrayCounter, ADNumImages and ADNumImagesCounter at
+    /// each readout (simDetector.cpp:813-820), so a counter a client writes
+    /// mid-run is the one the next frame counts on from.
+    #[test]
+    fn the_readout_counts_on_from_the_counters_in_the_params() {
+        let rt = create_sim_detector(
+            &asyn_rs::registry::claim_port("SIM_COUNTERS").unwrap(),
+            8,
+            8,
+            NDDataType::UInt8 as i32,
+            1_000_000,
+            NDArrayOutput::new(),
+        )
+        .unwrap();
+        let h = rt.port_handle();
+        let p = rt.ad_params;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
+        h.write_float64_blocking(p.acquire_period, 0, 0.02).unwrap();
+
+        h.write_int32_blocking(p.image_mode, 0, ImageMode::Continuous as i32)
+            .unwrap();
+        h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+        wait_for("no first frame", &|| {
+            h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= 1
+        });
+        h.write_int32_blocking(p.base.array_counter, 0, 100)
+            .unwrap();
+        wait_for("ArrayCounter 100 was not counted on from", &|| {
+            h.read_int32_blocking(p.base.array_counter, 0).unwrap() > 100
+        });
+        h.write_int32_blocking(p.acquire, 0, 0).unwrap();
+        wait_for("the Continuous run never stopped", &|| {
+            h.read_int32_blocking(p.status, 0).unwrap() == ADStatus::Idle as i32
+        });
+
+        h.write_int32_blocking(p.image_mode, 0, ImageMode::Multiple as i32)
+            .unwrap();
+        h.write_int32_blocking(p.num_images, 0, 1000).unwrap();
+        let counted = h.read_int32_blocking(p.base.array_counter, 0).unwrap();
+        h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+        wait_for("no first frame of the Multiple run", &|| {
+            h.read_int32_blocking(p.base.array_counter, 0).unwrap() > counted
+        });
+        h.write_int32_blocking(p.num_images_counter, 0, 999)
+            .unwrap();
+        wait_for("NumImagesCounter 999 did not end the run", &|| {
+            h.read_int32_blocking(p.acquire, 0).unwrap() == 0
+        });
+        assert_eq!(
+            h.read_int32_blocking(p.num_images_counter, 0).unwrap(),
+            1000
+        );
+    }
 }

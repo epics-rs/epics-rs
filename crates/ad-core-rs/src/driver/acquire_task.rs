@@ -9,7 +9,8 @@ use std::time::Instant;
 use asyn_rs::error::AsynResult;
 use asyn_rs::param::ParamValue;
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::ParamSetValue;
+use asyn_rs::request::{DriverCall, ParamSetValue, RequestOp};
+use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::time::duration_from_secs;
 
 use crate::driver::{ADStatus, ImageMode};
@@ -40,8 +41,7 @@ pub enum Interrupt {
     Shutdown,
 }
 
-/// The parameters `simTask` reads at the top of a frame (:762-765) and at
-/// readout (:813-816).
+/// The parameters `simTask` reads at the top of a frame (:762-765).
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTiming {
     pub image_mode: ImageMode,
@@ -119,6 +119,14 @@ fn int32(reason: usize, value: i32) -> ParamSetValue {
     ParamSetValue::new(reason, 0, ParamValue::Int32(value))
 }
 
+/// What `simTask` reads and counts at readout (:813-820).
+struct Readout {
+    image_counter: i32,
+    num_images_counter: i32,
+    num_images: i32,
+    array_callbacks: bool,
+}
+
 impl AcquireTask {
     /// `setIntegerParam`s followed by `callParamCallbacks`.
     async fn post(&self, what: &str, params: Vec<ParamSetValue>) {
@@ -155,6 +163,35 @@ impl AcquireTask {
         }
     }
 
+    /// The readout's counters, read and stored back under one hold of the
+    /// port; they are posted by the next callbacks.
+    async fn count(&self) -> Result<Readout, Interrupt> {
+        let ad = self.ad;
+        let slot = Arc::new(parking_lot::Mutex::new(None));
+        let counted = slot.clone();
+        let call = DriverCall::new(move |driver| {
+            let base = driver.base_mut();
+            let get = |reason| base.get_int32_param(reason, 0).unwrap_or(0);
+            let readout = Readout {
+                image_counter: get(ad.base.array_counter).wrapping_add(1),
+                num_images_counter: get(ad.num_images_counter).wrapping_add(1),
+                num_images: get(ad.num_images),
+                array_callbacks: get(ad.base.array_callbacks) != 0,
+            };
+            let _ = base.set_int32_param(ad.base.array_counter, 0, readout.image_counter);
+            let _ = base.set_int32_param(ad.num_images_counter, 0, readout.num_images_counter);
+            *counted.lock() = Some(readout);
+        });
+        let ran = self
+            .port_handle
+            .submit_async(RequestOp::WithDriver(call), AsynUser::default())
+            .await;
+        match (ran, slot.lock().take()) {
+            (Ok(_), Some(readout)) => Ok(readout),
+            _ => Err(Interrupt::Shutdown),
+        }
+    }
+
     /// `simTask`: runs until the command channel closes.
     pub async fn run<S: FrameSource>(mut self, mut source: S) {
         loop {
@@ -184,12 +221,6 @@ impl AcquireTask {
             ],
         )
         .await;
-        let mut num_counter = 0;
-        let mut array_counter = self
-            .port_handle
-            .read_int32(self.ad.base.array_counter, 0)
-            .await
-            .unwrap_or(0);
         let mut config = None;
 
         loop {
@@ -233,8 +264,7 @@ impl AcquireTask {
                 .await?;
 
             self.post_status(ADStatus::Readout).await;
-            num_counter += 1;
-            array_counter += 1;
+            let readout = self.count().await?;
             // C updateTimeStamps (asynNDArrayDriver.cpp:832-836): the frame
             // and the callbacks after it carry the port's updated stamp.
             let stamp: EpicsTimestamp = self
@@ -248,8 +278,6 @@ impl AcquireTask {
             let info = frame.info();
             let base = &self.ad.base;
             let mut params = vec![
-                int32(base.array_counter, array_counter),
-                int32(self.ad.num_images_counter, num_counter),
                 int32(base.array_size_x, info.x_size as i32),
                 int32(base.array_size_y, info.y_size as i32),
                 int32(base.array_size, info.total_bytes as i32),
@@ -272,20 +300,21 @@ impl AcquireTask {
             // simTask stamps pArrays[0] in place (:822-828). A copy the pool
             // refused leaves the counted frame unpublished.
             let stamped = self.pool.owner().refill(0, frame, |frame| {
-                frame.set_unique_id(array_counter);
+                frame.set_unique_id(readout.image_counter);
                 frame.update_time_stamps(stamp);
                 if let Some(attributes) = &attributes {
                     frame.attributes_mut().copy_from(attributes);
                 }
             });
             if let Ok(frame) = stamped
-                && timing.array_callbacks
+                && readout.array_callbacks
             {
                 self.publisher.publish(frame).await;
             }
 
             if timing.image_mode == ImageMode::Single
-                || (timing.image_mode == ImageMode::Multiple && num_counter >= timing.num_images)
+                || (timing.image_mode == ImageMode::Multiple
+                    && readout.num_images_counter >= readout.num_images)
             {
                 self.post(
                     "acquisition done",

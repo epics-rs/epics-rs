@@ -665,8 +665,10 @@ mod tests {
     /// `scanParallelThreads(0)`; also an iocsh variable"
     /// (`dbScan.h:149-150`).
     #[test]
-    #[serial_test::serial(scan_parallel)]
     fn var_scan_parallel_threads_default_is_what_the_command_resolves_zero_to() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::scan;
         let ctx = make_ctx();
         let restore = scan::parallel_threads_default();

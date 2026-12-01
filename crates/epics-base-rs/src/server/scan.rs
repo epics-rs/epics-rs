@@ -3034,8 +3034,10 @@ mod tests {
     /// the facility is torn down, because C's `deletePeriodic` leaves
     /// `papPeriodic` NULL and the C test configures three IOCs in one process.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(scan_parallel)]
     async fn a_helper_count_is_refused_only_while_the_lists_exist() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         assert!(
             !periodic_lists_built(),
             "a process with no scan facility has no periodic lists"

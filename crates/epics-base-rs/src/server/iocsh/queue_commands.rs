@@ -522,8 +522,10 @@ mod tests {
     /// reserve's own arithmetic has the opposite shape: its zero is the
     /// default of one, and only a negative argument means none.
     #[test]
-    #[serial_test::serial(scan_parallel)]
     fn scan_parallel_threads_resolves_its_count_the_way_c_does() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::scan;
         let ctx = make_ctx();
         let cpus = crate::runtime::background::callback_executor::cpu_count();
@@ -623,8 +625,10 @@ mod tests {
     /// them once. Driven through a real scan facility rather than a flag,
     /// since the gate's whole content is "the lists exist".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial(scan_parallel)]
     async fn scan_parallel_threads_is_refused_once_the_scan_system_is_up() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::scan;
         let db = Arc::new(PvDatabase::new());
         let ctx = CommandContext::new(
@@ -684,8 +688,10 @@ mod tests {
     /// C `scanRateThreads` (`dbScan.c:329-355`): the rate has to be a
     /// *periodic* `menuScan` choice, and a negative count is none.
     #[test]
-    #[serial_test::serial(scan_parallel)]
     fn scan_rate_threads_takes_a_periodic_choice_and_nothing_else() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::scan;
         let ctx = make_ctx();
         let fast = periodic_offset(".1 second");
@@ -868,6 +874,9 @@ mod tests {
     /// every `f` empty.
     #[test]
     fn the_callback_queue_lines_stay_on_the_console() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = crate::server::iocsh::tests::make_shell();
         assert_eq!(
             shell.err_file_and_console("callbackSetQueueSize 0"),

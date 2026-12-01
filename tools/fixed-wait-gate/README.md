@@ -12,9 +12,10 @@ items declare as a module (`#[cfg(test)] mod tests;`, a `#[path]` to
 ## The rule
 
 > A test bounds a wait for something to happen by `fact_budget::FACT_BUDGET`
-> (a timeout of it, or a loop to `Instant::now() + FACT_BUDGET`), and closes a
-> claim that something did not happen on `fact_budget::barrier::until` /
-> `until_async`. It does not sleep a fixed time or bound a wait by a literal
+> (a timeout of it, or a loop to `deadline_from_now(FACT_BUDGET)` from
+> `epics_libcom_rs::runtime::time`, or `runtime::task` on the backend's
+> `Instant`), and closes a claim that something did not happen on
+> `fact_budget::barrier::until` / `until_async`. It does not sleep a fixed time or bound a wait by a literal
 > duration.
 
 A fixed wait bets on how fast the runner is, and a correct test fails on a slow

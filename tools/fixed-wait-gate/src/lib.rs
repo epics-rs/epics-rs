@@ -45,11 +45,13 @@ pub const RULE: &str = "\
 A fixed sleep or a literal timeout bets on how fast the runner is, not on the
 code under test, and fails a correct test on a slow one. Bound a wait for
 something to happen by fact_budget::FACT_BUDGET: a timeout of FACT_BUDGET, or a
-loop to `Instant::now() + FACT_BUDGET` (a sleep or a timeout on each attempt
+loop to `deadline_from_now(FACT_BUDGET)` (a sleep or a timeout on each attempt
 inside a `loop` or `while` body is its poll interval and is not counted; a
 timeout whose expiry ends that loop, by break, return, `?`, `continue 'outer`
 or a panic, is its bound and is, as is a `select!` sleep arm that does; so is
 a `for` loop that breaks or returns, a poll bounded by count x interval).
+`deadline_from_now` is in epics_libcom_rs::runtime::time (runtime::task for
+the backend's Instant): `Instant + Duration` panics past the clock's range.
 Close a claim that something did not happen on fact_budget::barrier::until or
 fact_budget::barrier::until_async (crates/fact-budget, a path
 dev-dependency). A window that exists only to prove nothing happens may stay

@@ -28,6 +28,9 @@ pub struct Observation {
     pub value_string: Option<String>,
     /// `caget -n`: enum/menu fields come back as their **ordinal**.
     pub value_numeric: Option<String>,
+    /// `caget -d DBR_STRING`: the server's own string conversion, which the
+    /// two client-formatted reads above never exercise.
+    pub value_dbr_string: Option<String>,
     /// Alarm status/severity of the owning record after the operation.
     pub stat: Option<String>,
     pub sevr: Option<String>,
@@ -57,6 +60,7 @@ pub enum Surface {
     AccessRights,
     ValueString,
     ValueNumeric,
+    ValueDbrString,
     Stat,
     Sevr,
     PutAccepted,
@@ -73,6 +77,7 @@ impl Surface {
             Self::AccessRights => "access_rights",
             Self::ValueString => "value_string",
             Self::ValueNumeric => "value_numeric",
+            Self::ValueDbrString => "value_dbr_string",
             Self::Stat => "stat",
             Self::Sevr => "sevr",
             Self::PutAccepted => "put_accepted",
@@ -85,12 +90,13 @@ impl Surface {
     /// Every CA surface, so a classifier over the three surface vocabularies
     /// cannot silently omit one. The PVA lanes already keep the same list
     /// (`PvaSurface::ALL`, `MonSurface::ALL`).
-    pub const ALL: [Surface; 11] = [
+    pub const ALL: [Surface; 12] = [
         Self::NativeType,
         Self::ElementCount,
         Self::AccessRights,
         Self::ValueString,
         Self::ValueNumeric,
+        Self::ValueDbrString,
         Self::Stat,
         Self::Sevr,
         Self::PutAccepted,
@@ -162,6 +168,9 @@ pub fn compare(c: &Observation, rust: &Observation) -> Comparison {
     }
     if let (Some(a), Some(b)) = (&c.value_numeric, &rust.value_numeric) {
         push(Surface::ValueNumeric, a.clone(), b.clone());
+    }
+    if let (Some(a), Some(b)) = (&c.value_dbr_string, &rust.value_dbr_string) {
+        push(Surface::ValueDbrString, a.clone(), b.clone());
     }
     if let (Some(a), Some(b)) = (&c.stat, &rust.stat) {
         push(Surface::Stat, a.clone(), b.clone());
@@ -287,6 +296,30 @@ mod tests {
         let d = compare(&c, &r).differences;
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].surface, Surface::ValueString);
+    }
+
+    /// `bo.SDLY` before the getDoubleString fix: both client-formatted reads
+    /// print `0`, only the server's DBR_STRING rendering differs, and it is
+    /// reported on its own surface so an allowlist row can scope to it.
+    #[test]
+    fn a_server_string_mismatch_is_caught_when_the_client_forms_agree() {
+        let obs = |s: &str| Observation {
+            value_string: Some("0".into()),
+            value_numeric: Some("0".into()),
+            value_dbr_string: Some(s.into()),
+            ..Default::default()
+        };
+        let cmp = compare(&obs("0.000000"), &obs("0"));
+        assert!(cmp.compared.contains(&Surface::ValueDbrString));
+        assert_eq!(
+            cmp.differences,
+            vec![Difference {
+                surface: Surface::ValueDbrString,
+                c: "0.000000".into(),
+                rust: "0".into(),
+            }]
+        );
+        assert_eq!(Surface::ValueDbrString.as_str(), "value_dbr_string");
     }
 
     /// A missing reading on one side is an ABSENCE, not a difference. Scoring

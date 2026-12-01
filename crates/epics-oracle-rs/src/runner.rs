@@ -153,7 +153,11 @@ impl Runner {
                 let f = &fr.field.name;
                 let repro = Reproducer {
                     db: db_text.clone(),
-                    ops: vec![format!("caget {rec}.{f}"), format!("cainfo {rec}.{f}")],
+                    ops: vec![
+                        format!("caget {rec}.{f}"),
+                        format!("caget -d DBR_STRING {rec}.{f}"),
+                        format!("cainfo {rec}.{f}"),
+                    ],
                 };
                 adjudicate(
                     CaseRef {
@@ -267,6 +271,7 @@ impl Runner {
                     ops: vec![
                         format!("caput {rec}.{f} '{}'", bc.value),
                         format!("caget {rec}.{f} {rec}.STAT {rec}.SEVR"),
+                        format!("caget -d DBR_STRING {rec}.{f}"),
                     ],
                 };
                 adjudicate(
@@ -478,6 +483,7 @@ impl Runner {
                 ops.push(format!(
                     "caget -t -# {ARRAY_NELM} {rec}    # returned count + payload"
                 ));
+                ops.push(format!("caget -d DBR_STRING -# {ARRAY_NELM} {rec}"));
                 ops.extend(length_field.map(|f| format!("caget {rec}.{f}")));
                 let repro = Reproducer {
                     db: crate::record_stmt_fields(record_type, &rec, fields),
@@ -546,13 +552,13 @@ fn probe_bisect<T: Send>(
 
 /// Read the type/shape/value surface for a list of PVs.
 ///
-/// The three tool probes are independent reads of the same already-settled
+/// The four tool probes are independent reads of the same already-settled
 /// state, so they run concurrently; within each, [`probe_bisect`] isolates the
 /// PVs that will not connect without paying a spawn per good PV.
 fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
     let mut obs: Vec<Observation> = vec![Observation::default(); pvs.len()];
 
-    let (strings, numerics, infos) = std::thread::scope(|s| {
+    let (strings, numerics, dbr_strings, infos) = std::thread::scope(|s| {
         let hs = s.spawn(|| {
             probe_bisect(pvs, &|p: &[String]| t.caget_batch(p, false), &|pv: &str| {
                 t.caget_string(pv)
@@ -563,6 +569,13 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
                 t.caget_numeric(pv)
             })
         });
+        let hd = s.spawn(|| {
+            probe_bisect(
+                pvs,
+                &|p: &[String]| t.caget_dbr_string_batch(p, None),
+                &|pv: &str| t.caget_dbr_string(pv, None),
+            )
+        });
         let hi = s.spawn(|| {
             probe_bisect(pvs, &|p: &[String]| t.cainfo_batch(p), &|pv: &str| {
                 t.cainfo(pv)
@@ -571,6 +584,7 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
         (
             hs.join().expect("caget-string lane panicked"),
             hn.join().expect("caget-numeric lane panicked"),
+            hd.join().expect("caget-dbr-string lane panicked"),
             hi.join().expect("cainfo lane panicked"),
         )
     });
@@ -584,6 +598,12 @@ fn read_observations(t: &CaTools, pvs: &[String]) -> Vec<Observation> {
     for (o, r) in obs.iter_mut().zip(numerics) {
         match r {
             Ok(v) => o.value_numeric = Some(v),
+            Err(e) => o.errors.push(e),
+        }
+    }
+    for (o, r) in obs.iter_mut().zip(dbr_strings) {
+        match r {
+            Ok(v) => o.value_dbr_string = Some(v),
             Err(e) => o.errors.push(e),
         }
     }
@@ -792,6 +812,7 @@ pub fn drive_array(
                     None
                 }
             };
+            let value_dbr_string = keep(t.caget_dbr_string(&rec, Some(ARRAY_NELM)), &mut errors);
             let info = match t.cainfo(&rec) {
                 Ok(ci) => Some(ci),
                 Err(e) => {
@@ -807,6 +828,7 @@ pub fn drive_array(
                 // a field that does not exist errored every one of its cases.
                 value_numeric: length_field
                     .and_then(|f| keep(t.caget_numeric(&format!("{rec}.{f}")), &mut errors)),
+                value_dbr_string,
                 stat: keep(t.caget_string(&format!("{rec}.STAT")), &mut errors),
                 sevr: keep(t.caget_string(&format!("{rec}.SEVR")), &mut errors),
                 put,

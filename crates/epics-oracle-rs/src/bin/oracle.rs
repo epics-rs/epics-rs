@@ -24,7 +24,7 @@ use epics_oracle_rs::{pvamonitor, pvaread};
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum Phase {
-    /// Native type, element count, access rights, value (string + numeric).
+    /// Native type, element count, access rights, value (string + numeric + server DBR_STRING).
     Read,
     /// Boundary-value puts: accept/reject, stored value, STAT/SEVR.
     Put,

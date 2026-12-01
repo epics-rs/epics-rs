@@ -173,6 +173,10 @@ was built to end.
 - native DBF type, element count, access rights (`cainfo`)
 - value in both string and numeric form (`caget` vs `caget -n`) — enum/menu
   fields compare their **strings**, so "right ordinal, wrong label" is caught
+- value as the **server** converts it, `caget -d DBR_STRING`
+  (`value_dbr_string`), on every read and put/array readback — the forms above
+  are formatted by the client, so `dbConvert.c`'s `getDoubleString` and the
+  other server-side string conversions never run in them
 - put accept/reject, and the rejection *reason* when both sides refuse
 - `STAT`/`SEVR` after each put
 - **monitor event sequence and count** (`camonitor` over a fixed window)

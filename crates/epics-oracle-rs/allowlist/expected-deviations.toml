@@ -98,7 +98,7 @@ bucket = "NOT-REPRODUCED"
 upstream = "epics-base / db"
 record_types = ["compress"]
 fields = ["VAL"]
-surface = ["value_string", "value_numeric", "monitor_events"]
+surface = ["value_string", "value_numeric", "value_dbr_string", "monitor_events"]
 classes = ["array-into-non-empty"]
 why = """
 In C, a client dbPut into a compress record's VAL takes its array write offset from
@@ -141,7 +141,7 @@ dbf_types = [
     "DBF_ENUM",
     "DBF_MENU",
 ]
-surface = ["value_string", "value_numeric"]
+surface = ["value_string", "value_numeric", "value_dbr_string"]
 # `over-double-max`, `over-float-max` and `nan` are NOT here: cases.rs generates
 # those three only for DBF_FLOAT/DBF_DOUBLE fields, which `dbf_types` excludes,
 # so listing them would restate a scope the row does not have.
@@ -184,7 +184,7 @@ bucket = "NOT-REPRODUCED"
 upstream = "calc / sseqRecord"
 record_types = ["sseq"]
 fields = ["DLY1"]
-surface = ["value_string", "value_numeric"]
+surface = ["value_string", "value_numeric", "value_dbr_string"]
 classes = ["nan", "positive-infinity", "negative-infinity", "over-float-max", "near-double-max"]
 why = """
 sseqRecord's special() rounds a written DLYn to the clock tick with
@@ -221,6 +221,7 @@ surface = [
     "access_rights",
     "value_string",
     "value_numeric",
+    "value_dbr_string",
 ]
 why = """
 sCalcoutRecord's cvt_dbaddr, for fieldIndex scalcoutRecordPAA through
@@ -419,7 +420,7 @@ bucket = "NOT-REPRODUCED"
 upstream = "asyn / asynManager"
 record_types = ["asyn"]
 fields = ["ENBL"]
-surface = ["value_numeric", "value_string"]
+surface = ["value_numeric", "value_string", "value_dbr_string"]
 requires = ["multidevice-asyn-port-shutdown"]
 why = """
 asynManager::shutdownPort (asynManager.c:2253-2308) writes enabled=FALSE and

@@ -127,7 +127,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::server::record::record_instance::{
-    FieldMetaSource, ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, ScanAdd, ScanMove,
+    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, ScanAdd, ScanMove,
 };
 use crate::server::record::{
     CycleHooks, CycleLink, DelayedCallback, InputFetchPolicy, NotifyWaitSet, OwnFrame, OwnRecord,
@@ -14502,22 +14502,20 @@ fn dbr_string_at(
             _ => None,
         };
     }
-    if let Some(own) = policy.own(cell) {
-        return crate::server::record::record_instance::own_field_as_dbr_string(
-            own,
-            cell.rdes().meta,
-            field,
-        );
-    }
+    use crate::server::record::record_instance::FieldReader;
     let addr = crate::server::record::record_instance::FieldAddr::resolve_in(cell, field);
     db.read_link_backed(
         cell,
         field,
         &mut std::collections::HashSet::new(),
         policy,
-        |inst, backing| {
-            let value = db.read_field_at(inst, field, addr)?;
-            inst.source_render_of(field, &value, backing)
+        |reader, backing| {
+            let value = match reader {
+                FieldReader::Held(inst) => db.read_field_at(inst, field, addr)?,
+                FieldReader::Own(own, _) => own.resolve_field(field)?,
+            };
+            reader
+                .source_render_of(field, &value, backing)
                 .dbr_string(value)
         },
     )

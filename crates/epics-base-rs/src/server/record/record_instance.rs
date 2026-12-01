@@ -6715,15 +6715,15 @@ impl FieldMetaSource for OwnView<'_> {
 /// C `dbGet` of `field` (canonical) of the record `own`, from inside that
 /// record's own processing: the value and the field's metadata from its code
 /// and what its holder lent it, which need no lock. The info tags, behind the
-/// lock set, read as absent. A link-backed field gets its C seeds: resolving
-/// its link would read through the lock set this record holds. `meta` is the
-/// record's [`RecordDesc::meta`]; `string_view` is
+/// lock set, read as absent. `meta` is the record's [`RecordDesc::meta`];
+/// `string_view` and `backing` are
 /// [`RecordInstance::channel_snapshot_for_field`]'s.
-pub(crate) fn own_field_snapshot(
+fn own_field_snapshot(
     own: crate::server::record::OwnRecord<'_>,
     meta: &'static MetaFields,
     field: &str,
     string_view: bool,
+    backing: LinkBacking<'_>,
 ) -> Option<super::super::snapshot::Snapshot> {
     let view = OwnView { own, meta };
     let record = own.record();
@@ -6739,21 +6739,64 @@ pub(crate) fn own_field_snapshot(
         }
     };
     let mut snap = common_snapshot(own.common(), value);
-    view.finish_metadata(field, LinkBacking::none(), &mut snap);
+    view.finish_metadata(field, backing, &mut snap);
     Some(snap)
 }
 
-/// [`RecordInstance::field_as_dbr_string`] of the record the caller is
-/// inside.
-pub(crate) fn own_field_as_dbr_string(
-    own: crate::server::record::OwnRecord<'_>,
-    meta: &'static MetaFields,
-    field: &str,
-) -> Option<PvString> {
-    let value = own.resolve_field(field)?;
-    OwnView { own, meta }
-        .source_render_of(field, &value, LinkBacking::none())
-        .dbr_string(value)
+/// The record a `dbGet` of one of its fields reads: under its lock set, or
+/// the record the caller is inside, through what its holder lent.
+#[derive(Clone, Copy)]
+pub(crate) enum FieldReader<'a> {
+    Held(&'a RecordInstance),
+    /// The record's [`RecordDesc::meta`] beside it.
+    Own(crate::server::record::OwnRecord<'a>, &'static MetaFields),
+}
+
+impl FieldReader<'_> {
+    /// The link field behind `field`'s metadata, with the link it stores;
+    /// `None` when no link backs `field`.
+    pub(crate) fn link_backing(self, field: &str) -> Option<(String, Option<Arc<ParsedLink>>)> {
+        match self {
+            Self::Held(inst) => {
+                let link_field = inst.link_backed_metadata_field_of(field)?;
+                let link = inst.stored_link_shared(&link_field).cloned();
+                Some((link_field, link))
+            }
+            Self::Own(own, _) => {
+                let link_field = own
+                    .record()
+                    .link_backed_metadata_field(&upper_field(field))?;
+                let link = own.link_slots().parse_of(&link_field).cloned();
+                Some((link_field, link))
+            }
+        }
+    }
+
+    /// [`RecordInstance::channel_snapshot_for_field`].
+    pub(crate) fn snapshot(
+        self,
+        field: &str,
+        string_view: bool,
+        backing: LinkBacking<'_>,
+    ) -> Option<super::super::snapshot::Snapshot> {
+        match self {
+            Self::Held(inst) => inst.channel_snapshot_for_field(field, string_view, backing),
+            Self::Own(own, meta) => own_field_snapshot(own, meta, field, string_view, backing),
+        }
+    }
+
+    /// [`FieldMetaSource::source_render_of`].
+    pub(crate) fn source_render_of(
+        self,
+        field: &str,
+        value: &EpicsValue,
+        backing: LinkBacking<'_>,
+    ) -> SourceRender {
+        match self {
+            Self::Held(inst) => inst.source_render_of(field, value, backing),
+            Self::Own(own, meta) => OwnView { own, meta }.source_render_of(field, value, backing),
+        }
+    }
 }
 
 /// [`field_desc_of`] against a type's table — C `dbFindFieldPart`: the

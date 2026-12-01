@@ -125,6 +125,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::server::pv::ProcessVariable;
+use crate::server::record::record_instance::FieldReader;
 use crate::server::record::{Record, RecordCell, RecordInstance};
 use crate::types::{EpicsValue, PvString, RecordName};
 
@@ -3150,63 +3151,72 @@ impl PvDatabase {
         visited: &mut std::collections::HashSet<RecordName>,
         policy: ReadPolicy<'_>,
     ) -> Option<crate::server::snapshot::Snapshot> {
-        if let Some(own) = policy.own(record) {
-            return crate::server::record::record_instance::own_field_snapshot(
-                own,
-                record.rdes().meta,
-                field,
-                string_view,
-            );
-        }
-        self.read_link_backed(record, field, visited, policy, |inst, backing| {
-            inst.channel_snapshot_for_field(field, string_view, backing)
+        self.read_link_backed(record, field, visited, policy, |reader, backing| {
+            reader.snapshot(field, string_view, backing)
         })
     }
 
     /// `f` on `record` with what the link backing `field`'s metadata resolved
     /// to — the resolve a served snapshot and a `DBR_STRING` render of one
-    /// field share, so the two cannot answer from different links.
+    /// field share, so the two cannot answer from different links. The
+    /// caller's own record ([`ReadPolicy::own`]) resolves the same link.
     pub(crate) fn read_link_backed<R>(
         &self,
         record: &Arc<RecordCell>,
         field: &str,
         visited: &mut std::collections::HashSet<RecordName>,
         policy: ReadPolicy<'_>,
-        f: impl Fn(&crate::server::record::RecordInstance, LinkBacking<'_>) -> Option<R>,
+        f: impl Fn(FieldReader<'_>, LinkBacking<'_>) -> Option<R>,
     ) -> Option<R> {
+        if let Some(own) = policy.own(record) {
+            let reader = FieldReader::Own(own, record.rdes().meta);
+            let resolved = self.resolve_link_backing(reader.link_backing(field), visited, policy);
+            return f(reader, LinkBacking::resolved(&resolved));
+        }
         // 1. Under a short read lock: is this field link-backed at all, and if
         //    so what does its link field currently say. Nothing is resolved
         //    here — resolving needs the target's lock.
         // A field no link backs is served under that same lock.
         let link = match policy.read(record, |inst| {
-            match inst.link_backed_metadata_field_of(field) {
-                None => std::ops::ControlFlow::Break(f(inst, LinkBacking::none())),
-                Some(link_field) => std::ops::ControlFlow::Continue(
-                    inst.stored_link_shared(&link_field)
-                        .cloned()
-                        .map(|link| (link_field, link)),
-                ),
+            let reader = FieldReader::Held(inst);
+            match reader.link_backing(field) {
+                None => std::ops::ControlFlow::Break(f(reader, LinkBacking::none())),
+                Some(link) => std::ops::ControlFlow::Continue(link),
             }
         })? {
-            std::ops::ControlFlow::Continue(link) => link,
+            std::ops::ControlFlow::Continue(link) => Some(link),
             std::ops::ControlFlow::Break(served) => return served,
         };
 
-        // 2. No record lock held. A link that resolves to nothing — CONSTANT,
-        //    an unresolvable target, or one the visited guard refused — leaves
-        //    the map empty, which serves each slot's C seed.
-        let mut resolved = HashMap::new();
-        if let Some((link_field, parsed)) = link {
-            if let Some(meta) = self.link_metadata_through(&parsed, visited, policy) {
-                resolved.insert(link_field, meta);
-            }
-        }
+        // 2. No record lock held.
+        let resolved = self.resolve_link_backing(link, visited, policy);
 
         // 3. Re-lock and build with what was just resolved. The borrow ends
         //    with this call, so there is nowhere to keep it.
         policy
-            .read(record, |inst| f(inst, LinkBacking::resolved(&resolved)))
+            .read(record, |inst| {
+                f(FieldReader::Held(inst), LinkBacking::resolved(&resolved))
+            })
             .flatten()
+    }
+
+    /// What [`FieldReader::link_backing`]'s link resolved to, keyed by its
+    /// link field. A link that resolves to nothing — CONSTANT, an
+    /// unresolvable target, or one the visited guard refused — leaves the map
+    /// empty, which serves each slot's C seed.
+    fn resolve_link_backing(
+        &self,
+        backing: Option<(String, Option<Arc<crate::server::record::ParsedLink>>)>,
+        visited: &mut std::collections::HashSet<RecordName>,
+        policy: ReadPolicy<'_>,
+    ) -> HashMap<String, LinkMetadata> {
+        let mut resolved = HashMap::new();
+        if let Some((link_field, Some(parsed))) = backing
+            && let Some(meta) = self.link_metadata_through(&parsed, visited, policy)
+        {
+            resolved.insert(link_field, meta);
+        }
+        resolved
     }
 
     /// Every link-backed field's metadata for one record, resolved once with

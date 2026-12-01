@@ -1,7 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::event_queue::PostBurst;
 use crate::server::recgbl::PutReport;
-use crate::server::record::record_instance::{FieldMetaSource, LinkScanMove, ScanMove};
+use crate::server::record::record_instance::{LinkScanMove, ScanMove};
 use crate::server::record::{
     AfterGate, PreparedCommonLink, PreparedLink, PutRefused, RecordCell, RecordInstance,
 };
@@ -2408,8 +2408,9 @@ impl PvDatabase {
                 field,
                 &mut std::collections::HashSet::new(),
                 super::ReadPolicy::Wait,
-                |inst, backing| {
-                    inst.source_render_of(field, live, backing)
+                |reader, backing| {
+                    reader
+                        .source_render_of(field, live, backing)
                         .dbr_string(live.clone())
                 },
             ),

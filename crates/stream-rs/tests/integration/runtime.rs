@@ -253,12 +253,18 @@ fn run_cases(list: &str) -> usize {
 
 #[test]
 fn protocols_run_as_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let n = run_cases("cases.txt");
     assert!(n >= 48, "{n} cases");
 }
 
 #[test]
 fn events_run_as_c_prints_them() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let n = run_cases("nocrun.txt");
     assert!(n >= 3, "{n} cases");
 }

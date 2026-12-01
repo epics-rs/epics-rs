@@ -132,5 +132,8 @@ fn enum_scan() {
 
 #[test]
 fn enum_debug_lines() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     check("debug", 2);
 }

@@ -16,6 +16,9 @@ use stream_rs::protocol;
 
 #[test]
 fn only_an_entry_from_a_thread_without_the_core_passes_the_gate() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     let gated = Arc::new(AtomicUsize::new(0));
     let g = gated.clone();
@@ -142,6 +145,9 @@ const ENTRIES: [EntryCase; 2] = [
 
 #[test]
 fn an_entry_made_in_a_run_is_dropped_once_the_run_ended() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     for (what, entry, line) in ENTRIES {
         let out = through_the_gate(Made::InRun, false, entry);
         assert_eq!(out.matches(line).count(), 1, "{what} in its run: {out}");
@@ -154,6 +160,9 @@ fn an_entry_made_in_a_run_is_dropped_once_the_run_ended() {
 /// the next run does not get it either.
 #[test]
 fn an_entry_made_after_an_abort_is_dropped() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     for (what, entry, line) in ENTRIES {
         for restart in [false, true] {
             let out = through_the_gate(Made::AfterAbort, restart, entry);
@@ -171,6 +180,9 @@ fn an_entry_made_after_an_abort_is_dropped() {
 /// not drop it.
 #[test]
 fn an_entry_made_between_runs_passes_a_run_start_at_the_gate() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     for made in [Made::BeforeAnyRun, Made::AfterRun] {
         for (what, entry, line) in ENTRIES {
             for restart in [false, true] {
@@ -190,6 +202,9 @@ fn an_entry_made_between_runs_passes_a_run_start_at_the_gate() {
 /// meanwhile does not drop it.
 #[test]
 fn an_asynchronous_connect_passes_a_run_start_at_the_gate() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     let connect = |core: &Core| core.async_connect_callback(StreamIoStatus::StreamIoSuccess);
     for restart in [false, true] {
         let out = through_the_gate(Made::InRun, restart, connect);

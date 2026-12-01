@@ -205,6 +205,9 @@ fn c_reports(report: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn parser_errors_match_c() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     protocol::set_path(Some("tests/oracle:tests/none;tests/proto"));
     let cases = std::fs::read_to_string("tests/oracle/cases.txt").unwrap();

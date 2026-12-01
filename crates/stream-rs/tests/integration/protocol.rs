@@ -22,6 +22,9 @@ fn proto_file(text: &str) -> (tempfile::TempDir, String) {
 
 #[test]
 fn nul_in_an_output_string_is_escaped() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     let (_dir, path) = proto_file("p { out \"a\" nul \"b\"; }\n");
     let (core, ok) = common::load(&path, "p", "rec", &[]);
@@ -36,6 +39,9 @@ fn nul_in_an_output_string_is_escaped() {
 
 #[test]
 fn print_string_shows_a_compiled_string_as_it_was_written() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     let (_dir, path) = proto_file("p { in \"x\\r\" ? \"%3d\" \"\\_\\\\\" 1; }\n");
     let (core, ok) = common::load(&path, "p", "rec", &[]);
@@ -52,6 +58,9 @@ fn print_string_shows_a_compiled_string_as_it_was_written() {
 
 #[test]
 fn a_record_reads_the_protocol_variables() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     common::setup();
     stream_rs::protocol::set_path(Some("tests/oracle"));
     let (core, ok) = common::load("features.proto", "locals", "rec", &[]);

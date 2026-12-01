@@ -132,6 +132,9 @@ async fn a_member_that_returns_to_its_value_within_a_window_still_saves() {
 async fn methods_due_in_one_pass_save_the_set_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = db().await;
+    // Passes are MIN_DELAY apart from the task's first, so a window opened
+    // before the task and closed after the count holds every pass counted.
+    let begun = std::time::Instant::now();
     let mgr = start(
         dir.path(),
         &db,
@@ -145,16 +148,14 @@ async fn methods_due_in_one_pass_save_the_set_once() {
         ],
     )
     .await;
-    let begun = std::time::Instant::now();
     let mut v = 0.0;
     while begun.elapsed() < Duration::from_millis(3500) {
         v += 1.0;
         caput(&db, "TRIG", v).await;
         sleep(50).await;
     }
-    wait_for_saves(&mgr, 1).await;
+    let n = wait_for_saves(&mgr, 1).await;
     let passes = begun.elapsed().as_secs() + 1;
-    let n = saves(&mgr);
     assert!(
         (1..=passes).contains(&n),
         "{n} saves in {passes} passes: more than one save a pass"

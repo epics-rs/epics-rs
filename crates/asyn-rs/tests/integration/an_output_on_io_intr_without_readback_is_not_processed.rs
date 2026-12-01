@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
@@ -82,16 +82,17 @@ async fn fire_and_watch(db: &PvDatabase, runtime: &PortRuntimeHandle, value: i32
         EpicsValue::Long(v) => v,
         other => panic!("{name}: {other:?}"),
     };
-    for _ in 0..400 {
-        if get("NORBK:RBK") == value {
-            break;
-        }
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    while get("NORBK:RBK") != value && Instant::now() < deadline {
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(get("NORBK:RBK"), value, "the READBACK output follows");
     let mut seen = Vec::new();
     for _ in 0..40 {
         seen.push(get("NORBK:OUT"));
+        // absence-window: a refused output has no client, so nothing follows
+        // its would-be process; each record's pump runs apart, so the
+        // READBACK record's process orders nothing after it either.
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
     seen.dedup();

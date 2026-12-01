@@ -40,7 +40,8 @@ fn a_dropped_sync_callback_waits_out_a_running_callback() {
             drop(subscription);
             let _ = marks.send("dropped");
         });
-        // Only a drop that does not wait can mark within the hold.
+        // absence-window: only a drop that does not wait can mark within the
+        // hold, and a drop that waits gives no sign until it is released.
         let early = marked.recv_timeout(Duration::from_millis(200));
         release.send(()).unwrap();
         dropper.join().unwrap();

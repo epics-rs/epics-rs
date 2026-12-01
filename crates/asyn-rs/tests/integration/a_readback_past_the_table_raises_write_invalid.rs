@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
@@ -33,18 +33,17 @@ record(ao, "AO") { field(DTYP, "asynInt32") field(OUT, "@asyn(RBKBPT,0,1)I32") f
 "#;
 
 /// (STAT, SEVR, VAL) once RVAL shows `raw` and STAT is `stat`, or the last
-/// snapshot after two seconds.
+/// snapshot when the budget runs out.
 async fn after_readback(db: &PvDatabase, raw: i32, stat: u16) -> (u16, u16, f64) {
     let get = |f: &str| db.get_pv(format!("AO.{f}")).unwrap().to_f64().unwrap();
-    let mut got = (0, 0, 0.0);
-    for _ in 0..400 {
-        got = (get("STAT") as u16, get("SEVR") as u16, get("VAL"));
-        if get("RVAL") as i32 == raw && got.0 == stat {
-            break;
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    loop {
+        let got = (get("STAT") as u16, get("SEVR") as u16, get("VAL"));
+        if (get("RVAL") as i32 == raw && got.0 == stat) || Instant::now() >= deadline {
+            return got;
         }
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
-    got
 }
 
 #[epics_base_rs::epics_test]

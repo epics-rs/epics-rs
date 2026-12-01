@@ -325,6 +325,6 @@ async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
         let _ = done.send("notify returned");
     });
     for step in ["put returned", "notify returned"] {
-        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(step));
+        assert_eq!(finished.recv_timeout(fact_budget::FACT_BUDGET), Ok(step));
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use asyn_rs::error::AsynResult;
 use asyn_rs::interfaces::InterfaceType;
@@ -103,10 +103,8 @@ async fn an_array_output_takes_its_driver_callback_without_writing() {
     });
     let want = Some(EpicsValue::LongArray(vec![1, 2, 3].into()));
     for name in NAMES {
-        for _ in 0..400 {
-            if val(&db, name) == want {
-                break;
-            }
+        let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+        while val(&db, name) != want && Instant::now() < deadline {
             epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(val(&db, name), want, "{name} takes the callback value");

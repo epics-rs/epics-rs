@@ -6214,9 +6214,9 @@ impl super::record_instance::RecordInstance {
     /// is held — the only way to a lent target. `release_addr` runs only with
     /// the reader exclusively borrowed (`RecordInstance::destroy`,
     /// `release_link_targets_to`), and no other instance holds this
-    /// `Arc<DbLink>`: every `parsed_inp` is its own parse. The reader's
-    /// record is lent beside it, the buffer a failed array read lands in,
-    /// told the address's element count before the read.
+    /// `Arc<DbLink>`: every `parsed_inp` is its own parse. The reader is
+    /// lent beside it: its record is the buffer a failed array read lands
+    /// in, told the address's element count before the read.
     #[inline(always)]
     pub(crate) fn lend_inp_addr(
         &mut self,
@@ -6225,14 +6225,15 @@ impl super::record_instance::RecordInstance {
     ) -> Option<(
         &ParsedLink,
         &super::record_instance::ResolvedTarget,
-        &mut dyn super::Record,
+        super::record_instance::HeldReader<'_>,
     )> {
-        let link = self.parsed_inp.link();
+        let (inp, _, reader) = self.split_reader();
+        let link = inp.link();
         let ParsedLink::Db(db) = link else {
             return None;
         };
         // SAFETY: `self` is borrowed `&mut` for the returned lifetime.
         let at = unsafe { db.lend_addr(revision, || resolve(db)) }?;
-        Some((link, at, &mut *self.record))
+        Some((link, at, reader))
     }
 }

@@ -1190,6 +1190,13 @@ pub(super) enum LinkTarget {
     External,
 }
 
+/// The record a held read is made for, which a link out of its source can
+/// lead back to.
+pub(crate) type HeldReaderAt<'r, 'a> = (
+    &'r RecordCell,
+    &'r crate::server::record::record_instance::HeldReader<'a>,
+);
+
 /// The render a string read of `field` takes. Cold: only a `DBR_STRING`
 /// read of a non-string field asks for it, and inlined into the read path
 /// it cost every numeric link read.
@@ -1200,6 +1207,7 @@ fn link_source_render(
     instance: &crate::server::record::RecordInstance,
     field: &str,
     v: &EpicsValue,
+    reader: Option<HeldReaderAt<'_, '_>>,
 ) -> crate::server::record::record_instance::SourceRender {
     let mut resolved = std::collections::HashMap::new();
     if let Some(link_field) = instance.link_backed_metadata_field_of(field) {
@@ -1207,13 +1215,10 @@ fn link_source_render(
         // `dbGet` under the lock set (`dbDbLink.c:252-256`): the backing
         // link's target is in that set. `Served` neither waits nor reads a
         // record this thread holds for writing, which answers as an
-        // unresolved link.
+        // unresolved link, save the reader, read through its own view.
+        let own = reader.map(|(cell, reader)| (cell, reader.own()));
         let meta = instance.stored_link_shared(&link_field).and_then(|link| {
-            db.link_metadata_through(
-                link,
-                &mut HashSet::new(),
-                super::ReadPolicy::Served { own: None },
-            )
+            db.link_metadata_through(link, &mut HashSet::new(), super::ReadPolicy::Served { own })
         });
         if let Some(meta) = meta {
             resolved.insert(link_field, meta);
@@ -1302,7 +1307,7 @@ impl PvDatabase {
     ) -> Option<(
         &'g crate::server::record::ParsedLink,
         &'g crate::server::record::record_instance::ResolvedTarget,
-        &'g mut dyn crate::server::record::Record,
+        crate::server::record::record_instance::HeldReader<'g>,
     )> {
         use crate::server::record::record_instance::LinkTargetResolver;
         instance.lend_inp_addr(self.name_revision(), |db| self.resolve_db_link(db))
@@ -1480,7 +1485,8 @@ impl PvDatabase {
     /// the filtered value and, for an inheriting link, the source's alarm.
     /// Both [`Self::read_link_value_and_alarm`]'s hit and
     /// [`Self::read_db_link_at`] are this, so the two cannot disagree.
-    /// `held` is the reader's set, which a target merged into it rides.
+    /// `held` is the reader's set, which a target merged into it rides, and
+    /// `reader` the record it holds for the read.
     /// `render` asks for the [`SourceRender`] a `DBR_STRING` conversion of the
     /// value needs, taken under this same hold.
     ///
@@ -1490,6 +1496,7 @@ impl PvDatabase {
     fn read_db_at(
         &self,
         held: Option<&crate::server::database::SetGuard>,
+        reader: Option<HeldReaderAt<'_, '_>>,
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render_requested: bool,
@@ -1527,7 +1534,13 @@ impl PvDatabase {
                         && !target.string_view
                         && !matches!(v, EpicsValue::String(_) | EpicsValue::StringArray(_)) =>
                 {
-                    Some(link_source_render(self, &instance, &target.field, v))
+                    Some(link_source_render(
+                        self,
+                        &instance,
+                        &target.field,
+                        v,
+                        reader,
+                    ))
                 }
                 _ => None,
             };
@@ -2281,7 +2294,7 @@ impl PvDatabase {
         // is a `break` — so its alarm is not carried to the fold that
         // would drop it.
         if let (crate::server::record::ParsedLink::Db(db), Some(at)) = (link, at) {
-            return self.read_db_link_at(None, db, at, render);
+            return self.read_db_link_at(None, None, db, at, render);
         }
         let (value, alarm, render) = self.read_link_value_and_alarm(link, reader, render);
         let fetch = match value {
@@ -2329,12 +2342,13 @@ impl PvDatabase {
     pub(crate) fn read_db_link_at(
         &self,
         held: Option<&crate::server::database::SetGuard>,
+        reader: Option<HeldReaderAt<'_, '_>>,
         db: &crate::server::record::DbLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         render: bool,
     ) -> RenderedFetch {
         use crate::server::recgbl::simm::LinkFetch;
-        match self.read_db_at(held, db, at, render) {
+        match self.read_db_at(held, reader, db, at, render) {
             (Some(v), alarm, render) => (LinkFetch::Value(v), alarm, render),
             (None, ..) => (LinkFetch::Failed, None, None),
         }
@@ -2350,6 +2364,7 @@ impl PvDatabase {
     pub(crate) fn read_db_link_as_at(
         &self,
         held: &crate::server::database::SetGuard,
+        reader: Option<HeldReaderAt<'_, '_>>,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
         read_as: crate::server::record::LinkReadAs,
@@ -2363,7 +2378,7 @@ impl PvDatabase {
             return (value.map(EpicsValue::Double).ok_or(None), alarm);
         }
         let (Some(value), alarm, render) =
-            self.read_db_at(Some(held), db, at, read_as.renders_at_source())
+            self.read_db_at(Some(held), reader, db, at, read_as.renders_at_source())
         else {
             return (Err(None), None);
         };
@@ -2401,7 +2416,7 @@ impl PvDatabase {
                 });
             return (Some(value), alarm);
         }
-        let (Some(v), alarm, _) = self.read_db_at(Some(held), db, at, false) else {
+        let (Some(v), alarm, _) = self.read_db_at(Some(held), None, db, at, false) else {
             return (None, None);
         };
         let f = match at.route.and_then(super::char_view::LinkRoute::text) {
@@ -2521,7 +2536,7 @@ impl PvDatabase {
         if let crate::server::record::ParsedLink::Db(db) = link {
             match self.db_link_answer(db) {
                 crate::server::record::DbLinkAnswer::Local(at) => {
-                    return self.read_db_at(None, db, &at, render);
+                    return self.read_db_at(None, None, db, &at, render);
                 }
                 crate::server::record::DbLinkAnswer::Shadowed { pv, chain, .. } => {
                     return (Some(simple_pv_read(chain.as_deref(), &pv)), None, None);
@@ -7891,8 +7906,14 @@ mod db_link_addr_tests {
             let at = db.db_link_addr(link).expect("a local target");
             for read_as in requests {
                 let held = db.lock_record(&link.target().record);
-                let (value, alarm) =
-                    db.read_db_link_as_at(held.set(), &parsed, &at, read_as, super::ReadDest::None);
+                let (value, alarm) = db.read_db_link_as_at(
+                    held.set(),
+                    None,
+                    &parsed,
+                    &at,
+                    read_as,
+                    super::ReadDest::None,
+                );
                 let value = value.ok();
                 let (fetch, general_alarm, _) = db.read_link_value_as_with_alarm(
                     None,
@@ -7976,8 +7997,14 @@ mod db_link_addr_tests {
             };
             let at = db.db_link_addr(link).expect("a local target");
             let held = db.lock_record(&link.target().record);
-            let (value, alarm) =
-                db.read_db_link_as_at(held.set(), &parsed, &at, read_as, super::ReadDest::None);
+            let (value, alarm) = db.read_db_link_as_at(
+                held.set(),
+                None,
+                &parsed,
+                &at,
+                read_as,
+                super::ReadDest::None,
+            );
             assert_eq!(value.ok(), expect, "{text} as {read_as:?}");
             assert_eq!(alarm.is_some(), expect.is_some(), "{text} as {read_as:?}");
         }

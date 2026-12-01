@@ -3020,30 +3020,30 @@ impl PvDatabase {
         use crate::server::record::{InputLinkRequest, LinkProcessPolicy, LinkReadAs, ParsedLink};
         let (link_field, val_field) = declared[cache_slot];
         let rec = guard.rec;
-        let inst = guard.hold();
-        let generation = inst.record.input_links_generation();
+        let (_, inputs, reader) = guard.hold().split_reader();
+        let generation = reader.record.input_links_generation();
         let entry = ParsedInputLink::validated(
-            &mut inst.parsed_inputs,
-            &*inst.record,
-            &inst.link_slots,
+            inputs,
+            &*reader.record,
+            reader.link_slots,
             cache_slot,
             declared,
             generation,
         )?;
         let request = if plan.multi_inputs_read_native {
             debug_assert!(
-                inst.record.input_link_request(link_field)
+                reader.record.input_link_request(link_field)
                     == InputLinkRequest::As(LinkReadAs::Native),
                 "{}: input_link_answers_fixed_at_type must be false for a \
                  per-instance input_link_request",
-                inst.record.record_type()
+                reader.record.record_type()
             );
             InputLinkRequest::As(LinkReadAs::Native)
         } else {
-            match entry.link_request(&*inst.record, link_field, generation) {
+            match entry.link_request(&*reader.record, link_field, generation) {
                 // Every link before this one has landed: the loops visit
                 // them in order, under this hold.
-                InputLinkRequest::FromEarlierLinks => inst
+                InputLinkRequest::FromEarlierLinks => reader
                     .record
                     .input_link_read_as_from_earlier_links(link_field)
                     .map_or(InputLinkRequest::NotRead, InputLinkRequest::As),
@@ -3089,8 +3089,14 @@ impl PvDatabase {
         let owned;
         let owned_target;
         let (record, common, parsed, read) = if let Some((db, at)) = held_target {
-            let read = self.read_db_link_at(Some(rec.set()), db, at, request.renders_at_source());
-            (&mut *inst.record, &mut inst.common, parsed, read)
+            let read = self.read_db_link_at(
+                Some(rec.set()),
+                Some((rec.unframed(), &reader)),
+                db,
+                at,
+                request.renders_at_source(),
+            );
+            (&mut *reader.record, &mut *reader.common, parsed, read)
         } else {
             owned_target = target.cloned();
             owned = entry.parsed().clone();
@@ -3850,7 +3856,7 @@ trait SoftDbValue: Sized {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        dest: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         request: Self::Request,
     ) -> (Option<Self>, Self::Left, Option<super::links::SourceAlarm>);
     /// Lands [`Self::Left`] in the reader's INP buffer.
@@ -3872,7 +3878,7 @@ impl SoftDbValue for f64 {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        _: &dyn crate::server::record::Record,
+        _: super::links::HeldReaderAt<'_, '_>,
         _: (),
     ) -> (Option<f64>, (), Option<super::links::SourceAlarm>) {
         match link {
@@ -3900,7 +3906,7 @@ impl SoftDbValue for SoftReading {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        _: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         read: SoftRead,
     ) -> (Option<SoftReading>, (), Option<super::links::SourceAlarm>) {
         let crate::server::record::ParsedLink::Db(d) = link else {
@@ -3910,7 +3916,7 @@ impl SoftDbValue for SoftReading {
             let (value, alarm) = db.read_db_link_f64_at(held, d, at);
             return (value.map(|v| read.reading_of_f64(v)), (), alarm);
         }
-        match db.read_db_link_as_at(held, link, at, read.read_as(), ReadDest::None) {
+        match db.read_db_link_as_at(held, Some(reader), link, at, read.read_as(), ReadDest::None) {
             (Ok(value), alarm) => match read.reading_of(&value) {
                 Some(reading) => (Some(reading), (), alarm),
                 None => (None, (), None),
@@ -3933,14 +3939,15 @@ impl SoftDbValue for EpicsValue {
         held: &crate::server::database::SetGuard,
         link: &crate::server::record::ParsedLink,
         at: &crate::server::record::record_instance::ResolvedTarget,
-        dest: &dyn crate::server::record::Record,
+        reader: super::links::HeldReaderAt<'_, '_>,
         read_as: crate::server::record::LinkReadAs,
     ) -> (
         Option<EpicsValue>,
         super::links::ReadLeft,
         Option<super::links::SourceAlarm>,
     ) {
-        match db.read_db_link_as_at(held, link, at, read_as, ReadDest::Record(dest, "INP")) {
+        let dest = ReadDest::Record(&*reader.1.record, "INP");
+        match db.read_db_link_as_at(held, Some(reader), link, at, read_as, dest) {
             (Ok(value), alarm) => (Some(value), None, alarm),
             (Err(left), alarm) => (None, left, alarm),
         }
@@ -6256,14 +6263,24 @@ impl PvDatabase {
         // for. A refused count takes the general path, which carries the
         // refusal.
         let request = if tell_nelements {
-            if !reader.set_inp_nelements(Some(i64::from(at.final_no_elements))) {
+            if !reader
+                .record
+                .set_inp_nelements(Some(i64::from(at.final_no_elements)))
+            {
                 return None;
             }
             V::asking(request, at.final_no_elements as usize)
         } else {
             request
         };
-        let (value, left, alarm) = V::read(self, rec.set(), link, at, &*reader, request);
+        let (value, left, alarm) = V::read(
+            self,
+            rec.set(),
+            link,
+            at,
+            (rec.unframed(), &reader),
+            request,
+        );
         let inherited = self.input_link_inheritance(rec, link, alarm);
         if let Some((ms, alarm)) = inherited {
             super::links::inherit_sevr_msg(&mut instance.common, ms, &alarm);

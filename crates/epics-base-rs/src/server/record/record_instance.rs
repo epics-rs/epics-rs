@@ -6743,6 +6743,35 @@ fn own_field_snapshot(
     Some(snap)
 }
 
+/// A record its cycle holds for writing, split from its link caches
+/// ([`RecordInstance::split_reader`]) so that a read through one of them
+/// can reach the record back: C's `dbScanLock` re-enters the lock set the
+/// cycle holds (`dbDbLink.c:253`), and here the only way in is the record's
+/// own view ([`Self::own`]).
+pub(crate) struct HeldReader<'a> {
+    pub(crate) record: &'a mut dyn Record,
+    pub(crate) common: &'a mut CommonFields,
+    pub(crate) link_slots: &'a LinkSlots,
+    name: &'a crate::types::RecordName,
+    pact: &'a AtomicBool,
+    cold: &'a RecordCold,
+    dpvt: &'a crate::server::device_support::Dpvt,
+}
+
+impl HeldReader<'_> {
+    pub(crate) fn own(&self) -> crate::server::record::OwnRecord<'_> {
+        crate::server::record::OwnFrame::new(
+            self.name.as_bytes(),
+            self.common,
+            self.pact,
+            self.cold,
+            self.link_slots,
+            self.dpvt,
+        )
+        .of(&*self.record)
+    }
+}
+
 /// The record a `dbGet` of one of its fields reads: under its lock set, or
 /// the record the caller is inside, through what its holder lent.
 #[derive(Clone, Copy)]
@@ -7160,6 +7189,27 @@ impl RecordInstance {
             &self.dpvt,
         );
         (&mut *self.record, own)
+    }
+
+    /// The record's `INP` and input-link caches beside the record a read
+    /// through them is made for.
+    pub(crate) fn split_reader(
+        &mut self,
+    ) -> (
+        &LinkCache,
+        &mut Vec<Option<ParsedInputLink>>,
+        HeldReader<'_>,
+    ) {
+        let reader = HeldReader {
+            record: &mut *self.record,
+            common: &mut self.common,
+            link_slots: &self.link_slots,
+            name: &self.name,
+            pact: &self.pact,
+            cold: &self.cold,
+            dpvt: &self.dpvt,
+        };
+        (&self.parsed_inp, &mut self.parsed_inputs, reader)
     }
 
     /// The one [`Record::special`] call: [`Record::special_own`] for a type

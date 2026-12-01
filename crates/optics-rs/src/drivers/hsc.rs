@@ -112,6 +112,12 @@ impl HscParams {
 
     /// The axis whose setpoint `reason` is, if it is one.
     fn axis_of(&self, reason: usize) -> Option<AxisParams> {
+        self.axes()
+            .into_iter()
+            .find(|a| [a.gap, a.center, a.minus, a.plus].contains(&reason))
+    }
+
+    fn axes(&self) -> [AxisParams; 2] {
         let h = AxisParams {
             axis: Axis::H,
             gap: self.h_gap,
@@ -127,8 +133,6 @@ impl HscParams {
             plus: self.top,
         };
         [h, v]
-            .into_iter()
-            .find(|a| [a.gap, a.center, a.minus, a.plus].contains(&reason))
     }
 }
 
@@ -293,6 +297,15 @@ impl SimHsc {
         plus_blade.move_to(plus);
     }
 
+    /// The axis's (minus, plus) blade positions, or `None` while either moves.
+    fn idle_axis(&self, axis: Axis) -> Option<(f64, f64)> {
+        let (minus, plus) = match axis {
+            Axis::H => (&self.left, &self.right),
+            Axis::V => (&self.bottom, &self.top),
+        };
+        (!minus.moving && !plus.moving).then_some((minus.position, plus.position))
+    }
+
     /// Move horizontal blades based on gap and center.
     pub fn move_h_gap_center(&mut self, gap: f64, center: f64) {
         let (left, right) = blades_from_width_center(gap, center);
@@ -410,11 +423,15 @@ impl HscDriver {
 
     /// Poll the simulation and update readback parameters.
     pub fn poll(&mut self) -> AsynResult<()> {
-        let (top, bottom, left, right, moving, power_level) = {
+        let (top, bottom, left, right, moving, power_level, idle) = {
             let mut sim = self.sim.lock().unwrap();
             sim.update();
             let (t, b, l, r) = sim.positions();
-            (t, b, l, r, sim.is_moving(), sim.power_level())
+            let idle = self.params.axes().map(|ax| {
+                sim.idle_axis(ax.axis)
+                    .map(|(minus, plus)| (ax, AxisSetpoints::from_blades(minus, plus)))
+            });
+            (t, b, l, r, sim.is_moving(), sim.power_level(), idle)
         };
 
         self.base.set_float64_param(self.params.top_rbv, 0, top)?;
@@ -443,7 +460,29 @@ impl HscDriver {
         self.base
             .set_int32_param(self.params.power_level, 0, power_level)?;
 
+        // An idle axis's setpoints follow its readbacks (`xiahsc.st:731-760`).
+        for (ax, sp) in idle.into_iter().flatten() {
+            self.set_axis_setpoints(&ax, 0, sp)?;
+        }
+
         self.base.call_param_callbacks(0)?;
+        Ok(())
+    }
+
+    fn set_axis_setpoints(
+        &mut self,
+        ax: &AxisParams,
+        addr: i32,
+        sp: AxisSetpoints,
+    ) -> AsynResult<()> {
+        for (index, v) in [
+            (ax.gap, sp.gap),
+            (ax.center, sp.center),
+            (ax.minus, sp.minus),
+            (ax.plus, sp.plus),
+        ] {
+            self.base.set_float64_param(index, addr, v)?;
+        }
         Ok(())
     }
 
@@ -494,14 +533,7 @@ impl asyn_rs::port::PortDriver for HscDriver {
                         message: format!("{:?} soft limits exceeded", ax.axis),
                     });
                 }
-                for (index, v) in [
-                    (ax.gap, sp.gap),
-                    (ax.center, sp.center),
-                    (ax.minus, sp.minus),
-                    (ax.plus, sp.plus),
-                ] {
-                    self.base.set_float64_param(index, addr, v)?;
-                }
+                self.set_axis_setpoints(&ax, addr, sp)?;
                 self.sim
                     .lock()
                     .unwrap()
@@ -979,6 +1011,30 @@ mod tests {
 
         write(&mut driver, p.right, 10.0).unwrap();
         assert_eq!(sim.lock().unwrap().right.target, 10.0);
+    }
+
+    /// A poll takes an idle axis's setpoints to its readbacks and leaves a
+    /// moving axis's alone (`xiahsc.st:731-760`).
+    #[test]
+    fn test_hsc_driver_idle_axis_setpoints_follow_readbacks() {
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let mut driver = registered("test_hsc_sync", sim.clone());
+        let p = driver.params;
+        {
+            let mut s = sim.lock().unwrap();
+            s.left.velocity = 0.001;
+            s.right.velocity = 0.001;
+        }
+        write(&mut driver, p.h_gap, 4.0).unwrap();
+        {
+            let mut s = sim.lock().unwrap();
+            s.top.position = 3.0;
+            s.bottom.position = 1.0;
+        }
+
+        driver.poll().unwrap();
+        //                          width h0   height v0   l    r    t    b
+        assert_eq!(setpoints(&driver), [4.0, 0.0, 4.0, 1.0, 2.0, 2.0, 3.0, 1.0]);
     }
 
     #[test]

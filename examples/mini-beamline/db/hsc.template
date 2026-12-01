@@ -164,3 +164,19 @@ record(longin, "$(P)$(HSC)powerRB") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))POWER_LEVEL")
     field(SCAN, "I/O Intr")
 }
+
+# A refused move sets error 15 and the axis's message; an accepted one
+# clears them.
+record(longin, "$(P)$(HSC)error") {
+    field(DESC, "error code")
+    field(DTYP, "asynInt32")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ERROR")
+    field(SCAN, "I/O Intr")
+}
+
+record(stringin, "$(P)$(HSC)errMsg") {
+    field(DESC, "error message")
+    field(DTYP, "asynOctetRead")
+    field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))ERR_MSG")
+    field(SCAN, "I/O Intr")
+}

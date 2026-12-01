@@ -82,6 +82,8 @@ pub struct HscParams {
     /// reaches the driver the actor owns — the same route C's `readPoller`
     /// takes through `P_Read` (drvModbusAsyn.cpp:1631-1640).
     pub poll: usize,
+    pub error: usize,
+    pub err_msg: usize,
 }
 
 impl HscParams {
@@ -107,6 +109,8 @@ impl HscParams {
             busy: base.create_param("BUSY", ParamType::Int32)?,
             power_level: base.create_param("POWER_LEVEL", ParamType::Int32)?,
             poll: base.create_param("POLL", ParamType::Int32)?,
+            error: base.create_param("ERROR", ParamType::Int32)?,
+            err_msg: base.create_param("ERR_MSG", ParamType::Octet)?,
         })
     }
 
@@ -198,6 +202,10 @@ impl AxisSetpoints {
 /// `:376-377`).
 const BLADE_LO: f64 = (0.0 - 400.0) / 400.0;
 const BLADE_HI: f64 = (4400.0 - 400.0) / 400.0;
+
+/// The `error` codes of `xiahsc.st:246-247`.
+const NO_ERROR: i32 = 0;
+const ERROR_SOFT_LIMITS: i32 = 15;
 
 // ---------------------------------------------------------------------------
 // SimHsc — in-memory blade simulation
@@ -388,8 +396,11 @@ impl HscDriver {
             flags,
             // rs-only simulation port: optics has no C driver for it
             // (xiahsc.st talks to the serial port itself).
-            InterfaceMask::INT32 | InterfaceMask::FLOAT64 | InterfaceMask::DRV_USER,
-            InterfaceMask::INT32 | InterfaceMask::FLOAT64,
+            InterfaceMask::INT32
+                | InterfaceMask::FLOAT64
+                | InterfaceMask::OCTET
+                | InterfaceMask::DRV_USER,
+            InterfaceMask::INT32 | InterfaceMask::FLOAT64 | InterfaceMask::OCTET,
         );
         let params = HscParams::create(&mut base)?;
 
@@ -412,6 +423,8 @@ impl HscDriver {
         base.set_float64_param(params.v_center_rbv, 0, 0.0)?;
         base.set_int32_param(params.busy, 0, 0)?;
         base.set_int32_param(params.power_level, 0, 0)?;
+        base.set_int32_param(params.error, 0, NO_ERROR)?;
+        base.set_string_param(params.err_msg, 0, "no error")?;
 
         Ok(Self { base, params, sim })
     }
@@ -486,6 +499,12 @@ impl HscDriver {
         Ok(())
     }
 
+    fn set_error(&mut self, addr: i32, code: i32, message: &str) -> AsynResult<()> {
+        self.base.set_int32_param(self.params.error, addr, code)?;
+        self.base
+            .set_string_param(self.params.err_msg, addr, message)
+    }
+
     /// The setpoints a write of `value` to `reason` asks of its axis: the
     /// written pair as given, the other pair derived from it.
     fn axis_setpoints(
@@ -528,15 +547,18 @@ impl asyn_rs::port::PortDriver for HscDriver {
                 }
                 let sp = self.axis_setpoints(&ax, reason, addr, value)?;
                 if !sp.within_limits() {
+                    let message = format!("{:?} soft limits exceeded", ax.axis);
+                    self.set_error(addr, ERROR_SOFT_LIMITS, &message)?;
                     // Repost the unchanged setpoint so its record reverts, as
                     // `xiahsc.st:906-911` puts the old value back.
                     self.base.mark_param_changed(reason, addr)?;
                     self.base.call_param_callbacks(addr)?;
                     return Err(AsynError::Status {
                         status: AsynStatus::Error,
-                        message: format!("{:?} soft limits exceeded", ax.axis),
+                        message,
                     });
                 }
+                self.set_error(addr, NO_ERROR, "no error")?;
                 self.set_axis_setpoints(&ax, addr, sp)?;
                 self.sim
                     .lock()
@@ -776,12 +798,12 @@ mod tests {
         driver
     }
 
-    /// The port serves Int32 and Float64 params and names them through
+    /// The port serves Int32, Float64 and Octet params and names them through
     /// drvUser; PortDriverBase adds Common as asynPortDriver does.
     #[test]
     fn test_port_masks_are_the_interfaces_it_serves() {
         let driver = HscDriver::new("HSC_MASKS", Arc::new(Mutex::new(SimHsc::new()))).unwrap();
-        let served = InterfaceMask::INT32 | InterfaceMask::FLOAT64;
+        let served = InterfaceMask::INT32 | InterfaceMask::FLOAT64 | InterfaceMask::OCTET;
         assert_eq!(driver.base().interrupt_mask(), served);
         assert_eq!(
             driver.base().interface_mask(),
@@ -1055,6 +1077,30 @@ mod tests {
         }
         write(&mut driver, p.left, 1.0).unwrap();
         assert!(sim.lock().unwrap().is_moving());
+    }
+
+    /// A refused write sets `error` 15 and the axis's message; an accepted
+    /// one clears them (`xiahsc.st:900-927`, `:943-969`).
+    #[test]
+    fn test_hsc_driver_reports_soft_limit_error() {
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let mut driver = registered("test_hsc_error", sim);
+        let p = driver.params;
+        let error = |driver: &HscDriver| {
+            (
+                driver.base.get_int32_param(p.error, 0).unwrap(),
+                driver.base.get_string_param(p.err_msg, 0).unwrap().to_vec(),
+            )
+        };
+        assert_eq!(error(&driver), (0, b"no error".to_vec()));
+
+        for (reason, axis) in [(p.h_gap, "H"), (p.v_gap, "V")] {
+            write(&mut driver, reason, 1e6).unwrap_err();
+            let message = format!("{axis} soft limits exceeded").into_bytes();
+            assert_eq!(error(&driver), (15, message));
+            write(&mut driver, reason, 1.0).unwrap();
+            assert_eq!(error(&driver), (0, b"no error".to_vec()));
+        }
     }
 
     #[test]

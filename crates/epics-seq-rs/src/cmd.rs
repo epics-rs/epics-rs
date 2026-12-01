@@ -370,12 +370,12 @@ mod tests {
 
     #[test]
     fn registration_prepends_and_ignores_a_second_registration() {
-        static A: Named = Named("cmdTestA");
-        static B: Named = Named("cmdTestB");
+        static A: Named = Named("regTestA");
+        static B: Named = Named("regTestB");
         seq_register_sequencer_program(&A);
         seq_register_sequencer_program(&B);
         seq_register_sequencer_program(&A);
-        assert_eq!(names("cmdTest"), ["cmdTestB", "cmdTestA"]);
+        assert_eq!(names("regTest"), ["regTestB", "regTestA"]);
     }
 
     #[test]

@@ -2270,7 +2270,7 @@ mod tests {
             OpErrorKind::Denied,
             "read-only refusal must classify as Denied: {err:?}"
         );
-        assert!(err.message.contains("read-only"));
+        assert_eq!(err.message, "Put permission denied by gateway");
         assert!(!delta_reached.load(Ordering::SeqCst));
         assert!(!value_reached.load(Ordering::SeqCst));
     }
@@ -2558,7 +2558,7 @@ mod tests {
             OpErrorKind::Denied,
             "read-only refusal must classify as Denied: {err:?}"
         );
-        assert!(err.message.contains("read-only"), "err: {err}");
+        assert_eq!(err.message, "RPC permission denied by gateway");
 
         let err = ro
             .rpc(b"X", desc, val)
@@ -2569,7 +2569,7 @@ mod tests {
             OpErrorKind::Denied,
             "read-only refusal must classify as Denied: {err:?}"
         );
-        assert!(err.message.contains("read-only"), "err: {err}");
+        assert_eq!(err.message, "RPC permission denied by gateway");
     }
 
     /// Regression: minimal source that records whether its

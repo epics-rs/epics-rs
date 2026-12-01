@@ -5891,9 +5891,16 @@ mod tests {
 
     /// A sized thread gets its bytes, the attr's default below
     /// `PTHREAD_STACK_MIN`, and a class gets exactly what `try_spawn` gives it.
+    ///
+    /// glibc gives a new thread a cached stack of up to four times its
+    /// request, and the cache is the process's: each readback here runs in a
+    /// process of its own, where it holds no other test's stacks.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_sized_thread_reports_the_stack_its_spec_asks_for() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for (stack, asked) in [
             (StackSpec::Bytes(1), pthread_default_stack_bytes()),
             (
@@ -5986,6 +5993,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dedicated_thread_reports_the_stack_it_was_asked_for() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         for class in [
             StackSizeClass::Small,
             StackSizeClass::Medium,
@@ -6019,6 +6029,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_frame_lies_within_its_threads_stack() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let asked = StackSizeClass::Big.bytes();
         std::thread::Builder::new()
             .stack_size(asked)

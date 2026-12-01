@@ -85,6 +85,14 @@ pub enum CaError {
     #[error("put disabled (DISP=1) for field {0}")]
     PutDisabled(String),
 
+    /// A record's `special(after=0)` refusing a put with a status no other
+    /// variant names, e.g. `transformRecord.c:651-660` returning `1` for a
+    /// value field whose input link is not CONSTANT. The value is not
+    /// stored, and the status is what `dbPut` returns: pvxs's `doDbPut`
+    /// throws its `errSymLookup` text, rsrv folds it to `ECA_PUTFAIL`.
+    #[error("{field}: {status}")]
+    SpecialRefused { field: String, status: DbStatus },
+
     #[error("link error: {0}")]
     LinkError(String),
 
@@ -198,6 +206,7 @@ impl CaError {
     pub fn db_put_message(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::ReadOnlyField(_) => DbStatus::NO_MOD.text(),
+            Self::SpecialRefused { status, .. } => status.text(),
             Self::PutDisabled(_) => "Unable to put value: Field Disabled: S_db_putDisabled".into(),
             other => other.to_string().into(),
         }
@@ -234,7 +243,7 @@ impl DbStatus {
     /// pcas `S_cas_noWrite` (`casdef.h:67`), unnamed too.
     pub const CAS_NO_WRITE: Self = Self::of((521 << 16) | 20);
 
-    const fn of(status: i32) -> Self {
+    pub(crate) const fn of(status: i32) -> Self {
         match Self::new(status) {
             Some(s) => s,
             None => panic!("a status constant is non-zero"),
@@ -245,7 +254,7 @@ impl DbStatus {
     /// failure that never had one.
     pub fn of_error(e: &CaError) -> Self {
         match e {
-            CaError::ProcessStatus(s) => *s,
+            CaError::ProcessStatus(s) | CaError::SpecialRefused { status: s, .. } => *s,
             _ => Self::FAILED,
         }
     }
@@ -991,6 +1000,12 @@ mod db_status_tests {
             CaError::ReadOnlyField("AFVL".into()).db_put_message(),
             "Attempt to modify noMod field"
         );
+        let refused = CaError::SpecialRefused {
+            field: "A".into(),
+            status: DbStatus::new(1).unwrap(),
+        };
+        assert_eq!(refused.db_put_message(), "Operation not permitted");
+        assert_eq!(DbStatus::of_error(&refused).get(), 1);
         assert_eq!(
             CaError::PutDisabled("VAL".into()).db_put_message(),
             "Unable to put value: Field Disabled: S_db_putDisabled"

@@ -53,7 +53,7 @@ INFO  channel reconnected pv=MOTOR:X:VAL cid=1 sid=8 server=10.0.0.5:5064
 | `ca_client_connections_total` | counter | `server` | Successful CREATE_CHAN responses |
 | `ca_client_disconnections_total` | counter | `server` | TcpClosed / SERVER_DISCONN events |
 | `ca_client_tcp_closed_total` | counter | `server` | Distinct TCP circuit terminations |
-| `ca_client_unresponsive_total` | counter | `server` | First echo timeout (1st miss) |
+| `ca_client_unresponsive_total` | counter | `server` | Circuit marked unresponsive by an echo timeout or send stall; socket kept |
 | `ca_client_beacon_anomalies_total` | counter | `server` | beacon ID skip / fast period |
 | `ca_client_search_responses_total` | counter | (none) | Total SEARCH replies received |
 | `ca_client_search_rtt_seconds` | histogram | `server` | UDP search RTT, per destination |

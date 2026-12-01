@@ -18,13 +18,13 @@ complements the structural docs ([`03-client.md`](03-client.md),
                        └─────┬──────┘
                              │ TransportEvent::ChannelCreated
                              ▼
-                       ┌────────────┐  echo timeout (1st miss)
+                       ┌────────────┐  echo timeout
                        │ Connected  │ ─────────────────┐
                        └─────┬──────┘                  ▼
                              │                  ┌──────────────┐
                              │                  │ Unresponsive │
                              │                  └──────┬───────┘
-                             │                         │ data received
+                             │                         │ ECHO answered
                              │ ◀───────────────────────┘
                              │
    ┌─────────────────────────┼─────────────────────────┐
@@ -47,8 +47,9 @@ Source: `client/state.rs::ChannelState`, plus the transitions in
 - `state.is_operational() == matches!(state, Connected | Unresponsive)`.
   IO operations require this.
 - `Searching → Connecting → Connected` on first connect.
-- `Connected → Unresponsive → Connected` is reversible: when data
-  arrives, the read loop emits `CircuitResponsive`.
+- `Connected → Unresponsive → Connected` is reversible and keeps the
+  socket: when an ECHO is answered inside its window, the read loop
+  emits `CircuitResponsive`.
 - Disconnect always re-searches, never gives up. Backoff via
   `reconnect_count` (lane 1..8).
 - `Shutdown` is a terminal state set when the user drops the channel;
@@ -289,33 +290,32 @@ Client                                    Server
      diag.beacon_anomalies++
      for each channel in (Disconnected | Searching):
         SearchRequest::Schedule { reason: BeaconAnomaly, lane: 0 }
-     for each operational channel on any server:
-        TransportCommand::EchoProbe
-            │
-            ▼ via transport.read_loop
-   read_loop wakes, sends ECHO,
-   enters echo_pending mode (5 s timeout)
-   if no data → TcpClosed → handle_disconnect
-   else → CircuitResponsive
+
+   transport, per circuit to that server:
+     WatchdogNotice::BeaconAnomaly → sticky flag; beacons stop
+     refreshing the deadline, which expires on its own schedule
+     idle expiry → ECHO; unanswered in 5 s → CircuitUnresponsive
 ```
 
 Net effect: an IOC restart is detected within tens of milliseconds via
-the fast beacon ramp; affected channels are re-searched immediately,
-and any TCP circuits that survived but pointed at the old IOC are
-killed within the 5-second echo window.
+the fast beacon ramp, and affected channels are re-searched
+immediately. A surviving TCP circuit is not closed by the anomaly or by
+an echo timeout: an unanswered ECHO marks it Unresponsive, and only EOF
+or a socket error closes it.
 
 ## Disconnection paths
 
-There are three ways a circuit can die. All converge on
-`handle_disconnect`:
+Two paths take channels off their circuit:
 
 1. **TCP error** (read returns 0 or Err) → `TcpClosed` event.
 2. **Server-initiated single-channel disconnect** (`SERVER_DISCONN`
    opcode) → only the named cid moves to Disconnected; other channels
    on the same TCP circuit stay alive.
-3. **Echo timeout x2** → `TcpClosed`. The first miss emits
-   `CircuitUnresponsive` (channels marked Unresponsive but still
-   operational); the second confirms the circuit is dead.
+
+An echo timeout ends no circuit. `CircuitUnresponsive` runs the same
+`disconnect_channels` transition as those two, but leaves the channels
+Unresponsive on the kept socket with no re-search, as C
+`tcpiiu::unresponsiveCircuitNotify` does (`tcpiiu.cpp:899-941`).
 
 `handle_disconnect` always:
 

@@ -220,13 +220,16 @@ Establishes a new TCP connection (`transport.rs:283`):
 
 Source: `transport.rs:401`. Implements:
 
-- **30-second idle timeout** (`EPICS_CA_CONN_TMO`) → send ECHO
-  request, switch to 5-second `echo_pending` mode
-- **5-second echo timeout** (1st miss) → emit
-  `TransportEvent::CircuitUnresponsive`, retry once
-- **5-second echo timeout** (2nd miss) → emit `TcpClosed`
-- **`echo_probe` notify** (from coordinator's beacon-anomaly path) →
-  immediately enter echo_pending without waiting for idle timeout
+- **30-second idle timeout** (`EPICS_CA_CONN_TMO`) → send ECHO; the
+  deadline is now 5 s away
+- **5-second echo timeout** → emit `TransportEvent::CircuitUnresponsive`,
+  send one more ECHO and disarm the watchdog. The socket is kept, as in
+  C `tcpiiu::unresponsiveCircuitNotify` (`tcpiiu.cpp:899-941`); an ECHO
+  answered in time re-arms the watchdog and emits `CircuitResponsive`,
+  and only EOF or a socket error closes the circuit
+- **Beacon anomaly** → set a sticky flag so beacons stop refreshing the
+  deadline; the watchdog still probes on its own schedule (C
+  `tcpRecvWatchdog::beaconAnomalyNotify`)
 - Reassemble framed messages, dispatch by `cmmd`
 - 1 MB cap on accumulated buffer (DoS guard)
 - On EOF, an I/O error or a malformed frame it returns; it never emits

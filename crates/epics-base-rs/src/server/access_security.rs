@@ -6357,6 +6357,9 @@ mod as_ca_task_tests {
     /// let it cache the old result under the new stamp for good.
     #[epics_macros_rs::epics_test]
     async fn the_change_signal_follows_the_published_state() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = rv_db(0.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
         let cell = serve_acf(&db, Some(cfg));

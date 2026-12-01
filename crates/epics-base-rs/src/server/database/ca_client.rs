@@ -1298,6 +1298,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_opens_on_the_last_database_ca_link_init_installed() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         async fn opens(name: &str) -> bool {
             let ctx = CaClientContext::create().expect("an installed service");
             ctx.create_channel(name).await.is_some()

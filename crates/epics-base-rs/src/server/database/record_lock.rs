@@ -3967,6 +3967,9 @@ mod tests {
     /// the bootstrap one.
     #[test]
     fn locking_an_instance_on_the_bootstrap_set_moves_it_off_first() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         let cell = adopted_cell(&db, "BS:ONE");
         assert!(cell.lock_record().is_bootstrap());

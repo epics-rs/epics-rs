@@ -709,6 +709,9 @@ mod tests {
     /// status it classified, INCV's unchanged Constant included.
     #[epics_macros_rs::epics_test]
     async fn a_put_supersedes_only_its_own_link_of_an_init_refresh() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::Record;
         let db = PvDatabase::new();
         db.add_record("SRC", Box::new(AiRecord::new(3.0)))
@@ -818,6 +821,9 @@ mod tests {
     /// return.
     #[epics_macros_rs::epics_test]
     async fn a_process_right_after_add_record_reads_an_array_link() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::Record;
         use crate::server::records::acalcout::AcalcoutRecord;
         let db = PvDatabase::new();

@@ -2137,6 +2137,9 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sources_link_monitors_attach_in_link_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, h1, h2) = two_cp_holders().await;
         let src = db.get_record("SRC").unwrap();
         *BEFORE_CONNECT.lock().unwrap() = Some(Arc::new({
@@ -2165,6 +2168,9 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_sources_events_request_in_link_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, h1, h2) = two_cp_holders().await;
         db.process_cp_links_on_connect().await;
         db.ca_sync().await;
@@ -2194,6 +2200,9 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_events_are_delivered_on_cac_event() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, h1, _h2) = two_cp_holders().await;
         db.process_cp_links_on_connect().await;
         db.ca_sync().await;
@@ -2239,6 +2248,9 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn waiting_connects_take_slots_and_first_events_in_link_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
         use crate::server::record::{DbLinkType, DevSup, Dset, Record};
         static PULSE: DevSup = DevSup {
@@ -2359,6 +2371,9 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_owed_action_waiting_its_turn_holds_its_sources_later_ones() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, h1, h2) = two_cp_holders().await;
         let src = db.get_record("SRC").unwrap();
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));

@@ -111,8 +111,8 @@ the position given to `simQxbpmCreate`.
 | PV | Description |
 |----|-------------|
 | `mini:bpm1:pos:x` / `pos:y` | Beam position (mm) |
-| `mini:bpm1:current:a` … `:d` | Diode currents (nA) |
-| `mini:bpm1:current:total` | Summed diode current (nA) |
+| `mini:bpm1:current:a` … `:d` | Diode currents (A) |
+| `mini:bpm1:current:total` | Summed diode current (A) |
 | `mini:bpm1:current:low` | Ok / Low — below the current limit |
 | `mini:bpm1:gain` / `gainRB` | Current range: 1 uA, 100 nA, 10 nA, 1 nA |
 | `mini:bpm1:mode` / `modeRB` | Signal mode: Single, Average, Window |

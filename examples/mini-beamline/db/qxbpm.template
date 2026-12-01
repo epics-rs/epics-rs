@@ -31,7 +31,7 @@ record(ai, "$(P)current:a") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))CURRENT_A")
     field(SCAN, "I/O Intr")
     field(PREC, "4")
-    field(EGU,  "nA")
+    field(EGU,  "A")
 }
 
 record(ai, "$(P)current:b") {
@@ -39,7 +39,7 @@ record(ai, "$(P)current:b") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))CURRENT_B")
     field(SCAN, "I/O Intr")
     field(PREC, "4")
-    field(EGU,  "nA")
+    field(EGU,  "A")
 }
 
 record(ai, "$(P)current:c") {
@@ -47,7 +47,7 @@ record(ai, "$(P)current:c") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))CURRENT_C")
     field(SCAN, "I/O Intr")
     field(PREC, "4")
-    field(EGU,  "nA")
+    field(EGU,  "A")
 }
 
 record(ai, "$(P)current:d") {
@@ -55,7 +55,7 @@ record(ai, "$(P)current:d") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))CURRENT_D")
     field(SCAN, "I/O Intr")
     field(PREC, "4")
-    field(EGU,  "nA")
+    field(EGU,  "A")
 }
 
 record(ai, "$(P)current:total") {
@@ -63,7 +63,7 @@ record(ai, "$(P)current:total") {
     field(INP,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))TOTAL_CURRENT")
     field(SCAN, "I/O Intr")
     field(PREC, "4")
-    field(EGU,  "nA")
+    field(EGU,  "A")
 }
 
 record(bi, "$(P)current:low") {

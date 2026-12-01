@@ -18,6 +18,7 @@ scopeSimulatorConfig("$(PORT)", 1000)
 # Load the scope database
 dbLoadRecords("$(SCOPE_IOC)/db/scopeSimulator.db", "P=$(PREFIX),R=$(PORT):,PORT=$(PORT),ADDR=0,TIMEOUT=1,NPOINTS=1000")
 dbLoadRecords("$(ASYN)/db/asynRecord.db", "P=$(PREFIX),R=asyn1,PORT=$(PORT),ADDR=0,OMAX=80,IMAX=80")
+asynSetTraceIOMask("$(PORT)",0,0x2)
 
 iocInit()
 

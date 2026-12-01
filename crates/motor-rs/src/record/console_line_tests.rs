@@ -67,7 +67,7 @@ fn run(scenario: &str) {
             rec.pos.dval = -10.0;
             rec.pos.val = -10.0;
             assert_eq!(rec.plan_motion(CommandSource::Val).commands, []);
-            // C prints at the next moving callback (1336), not at the put.
+            // C prints at the next moving callback (1335), not at the put.
             moving(&mut rec, 25.5, true);
             let effects = rec.check_completion();
             assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));

@@ -111,7 +111,7 @@ fn a_put_short_button_reads_back_the_value() {
 }
 
 /// MMAP and NMAP are C DBF_ULONGs: a loaded word keeps the bits no
-/// `mmap_field` / `nmap_field` names (motorRecord.cc:335-389).
+/// `mmap_field` / `nmap_field` names (motorRecord.cc:335-392).
 #[test]
 fn a_loaded_mark_word_keeps_all_32_bits() {
     let mut rec = MotorRecord::new();
@@ -733,7 +733,7 @@ fn a_dir_put_over_a_held_target_that_is_not_finite_is_dropped() {
 }
 
 /// C's resolution block loads the held target with no step-count gate
-/// (1988-1989): a NaN DVAL is loaded (3811), and under FOFF=Variable a NaN
+/// (1988-1989): a NaN DVAL is loaded (3812), and under FOFF=Variable a NaN
 /// VAL or DVAL becomes OFF (3796-3798). The held target is refused and the
 /// load re-anchors at the last one.
 #[test]
@@ -1086,8 +1086,8 @@ fn test_runtime_mres_change_set_mode_resyncs_drive_values() {
         effects.commands == [MotorCommand::Poll],
         "SET mode re-anchors without LOAD_POS"
     );
-    assert!(sends_get_info(&effects), "C 1983-1985: GET_INFO");
-    assert!(rec.internal.pp != 0, "C 1982: pp = TRUE");
+    assert!(sends_get_info(&effects), "C 1984-1986: GET_INFO");
+    assert!(rec.internal.pp != 0, "C 1983: pp = TRUE");
     assert!(rec.stat.dmov != 0, "no motion: DMOV stays TRUE");
 
     // GET_INFO callback: the controller still reports 8 steps, now 4 EGU.
@@ -1396,7 +1396,7 @@ fn test_homf_while_paused_drops_dmov_and_stays_latched() {
 
     rec.put_field("HOMF", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Homf);
-    assert!(rec.stat.dmov == 0, "C 2017: dmov = FALSE");
+    assert!(rec.stat.dmov == 0, "C 2018: dmov = FALSE");
     assert!(!rec.stat.mip.contains(MipFlags::HOMF), "no MIP change");
     assert!(rec.ctrl.homf != 0, "button stays latched for the Go pass");
     assert!(
@@ -1679,7 +1679,7 @@ fn test_tweak_in_set_mode_redefines_coordinates_without_moving() {
 fn test_tweak_blocked_when_loadpos_blocked_in_set_mode() {
     // The #231 LOAD_POS block applies only to the FOFF=Frozen leg,
     // whose redefinition needs the controller write (C load_pos sends
-    // LOAD_POS unconditionally, 3811).
+    // LOAD_POS unconditionally, 3812).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.stat.msta = MstaFlags::DONE;
@@ -1748,7 +1748,7 @@ fn test_field_list_coverage() {
 ///
 /// What remains is the set `motorRecord.cc` never assigns at all:
 /// `HSV`/`LSV` (declared but read by nothing in `motorRecord.cc` — `alarm_sub`
-/// raises both limit alarms at `HLSV`, `:3379-3386`) and `LOCK` (soft-channel
+/// raises both limit alarms at `HLSV`, `:3379-3388`) and `LOCK` (soft-channel
 /// position lock, read at `devSoft.cc:237`).
 ///
 /// Being on this list is not the same as being unreachable. A client asking
@@ -1852,7 +1852,7 @@ fn test_ls_stop_syncs_drive_values_to_readback() {
     assert_eq!(
         effects.commands,
         [MotorCommand::Poll],
-        "C 1373: GET_INFO only"
+        "C 1374: GET_INFO only"
     );
     assert!(rec.stat.mip.is_empty(), "C 1377: MIP_DONE, no retry");
     assert_ne!(mmap(&rec) & (1 << 26), 0, "C 1378: MIP posted");
@@ -1918,7 +1918,7 @@ fn test_dly_passes_through_process_exit_skip_the_rlnk_put() {
 
 #[test]
 fn test_ls_error_update_skips_the_rlnk_put() {
-    // C 1366-1380 ends in goto process_exit, past the RLNK put at 1495.
+    // C 1367-1380 ends in goto process_exit, past the RLNK put at 1495.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.links.rlnk = "sink.PROC".into();
@@ -2030,7 +2030,7 @@ fn test_pause_onto_limit_switch_syncs_drive_values_to_readback() {
     assert!(rec.stat.movn == 0, "the axis has stopped");
 
     let effects = rec.check_completion();
-    assert!(sends_get_info(&effects), "C 1373: GET_INFO");
+    assert!(sends_get_info(&effects), "C 1374: GET_INFO");
     assert!(rec.stat.dmov == 0, "C 1371: DMOV stays FALSE");
     assert!(
         rec.stat.mip.is_empty(),
@@ -2058,7 +2058,7 @@ fn test_pause_onto_limit_switch_syncs_drive_values_to_readback() {
 
 #[test]
 fn test_val_write_during_stop_deceleration_is_synced_away() {
-    // C: the move block's 2457 gate refuses under MIP_STOP, and the
+    // C: the move block's 2455 gate refuses under MIP_STOP, and the
     // commanded stop's completion excludes MIP_STOP from the replay
     // (1384-1386), so postProcess syncs VAL to the readback (827-849).
     let mut rec = MotorRecord::new();
@@ -2105,7 +2105,7 @@ fn test_val_write_during_stop_deceleration_is_synced_away() {
 #[test]
 fn test_val_write_during_ntm_stop_is_the_replanned_target() {
     // After an NTM stop (pp = FALSE, C 1341) the newest write parked by
-    // the 2457 gate is the target dispatched at the stop completion.
+    // the 2455 gate is the target dispatched at the stop completion.
     let mut rec = ntm_stopping(10, 0.0);
 
     rec.pos.dval = 30.0;
@@ -2181,7 +2181,7 @@ fn test_pause_parked_write_dispatches_at_go() {
 
 #[test]
 fn test_pause_completion_waits_out_dly_before_maybe_retry() {
-    // C 1441-1450: the fresh DMOV edge requests DLY; maybeRetry runs on
+    // C 1441-1449: the fresh DMOV edge requests DLY; maybeRetry runs on
     // the delayed pass.
     let mut rec = moving_to_50(3);
     rec.timing.dly = 0.5;
@@ -2202,7 +2202,7 @@ fn test_pause_completion_waits_out_dly_before_maybe_retry() {
 #[test]
 fn test_val_parked_during_backlash_final_leg_replays_at_once() {
     // C postProcess arms pp with the final leg (975), so a VAL parked
-    // during it is replayed at its completion (1384-1397): a fresh move in
+    // during it is replayed at its completion (1384-1398): a fresh move in
     // the same pass, RCNT 0, no DLY.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
@@ -2242,7 +2242,7 @@ fn test_val_parked_during_backlash_final_leg_replays_at_once() {
 #[test]
 fn test_home_write_at_the_readback_does_not_move_after_home() {
     // C: a VAL put during a home enters the move block (2241); too_small
-    // (within a step of DRBV) adopts it into the lasts (2318-2322), so at
+    // (within a step of DRBV) adopts it into the lasts (2345-2347), so at
     // home done val == lval and postProcess syncs VAL to the readback.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
@@ -2276,7 +2276,7 @@ fn test_home_write_at_the_readback_does_not_move_after_home() {
 
 #[test]
 fn test_val_put_during_a_home_is_refused_by_lvio() {
-    // C 2401-2449: the move block's LVIO refusal restores VAL/DVAL from
+    // C 2398-2453: the move block's LVIO refusal restores VAL/DVAL from
     // the lasts on every put, homing or not.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
@@ -2301,8 +2301,8 @@ fn test_val_put_during_a_home_is_refused_by_lvio() {
 
 #[test]
 fn test_ntm_direction_put_stops_at_the_next_moving_callback() {
-    // C takes the NTM stop in process()'s movn block (1326-1341), on the
-    // callback after the put; the put itself only parks the target (2457).
+    // C takes the NTM stop in process()'s movn block (1327-1342), on the
+    // callback after the put; the put itself only parks the target (2455).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.limits.dhlm = 100.0;
@@ -2440,9 +2440,9 @@ fn test_stop_during_ntm_stop_ends_with_no_move() {
 
 #[test]
 fn test_stop_during_retry_with_a_parked_val_ends_with_no_move() {
-    // C 1876-1882 drops only MIP; the next callback marks the still
-    // moving axis EXTERNAL with pp (1314-1320) and the VAL parked during
-    // the retry replays (1384-1397) — the same C defect, not copied.
+    // C 1877-1883 drops only MIP; the next callback marks the still
+    // moving axis EXTERNAL with pp (1316-1321) and the VAL parked during
+    // the retry replays (1384-1398) — the same C defect, not copied.
     let mut rec = moving_to_50(3);
     rec.process_motor_info(&status_at(4900.0, false));
     let e = rec.check_completion();
@@ -2519,10 +2519,10 @@ fn test_ntm_stop_completion_waits_out_dly_before_the_retry() {
     assert_eq!(rec.retry.rcnt, 1);
 }
 
-/// A move to 50 under way at 25 with VAL rewritten to 80: C's 2457 gate
+/// A move to 50 under way at 25 with VAL rewritten to 80: C's 2455 gate
 /// parks it, and the completion dispatches it — through maybeRetry and
 /// the same pass's do_work (1431, 1489), or through the pp replay after
-/// a backlash first leg (1384-1397).
+/// a backlash first leg (1384-1398).
 fn parked_during_move(rtry: i16, bdst: f64) -> (MotorRecord, ProcessEffects) {
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
@@ -2640,7 +2640,7 @@ fn test_val_put_riding_a_completion_pass_moves_before_latched_sync() {
 }
 
 /// The SYNC arm (2540) needs mip == MIP_DONE; a SYNC put whose pass cannot
-/// apply it falls to the chain's next arm (2546-2558) and sends GET_INFO,
+/// apply it falls to the chain's next arm (2546-2560) and sends GET_INFO,
 /// the latch kept. The mip is synthetic: the arm order is under test.
 #[test]
 fn test_sync_put_that_cannot_apply_requests_get_info() {
@@ -2673,7 +2673,7 @@ fn test_val_parked_during_backlash_leg_replays_at_its_end() {
 #[test]
 fn test_latent_stop_wins_over_same_pass_val_write() {
     // C do_work evaluates pmr->stop at the top of every put-processing
-    // pass (motorRecord.cc ~1860): a bare .STOP write (no process)
+    // pass (motorRecord.cc 1854): a bare .STOP write (no process)
     // followed by a VAL write that does process must execute the stop,
     // not the move, even though last_write was overtaken by VAL.
     let mut rec = MotorRecord::new();
@@ -2869,7 +2869,7 @@ fn test_stup_in_comm_alarm_returns_to_off() {
     assert_eq!(rec.stat.stup, 0);
 }
 
-/// C's implicit GET_INFO (motorRecord.cc:2546-2558) marks STUP BUSY before
+/// C's implicit GET_INFO (motorRecord.cc:2546-2560) marks STUP BUSY before
 /// `build_trans` refuses it, so the OFF it returns to keeps the mark and
 /// monitor() posts it (3630-3631).
 #[test]
@@ -2921,7 +2921,7 @@ fn test_stup_put_rejects_non_on_and_busy_retrigger() {
     rec.put_field("STUP", EpicsValue::Short(2)).unwrap();
     assert_eq!(rec.stat.stup, 0, "BUSY write forced to OFF");
     // The write pass itself is a NOTHING_DONE pass that dispatches
-    // nothing, so C's implicit GET_INFO (2546-2557) fires on it: STUP
+    // nothing, so C's implicit GET_INFO (2546-2560) fires on it: STUP
     // goes BUSY and a refresh is requested even though the put was
     // forced to OFF — the protocol is triggered by the pass, not by
     // the written value.
@@ -2981,7 +2981,7 @@ fn test_cnen_put_pass_fires_implicit_get_info() {
     // C: CNEN is special(SPC_MOD) + pp(TRUE) — special() owns the torque
     // send (3029-3040, GAIN_SUPPORT gated) and the pp pass runs the full
     // do_work, where nothing dispatches and the chain end fires the
-    // implicit GET_INFO (2546-2557). The refresh comes from the pass,
+    // implicit GET_INFO (2546-2560). The refresh comes from the pass,
     // not from gain support.
     let mut rec = MotorRecord::new();
     rec.init_record(1).unwrap();
@@ -3116,7 +3116,7 @@ fn test_hw_blocked_jog_fires_implicit_get_info_button_stays() {
 
 #[test]
 fn test_lvio_refused_jog_consumes_pass_no_get_info() {
-    // C 2092-2104: the soft-limit jog refusal returns IN-SECTION — the
+    // C 2091-2104: the soft-limit jog refusal returns IN-SECTION — the
     // pass is consumed (buttons released, LVIO raised) and never
     // reaches the implicit GET_INFO arm.
     let mut rec = MotorRecord::new();
@@ -3349,7 +3349,7 @@ fn put_onto_struck_limit(
     let effects = rec.do_process();
     rec.set_event(MotorEvent::DeviceUpdate(on_limit.clone()));
     let ls = rec.do_process();
-    assert!(sends_get_info(&ls), "C 1373: GET_INFO after the LS stop");
+    assert!(sends_get_info(&ls), "C 1374: GET_INFO after the LS stop");
     assert!(rec.stat.dmov == 0, "C 1371: DMOV stays FALSE");
     rec.set_event(MotorEvent::DeviceUpdate(on_limit));
     rec.do_process();
@@ -3631,7 +3631,7 @@ fn test_stop_on_a_parked_jog_request_syncs_targets() {
 
 #[test]
 fn test_stop_during_retry_finalizes_immediately_without_sync() {
-    // C 1874-1885: a stop while MIP_RETRY abandons the retry and reports
+    // C 1874-1888: a stop while MIP_RETRY abandons the retry and reports
     // done at once (mip=MIP_DONE, dmov=TRUE) WITHOUT a readback sync —
     // the drive fields keep the user target.
     let mut rec = MotorRecord::new();
@@ -4024,8 +4024,8 @@ fn test_latent_jog_release_stops_jog() {
 }
 
 /// C: a jog whose button is released with the opposite one latched only
-/// stops (2148-2155), whatever is latched; the JOG_STOP completion
-/// corrects backlash (908-958) and nothing reverses.
+/// stops (2148-2156), whatever is latched; the JOG_STOP completion
+/// corrects backlash (909-979) and nothing reverses.
 #[test]
 fn test_latent_release_with_opposite_latched_only_stops() {
     let mut rec = MotorRecord::new();
@@ -4064,7 +4064,7 @@ fn test_latent_release_with_opposite_latched_only_stops() {
 
 #[test]
 fn test_latent_home_blocked_by_limit_falls_through_to_val() {
-    // C's home gate includes the direction's limit switch (2010-2013):
+    // C's home gate includes the direction's limit switch (2013-2014):
     // with HLS active the HOMF clause fails and the pass falls through
     // to the move block — the VAL write must proceed.
     let mut rec = MotorRecord::new();
@@ -4128,7 +4128,7 @@ fn test_held_jog_button_does_not_refire_during_own_jog() {
 #[test]
 fn test_latent_home_wins_over_latent_jog() {
     // C section order: the home section (2010) runs before the jog
-    // section (2079) — with both buttons latched, home fires.
+    // section (2081) — with both buttons latched, home fires.
     let mut rec = MotorRecord::new();
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
     rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
@@ -4672,7 +4672,7 @@ fn test_bdst_put_enforces_min_retry_deadband() {
 #[test]
 fn test_mres_change_enforces_min_retry_deadband() {
     // A runtime MRES change restores RDBD >= |MRES| (C does it at the
-    // next do_work pass, 1971; the Rust cascade enforces immediately).
+    // next do_work pass, 1973; the Rust cascade enforces immediately).
     // Runtime semantics — during load the put lands raw and init owns
     // the reconcile.
     let mut rec = MotorRecord::new();
@@ -5425,7 +5425,7 @@ fn test_stop_field_during_active_jog_does_not_resume_jog() {
 
 #[test]
 fn test_jog_started_while_moving_only_stops() {
-    // C 2105-2116: a jog request reaching do_work while the axis still
+    // C 2106-2116: a jog request reaching do_work while the axis still
     // moves sets mip = JOGF|STOP and sends STOP_AXIS. At the stop
     // completion postProcess re-fires only a home (856-891); maybeRetry's
     // close-enough clears mip (1088) and the consumed MIP_JOG_REQ (2106)
@@ -5684,7 +5684,7 @@ fn test_urip_rdbl_error_stops_in_flight_on_the_next_callback() {
 
 #[test]
 fn test_urip_rdbl_error_stop_completes_without_a_retry() {
-    // C 3692-3694 sets stop = 1, which do_work's stop block consumes: pp
+    // C 3695 sets stop = 1, which do_work's stop block consumes: pp
     // TRUE and mip = MIP_STOP wholesale (1890-1907). The completion's
     // postProcess leaves MIP_DONE, so the retry test runs no maybeRetry.
     // It syncs to the last good readback (3687-3697 kept it).
@@ -5720,7 +5720,7 @@ fn test_urip_rdbl_error_stop_completes_without_a_retry() {
 #[test]
 fn test_urip_rdbl_error_leaves_the_readback_untouched() {
     // C 3687-3697: a failed dbGetLink sets neither RRBV nor DRBV; RBV and
-    // DIFF follow the kept DRBV (3716, 3764).
+    // DIFF follow the kept DRBV (3717, 3764).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.conv.urip = true;
@@ -5765,7 +5765,7 @@ fn test_urip_rdbl_error_does_not_affect_ueip_path() {
 
 #[test]
 fn test_urip_rdbl_error_stop_clears_latched_buttons() {
-    // C 3692-3694: the failed-RDBL stop runs clear_buttons() before
+    // C 3694-3695: the failed-RDBL stop runs clear_buttons() before
     // setting stop=1, releasing any held jog/home button so the halted
     // axis is not re-commanded on the next pass.
     let mut rec = MotorRecord::new();
@@ -5806,7 +5806,7 @@ fn sends_move(actions: &crate::device_state::DeviceActions) -> bool {
 #[test]
 fn test_urip_rdbl_error_stops_an_external_move() {
     // C process_motor_info (3687-3697) flags the stop on `mip != MIP_DONE`
-    // before process() marks the move external (1314-1320): the first
+    // before process() marks the move external (1316-1321): the first
     // moving callback only marks MIP_EXTERNAL, the second stops the axis
     // through do_work's stop block (1874-1907).
     let mut rec = MotorRecord::new();
@@ -5868,7 +5868,7 @@ fn test_urip_rdbl_error_first_seen_at_the_stopped_callback_completes() {
 
 #[test]
 fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
-    // The pp replay (1384-1397) jumps to do_work with MIP_DONE, whose stop
+    // The pp replay (1384-1398) jumps to do_work with MIP_DONE, whose stop
     // block only sends STOP_AXIS (1874-1888): the target stays parked with
     // pp TRUE, and the next callback replays it.
     let mut rec = MotorRecord::new();
@@ -5896,7 +5896,7 @@ fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
 
 #[test]
 fn test_urip_rdbl_error_at_the_dly_arming_callback_stops_after_the_delay() {
-    // C 1441-1453 leaves the arming callback through process_exit, so the
+    // C 1441-1455 leaves the arming callback through process_exit, so the
     // stop flagged by its process_motor_info stays latent in STOP until
     // the post-delay callback reaches do_work.
     let mut rec = MotorRecord::new();
@@ -6191,7 +6191,7 @@ fn test_external_move_idempotent_on_repeat_poll() {
 
 #[test]
 fn test_external_move_arms_pp() {
-    // C process 1314-1320: the callback that finds a done record moving
+    // C process 1316-1321: the callback that finds a done record moving
     // marks MIP_EXTERNAL and arms pp in the same block.
     let mut rec = MotorRecord::new();
     rec.set_event(MotorEvent::DeviceUpdate(status_at(3.0, true)));
@@ -6269,7 +6269,7 @@ fn test_external_move_that_ends_normally_completes_through_pp() {
 
 #[test]
 fn test_external_move_that_ends_on_a_limit_completes_through_pp() {
-    // C 1366-1380: an external move stopped by the limit switch in CDIR
+    // C 1367-1380: an external move stopped by the limit switch in CDIR
     // takes the LS-error update (pp TRUE, MIP_DONE, GET_INFO, DMOV held
     // FALSE); the GET_INFO callback's pp pass syncs to the limit without
     // waiting out DLY (1405-1409).
@@ -6302,7 +6302,7 @@ fn test_external_move_that_ends_on_a_limit_completes_through_pp() {
 #[test]
 fn test_move_replayed_from_the_external_pp_pass_completes_as_a_move() {
     // A VAL parked during the external move replays from its pp pass
-    // (C 1384-1397) with pp consumed, so the replayed move completes like
+    // (C 1384-1398) with pp consumed, so the replayed move completes like
     // any move: a short stop retries.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
@@ -6426,7 +6426,7 @@ fn test_parked_jog_request_retries_on_an_idle_status_pass() {
     // not MIP_DONE, so DLY <= 0 runs maybeRetry against DVAL. A readback
     // that drifted past RDBD arms MIP_RETRY over the request with DMOV
     // FALSE (1077-1080); under Pause do_work returns (2237), and Go
-    // re-arms the jog from its button (1914-1918).
+    // re-arms the jog from its button (1913-1918).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.put_field("VELO", EpicsValue::Double(1.0)).unwrap();
@@ -6584,7 +6584,7 @@ fn test_home_held_on_its_limit_forces_no_poll_at_a_completion() {
 
 #[test]
 fn test_go_riding_a_status_pass_starts_the_parked_jog() {
-    // do_work's Go (1914-1918) re-arms the request and its jog section
+    // do_work's Go (1913-1918) re-arms the request and its jog section
     // (2081) takes the pass ahead of the parked target's move block.
     let (mut rec, state) = jog_request_beside_parked_target(false);
     rec.put_field("SPMG", EpicsValue::Short(SpmgMode::Go as i16))
@@ -6608,10 +6608,10 @@ fn test_go_riding_a_status_pass_starts_the_parked_jog() {
 #[test]
 fn test_idle_pause_under_dly_keeps_mip_stop_until_go() {
     // C 1410-1456: an idle Pause's stop callback finds DMOV already TRUE,
-    // so with DLY > 0 neither the watchdog (1441) nor maybeRetry (1412)
+    // so with DLY > 0 neither the watchdog (1441) nor maybeRetry (1431)
     // runs: MIP_STOP and a latched MISS stay, and JOGF does not arm
     // (special 3045 needs MIP_DONE). Go re-arms the jog from its button
-    // (1914-1918).
+    // (1913-1918).
     let mut rec = MotorRecord::new();
     rec.timing.dly = 0.5;
     rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
@@ -6728,7 +6728,7 @@ fn test_sync_pv_reseeds_val_dval_rval_from_readback() {
 
 #[test]
 fn test_sync_rereads_rdbl_and_leaves_diff() {
-    // C syncTargetPosition (4422-4447) re-reads RDBL and derives RBV from
+    // C syncTargetPosition (4423-4448) re-reads RDBL and derives RBV from
     // DIR/OFF; DIFF and RDIF wait for the next callback.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
@@ -6764,7 +6764,7 @@ fn test_sync_pv_get_reflects_latch() {
     // latched (put happened, record not yet processed)...
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
     // ...and posts back to 0 once the idle-gated apply consumes it
-    // (motorRecord.cc:2542-2543).
+    // (motorRecord.cc:2542-2544).
     rec.plan_motion(CommandSource::Sync);
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(0)));
 }
@@ -6900,7 +6900,7 @@ fn test_closed_loop_latent_tweak_skipped_on_val_pass() {
 #[test]
 fn test_latent_jog_fires_on_no_event_pass_after_omsl_flip() {
     // C do_work runs on every put pass (1487-1492) and its jog section
-    // (2079) acts on latched button STATE: a JOGF latched under the
+    // (2081) acts on latched button STATE: a JOGF latched under the
     // closed-loop bypass dispatches on the first supervisory pass —
     // here the no-event process pass after the OMSL flip — without
     // JOGF being re-written.
@@ -7441,7 +7441,7 @@ fn test_rstm_near_zero_uses_motor_position_not_encoder() {
 #[test]
 fn test_loadpos_block_refuses_set_mode_redefinition() {
     // FOFF=Frozen: the VAL redefinition propagates to DVAL and needs
-    // the controller LOAD_POS (C 3811) — refused under the block.
+    // the controller LOAD_POS (C 3812) — refused under the block.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.conv.set = true;
@@ -8091,7 +8091,7 @@ fn test_load_zero_bacc_floors_bacc_at_init() {
 fn test_negative_bacc_backlash_leg_skips_set_accel() {
     // C 2278: the backlash rate is (bvel - vbase) / BACC with no floor of its
     // own, and init floors only a BACC of 0, so a loaded negative BACC gives a
-    // negative rate and the in-range backlash leg skips SET_ACCEL (2528).
+    // negative rate and the in-range backlash leg skips SET_ACCEL (2529).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.put_field("VELO", EpicsValue::Double(2.0)).unwrap();
@@ -8120,9 +8120,9 @@ fn test_negative_bacc_backlash_leg_skips_set_accel() {
 
 #[test]
 fn test_negative_accl_move_skips_set_accel() {
-    // C accEGUfromVelo (motorRecord.cc:488-497) divides by the raw ACCL and
+    // C accEGUfromVelo (motorRecord.cc:483-497) divides by the raw ACCL and
     // init floors only an ACCL of 0 (4041), so a loaded negative ACCL gives a
-    // negative rate and the move skips SET_ACCEL (2528).
+    // negative rate and the move skips SET_ACCEL (2529).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.put_field("VELO", EpicsValue::Double(2.0)).unwrap();
@@ -8548,7 +8548,7 @@ fn test_initial_lvio_set_on_inverted_limits() {
     assert!(rec.limits.lvio != 0);
 }
 
-/// C init_record ends in MARK(M_MSTA); monitor() (744-745), whose MSTA
+/// C init_record ends in MARK(M_MSTA); monitor() (745-747), whose MSTA
 /// block sets CNEN from EA_POSITION on a GAIN_SUPPORT axis (3541-3548).
 #[test]
 fn test_init_monitor_derives_cnen_from_msta() {
@@ -8991,7 +8991,7 @@ fn test_monitor_deadband_value_is_rbv_not_val() {
 }
 
 // --- Pause/Go resume semantics (C pp + maybeRetry, motorRecord.cc
-// 1382-1402, 1040-1100, 2241) ---
+// 1382-1402, 1042-1104, 2241) ---
 
 /// Shared setup: move 0 → 50, axis reported moving.
 fn paused_move_setup() -> MotorRecord {
@@ -9046,7 +9046,7 @@ fn test_pause_resume_targets_value_written_during_pause() {
 #[test]
 fn test_pause_stop_close_to_target_finalizes_without_resume() {
     // Boundary |dval - drbv| < RDBD: C maybeRetry close-enough path
-    // (1084-1099) collapses to DONE — DMOV posts, nothing armed.
+    // (1084-1102) collapses to DONE — DMOV posts, nothing armed.
     let mut rec = paused_move_setup();
     rec.ctrl.spmg = SpmgMode::Pause;
     rec.plan_motion(CommandSource::Spmg);
@@ -9062,7 +9062,7 @@ fn test_pause_stop_close_to_target_finalizes_without_resume() {
 
 #[test]
 fn test_pause_stop_with_rtry_zero_does_not_arm_resume() {
-    // C maybeRetry RTRY==0 (1052-1055): clear MIP, no retry arming. The
+    // C maybeRetry RTRY==0 (1054-1056): clear MIP, no retry arming. The
     // drive fields keep the target (no postProcess ran) but Go finds
     // dval == ldvl with DMOV true and fires nothing.
     let mut rec = paused_move_setup();
@@ -9127,7 +9127,7 @@ fn test_stop_during_pause_defuses_resume() {
 
 #[test]
 fn test_target_written_under_spmg_stop_dispatches_on_go() {
-    // C: a position write under SPMG=Stop is collected (2205-2235) but the
+    // C: a position write under SPMG=Stop is collected (2204-2235) but the
     // pass returns before the move block (2237); the Go pass fires it via
     // `dval != ldvl` (2241).
     let mut rec = paused_move_setup();
@@ -9251,7 +9251,7 @@ fn test_idle_pause_sends_stop_axis_and_converges() {
     // sets mip = MIP_STOP even on an idle axis ("just in case" — e.g. a
     // servo still settling after an InPosition retry). With DLY > 0 its
     // stop callback finds DMOV already TRUE: no M_DMOV edge arms the
-    // watchdog (1441) and maybeRetry needs DLY <= 0 (1412), so MIP_STOP
+    // watchdog (1441) and maybeRetry needs DLY <= 0 (1414), so MIP_STOP
     // stays until Go collapses it (1921-1925).
     let mut rec = MotorRecord::new();
     rec.timing.dly = 1.0;
@@ -9279,7 +9279,7 @@ fn test_idle_pause_sends_stop_axis_and_converges() {
     );
 }
 
-// --- too_small quiesce parity (C 2308-2348) ---
+// --- too_small quiesce parity (C 2309-2348) ---
 
 #[test]
 fn test_sub_step_move_quiesces_lasts() {
@@ -9332,16 +9332,16 @@ fn test_retry_resume_within_deadband_quiesces() {
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(effects.commands.is_empty(), "within RDBD: no resume move");
     assert_eq!(rec.stat.mip, MipFlags::empty());
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the Go pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the Go pass");
     assert_eq!(rec.internal.ldvl, 50.0, "quiesced against the target");
 }
 
-// --- Overtaken-target replay (C 1383-1397) ---
+// --- Overtaken-target replay (C 1384-1398) ---
 
 #[test]
 fn test_val_written_during_home_replays_at_completion() {
-    // A VAL written while homing is parked by the move block's 2457
-    // gate. C replays it at the home completion (1387-1397) instead of
+    // A VAL written while homing is parked by the move block's 2455
+    // gate. C replays it at the home completion (1384-1398) instead of
     // syncing it away.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
@@ -9590,7 +9590,7 @@ fn sync_riding_a_sub_step_completion(mut rec: MotorRecord) {
     assert_eq!(rec.pos.val, 5.0);
 }
 
-/// The pp completion replays the target written during the home (1384-1397).
+/// The pp completion replays the target written during the home (1384-1398).
 #[test]
 fn test_sync_riding_a_sub_step_replay_waits_for_the_next_pass() {
     let mut rec = MotorRecord::new();
@@ -9628,7 +9628,7 @@ fn test_sync_riding_a_close_enough_pass_waits_for_the_next_pass() {
 }
 
 /// A put pass during motion runs do_work (1487-1490), whose move block it
-/// enters through `!dmov` (2241): RDIF is recomputed and marked (2254-2255)
+/// enters through `!dmov` (2241): RDIF is recomputed and marked (2255-2256)
 /// before the dispatch gate (2455) refuses, so the SYNC latch waits (2540).
 #[test]
 fn test_sync_put_during_motion_enters_the_move_block() {
@@ -9769,7 +9769,7 @@ fn poll_moving_at(rec: &mut MotorRecord, pos: f64) -> ProcessEffects {
 
 #[test]
 fn test_jog_into_soft_limit_window_stops_axis() {
-    // C 1466-1468: jogf && rbv > hlm - jvel raises LVIO from the live
+    // C 1467-1470: jogf && rbv > hlm - jvel raises LVIO from the live
     // readback; 1475-1484 stops the axis and releases the buttons.
     let mut rec = jogging_record();
 
@@ -9829,7 +9829,7 @@ fn test_jog_away_from_limit_does_not_stop() {
 }
 
 /// HLM=100/LLM=-100 and JVEL=1 on an initialized record: a forward jog
-/// violates once RBV passes 99 (C 1466-1468). MRES=0.01, so a status at
+/// violates once RBV passes 99 (C 1467-1470). MRES=0.01, so a status at
 /// 9950 steps reads back 99.5.
 fn jog_window_record() -> MotorRecord {
     let mut rec = MotorRecord::new();
@@ -9866,7 +9866,7 @@ fn test_put_riding_a_moving_status_into_the_jog_window_keeps_lvio() {
 }
 
 /// C runs enter_do_work's LVIO on the stopped-status pass too, after
-/// postProcess restarted the jog family (JOG_STOP -> JOG_BL1, 906-942):
+/// postProcess restarted the jog family (JOG_STOP -> JOG_BL1, 909-946):
 /// JOGF pressed again during the deceleration and a readback that
 /// overshot into the window stop the backlash and release the button.
 #[test]
@@ -9900,7 +9900,7 @@ fn test_jog_backlash_restarted_inside_the_jog_window_is_stopped() {
 
 /// maybeRetry's give-up re-arms a held jog as MIP_JOG_REQ (1063-1065);
 /// enter_do_work's LVIO (1463-1484) sees no jog bit before do_work
-/// dispatches the jog (2080-2120, checked against VAL), so a readback
+/// dispatches the jog (2081-2146, checked against VAL), so a readback
 /// already in the jog window stops nothing on the give-up pass.
 #[test]
 fn test_retry_give_up_refires_a_held_jog_after_the_lvio_check() {
@@ -10086,7 +10086,7 @@ fn test_sync_while_idle_applies_immediately() {
 fn test_sync_during_move_defers_to_completion() {
     // C: during the move mip != MIP_DONE — the latch survives the pass
     // (no mid-move target yank) and consumes at the completion pass
-    // (do_work runs on dmov, 1485).
+    // (do_work runs on dmov, 1489).
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
@@ -10174,13 +10174,13 @@ fn test_sync_under_pause_defers_until_go() {
     assert!(rec.internal.sync == 0);
 }
 
-// --- Sudden jog stop: no backlash (C 1357-1364 + postProcess 908) ---
+// --- Sudden jog stop: no backlash (C 1357-1364 + postProcess 909) ---
 
 #[test]
 fn test_sudden_jog_stop_skips_backlash() {
     // C: a controller self-stop collapses mip to MIP_DONE (1357-1364);
     // postProcess's backlash branch requires MIP_JOG_STOP or MIP_MOVE
-    // (908) — so no correction fires, the record syncs and finishes.
+    // (909) — so no correction fires, the record syncs and finishes.
     let mut rec = MotorRecord::new();
     rec.init_record(1).unwrap();
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
@@ -10307,7 +10307,7 @@ fn test_hlm_put_while_idle_does_not_stop() {
 // C special() 3042-3054 (arm/clear), do_work 2082 (park across
 // stop_or_pause), 2106/2111 (wholesale consume, queued = JOGF|STOP),
 // 2023/2028 (queued home = HOMF|STOP), postProcess 866 (the home
-// re-fire keeps its direction bit), top block 1901-1922 (wholesale STOP /
+// re-fire keeps its direction bit), top block 1902-1925 (wholesale STOP /
 // Go re-arm).
 
 /// Settle an idle record into SPMG=Pause: the Pause transition parks
@@ -10341,7 +10341,7 @@ fn test_jogf_put_while_paused_parks_jog_req() {
     assert_eq!(rec.stat.mip, MipFlags::JOG_REQ, "request stays parked");
 
     // Go re-arms from the button and dispatches; the wholesale
-    // `mip = MIP_JOGF` consumes the parked request (C 1914-1918 + 2106).
+    // `mip = MIP_JOGF` consumes the parked request (C 1913-1918 + 2106).
     rec.ctrl.spmg = SpmgMode::Go;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(
@@ -10444,7 +10444,7 @@ fn test_queued_home_resumes_with_homf_mip() {
 
 #[test]
 fn test_jogf_release_cancels_queued_jog() {
-    // C 2148-2155 on a queued jog (mip = JOGF|STOP): the release pass
+    // C 2148-2156 on a queued jog (mip = JOGF|STOP): the release pass
     // drops JOGF from MIP, so the request dies with the in-flight stop.
     let mut rec = MotorRecord::new();
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
@@ -10500,7 +10500,7 @@ fn test_bare_release_kills_queued_jog_at_resume() {
 
 #[test]
 fn test_go_with_jog_button_at_limit_switch_collapses_stop() {
-    // C 1914-1922: at the limit switch the latched button does not
+    // C 1913-1925: at the limit switch the latched button does not
     // re-arm the jog; the bare MIP_STOP collapses to DONE instead of
     // leaving the record stuck in STOP.
     let mut rec = MotorRecord::new();
@@ -10519,7 +10519,7 @@ fn test_go_with_jog_button_at_limit_switch_collapses_stop() {
             .commands
             .iter()
             .any(|c| matches!(c, MotorCommand::MoveVelocity { .. })),
-        "C 1914: jogf && !hls required to re-arm"
+        "C 1916: jogf && !hls required to re-arm"
     );
     assert_eq!(rec.stat.mip, MipFlags::empty(), "STOP collapses to DONE");
 }
@@ -10554,7 +10554,7 @@ fn test_jog_direction_folds_dir_into_dial_command() {
 
 #[test]
 fn test_go_during_pause_deceleration_resumes_move() {
-    // C 1862-1925: Pause mid-move stops the axis (wholesale MIP_STOP);
+    // C 1854-1925: Pause mid-move stops the axis (wholesale MIP_STOP);
     // a Go written BEFORE the stop completes collapses MIP_STOP to DONE
     // on that same pass (C runs the top block ungated) and falls
     // through to the move block, which re-fires the unfinished move
@@ -10590,7 +10590,7 @@ fn test_go_during_pause_deceleration_resumes_move() {
 fn test_go_with_queued_home_defers_to_replay_not_move_dispatch() {
     // C 2455 dispatch gate: mip = HOMF|STOP (queued home) is neither
     // MIP_DONE nor MIP_RETRY, so a Go pass must NOT dispatch a move
-    // over it; the queued home replays at stop completion (856-890).
+    // over it; the queued home replays at stop completion (856-891).
     let mut rec = MotorRecord::new();
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
     rec.put_field("LLM", EpicsValue::Double(-100.0)).unwrap();
@@ -10891,7 +10891,7 @@ fn test_dial_limit_put_forwards_one_sided() {
 
 #[test]
 fn test_user_limit_put_folds_dir_into_forwarded_side() {
-    // C set_user_highlimit (4076-4154): with DIR=Neg the user HIGH
+    // C set_user_highlimit (4076-4147): with DIR=Neg the user HIGH
     // limit lands on the dial LOW side, so the driver forward is the
     // LOW limit (C folds `dir_positive`); DIR=Pos forwards HIGH.
     let mut rec = MotorRecord::new();
@@ -11490,7 +11490,7 @@ mod velocity_clamps {
         assert_eq!(rec.vel().velo, 0.5);
     }
 
-    // C 4364-4372: max == 0 means "no ceiling" — only the VBAS floor applies.
+    // C 4363-4372: max == 0 means "no ceiling" — only the VBAS floor applies.
     #[test]
     fn vmax_zero_means_no_ceiling() {
         let mut rec = inited();
@@ -11499,7 +11499,7 @@ mod velocity_clamps {
         assert_eq!(rec.vel().velo, 900.0);
     }
 
-    // C 2629-2633 / 2660-2664: VBAS and VMAX are forced non-negative.
+    // C 2628-2632 / 2660-2664: VBAS and VMAX are forced non-negative.
     #[test]
     fn negative_vbas_and_vmax_forced_to_zero() {
         let mut rec = inited();
@@ -11536,7 +11536,7 @@ mod velocity_clamps {
         assert_eq!(rec.vel().velo, 5.0, "VELO re-clamped up to the new floor");
     }
 
-    // C 3128-3148 velcheckA: BVEL/JVEL/HVEL re-clamp on a VBAS write, and
+    // C 3128-3147 velcheckA: BVEL/JVEL/HVEL re-clamp on a VBAS write, and
     // SBAK follows the clamped BVEL.
     #[test]
     fn vbas_write_reclamps_bvel_jvel_hvel() {
@@ -11892,7 +11892,7 @@ mod retry_after_dly_settle {
     /// C 1427 tests `mip != MIP_DONE` with the DELAY bits still set, so
     /// every post-delay pass runs maybeRetry, whatever completed: landing
     /// close enough clears MISS and ends a Move one-shot in Pause
-    /// (1083-1101); a readback that drifted during DLY retries (1077).
+    /// (1084-1102); a readback that drifted during DLY retries (1077).
     fn assert_post_delay_maybe_retry(rec: &mut MotorRecord, drift: bool) {
         assert!(rec.stat.mip.contains(MipFlags::DELAY_REQ));
         rec.ctrl.spmg = SpmgMode::Move;
@@ -12103,7 +12103,7 @@ mod miss_semantics {
         assert_eq!(rec.retry.rcnt, 0, "no retry dispatched against the limit");
     }
 
-    // C 1083-1092: landing close enough clears a latched miss.
+    // C 1084-1094: landing close enough clears a latched miss.
     #[test]
     fn close_enough_clears_miss() {
         let mut rec = MotorRecord::new();
@@ -12154,11 +12154,11 @@ mod miss_semantics {
 }
 
 // --- C do_work ordering: too_small before LVIO; the toward-valid
-// --- exception; RCNT reset ahead of the refusal (2308/2351/2396) ---
+// --- exception; RCNT reset ahead of the refusal (2309/2352/2397) ---
 
 #[test]
 fn test_sub_step_write_past_limit_completes_without_lvio() {
-    // C checks too_small (2308-2348) BEFORE the LVIO evaluation (2396):
+    // C checks too_small (2309-2348) BEFORE the LVIO evaluation (2397):
     // a request whose raw error is under one step completes quietly even
     // when the target sits past a soft limit.
     let mut rec = MotorRecord::new();
@@ -12189,7 +12189,7 @@ fn test_sub_step_write_past_limit_completes_without_lvio() {
 
 #[test]
 fn test_toward_valid_exception_applies_to_non_preferred_move() {
-    // C 2403-2405: a target beyond a limit but closer to the valid range
+    // C 2403-2406: a target beyond a limit but closer to the valid range
     // than LDVL is allowed — the arm precedes the preferred/non-preferred
     // split, so it is granted on DVAL even when the move would do a
     // backlash leg whose pretarget is also outside.
@@ -12212,7 +12212,7 @@ fn test_toward_valid_exception_applies_to_non_preferred_move() {
 
     assert!(
         rec.limits.lvio == 0,
-        "toward-valid move allowed (C 2403-2405)"
+        "toward-valid move allowed (C 2403-2406)"
     );
     assert!(
         effects
@@ -12269,7 +12269,7 @@ fn test_lvio_refused_write_rolls_back_drive_fields() {
 
 #[test]
 fn test_lvio_refused_retry_collapses_to_done() {
-    // C 2441-2451: an armed retry refused by LVIO collapses to MIP_DONE
+    // C 2442-2451: an armed retry refused by LVIO collapses to MIP_DONE
     // and completes with DMOV = TRUE instead of leaving the record
     // stuck mid-retry. The retry turns non-preferred (dval == ldvl with
     // BDST > 0), so the pretarget check refuses what the original
@@ -12317,10 +12317,10 @@ fn test_lvio_refused_retry_collapses_to_done() {
     assert!(rec.limits.lvio != 0, "retry pretarget past DLLM refused");
     assert!(
         !rec.stat.mip.contains(MipFlags::RETRY),
-        "RETRY collapsed to DONE (C 2441-2445)"
+        "RETRY collapsed to DONE (C 2442-2446)"
     );
     assert!(rec.stat.mip.is_empty());
-    assert!(rec.stat.dmov != 0, "refused retry completes (C 2446-2451)");
+    assert!(rec.stat.dmov != 0, "refused retry completes (C 2447-2451)");
     assert_eq!(rec.retry.rcnt, 1, "the armed retry kept its count");
 }
 
@@ -12447,7 +12447,7 @@ fn test_sync_waits_for_a_home_held_across_completion() {
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
 }
 
-/// A stop's pp completion runs postProcess and then do_work (1384-1397,
+/// A stop's pp completion runs postProcess and then do_work (1384-1398,
 /// 1487-1492), whose chain end applies a SYNC latched during the stop.
 #[test]
 fn test_pp_completion_applies_a_latched_sync() {
@@ -12544,7 +12544,7 @@ fn test_jog_limit_disable_gate_is_dial_frame() {
 
 #[test]
 fn test_jog_refusal_clears_both_buttons() {
-    // C 2095-2104: the refusal releases BOTH buttons, not just the
+    // C 2094-2104: the refusal releases BOTH buttons, not just the
     // pressed one.
     let mut rec = MotorRecord::new();
     // A runtime put: a load-time HLM/LLM is a raw write.
@@ -12558,7 +12558,7 @@ fn test_jog_refusal_clears_both_buttons() {
     rec.plan_motion(CommandSource::Jogf);
     assert!(rec.limits.lvio != 0);
     assert!(rec.ctrl.jogf == 0, "JOGF released");
-    assert!(rec.ctrl.jogr == 0, "JOGR released too (C 2100-2104)");
+    assert!(rec.ctrl.jogr == 0, "JOGR released too (C 2099-2103)");
 }
 
 #[tokio::test]
@@ -12634,7 +12634,7 @@ async fn test_alarm_cycle_fans_out_alarm_mask_to_monitored_fields() {
         Some(EventMask::ALARM),
         "alarm cycle posts unchanged listed fields with DBE_ALARM alone"
     );
-    // The short circuit (3550-3551): with nothing below it marked, the
+    // The short circuit (3552-3553): with nothing below it marked, the
     // fields under it do not post on the alarm.
     assert_eq!(dmov, None, "nothing marked below the short circuit");
 
@@ -12658,7 +12658,7 @@ fn test_same_value_unblinked_pass_after_miss_giveup_refuses_with_get_info() {
     // adopts the unreached target into lval/ldvl/lrvl with MISS
     // latched), a same-value unblinked delivery fails `val != lval` and
     // `dval != ldvl || !dmov` — no new move dispatches; the pass falls
-    // to the chain end and fires the implicit GET_INFO (2546-2557).
+    // to the chain end and fires the implicit GET_INFO (2546-2560).
     let mut rec = MotorRecord::new();
     rec.set_device_state(crate::device_state::new_shared_state());
     rec.stat.msta = MstaFlags::DONE;
@@ -12856,7 +12856,7 @@ fn test_unblinked_zero_tweak_refuses_and_falls_to_chain_end() {
     // An UNBLINKED zero fold (TWV = 0, no dbPut ran): the fold leaves
     // VAL unchanged, the collection gate (2204) and the move-block
     // entry (2241) both refuse, and the pass ends at the chain end
-    // (implicit GET_INFO, 2546-2557) — no move, no DMOV pulse.
+    // (implicit GET_INFO, 2546-2560) — no move, no DMOV pulse.
     let mut rec = MotorRecord::new();
     rec.set_device_state(crate::device_state::new_shared_state());
     rec.stat.msta = MstaFlags::DONE;
@@ -12911,7 +12911,7 @@ fn test_blinked_zero_tweak_completes_on_its_pass() {
     // (2591-2620, TWF is in the blink list), so even a zero fold
     // (TWV = 0) enters the move block via `!dmov` (2241); at position
     // the request is too_small, which restores DMOV=TRUE on the same
-    // pass with no controller command (C 2333-2343).
+    // pass with no controller command (C 2334-2343).
     let mut rec = MotorRecord::new();
     rec.set_device_state(crate::device_state::new_shared_state());
     rec.stat.msta = MstaFlags::DONE;
@@ -12928,7 +12928,7 @@ fn test_blinked_zero_tweak_completes_on_its_pass() {
     rec.ctrl.twf = 1;
     let effects = rec.plan_motion(CommandSource::Twf);
     assert!(effects.commands.is_empty(), "zero fold sends no command");
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the put pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the put pass");
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(!effects.request_poll, "nothing left for a later pass");
 }
@@ -13000,7 +13000,7 @@ fn test_blinked_put_onto_hw_limit_completes_with_readback_adopted() {
     let effects = rec.do_process();
     assert!(
         sends_get_info(&effects),
-        "C 1373: GET_INFO after the LS stop"
+        "C 1374: GET_INFO after the LS stop"
     );
     assert!(rec.stat.dmov == 0, "C 1371: DMOV stays FALSE");
     rec.set_event(MotorEvent::DeviceUpdate(on_limit));
@@ -13047,7 +13047,7 @@ fn every_field_default_is_the_dbd_initial() {
 
 /// motorRecord.cc build_trans arguments at a negative MRES, as C
 /// motorSim receives them: positions dial/MRES, rates EGU/|MRES|
-/// (do_work 2330-2449), jog jvel*dir/MRES (2119), LOAD_POS dval/MRES
+/// (do_work 2267-2283), jog jvel*dir/MRES (2119), LOAD_POS dval/MRES
 /// (3771-3817); the readback is steps*MRES (process_motor_info 3717).
 #[test]
 fn test_driver_sees_raw_steps_at_negative_mres() {
@@ -13158,7 +13158,7 @@ fn test_ls_bits_on_the_first_poll_off_the_limit_do_not_end_the_move() {
 
     rec.set_event(MotorEvent::DeviceUpdate(at(49.5, true, true)));
     let ls = rec.do_process();
-    assert!(sends_get_info(&ls), "C 1373: GET_INFO");
+    assert!(sends_get_info(&ls), "C 1374: GET_INFO");
     assert!(rec.stat.dmov == 0, "C 1371: DMOV stays FALSE");
 
     for position in [40.0, 20.0, -5.0] {
@@ -13178,10 +13178,10 @@ fn test_ls_bits_on_the_first_poll_off_the_limit_do_not_end_the_move() {
 fn test_val_put_during_external_motion_parks_until_done() {
     // A home cut short by a done status (link's ACR comm loss) leaves
     // the axis homing on its own: C marks MIP_EXTERNAL when MOVN returns
-    // (motorRecord.cc:1314-1320), and do_work dispatches a move only at
-    // `mip == MIP_DONE || mip == MIP_RETRY` (2457), so a VAL put sends
+    // (motorRecord.cc:1316-1321), and do_work dispatches a move only at
+    // `mip == MIP_DONE || mip == MIP_RETRY` (2455), so a VAL put sends
     // nothing. pp, armed with MIP_EXTERNAL, replays the parked VAL when
-    // the axis stops (1382-1397).
+    // the axis stops (1382-1398).
     use crate::device_state::StampedStatus;
     use asyn_rs::interfaces::motor::MotorStatus;
     let mut rec = MotorRecord::new();
@@ -13272,7 +13272,7 @@ fn jog_backlash_bl2() -> MotorRecord {
 
 /// C 2160-2161: a put during jog backlash returns before the VAL
 /// collection, so a VAL at the readback is still val != lval at BL2 done
-/// and the replay (1384-1397) moves to it from where BL2 ended — a
+/// and the replay (1384-1398) moves to it from where BL2 ended — a
 /// negative move, so its first leg goes to bpos = dval - bdst = 26.
 #[test]
 fn test_jog_backlash_put_at_readback_replays_at_bl2_done() {
@@ -13339,8 +13339,8 @@ fn test_put_during_queued_jog_cancels_it() {
 }
 
 /// Decided: a user STOP is not overridden (C 1874-1888 defect). A home
-/// queued behind a stop (mip = HOMF|STOP, pp TRUE, C 2028-2035) is the
-/// same C branch, where postProcess (854-889) would start the home when
+/// queued behind a stop (mip = HOMF|STOP, pp TRUE, C 2023-2033) is the
+/// same C branch, where postProcess (856-891) would start the home when
 /// the axis stops.
 #[test]
 fn test_stop_during_queued_home_does_not_home() {
@@ -13507,7 +13507,7 @@ fn test_jog_re_press_during_jog_stops_it() {
 /// A JOGF press during a move is inert (C special 3042-3046 arms
 /// MIP_JOG_REQ only at MIP_DONE). The C route to a jog queued behind a
 /// stop (2106-2111) is Pause, then Go while the axis still decelerates:
-/// 1914-1918 re-arms the request from the held button.
+/// 1913-1918 re-arms the request from the held button.
 fn queue_jog_behind_pause_stop(rec: &mut MotorRecord) -> ProcessEffects {
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Jogf);
@@ -13521,7 +13521,7 @@ fn queue_jog_behind_pause_stop(rec: &mut MotorRecord) -> ProcessEffects {
 
 /// A released jog queued behind a stop leaves mip = STOP|JOG_STOP (C
 /// 2153-2154); postProcess syncs and then takes the JOG_STOP branch
-/// (906-958), which runs the jog backlash when |BDST| >= |MRES|. The
+/// (909-979), which runs the jog backlash when |BDST| >= |MRES|. The
 /// queue comes from Pause/Go (a press during the move arms nothing).
 #[test]
 fn test_released_queued_jog_still_corrects_backlash() {
@@ -13570,7 +13570,7 @@ fn test_val_put_during_jog_does_not_steer_the_jog_backlash() {
     );
 }
 
-/// C 1427-1430: BL2 done leaves mip = MIP_JOG_BL2, so maybeRetry runs
+/// C 1427-1431: BL2 done leaves mip = MIP_JOG_BL2, so maybeRetry runs
 /// against `dval - drbv` and a miss past RDBD retries.
 #[test]
 fn test_jog_backlash_bl2_miss_retries() {
@@ -13621,7 +13621,7 @@ fn test_set_mode_val_put_during_jog_keeps_dval() {
 }
 
 /// C: a DVAL put during the jog backlash returns at 2161 with VAL
-/// untouched, so BL2 completion has `val == lval` (no 1385 replay) and
+/// untouched, so BL2 completion has `val == lval` (no 1384 replay) and
 /// with RTRY = 0 maybeRetry ends the motion where it is.
 #[test]
 fn test_dval_put_during_jog_backlash_rtry0_does_not_move() {
@@ -13669,7 +13669,7 @@ fn test_retry_on_idle_record_clears_dmov_before_the_move_block() {
     // Closed-loop DOL skips the button collection (C 1994), so a JOGF
     // press parks MIP_JOG_REQ on the idle record and the next callback
     // runs maybeRetry (1431). Its DMOV clear (1077) lets too_small
-    // (2333-2343) end the too-small retry as MIP_DONE.
+    // (2334-2343) end the too-small retry as MIP_DONE.
     let mut rec = retried_under_rdbd_in_steps();
     rec.links.omsl = 1;
     rec.links.dol = "setpoint_src.VAL".into();

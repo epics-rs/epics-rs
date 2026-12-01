@@ -708,7 +708,7 @@ fn device_init_sends_no_init_string_to_an_asyn_axis() {
 
 #[test]
 fn startup_closed_loop_omsl_skips_readback_adoption() {
-    // C init_record (705-714): under OMSL=closed_loop the DOL link owns
+    // C init_record (706-714): under OMSL=closed_loop the DOL link owns
     // VAL initialization — the boot readback must not overwrite the
     // drive triplet, only RBV/DRBV update.
     let mut rec = make_record();
@@ -1068,7 +1068,7 @@ fn latent_sync_latched_during_load_pos_applies_at_collapse() {
 
 #[test]
 fn noop_put_pass_fires_implicit_get_info_through_live_path() {
-    // C 2546-2557: a put/scan pass (NOTHING_DONE) that dispatched
+    // C 2546-2560: a put/scan pass (NOTHING_DONE) that dispatched
     // nothing falls to the end of the do_work chain — STUP goes BUSY
     // and a GET_INFO refreshes the device status. The data callback
     // returns STUP to OFF (process_exit 1498-1502) and, being a
@@ -1251,7 +1251,7 @@ fn sub_step_move_leaves_dmov_high() {
 
     // Sub-step move: the target differs from the last-dispatched one
     // (C 2241 enters via dval != ldvl) but by < 1 step -- no motor
-    // command, and an unblinked pass leaves DMOV alone (C 2333).
+    // command, and an unblinked pass leaves DMOV alone (C 2334).
     rec.pos.dval = 0.0004; // 0.4 steps at mres = 0.001
     rec.pos.drbv = 0.0;
     let effects = rec.plan_motion(CommandSource::Val);
@@ -1296,7 +1296,7 @@ fn new_target_opposite_direction_stops_at_the_next_callback() {
     motor_moving(&mut rec, 25.0);
 
     // Target in opposite direction: parked at the put, stopped by the
-    // next moving callback (C 1326-1341).
+    // next moving callback (C 1327-1342).
     rec.pos.dval = -20.0;
     rec.pos.val = -20.0;
     assert_eq!(rec.plan_motion(CommandSource::Val).commands, []);
@@ -1352,7 +1352,7 @@ fn sim_motor_end_to_end() {
 /// A database put of VAL to the current position blinks DMOV 1→0→1
 /// within its own pass: the special() pass-0 blink
 /// (motorRecord.cc:2591-2620) drops DMOV, the move-block entry gate
-/// (2241) passes via `!dmov`, and too_small (2333-2343) restores it, so
+/// (2241) passes via `!dmov`, and too_small (2334-2343) restores it, so
 /// FLNK and the put-notify complete on that pass (1509) and no reader
 /// sees DMOV low after it. Full framework order: special(pass 0) →
 /// put_field → process pass (consumes last_write).
@@ -1374,7 +1374,7 @@ fn dbput_to_same_position_completes_on_its_pass() {
     // The pp process pass: put-owned (last_write = Val), it lands in
     // too_small and restores DMOV there.
     let effects = rec.do_process();
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the put pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the put pass");
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(effects.commands.is_empty(), "no motor command");
     assert!(!effects.request_poll, "nothing left for a later pass");
@@ -1405,7 +1405,7 @@ fn same_position_reput_after_completed_move_completes_on_its_pass() {
     assert!(rec.stat.dmov == 0, "pass-0 blink drops DMOV");
     rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     let effects = rec.do_process();
-    assert!(rec.stat.dmov != 0, "C 2335: DMOV restored on the put pass");
+    assert!(rec.stat.dmov != 0, "C 2336: DMOV restored on the put pass");
     assert!(rec.stat.movn == 0, "no motion, no MOVN");
     assert!(effects.commands.is_empty(), "no motor command");
 
@@ -1421,7 +1421,7 @@ fn same_position_reput_after_completed_move_completes_on_its_pass() {
 /// A blinked drive put while SPMG=Pause parks like C: the special()
 /// blink drops DMOV, the top-block stop_or_pause return (C 2237)
 /// refuses the dispatch with mip=STOP, and DMOV reads 0 — "not done",
-/// a move is pending. Go falls through to the move block (1909-1925)
+/// a move is pending. Go falls through to the move block (1913-1925)
 /// and dispatches the parked target; no pass before Go finalizes the
 /// parked state.
 #[test]
@@ -1522,7 +1522,7 @@ fn calibration_set_current_position_updates_offset() {
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     let effects = rec.plan_motion(CommandSource::Val);
 
-    // C 2206-2227: a FOFF=Variable redefinition is offset-only — no
+    // C 2207-2227: a FOFF=Variable redefinition is offset-only — no
     // controller command (LOAD_POS belongs to the Frozen leg and the
     // DVAL/RVAL paths). DVAL is untouched, so the C entry gate (2241)
     // refuses the put pass outright.
@@ -1923,7 +1923,7 @@ fn pp_resync_requests_forced_poll_for_held_home() {
 
 /// An armed MIP_JOG_REQ is not MIP_DONE, so the pp pass runs maybeRetry
 /// (C 1427-1431), which keeps the request (1088), and the same pass's do_work
-/// starts the jog (2079).
+/// starts the jog (2081).
 #[test]
 fn pp_resync_dispatches_an_armed_jog_request() {
     let mut rec = make_record();
@@ -1977,7 +1977,7 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
         effects.commands
     );
 
-    // Operator presses Go: C 1914-1918 re-arms the jog from the held
+    // Operator presses Go: C 1916-1918 re-arms the jog from the held
     // button.
     rec.ctrl.spmg = SpmgMode::Go;
     let effects = rec.plan_motion(CommandSource::Spmg);

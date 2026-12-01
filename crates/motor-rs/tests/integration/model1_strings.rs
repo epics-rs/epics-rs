@@ -240,7 +240,7 @@ record(motor, "S:post") { field(DTYP, "TestStrings") field(OUT, "#C47 S0 @") fie
     put("POST", EpicsValue::String("".into())).await;
     assert!(post.is_empty(), "emptied during the move: nothing to send");
 
-    // A VAL put during the move is parked (C do_work 2457), so the next
+    // A VAL put during the move is parked (C do_work 2455), so the next
     // move is built once this one is done.
     for pulse in subscribers.post(MotorStatus {
         done: true,

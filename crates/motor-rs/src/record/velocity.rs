@@ -1,5 +1,5 @@
 //! The velocity family's C special() (velcheckA/velcheckB, motorRecord.cc
-//! 2620-2760, 2855-2875, 3057-3146) and its init reconciliation (C
+//! 2622-2760, 2855-2875, 3057-3146) and its init reconciliation (C
 //! check_speed_and_resolution, 3895-4067), worked on a copy of
 //! [`VelocityFields`]. Only a copy whose every value is finite becomes a
 //! [`FiniteVelocity`], and only that is stored into the record.
@@ -223,7 +223,7 @@ impl VelocityChange {
             self.vel.velo = self.vel.s * urev_abs;
             self.posted |= m::PUT_VELO;
         }
-        // C motorRecord.cc:2710: ACCL/ACCS follow the VELO change.
+        // C motorRecord.cc:2709: ACCL/ACCS follow the VELO change.
         self.apply_accu_cascade();
     }
 

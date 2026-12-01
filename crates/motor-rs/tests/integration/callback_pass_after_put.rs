@@ -419,7 +419,7 @@ async fn a_jog_release_that_read_a_model1_post_stops_on_its_pass() {
 /// The settle delay's `callbackFunc` sets MIP_DELAY_ACK before its
 /// `scanOnce` (motorRecord.cc:470-477): a put in between sees it and asks
 /// for the status (1416-1426), and the expiry's own pass ends the wait and
-/// moves to the put's target (1427-1430, 1487-1491).
+/// moves to the put's target (1427-1431, 1487-1491).
 #[tokio::test]
 async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     let mut rig = Rig::build(controller(), 10, 0.01, false).await;

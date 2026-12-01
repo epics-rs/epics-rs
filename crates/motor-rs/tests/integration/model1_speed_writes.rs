@@ -212,7 +212,7 @@ async fn a_jog_writes_base_and_accel_ahead_of_it() {
 }
 
 // The first leg stops BDST short at the slew speeds (motorRecord.cc:
-// 2511-2534); the backlash leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
+// 2515-2534); the backlash leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
 // and no SET_VEL_BASE (:955-968).
 #[tokio::test]
 async fn a_move_s_backlash_leg_writes_velocity_and_accel_alone() {
@@ -235,7 +235,7 @@ async fn a_move_s_backlash_leg_writes_velocity_and_accel_alone() {
 }
 
 // A stopped jog takes the backlash out at the slew speeds (motorRecord.cc:
-// 937-945), then its last leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
+// 936-945), then its last leg writes SET_VELOCITY BVEL and SET_ACCEL BACC
 // and no SET_VEL_BASE (:1004-1017).
 #[tokio::test]
 async fn a_jog_s_backlash_leg_writes_velocity_and_accel_alone() {
@@ -306,7 +306,7 @@ async fn a_home_after_a_stop_writes_velocity_base_and_accel_ahead_of_it() {
     );
 }
 
-// motorRecord.cc:3058-3071: a JVEL write on a running jog writes SET_ACCEL
+// motorRecord.cc:3059-3071: a JVEL write on a running jog writes SET_ACCEL
 // and JOG_VELOCITY. Most model-1 `build_trans` have no JOG_VELOCITY case
 // (devMM3000.cc:333 `default:`) and append nothing for it, so the card sees
 // the SET_ACCEL and no second JOG.

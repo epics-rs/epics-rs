@@ -48,7 +48,7 @@ impl MotorRecord {
         }
         if delay {
             // The callback block reads the status before the delay's ACK
-            // (C 1300, 1416).
+            // (C 1299, 1416).
             if let Some(MotorEvent::DeviceUpdate(status)) = &update {
                 self.process_motor_info(status);
             }
@@ -161,7 +161,7 @@ impl MotorRecord {
 
         // RBV from DRBV
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-        // C 3711-3720.
+        // C 3711-3719.
         if self.pos.rrbv != old_rrbv {
             self.mark(m::RRBV);
         }
@@ -200,7 +200,7 @@ impl MotorRecord {
             if !self.stat.mip.contains(MipFlags::EXTERNAL) {
                 self.stat.dmov = 0;
                 self.stat.mip |= MipFlags::EXTERNAL;
-                // C process 1315-1320: pp makes the stopped callback
+                // C process 1316-1321: pp makes the stopped callback
                 // post-process the move like any other.
                 self.internal.pp = 1;
                 self.mark(m::DMOV | m::MIP);
@@ -283,8 +283,8 @@ impl MotorRecord {
         self.pos.rdif = 0;
     }
 
-    /// C's readback chain (process_motor_info 3676-3705, syncTargetPosition
-    /// 4422-4446): REP at ERES under UEIP, the RDBL read at RRES/MRES under
+    /// C's readback chain (process_motor_info 3676-3709, syncTargetPosition
+    /// 4423-4445): REP at ERES under UEIP, the RDBL read at RRES/MRES under
     /// `urip`, else RMP at MRES. False when the RDBL read failed, which
     /// leaves RRBV and DRBV as they were.
     pub(crate) fn derive_readback(&mut self, urip: bool) -> bool {
@@ -311,7 +311,7 @@ impl MotorRecord {
         true
     }
 
-    /// The drive values and their lasts take the readback (C 4452-4457).
+    /// The drive values and their lasts take the readback (C 4451-4456).
     pub(crate) fn sync_targets(&mut self) {
         self.pos.dval = self.pos.drbv;
         self.pos.val = self.pos.rbv;
@@ -342,7 +342,7 @@ impl MotorRecord {
         }
     }
 
-    /// C `init_record`'s device half (motorRecord.cc:646-733 with
+    /// C `init_record`'s device half (motorRecord.cc:645-733 with
     /// devMotorAsyn.c `init_controller`), run from the device init and never
     /// on a process pass: C processes a record only from its callbacks, and
     /// a record on a missing axis never gets one. The commands it returns
@@ -361,7 +361,7 @@ impl MotorRecord {
     }
 
     /// C `init_record` up to motorRecord's `update_values` (motorRecord.cc:
-    /// 646-690): the dset's init on the status `readGenericPointer` read,
+    /// 645-690): the dset's init on the status `readGenericPointer` read,
     /// devMotorAsyn's `init_controller` (devMotorAsyn.c:166-239). Its writes,
     /// and the autosaved DVAL the position load among them restores.
     ///

@@ -1,7 +1,7 @@
 //! A STOP of a model-1 move whose driver reads no position until the move
 //! is done (drvEMC18011.cc:356-358): every pass is called back, so MOVN is
-//! set, the STOP waits for the move to end (motorRecord.cc:1887-1891) and
-//! postProcess makes VAL the stopped readback (:826-838), with no retry.
+//! set, the STOP waits for the move to end (motorRecord.cc:1890-1894) and
+//! postProcess makes VAL the stopped readback (:827-838), with no retry.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

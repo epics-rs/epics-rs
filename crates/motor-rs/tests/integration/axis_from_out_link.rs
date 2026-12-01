@@ -506,7 +506,7 @@ record(calc, "NC:flnk") { field(CALC, "VAL+1") }
 
 /// A command whose `build_trans` result C checks is never sent with no
 /// card, so no `motor_end_trans_com` posts DMOV: a dial limit
-/// (motorRecord.cc:4236-4325) or a status refresh (STUP, :1817-1831).
+/// (motorRecord.cc:4236-4328) or a status refresh (STUP, :1817-1831).
 #[tokio::test]
 async fn a_card_that_does_not_exist_builds_no_limit_or_status_refresh() {
     let db = boot(
@@ -534,7 +534,7 @@ record(motor, "NG:m") { field(DTYP, "TestModel1") field(OUT, "#C11 S0 @")
 /// `motor_end_trans_com` posts DMOV once per SEND_MSG with no card
 /// (motordevCom.cc:497-508), and load_pos sends two (motorRecord.cc:
 /// 3810-3816). A SET-mode DVAL put posts special's blink, then both; a
-/// USE-mode MRES put (do_work 1936-1990, no SET_ENC_RATIO without
+/// USE-mode MRES put (do_work 1937-1991, no SET_ENC_RATIO without
 /// EA_PRESENT) posts both, then monitor()'s M_DMOV mark from load_pos.
 #[tokio::test]
 async fn a_load_pos_on_a_card_that_does_not_exist_posts_dmov_per_transaction() {
@@ -610,7 +610,7 @@ fn drain(rx: &mut EventReader) -> Vec<EpicsValue> {
         .collect()
 }
 
-/// motorRecord.cc:646-651: a failed dset init returns before init_record's
+/// motorRecord.cc:647-651: a failed dset init returns before init_record's
 /// second half, so ERES is not seeded (692-696). dbLoadRecords' field()
 /// writes are raw: no special() derives HLM from DHLM or marks either.
 /// LVIO keeps its dbd initial 1 (motorRecord.dbd:654).
@@ -1378,7 +1378,7 @@ record(motor, "C1:m") { field(DTYP, "TestModel1") field(OUT, "#C9 S0 @") field(M
     assert!(sent.commands.iter().any(|c| c.is_move()), "{sent:?}");
 }
 
-/// motorRecord.cc:1503-1507: process_exit runs alarm_sub and monitor()'s
+/// motorRecord.cc:1504-1507: process_exit runs alarm_sub and monitor()'s
 /// recGblResetAlarms on the move-start pass too, not only once DMOV is back.
 /// alarm_sub clears the MSTA comm bit it raises on, so a move start as the
 /// first pass commits COMM_ALARM and one after a raising pass resets it.

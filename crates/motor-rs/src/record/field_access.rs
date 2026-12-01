@@ -197,7 +197,7 @@ pub(crate) fn motor_put_field(
             if rec.conv.set && rec.conv.igset == 0 && rec.conv.foff == FreezeOffset::Frozen {
                 // #231: LOAD_POS blocked — refuse the Frozen-leg
                 // redefinition, which needs the controller write
-                // (C load_pos sends LOAD_POS unconditionally, 3811),
+                // (C load_pos sends LOAD_POS unconditionally, 3812),
                 // so DVAL/OFF stay consistent with the controller.
                 if rec.conv.loadpos_blocked {
                     return Ok(());
@@ -258,7 +258,7 @@ pub(crate) fn motor_put_field(
         "OFF" => {
             match value {
                 EpicsValue::Double(v) => {
-                    // Rust guard, not C: special OFF (2786-2791) accepts a
+                    // Rust guard, not C: special OFF (2786-2793) accepts a
                     // NaN or infinite put and VAL, RBV and the user limits
                     // follow it; an offset that is not finite is dropped.
                     if !v.is_finite() {
@@ -271,7 +271,7 @@ pub(crate) fn motor_put_field(
                     // C: also update LVAL so offset change doesn't trigger false retarget
                     rec.internal.lval =
                         coordinate::dial_to_user(rec.internal.ldvl, rec.conv.dir, rec.pos.off);
-                    // C special OFF (2786-2791).
+                    // C special OFF (2786-2793).
                     rec.mark(m::VAL | m::RBV);
                     rec.set_userlimits();
                     Ok(())
@@ -1624,7 +1624,7 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
     if rescale.mres < 0.0 {
         rec.internal.put_posted |= m::PUT_HLM_SWAP | m::PUT_LLM_SWAP;
     }
-    // C 2880-2909: posted from special(), not marked.
+    // C 2877-2909: posted from special(), not marked.
     if rec.limits.dhlm != dhlm {
         rec.internal.put_posted |= m::PUT_DHLM;
     }
@@ -1634,7 +1634,7 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
     rec.internal.put_posted |= m::PUT_HLM | m::PUT_LLM;
     rec.set_userlimits();
     // C restores the RDBD >= |MRES| invariant at the next process pass
-    // (do_work 1971); enforcing here is the same invariant, one pass
+    // (do_work 1973); enforcing here is the same invariant, one pass
     // earlier.
     rec.enforce_min_retry_deadband();
 }

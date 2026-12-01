@@ -1,6 +1,6 @@
 //! A put-callback of VAL to where the motor stands completes on the put's
 //! own pass: special() blinks DMOV and too_small restores it in the same
-//! locked pass (motorRecord.cc:2603-2606, 2333-2343), so a get right after
+//! locked pass (motorRecord.cc:2603-2606, 2334-2343), so a get right after
 //! the callback reads DMOV=1 and MOVN never rises.
 
 use std::collections::HashMap;

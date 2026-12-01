@@ -1303,7 +1303,7 @@ mod tests {
 
     // Two posts queued on the band take one pass: the first's reads the
     // second, whose own pass would read nothing new and ask GET_INFO
-    // (motorRecord.cc:2546-2557).
+    // (motorRecord.cc:2546-2560).
     #[test]
     fn a_motordevcom_post_an_earlier_band_pass_read_is_not_processed_again() {
         assert_eq!(

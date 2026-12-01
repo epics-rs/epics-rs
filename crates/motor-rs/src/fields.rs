@@ -411,7 +411,7 @@ impl Default for TimingFields {
 }
 
 /// A row of the record's post table: C `mmap_field`'s bits as they sit in
-/// MMAP, `nmap_field`'s 32 up (motorRecord.cc:333-389), and between and past
+/// MMAP, `nmap_field`'s 32 up (motorRecord.cc:334-392), and between and past
 /// them the posts C makes without a mark.
 pub mod m {
     pub const VAL: u64 = 1 << 0;

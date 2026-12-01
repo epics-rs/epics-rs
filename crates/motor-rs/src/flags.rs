@@ -349,7 +349,7 @@ pub enum MotorCommand {
     SetEncoderPosition {
         position: f64,
     },
-    /// do_work's SET_ENC_RATIO (motorRecord.cc:1973-1978): encoder and
+    /// do_work's SET_ENC_RATIO (motorRecord.cc:1975-1980): encoder and
     /// motor pulses per scaled count, C's `ep_mp`, which devMotorAsyn's
     /// build_trans divides.
     SetEncoderRatio {
@@ -479,7 +479,7 @@ pub struct SpeedWrites {
 
 impl SpeedWrites {
     /// A move, a home, and the jog backlash take-out leg (motorRecord.cc:
-    /// 872-876, :938-942, :2052-2056, :2527-2531).
+    /// 872-875, :938-941, :2052-2055, :2527-2530).
     pub const MOVE: Self = Self {
         velocity: true,
         vel_base: true,

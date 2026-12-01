@@ -160,7 +160,7 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
 };
 
 /// C `monitor()`'s fields past RBV in its order, each with its mark: the
-/// five above its short circuit (3509-3549), then the rest (3553-3643). The
+/// five above its short circuit (3510-3550), then the rest (3556-3643). The
 /// raw switch beside HLS and LLS stands in both blocks' place.
 const MONITOR_ORDER_NAMED: [(&str, u64); 43] = [
     ("RRBV", m::RRBV),
@@ -369,7 +369,7 @@ impl MotorRecord {
         println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
     }
 
-    /// C syncTargetPosition (4414-4458): the readback chain re-derived
+    /// C syncTargetPosition (4414-4457): the readback chain re-derived
     /// (with no initcall gate on RDBL), then the targets synced to it. A
     /// failed RDBL read leaves the readbacks as they were and syncs the
     /// targets to them anyway. DIFF and RDIF wait for the next callback.
@@ -447,7 +447,7 @@ impl MotorRecord {
         }
     }
 
-    /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4325): send the
+    /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4328): send the
     /// dial limit, then, built or not, set the raw limit to what was sent
     /// and the one user limit it maps to (HLM for a high dial limit under
     /// DIR=Pos, LLM under DIR=Neg) from the dial limit as a refusing device
@@ -571,7 +571,7 @@ impl MotorRecord {
         Some(out)
     }
 
-    /// C `init_record` got past the device init (motorRecord.cc:646-651),
+    /// C `init_record` got past the device init (motorRecord.cc:645-652),
     /// and so runs to its closing `monitor()`: devMotorAsyn's `bad:` arm
     /// returns 0, so a record it parks still gets there. A failed dset init
     /// returns before the ERES seed (692-696) and the limit reset (717-718).
@@ -656,7 +656,7 @@ impl MotorRecord {
         }
     }
 
-    /// MOVN as `process_motor_info` posts it, on change (3746-3748).
+    /// MOVN as `process_motor_info` posts it, on change (3741-3753).
     pub(crate) fn set_movn(&mut self, movn: bool) {
         if (self.stat.movn != 0) != movn {
             self.stat.movn = i16::from(movn);
@@ -678,7 +678,7 @@ impl MotorRecord {
         self.internal.nmap &= !((bits >> 32) as u32);
     }
 
-    /// C init_record's tail (motorRecord.cc:720-746), after the device
+    /// C init_record's tail (motorRecord.cc:720-747), after the device
     /// readback it reads DRBV from, ending in `monitor()`: no client hears
     /// that post, but it derives CNEN from MSTA and clears every mark.
     pub(crate) fn init_tail(&mut self) {
@@ -737,13 +737,13 @@ impl MotorRecord {
 
     /// The marks `monitor()` posts from, cleared as its `UNMARK_ALL` does
     /// (motorRecord.cc:3645), with each switch mark carrying the raw switch
-    /// `monitor()` posts beside it (3576-3589). Returns the marks and whether
+    /// `monitor()` posts beside it (3585-3600). Returns the marks and whether
     /// the short circuit (3552) lets the group below it post.
     fn take_monitor_marks(&mut self) -> (u64, bool) {
         let mmap = std::mem::take(&mut self.internal.mmap);
         let nmap = std::mem::take(&mut self.internal.nmap);
         // The short circuit reads both whole words, past the upper block's
-        // UNMARKs (3509-3549).
+        // UNMARKs (3510-3550).
         let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
         if std::mem::take(&mut self.internal.ueip_posted) {
@@ -910,7 +910,7 @@ impl Record for MotorRecord {
         }
 
         // Every pass, the move-start one included, ends in C process_exit
-        // (motorRecord.cc:1503-1510): alarm_sub and monitor()'s
+        // (motorRecord.cc:1504-1510): alarm_sub and monitor()'s
         // recGblResetAlarms run whatever DMOV is; only recGblFwdLink, and with
         // it put-notify completion, waits for DMOV (should_fire_forward_link).
         let mut outcome = ProcessOutcome::complete();
@@ -966,7 +966,7 @@ impl Record for MotorRecord {
             });
         }
 
-        // C process_motor_info (3676-3699) is an else-if chain: UEIP=Yes
+        // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
         if self.conv.urip && !self.conv.ueip {
@@ -1048,7 +1048,7 @@ impl Record for MotorRecord {
     /// link reads landing via `put_field_internal`, which never runs
     /// this hook.
     ///
-    /// C's disabled-record gate (2600-2601): the DISP half is enforced
+    /// C's disabled-record gate (2601-2602): the DISP half is enforced
     /// upstream — the framework rejects the put before this hook runs
     /// (`check_put_disabled`, C dbPutField's put-disable test), so no
     /// blink can land on a DISP'd record. The DISA==DISV half is not
@@ -1297,7 +1297,7 @@ mod tests {
         // Offset should be updated, DVAL unchanged
         assert_eq!(rec.pos.dval, 5.0);
         assert_eq!(rec.pos.off, 95.0); // 100 - 1*5
-        // C 2206-2227: the FOFF=Variable redefinition completes in the
+        // C 2207-2227: the FOFF=Variable redefinition completes in the
         // collection — no controller command is dispatched (LOAD_POS
         // belongs to the Frozen/DVAL/RVAL paths) and DMOV stays TRUE.
         assert!(effects.commands.is_empty());
@@ -1476,7 +1476,7 @@ mod tests {
 
     #[test]
     fn no_rdbl_pull_when_ueip_wins() {
-        // C process_motor_info (3676-3699) else-if: UEIP=Yes takes the
+        // C process_motor_info (3676-3709) else-if: UEIP=Yes takes the
         // encoder and the RDBL dbGetLink never executes.
         let mut rec = MotorRecord::new();
         rec.conv.urip = true;
@@ -1667,7 +1667,7 @@ mod tests {
         rec
     }
 
-    // C init_record's closing monitor() runs the RBV deadband (3482-3501):
+    // C init_record's closing monitor() runs the RBV deadband (3481-3501):
     // the init readback crossing MDEL or ADEL becomes MLST or ALST.
     #[test]
     fn init_monitor_moves_mlst_and_alst_to_the_readback() {

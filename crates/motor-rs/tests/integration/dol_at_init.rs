@@ -157,7 +157,7 @@ async fn only_a_constant_type_dol_clears_udf_at_init() {
 
 /// C loads a CONSTANT DOL into VAL (motorRecord.cc:677-681) ahead of the
 /// readback adoption that overwrites it unless closed_loop (:706-714), and
-/// anchors LVAL on it (:730), so the first process moves nothing.
+/// anchors LVAL on it (:731), so the first process moves nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_loop_constant_dol_seeds_val() {
     boot(

@@ -77,9 +77,13 @@ async fn table() -> Arc<PvDatabase> {
 
 /// Counted as `CONSTANT`, the `M0X` limits are not read and keep the loaded
 /// ±10 with no alarm; counted usable, the failed reads zero them and raise
-/// LINK/INVALID.
+/// LINK/INVALID. In a process of its own: `build_ioc` is the process's one
+/// `iocBuild`.
 #[epics_base_rs::epics_test]
 async fn a_pva_limit_pair_is_read_at_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = table().await;
     let get = |pv: &str| db.get_pv(pv).unwrap().to_f64().unwrap();
     assert_eq!(get("TBL.H0X"), 0.0, "H0XL was not read");

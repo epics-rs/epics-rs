@@ -83,9 +83,13 @@ async fn table() -> Arc<PvDatabase> {
 
 /// The disconnected `CA_LINK` of `table_link_kind.rs` gives `can_RW_drive`
 /// 0 and leaves `M2Z` undriven; the same axis on a PV Access link gives 1,
-/// so `Z` drives `M2Z` as it does with six local motors.
+/// so `Z` drives `M2Z` as it does with six local motors. In a process of its
+/// own: `build_ioc` is the process's one `iocBuild`.
 #[epics_base_rs::epics_test]
 async fn a_down_pva_sixth_axis_still_counts_as_a_motor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = table().await;
     db.put_record_field_from_ca("TBL", "Z", EpicsValue::Double(5.0))
         .await

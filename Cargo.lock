@@ -2762,6 +2762,7 @@ dependencies = [
  "epics-libcom-rs",
  "epics-seq-rs",
  "motor-rs",
+ "own-process",
  "record-seam-gate",
  "tokio",
  "tracing",

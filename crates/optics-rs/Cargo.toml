@@ -25,3 +25,6 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 tokio = { version = "1", features = ["full", "test-util"] }
 motor-rs = { workspace = true }
+# Dev-only, path-only: the re-run that gives a test of what a process holds
+# once a process of its own under `cargo test`, as under nextest.
+own-process = { path = "../own-process" }

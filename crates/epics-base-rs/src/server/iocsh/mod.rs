@@ -3703,9 +3703,13 @@ mod tests {
     /// REPL — so the line succeeds and the enclosing script runs on.
     /// Measured against `softIoc` R7.0.10 with `</dev/null`: the nested shell
     /// reads EOF at once, returns 0, and the next line still executes. The
-    /// test harness gives this process the same EOF-on-read stdin.
+    /// process `rerun_with_env` starts has the same empty stdin; the shared
+    /// one has whatever ran the tests, a terminal included.
     #[test]
     fn a_bare_iocsh_load_runs_the_nested_shell_rather_than_refusing_the_line() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         assert!(matches!(
             shell.execute_line("iocshLoad"),

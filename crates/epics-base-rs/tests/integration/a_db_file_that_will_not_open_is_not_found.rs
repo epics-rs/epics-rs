@@ -51,21 +51,24 @@ async fn a_db_file_that_will_not_open_is_not_found() {
     let both = std::env::join_paths([&d1, &d2]).expect("path list");
     let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
-    let shell_db = Arc::clone(&db);
-    let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-    let d1_shell = d1.clone();
-    std::thread::spawn(move || {
-        let shell = IocShell::new(shell_db, bridge);
-        // SAFETY: nothing else in this test's process reads the env meanwhile.
-        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &both) };
-        let _ = shell.execute_line("dbLoadRecords(\"top1.db\")");
-        // SAFETY: as above.
-        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &d1_shell) };
-        let _ = shell.execute_line("dbLoadRecords(\"top2.db\")");
-        let _ = shell.execute_line("dbLoadRecords(\"sock.db\")");
-    })
-    .join()
-    .expect("the shell thread");
+    let load = |lines: &'static [&'static str]| {
+        let shell_db = Arc::clone(&db);
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        std::thread::spawn(move || {
+            let shell = IocShell::new(shell_db, bridge);
+            for line in lines {
+                let _ = shell.execute_line(line);
+            }
+        })
+        .join()
+        .expect("the shell thread");
+    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &both) };
+    load(&["dbLoadRecords(\"top1.db\")"]);
+    // SAFETY: as above.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &d1) };
+    load(&["dbLoadRecords(\"top2.db\")", "dbLoadRecords(\"sock.db\")"]);
     let err = strip_ansi(&err_sink.finish());
     let d1 = d1.display();
     let want = format!(

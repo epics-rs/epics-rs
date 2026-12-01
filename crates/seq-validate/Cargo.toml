@@ -18,6 +18,7 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 
 [dev-dependencies]
 epics-ca-rs = { workspace = true }
+own-process = { path = "../own-process" }
 serial_test = "3"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }

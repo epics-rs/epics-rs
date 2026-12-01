@@ -3695,6 +3695,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-seq-rs",
+ "own-process",
  "parking_lot",
  "serial_test",
  "tempfile",

@@ -251,6 +251,7 @@ dependencies = [
  "fact-budget",
  "libc",
  "named-port",
+ "own-process",
  "parking_lot",
  "record-seam-gate",
  "socket2 0.5.10",

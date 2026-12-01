@@ -95,6 +95,9 @@ source-guard = { path = "../source-guard" }
 named-port = { path = "../named-port" }
 # Dev-only and path-only: the counting allocator of the `alloc` binary.
 alloc-count = { path = "../alloc-count" }
+# Dev-only and path-only: the re-run that gives a test touching
+# process-wide state a process of its own, under `cargo test` as under nextest.
+own-process = { path = "../own-process" }
 tempfile = "3"
 # Already a normal dependency; named here too so `tests/` can open the
 # interruptAccept gate to the post-`iocInit` precondition a real port has

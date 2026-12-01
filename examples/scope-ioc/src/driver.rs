@@ -18,6 +18,7 @@ use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::time::duration_from_secs;
 
 // --- Constants (matching original testAsynPortDriver) ---
 
@@ -474,7 +475,7 @@ pub async fn sim_task(port: Arc<Mutex<ScopeSimulator>>, notify: Arc<Notify>, idx
 
         post_cycle(&mut port.lock().base, &idx, result);
 
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
+        let sleep_dur = duration_from_secs(config.update_time);
         asyn_rs::runtime::select! {
             _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
             _ = notify.notified() => {}
@@ -507,7 +508,7 @@ pub async fn sim_task_dyn(
 
         post_cycle(port.lock().base_mut(), &idx, result);
 
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
+        let sleep_dur = duration_from_secs(config.update_time);
         asyn_rs::runtime::select! {
             _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
             _ = notify.notified() => {}
@@ -553,7 +554,7 @@ pub async fn sim_task_handle(
         let waveform = waveform_updates(&idx, result.waveform);
         let _ = handle.set_params_and_notify(0, waveform.into()).await;
 
-        let sleep_dur = std::time::Duration::from_secs_f64(config.update_time);
+        let sleep_dur = duration_from_secs(config.update_time);
         asyn_rs::runtime::select! {
             _ = asyn_rs::runtime::task::sleep(sleep_dur) => {}
             _ = notify.notified() => {}

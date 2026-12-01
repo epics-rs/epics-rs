@@ -6,6 +6,7 @@ allow = [
     { path = "tools/dbd-codegen/src/breaktable.rs", arg = "raw", reason = "emits Rust source: {:?} is the f64 literal that round-trips, which a C breakpoint table never prints" },
     { path = "tools/dbd-codegen/src/breaktable.rs", arg = "eng", reason = "emits Rust source: {:?} is the f64 literal that round-trips, which a C breakpoint table never prints" },
     { path = "crates/epics-libcom-rs/src/cfmt.rs", arg = "a", reason = "CFloat's own digits: a finite non-negative magnitude, whose Rust digits are exact and to which cfmt adds C's sign, exponent and NaN/inf spelling" },
+    { path = "crates/mqtt-rs/src/payload.rs", arg = "x.abs()", reason = "shortest digits of a finite nonzero magnitude, laid out as nlohmann's to_chars" },
 ]
 
 # instant_add_duration (lints/instant_add_duration): each entry is a function

@@ -60,6 +60,12 @@ const EXEMPT: &[(&str, &str, &str, &str)] = &[
         "a",
         "CFloat's own digits, of a finite magnitude",
     ),
+    (
+        "crates/mqtt-rs/src/payload.rs",
+        "{:e}",
+        "x.abs()",
+        "shortest digits of a finite nonzero magnitude, laid out as nlohmann's to_chars",
+    ),
 ];
 
 #[test]

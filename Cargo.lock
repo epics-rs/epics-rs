@@ -2746,7 +2746,6 @@ dependencies = [
  "ad-plugins-rs",
  "asyn-rs",
  "epics-base-rs",
- "epics-ca-rs",
  "epics-libcom-rs",
  "libm",
  "motor-rs",

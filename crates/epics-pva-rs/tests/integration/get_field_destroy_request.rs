@@ -208,8 +208,20 @@ async fn a_timed_out_get_field_destroys_its_op() {
     let (addr, mut seen) = spawn_server(|_| Reply::Ignore).await;
     let client = PvaClient::builder()
         .server_addr(addr)
+        // not-a-wait: the op timeout under test, started once the channel is up.
         .timeout(Duration::from_secs(1))
         .build();
+    let up = Arc::new(tokio::sync::Notify::new());
+    let on_up = up.clone();
+    let _connected = client
+        .connect("B24:PV")
+        .on_connect(move || on_up.notify_one())
+        .exec()
+        .await
+        .expect("connect");
+    tokio::time::timeout(FACT_BUDGET, up.notified())
+        .await
+        .expect("the channel never connected");
     let got = tokio::time::timeout(FACT_BUDGET, client.pvinfo("B24:PV"))
         .await
         .expect("pvinfo outlived its op timeout");

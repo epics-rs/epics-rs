@@ -5,7 +5,7 @@
 //! (`ioc/groupsource.cpp:603-605`). It tests `dbChannelFinalFieldType`, which
 //! `ioc/channel.cpp:69-74` has already made `DBR_CHAR` for every link field,
 //! so the throw never fires and pvxs goes on to `doDbPut`
-//! (`iocsource.cpp:456-462`) and rewires the link. That wrong accessor is a
+//! (`iocsource.cpp:454-455`) and rewires the link. That wrong accessor is a
 //! pvxs defect this port does not copy. A group can carry `FLNK`: the type
 //! builder refuses only `DBF_INLINK..=DBF_OUTLINK` (`iocsource.cpp:634-635`).
 #![cfg(feature = "qsrv-core")]

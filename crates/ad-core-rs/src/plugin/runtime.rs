@@ -9693,16 +9693,16 @@ mod tests {
     /// the instant after it, whatever fraction of it has passed.
     #[test]
     fn sort_buffer_releases_a_head_only_past_sort_time() {
-        const SORT_TIME: f64 = 1.0;
         let mut buf = SortBuffer::new();
         buf.note_emitted(1);
         buf.insert(5, vec![make_test_array(5)], 10);
         let inserted = buf.entries[&5].inserted;
-        let deadline = std::time::Duration::from_secs_f64(SORT_TIME);
+        let deadline = std::time::Duration::from_secs(1);
+        let sort_time = deadline.as_secs_f64();
         for held in [deadline / 2, deadline - deadline / 100, deadline] {
             assert!(
                 buf.drain_ready(
-                    SORT_TIME,
+                    sort_time,
                     epics_libcom_rs::runtime::time::deadline_after(inserted, held)
                 )
                 .is_empty(),
@@ -9714,7 +9714,7 @@ mod tests {
             std::time::Duration::from_nanos(1),
         );
         let ids: Vec<i32> = buf
-            .drain_ready(SORT_TIME, past)
+            .drain_ready(sort_time, past)
             .iter()
             .map(|(id, _)| *id)
             .collect();

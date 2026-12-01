@@ -30,16 +30,14 @@ fn strip_ansi(s: &str) -> String {
 
 #[test]
 fn a_refused_field_names_its_line_through_the_builder() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.db");
     std::fs::write(&path, DB).unwrap();
 
-    let sink = tempfile::NamedTempFile::new().unwrap();
-    let saved = unsafe { libc::dup(2) };
-    {
-        use std::os::fd::AsRawFd;
-        assert!(unsafe { libc::dup2(sink.as_file().as_raw_fd(), 2) } >= 0);
-    }
+    let sink = own_process::FdCapture::new(2);
     let p = path.to_string_lossy().into_owned();
     let ran = std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -56,15 +54,12 @@ fn a_refused_field_names_its_line_through_the_builder() {
             })
     })
     .join();
-    unsafe {
-        libc::dup2(saved, 2);
-        libc::close(saved);
-    }
+    let captured = sink.finish();
     assert!(ran.expect("builder thread").is_err());
 
     // `Did you mean` is `epicsPrintf` in C, i.e. the errlog thread, so its
     // place among the `fprintf` lines is a race there; compare without it.
-    let got: String = strip_ansi(&std::fs::read_to_string(sink.path()).unwrap())
+    let got: String = strip_ansi(&captured)
         .split_inclusive('\n')
         .filter(|l| !l.contains("Did you mean"))
         .collect();

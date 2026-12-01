@@ -9,7 +9,6 @@
 
 #![cfg(unix)]
 
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -30,8 +29,10 @@ fn strip_ansi(s: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_missing_include_names_its_line_and_stack() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("top.db"),
@@ -44,14 +45,9 @@ async fn a_missing_include_names_its_line_and_stack() {
     )
     .expect("write outer.db");
     let path = dir.path().display().to_string();
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
     let shell_db = Arc::clone(&db);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
@@ -62,13 +58,8 @@ async fn a_missing_include_names_its_line_and_stack() {
     })
     .join()
     .expect("the shell thread");
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let stderr = err_sink.finish();
+    let err = strip_ansi(&stderr);
     let want = format!(
         "\
 ERROR: Can't open include file 'missing.db'

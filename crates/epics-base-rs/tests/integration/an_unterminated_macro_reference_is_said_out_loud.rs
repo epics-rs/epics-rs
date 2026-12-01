@@ -66,14 +66,7 @@ const FAMILY_DB: &str = "record(ai, \"T1\") {}\n\
 /// loader's — and the only place they are one stream again is the process
 /// console, which is also the only place their order is the operator's order.
 fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
@@ -84,13 +77,10 @@ fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
     })
     .join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the shell thread").ok();
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped. `errlog` strips its own the same way when the
@@ -125,16 +115,19 @@ fn family_db_dir() -> tempfile::TempDir {
 /// second one. That is why the notice must be raised on the raw line and not on
 /// a trimmed copy.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_unterminated_reference_names_the_string_and_the_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = family_db_dir();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of(
         "dbLoadRecords(\"fam.db\",\"Q=ZZZ\")",
         Arc::new(PvDatabase::new()),
     );
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 macLib: unterminated macro reference in string #x$(A $(Q) y
@@ -162,18 +155,21 @@ WARNING: 'fam.db' line 5 has undefined macros
 /// all four `WARNING:` lines stay. A suppression that swallowed both would
 /// leave a `.db` whose text is raw `$(` with nothing said about it at all.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn suppressing_the_notice_does_not_clear_the_error_flag() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = family_db_dir();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     epics_base_rs::server::db_loader::set_db_quiet_macro_warnings(true);
     let got = stderr_of(
         "dbLoadRecords(\"fam.db\",\"Q=ZZZ\")",
         Arc::new(PvDatabase::new()),
     );
     epics_base_rs::server::db_loader::set_db_quiet_macro_warnings(false);
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     let want = "\
 WARNING: 'fam.db' line 2 has undefined macros

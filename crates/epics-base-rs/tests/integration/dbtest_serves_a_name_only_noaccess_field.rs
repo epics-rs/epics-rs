@@ -25,8 +25,6 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -69,31 +67,19 @@ fn answer_to(line: &str) -> String {
     )
     .expect("write the script");
 
-    let sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: the shell writes through fd 1 for the length of one script and
-    // this test is `serial`, so nothing else holds it while it is swapped.
-    let saved = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(1);
-        libc::dup2(sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let sink = own_process::FdCapture::new(1);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 1);
-        libc::close(saved);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let captured = sink.finish();
     assert!(ran.is_ok(), "the shell panicked running {line}");
 
-    let text = strip_ansi(&std::fs::read_to_string(sink.path()).expect("stdout capture"));
+    let text = strip_ansi(&captured);
     text.split_once(&format!("{line}\n"))
         .map(|(_, after)| after.to_string())
         .unwrap_or_else(|| panic!("the shell never echoed {line}; got:\n{text}"))
@@ -113,8 +99,10 @@ fn answer_to(line: &str) -> String {
 /// DBR Field Type: 17 = DBR_NOACCESS
 /// ```
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn dba_prints_the_descriptor_block_for_rset() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let out = answer_to("dba T:AI.RSET");
     let (head, rest) = out.split_once('\n').expect("dba printed nothing");
     assert!(
@@ -147,8 +135,10 @@ async fn dba_prints_the_descriptor_block_for_rset() {
 /// falls to `recGblGetGraphicDouble`'s zeros because `aiRecord`'s
 /// `get_graphic_double` answers HOPR/LOPR only for `VAL`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn dbtgf_prints_the_option_block_and_thirteen_values_for_rset() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         answer_to("dbtgf T:AI.RSET"),
         "status = 17, severity = 0\n\
@@ -182,8 +172,10 @@ async fn dbtgf_prints_the_option_block_and_thirteen_values_for_rset() {
 /// zero-element native header stays bare — C's `default:` arm is the only one
 /// that speaks under it.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_readable_field_keeps_its_bare_zero_element_header() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let out = answer_to("dbtgf T:AI.VAL");
     assert!(
         out.contains("\nDBF_DOUBLE[0]: (empty)        \nDBF_STRING:         \"1.500\"   \n"),

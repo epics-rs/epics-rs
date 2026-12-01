@@ -7,9 +7,7 @@
 //! Unix only: what is asserted is the process console.
 
 #![cfg(unix)]
-#![allow(clippy::disallowed_methods, reason = "tests may take stderr()")]
 
-use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
@@ -48,37 +46,26 @@ fn strip_ansi(s: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn yyerror_echo_numbers_the_file_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("mix.db"), MIX).expect("write mix.db");
     std::fs::write(dir.path().join("inc.db"), INC).expect("write inc.db");
     let script = dir.path().join("t.cmd");
     std::fs::write(&script, "dbLoadRecords(\"mix.db\")\n").expect("write the script");
 
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the shell writes through fd 2 for the length of one script and
-    // this test is `serial`, so nothing else holds it.
-    let saved = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
-    let _ = std::io::stderr().flush();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 2);
-        libc::close(saved);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let err = strip_ansi(&err_sink.finish());
     assert!(ran.is_ok(), "the shell panicked");
 
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
     let echoes: Vec<&str> = err.lines().filter(|l| l.contains(" | ")).collect();
     assert_eq!(echoes, ECHOES, "stderr:\n{err}");
 }
@@ -89,8 +76,10 @@ async fn yyerror_echo_numbers_the_file_line() {
 /// between them. fd 2 is a datagram socket here, so each `write` is one
 /// datagram.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn yyerror_null_writes_error_and_its_position_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use std::os::fd::{FromRawFd, OwnedFd};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -103,30 +92,22 @@ async fn yyerror_null_writes_error_and_its_position_once() {
     std::fs::write(&script, "dbLoadRecords(\"bad.db\")\n").expect("write the script");
 
     let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the pair, and each fd is owned once; the
-    // shell writes through fd 2 for the length of one script and this test
-    // is `serial`, so nothing else holds it.
-    let (rx, saved) = unsafe {
+    // SAFETY: `fds` has room for the pair, and each fd is owned once.
+    let (rx, tx) = unsafe {
         assert_eq!(
             libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()),
             0
         );
-        let (rx, tx) = (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]));
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(tx.as_raw_fd(), 2);
-        (rx, saved)
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let on_socket = own_process::FdRedirect::new(2, &tx);
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 2);
-        libc::close(saved);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    drop(on_socket);
     assert!(ran.is_ok(), "the shell panicked");
 
     let mut datagrams = Vec::new();

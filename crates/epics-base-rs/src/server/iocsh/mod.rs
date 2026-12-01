@@ -2000,11 +2000,8 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let mut fds = [0; 2];
-        // SAFETY: `fds` is a two-int out-param; dup2 onto 0 replaces this
-        // test process's stdin with the pipe's read end, kept open by `fds[1]`.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        assert_eq!(unsafe { libc::dup2(fds[0], 0) }, 0);
+        let (stdin, _writer) = std::io::pipe().unwrap();
+        let _stdin = own_process::FdRedirect::new(0, &stdin);
 
         *MAIN_PROMPT.lock().unwrap() = MainPrompt::Opened;
         let (tx, rx) = std::sync::mpsc::channel();

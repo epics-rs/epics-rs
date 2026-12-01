@@ -22,26 +22,16 @@ use epics_base_rs::server::iocsh::IocShell;
 
 /// Run one iocsh line with fd 2 pointed at a file, and give back what it wrote.
 fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(&owned)).join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the shell thread").ok();
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped — `errlog` strips its own the same way when the
@@ -241,16 +231,18 @@ const CASES: &[Case] = &[
 ];
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn json_state_refusals_print_what_the_lexer_and_grammar_print() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let file = |value: &str| format!("record(ai, \"A4\") {{\n    field(INP, {value}\n}}\n");
     for (name, value, _) in CASES {
         std::fs::write(dir.path().join(name), file(value)).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
 
     for (name, value, diagnostics) in CASES {
         let got = stderr_of(
@@ -279,6 +271,4 @@ async fn json_state_refusals_print_what_the_lexer_and_grammar_print() {
             "{name}\n--- got ---\n{got}\n--- want ---\n{want}"
         );
     }
-
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 }

@@ -6,8 +6,6 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -15,6 +13,9 @@ use epics_base_rs::server::iocsh::IocShell;
 
 #[test]
 fn refusals_and_a_line_queued_while_the_queue_runs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let out = |name: &str| dir.path().join(name);
     let st_cmd = out("st.cmd");
@@ -86,20 +87,7 @@ fn refusals_and_a_line_queued_while_the_queue_runs() {
 
 /// What `f` wrote to fd 1.
 fn fd1_during(f: impl FnOnce()) -> String {
-    let sink = tempfile::NamedTempFile::new().unwrap();
-    // SAFETY: the shell writes through fd 1 for the length of one script and
-    // this test owns the process, so nothing else holds it.
-    let saved = unsafe {
-        let saved = libc::dup(1);
-        libc::dup2(sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    let capture = own_process::FdCapture::new(1);
     f();
-    let _ = std::io::stdout().flush();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 1);
-        libc::close(saved);
-    }
-    std::fs::read_to_string(sink.path()).unwrap()
+    capture.finish()
 }

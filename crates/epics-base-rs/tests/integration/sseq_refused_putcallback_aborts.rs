@@ -269,35 +269,20 @@ async fn an_aborted_finish_posts_aborting_once_even_when_it_never_rose() {
 #[cfg(unix)]
 #[epics_macros_rs::epics_test]
 async fn the_refusal_is_printed_on_stdout() {
-    use std::os::fd::AsRawFd;
-
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = PvDatabase::new();
     // C `dbCaLinkInit`: no build starts the `dbCaLink` worker here.
     db.ca_link_init();
     three_step_sseq(&db, "SS_OUT", PutAdmission::Refused).await;
-    let out = tempfile::NamedTempFile::new().unwrap();
-    let err = tempfile::NamedTempFile::new().unwrap();
-    // SAFETY: nextest runs this test in its own process; nothing else holds
-    // fds 1 and 2 while they are swapped.
-    let saved = unsafe {
-        let saved = (libc::dup(1), libc::dup(2));
-        libc::dup2(out.as_file().as_raw_fd(), 1);
-        libc::dup2(err.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let out = own_process::FdCapture::new(1);
+    let err = own_process::FdCapture::new(2);
     kick(&db, "SS_OUT").await;
     poll_short(&db, "SS_OUT.BUSY", 0, "the aborted sequence must finish").await;
-    std::io::Write::flush(&mut std::io::stdout()).unwrap();
-    // SAFETY: restoring the descriptors this test replaced.
-    unsafe {
-        libc::dup2(saved.0, 1);
-        libc::dup2(saved.1, 2);
-        libc::close(saved.0);
-        libc::close(saved.1);
-    }
+    let out = out.finish();
+    let err = err.finish();
     let line = "sseq:processCallback: dbCaPutLinkCallback for link 0 failed.  Aborting.";
-    let out = std::fs::read_to_string(out.path()).unwrap();
-    let err = std::fs::read_to_string(err.path()).unwrap();
     assert!(out.lines().any(|l| l == line), "stdout: {out:?}");
     assert!(!err.contains(line), "stderr: {err:?}");
 }

@@ -34,39 +34,21 @@ use std::collections::HashMap;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
 
-/// Point fd 2 at a file; the returned guard restores it and reads back what
-/// was written. Not a closure: the body is `async`, and fd 2 is process-wide
-/// so it does not need to be.
-struct Captured {
-    sink: tempfile::NamedTempFile,
-    saved: i32,
-}
+/// fd 2 sent to a file until [`Captured::finish`]. Not a closure: the body
+/// is `async`.
+struct Captured(own_process::FdCapture);
 
 impl Captured {
     fn start() -> Self {
-        let sink = tempfile::NamedTempFile::new().expect("capture file");
-        let saved = unsafe { libc::dup(2) };
-        assert!(saved >= 0, "dup(2) failed");
-        let fd = {
-            use std::os::fd::AsRawFd;
-            sink.as_file().as_raw_fd()
-        };
-        assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
-        Self { sink, saved }
+        Self(own_process::FdCapture::new(2))
     }
 
-    /// Restore BEFORE anything can panic on an assertion, or the failure
-    /// report has nowhere to go. `SNAM is empty` is an `epicsPrintf` that
-    /// `build` (no `iocBuild`, so not ok-to-block) leaves to the errlog
-    /// worker; drain it while fd 2 still points here.
+    /// `SNAM is empty` is an `epicsPrintf` that `build` (no `iocBuild`, so not
+    /// ok-to-block) leaves to the errlog worker; drain it while fd 2 still
+    /// points here.
     fn finish(self) -> String {
         epics_base_rs::runtime::log::errlog_flush();
-        assert!(
-            unsafe { libc::dup2(self.saved, 2) } >= 0,
-            "restore fd 2 failed"
-        );
-        unsafe { libc::close(self.saved) };
-        strip_ansi(&std::fs::read_to_string(self.sink.path()).expect("read the capture"))
+        strip_ansi(&self.0.finish())
     }
 }
 
@@ -109,6 +91,9 @@ record(sub, "T:B") {
 /// line alone.
 #[epics_macros_rs::epics_test]
 async fn an_unresolved_snam_and_inam_are_both_reported() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = Captured::start();
     let built = IocBuilder::new()
         .db_string(DB, &HashMap::new())
@@ -143,6 +128,9 @@ async fn an_unresolved_snam_and_inam_are_both_reported() {
 /// prints exactly that between its iocInit lines.
 #[epics_macros_rs::epics_test]
 async fn a_failing_inam_routine_prints_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let ran = Arc::new(AtomicUsize::new(0));
@@ -183,6 +171,9 @@ record(aSub, "T:ERROR") { field(INAM, "initError") }
 /// `as.SNAM ERROR function 'nope' not found` at iocInit.
 #[epics_macros_rs::epics_test]
 async fn a_constant_subl_is_looked_up_at_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let capture = Captured::start();
     let built = IocBuilder::new()
         .db_string(

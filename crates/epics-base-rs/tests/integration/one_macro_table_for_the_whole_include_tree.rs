@@ -37,14 +37,7 @@ use epics_base_rs::server::db_loader::{DbFaults, DbLoadConfig, MacroDefs, expand
 /// Expand an include tree with fd 2 pointed at a file, and give back both
 /// the flattened text and everything the read wrote to the console.
 fn expand_and_notices(path: &Path, macros: impl Into<MacroDefs>) -> (String, String) {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let config = DbLoadConfig {
         include_paths: vec![path.parent().expect("a parent directory").to_path_buf()],
@@ -59,14 +52,11 @@ fn expand_and_notices(path: &Path, macros: impl Into<MacroDefs>) -> (String, Str
     });
 
     epics_base_rs::runtime::task::set_thread_ok_to_block(was);
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
 
     let text =
         String::from_utf8(ran.expect("the expansion").expect("the flattened text")).expect("ASCII");
-    let notices = strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"));
+    let notices = strip_ansi(&captured);
     (text, notices)
 }
 
@@ -105,8 +95,10 @@ fn write(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf 
 /// WARNING: 'once.db' line 4 has undefined macros
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_faulty_definition_is_announced_once_for_the_file_and_the_lines_warn_each() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let main = write(
         &dir,
@@ -145,8 +137,10 @@ WARNING: '{f}' line 4 has undefined macros
 /// after:[inner]
 /// ```
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_substitute_inside_an_include_outlives_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     write(&dir, "inner.db", "substitute \"X=inner\"\n#in:[$(X)]\n");
     let main = write(
@@ -182,8 +176,10 @@ fn a_substitute_inside_an_include_outlives_it() {
 ///
 /// This port expanded the value at the directive, which froze `X` to `1`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_substitute_value_is_installed_raw_and_stays_live() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let main = write(
         &dir,
@@ -205,8 +201,10 @@ fn a_substitute_value_is_installed_raw_and_stays_live() {
 /// `$(INC) "kb.db"`: byte-identical to the same file written with a
 /// literal `include`, down to the diagnostics raised inside `kb.db`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn the_directive_keyword_is_read_from_the_expanded_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     write(&dir, "kb.db", "#included\n");
     let from_macro = write(&dir, "ka.db", "record(ai, \"T1\") {}\n$(INC) \"kb.db\"\n");
@@ -239,8 +237,10 @@ fn the_directive_keyword_is_read_from_the_expanded_line() {
 /// filename, so the notice named the fragment `$(NOPE)b.db` and no
 /// `WARNING:` was raised at all.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_include_line_carries_the_per_line_warning() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let main = write(
         &dir,

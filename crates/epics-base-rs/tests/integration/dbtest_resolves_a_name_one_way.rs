@@ -25,8 +25,6 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -68,31 +66,19 @@ fn answer_to(line: &str) -> String {
     )
     .expect("write the script");
 
-    let sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: the shell writes through fd 1 for the length of one script and
-    // this test is `serial`, so nothing else holds it while it is swapped.
-    let saved = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(1);
-        libc::dup2(sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let sink = own_process::FdCapture::new(1);
 
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let path = script.display().to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_script(&path)).join();
 
-    let _ = std::io::stdout().flush();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved, 1);
-        libc::close(saved);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let captured = sink.finish();
     assert!(ran.is_ok(), "the shell panicked running {line}");
 
-    let text = strip_ansi(&std::fs::read_to_string(sink.path()).expect("stdout capture"));
+    let text = strip_ansi(&captured);
     // Drop the echoed script lines: the two setup lines, this line, and
     // whatever `iocInit` announced.
     text.split_once(&format!("{line}\n"))
@@ -112,8 +98,10 @@ fn not_found(pname: &str) -> String {
 /// already defaults to (`parse_pv_name`), so it cannot tell a command that
 /// splits the name from one that ignores everything after the dot.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_served_field_resolves_for_every_command() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     for line in [
         "dba T:AI.DESC",
         "dbgf T:AI.DESC",
@@ -141,8 +129,10 @@ async fn a_served_field_resolves_for_every_command() {
 /// not carry for a `dbCommon` `DBF_NOACCESS` row. `dbtgf` is not in it for the
 /// same reason — it needs a readable snapshot to print its option block.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_declared_but_unreadable_field_resolves_too() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     for line in ["dbgf T:AI.RSET", "dbpf T:AI.RSET, \"1\"", "dbpr T:AI.RSET"] {
         let got = answer_to(line);
         assert!(
@@ -155,8 +145,10 @@ async fn a_declared_but_unreadable_field_resolves_too() {
 /// A name the record type does not declare resolves nowhere, and every
 /// command says so with C's one line and nothing else.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn an_undeclared_field_is_not_found_for_every_command() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     for (line, pname) in [
         ("dba T:AI.NOSUCHFLD", "T:AI.NOSUCHFLD"),
         ("dbgf T:AI.NOSUCHFLD", "T:AI.NOSUCHFLD"),
@@ -183,8 +175,10 @@ async fn an_undeclared_field_is_not_found_for_every_command() {
 ///
 /// The block is `softIoc`'s own, measured at level 0 on the fixture above.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn dbpr_ignores_the_field_the_name_selected() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const LEVEL0: &str = "\
 AMSG:               ASG :               DESC: an analog in  DISA: 0             
 DISV: 1             NAME: T:AI          NAMSG:              RVAL: 0             

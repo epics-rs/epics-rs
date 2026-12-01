@@ -27,7 +27,7 @@
 //! Measured against `softIoc` R7.0.10 on the same command file: all eight
 //! stderr lines byte-identical, in order, for `A+`, `@@@`, `(A` and `""`.
 //!
-//! Unix only: the stdout capture redirects fd 1 with `libc::dup2`.
+//! Unix only: the stdout capture redirects fd 1.
 
 #![cfg(unix)]
 
@@ -62,52 +62,15 @@ async fn ioc(db_text: &str) -> Arc<PvDatabase> {
         .0
 }
 
-/// Everything written to fd 1 between `start` and `finish`: scalcout's
-/// `sCalcPostfix returns: N` is a C `printf`, outside the errlog.
-struct Stdout {
-    sink: tempfile::NamedTempFile,
-    saved: i32,
-}
-
-impl Stdout {
-    fn start() -> Self {
-        use std::os::fd::AsRawFd;
-        let sink = tempfile::NamedTempFile::new().expect("stdout capture");
-        // SAFETY: the test is `serial(stdout)`, so nothing else redirects fd 1.
-        let saved = unsafe {
-            let saved = libc::dup(1);
-            libc::dup2(sink.as_file().as_raw_fd(), 1);
-            saved
-        };
-        Self { sink, saved }
-    }
-
-    fn so_far(&self) -> String {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        std::fs::read_to_string(self.sink.path()).expect("stdout capture")
-    }
-
-    fn finish(self) -> String {
-        let out = self.so_far();
-        // SAFETY: restoring the descriptor `start` replaced.
-        unsafe {
-            libc::dup2(self.saved, 1);
-            libc::close(self.saved);
-        }
-        out
-    }
-}
-
 /// `(record, field, expr)` puts made together under one hold, each accepted;
 /// nothing reaches the errlog, or `stdout` when given, until the hold is down.
 fn put_under_hold(
     db: &PvDatabase,
     sink: &mut ErrlogCapture,
-    stdout: Option<&Stdout>,
+    stdout: Option<&own_process::FdCapture>,
     puts: &[(&str, &str, &str)],
 ) {
-    let printed = stdout.map(Stdout::so_far);
+    let printed = stdout.map(own_process::FdCapture::text);
     let before = heard(sink);
     let mut names: Vec<&str> = puts.iter().map(|p| p.0).collect();
     names.dedup();
@@ -125,7 +88,11 @@ fn put_under_hold(
             .expect("the put is accepted");
         }
         assert_eq!(heard(sink), before, "nothing is printed under the hold");
-        assert_eq!(stdout.map(Stdout::so_far), printed, "nor on stdout");
+        assert_eq!(
+            stdout.map(own_process::FdCapture::text),
+            printed,
+            "nor on stdout"
+        );
     });
 }
 
@@ -353,10 +320,12 @@ record(calcout, "DEF") {}
 /// this db: these four errlog lines at iocInit, `sCalcPostfix returns: 8`
 /// three times then `6` on stdout, then CLCV/OCLV by `dbgf`.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(stdout)]
 async fn scalcout_init_reports_a_bad_calc_and_any_bad_ocal() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
-    let stdout = Stdout::start();
+    let stdout = own_process::FdCapture::new(1);
     let db = IocBuilder::new()
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
         .db_string(
@@ -416,6 +385,9 @@ record(scalcout, "SB3") { field(CALC, "(A") }
 /// by `dbgf`.
 #[epics_macros_rs::epics_test]
 async fn acalcout_reports_a_bad_calc_and_ocal_at_init_and_on_a_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::records::acalcout::AcalcoutRecord;
     let mut sink = listen();
     let db = IocBuilder::new()
@@ -464,8 +436,10 @@ record(acalcout, "AC") { field(CALC, "A") field(OCAL, "B") }
 /// oracleIoc (calc f207871), `dbpf SC.CALC "A+"` then `dbpf SC.OCAL "@@"`:
 /// these two stderr lines, each followed by `sCalcPostfix returns: 8` on stdout.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(stdout)]
 async fn scalcout_special_reports_a_refused_calc_and_ocal_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = IocBuilder::new()
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
@@ -478,7 +452,7 @@ async fn scalcout_special_reports_a_refused_calc_and_ocal_put() {
         .await
         .unwrap()
         .0;
-    let stdout = Stdout::start();
+    let stdout = own_process::FdCapture::new(1);
     put_under_hold(
         &db,
         &mut sink,
@@ -504,6 +478,9 @@ async fn scalcout_special_reports_a_refused_calc_and_ocal_put() {
 /// stderr lines and nothing on stdout.
 #[epics_macros_rs::epics_test]
 async fn transform_reports_each_refused_clc_at_init_and_on_a_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::records::transform::TransformRecord;
     let mut sink = listen();
     let db = IocBuilder::new()
@@ -550,6 +527,9 @@ record(transform, "TR") { field(CLCA, "A") }
 /// exactly these four stderr lines.
 #[epics_macros_rs::epics_test]
 async fn calcout_special_reports_a_refused_calc_and_a_used_ocal_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut sink = listen();
     let db = ioc(r#"
 record(calcout, "CO0") { field(CALC, "A") field(OCAL, "B") }
@@ -647,8 +627,10 @@ async fn transform_over_long_clc_put_compiles_its_first_119_bytes() {
 /// (`swaitRecord.c:561-568`). oracleSwaitIoc (calc f207871), this db then
 /// `dbpf SW.CALC "A+"`: this one stderr line, nothing on stdout, CLCV -1.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(stdout)]
 async fn swait_special_reports_a_refused_calc_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::records::swait::SwaitRecord;
     let mut sink = listen();
     let db = IocBuilder::new()
@@ -662,7 +644,7 @@ async fn swait_special_reports_a_refused_calc_put() {
         .await
         .unwrap()
         .0;
-    let stdout = Stdout::start();
+    let stdout = own_process::FdCapture::new(1);
     put_under_hold(&db, &mut sink, Some(&stdout), &[("SW", "CALC", "A+")]);
 
     assert_eq!(stdout.finish(), "");

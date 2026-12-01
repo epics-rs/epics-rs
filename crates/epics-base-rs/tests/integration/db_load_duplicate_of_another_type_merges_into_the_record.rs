@@ -30,35 +30,20 @@ fn strip_ansi(s: &str) -> String {
 /// Load `body` as `name` with `dbLoadRecords` and give back the database and
 /// the load's stderr.
 fn load(name: &str, body: &str) -> (Arc<PvDatabase>, String) {
-    use std::os::fd::AsRawFd;
-
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(name), body).expect("write the .db");
     let db = Arc::new(PvDatabase::new());
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let line = format!("dbLoadRecords(\"{name}\")");
     let shell_db = Arc::clone(&db);
     let ran =
         std::thread::spawn(move || IocShell::new(shell_db, bridge).execute_line(&line)).join();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
-    (
-        db,
-        strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture")),
-    )
+    (db, strip_ansi(&stderr))
 }
 
 fn field(db: &PvDatabase, rec: &str, field: &str) -> String {
@@ -68,8 +53,10 @@ fn field(db: &PvDatabase, rec: &str, field: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn the_body_lands_on_the_existing_record_and_is_judged_by_its_type() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let body = r#"record(ai, "X") { field(EGU, "v") }
 record(calc, "X") {
     field(DESC, "from calc block")

@@ -65,21 +65,17 @@ fn strip_ansi(s: &str) -> String {
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn a_link_type_refusing_the_field_type_prints_both_lines() {
-    use std::os::fd::AsRawFd;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
 
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("jf.db"), DB).expect("write the .db");
     let db = Arc::new(PvDatabase::new());
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let shell_db = Arc::clone(&db);
     let ran = std::thread::spawn(move || {
@@ -88,14 +84,9 @@ async fn a_link_type_refusing_the_field_type_prints_both_lines() {
         IocShell::new(shell_db, bridge).execute_line("dbLoadRecords(\"jf.db\")")
     })
     .join();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
+    let stderr = err_sink.finish();
     ran.expect("the shell thread").ok();
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let err = strip_ansi(&stderr);
     let want = WANT.replace("{dir}", &dir.path().display().to_string());
     assert_eq!(err, want);
 

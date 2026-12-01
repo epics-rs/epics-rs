@@ -30,26 +30,16 @@ use epics_base_rs::server::iocsh::IocShell;
 
 /// Run one iocsh line with fd 2 pointed at a file, and give back what it wrote.
 fn stderr_of(line: &str, db: Arc<PvDatabase>) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
     let owned = line.to_string();
     let ran = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(&owned)).join();
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    let captured = capture.finish();
     ran.expect("the shell thread").ok();
 
-    strip_ansi(&std::fs::read_to_string(sink.path()).expect("read the capture"))
+    strip_ansi(&captured)
 }
 
 /// C's SGR sequences, dropped — `errlog` strips its own the same way when the
@@ -111,15 +101,17 @@ const CASES: &[(&str, &str, &str, u32)] = &[
 
 /// The whole of what C writes for each shape, byte for byte.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn every_rejection_says_syntax_error_and_names_its_token() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     for (name, body, _, _) in CASES {
         std::fs::write(dir.path().join(name), body).expect("write the .db");
     }
     let found_under = dir.path().display().to_string();
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &found_under) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &found_under) };
 
     for (name, body, token, line) in CASES {
         // The abort came with a record body open (`dbLexRoutines.c:303-306`).
@@ -151,8 +143,6 @@ ERROR: syntax error
             "{name}\n--- got ---\n{got}\n--- want ---\n{want}"
         );
     }
-
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 }
 
 /// The boundary the arity move must NOT cross: a list with exactly `max`
@@ -162,18 +152,21 @@ ERROR: syntax error
 /// "at the comma that opens one argument too many", which is a much earlier
 /// gate; these are the two counts either side of it.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn the_arity_boundaries_themselves_still_load() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("ok.db"),
         "record(ai, \"OK1\") {\n    alias(\"OK1:A\")\n}\nalias(\"OK1\", \"OK1:B\")\n",
     )
     .expect("write the .db");
-    // SAFETY: the process-global env is why this test is `serial`.
-    unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string()) };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe {
+        own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path().display().to_string())
+    };
     let got = stderr_of("dbLoadRecords(\"ok.db\")", Arc::new(PvDatabase::new()));
-    unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
 
     assert_eq!(got, "", "a well-formed file must say nothing: {got}");
 }

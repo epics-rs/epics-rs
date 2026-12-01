@@ -9,7 +9,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -71,26 +70,16 @@ fn strip_ansi(s: &str) -> String {
 
 /// Run `f` with fd 2 captured and give back what it wrote there.
 fn capture_stderr<R>(f: impl FnOnce() -> R) -> (R, String) {
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: fd 2 is process-global, which is why these tests are `serial`.
-    let saved_err = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    let err_sink = own_process::FdCapture::new(2);
     let out = f();
-    // SAFETY: restoring the descriptor this call replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-    }
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
-    (out, err)
+    (out, strip_ansi(&err_sink.finish()))
 }
 
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn db_load_records_runs_each_file_alias_at_its_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("al.db"), DB).expect("write the .db");
     let db = Arc::new(PvDatabase::new());
@@ -98,15 +87,12 @@ async fn db_load_records_runs_each_file_alias_at_its_line() {
     let shell_db = Arc::clone(&db);
     let path = dir.path().to_path_buf();
     let (ran, err) = capture_stderr(move || {
-        // SAFETY: the process-global env is why this test is `serial`.
-        unsafe { std::env::set_var("EPICS_DB_INCLUDE_PATH", &path) };
-        let ran = std::thread::spawn(move || {
+        // SAFETY: nothing else in this test's process reads the env meanwhile.
+        unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", &path) };
+        std::thread::spawn(move || {
             IocShell::new(shell_db, bridge).execute_line("dbLoadRecords(\"al.db\")")
         })
-        .join();
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("EPICS_DB_INCLUDE_PATH") };
-        ran
+        .join()
     });
     ran.expect("the shell thread").ok();
     let want = WANT.replace("{dir}", &dir.path().display().to_string());
@@ -122,8 +108,10 @@ async fn db_load_records_runs_each_file_alias_at_its_line() {
 /// it. softIoc on the same two files prints only the `U2` refusal and
 /// `Failed to load 'x2.db'`, and `dbl` lists T T2 U.
 #[epics_macros_rs::epics_test]
-#[serial_test::serial(db_load_stderr)]
 async fn ioc_builder_runs_each_file_alias_at_its_line() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("x1.db"), "record(ai, \"T\")\n").expect("write");
     std::fs::write(
@@ -132,14 +120,9 @@ async fn ioc_builder_runs_each_file_alias_at_its_line() {
     )
     .expect("write");
     let none = HashMap::new();
-    let err_sink = tempfile::NamedTempFile::new().expect("stderr capture");
-    // SAFETY: the process-global env and fd 2 are why this test is `serial`.
-    let saved_err = unsafe {
-        std::env::set_var("EPICS_DB_INCLUDE_PATH", dir.path());
-        let saved = libc::dup(2);
-        libc::dup2(err_sink.as_file().as_raw_fd(), 2);
-        saved
-    };
+    // SAFETY: nothing else in this test's process reads the env meanwhile.
+    unsafe { own_process::set_in_own_process("EPICS_DB_INCLUDE_PATH", dir.path()) };
+    let err_sink = own_process::FdCapture::new(2);
     let built = match IocBuilder::new()
         .db_file("x1.db", &none)
         .and_then(|b| b.db_file("x2.db", &none))
@@ -147,13 +130,8 @@ async fn ioc_builder_runs_each_file_alias_at_its_line() {
         Ok(builder) => builder.build().await.map(|_| ()),
         Err(e) => Err(e),
     };
-    // SAFETY: restoring what this test replaced.
-    unsafe {
-        libc::dup2(saved_err, 2);
-        libc::close(saved_err);
-        std::env::remove_var("EPICS_DB_INCLUDE_PATH");
-    }
-    let err = strip_ansi(&std::fs::read_to_string(err_sink.path()).expect("stderr capture"));
+    let stderr = err_sink.finish();
+    let err = strip_ansi(&stderr);
     assert!(built.is_err(), "the second load fails as x2.db does");
     assert_eq!(
         err,

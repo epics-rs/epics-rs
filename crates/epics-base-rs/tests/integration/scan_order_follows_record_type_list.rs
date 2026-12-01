@@ -20,7 +20,6 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -36,6 +35,9 @@ const SOFTIOC: [&str; 4] = ["X3", "X2", "X1", "X4"];
 
 #[epics_macros_rs::epics_test]
 async fn same_phas_records_scan_in_record_type_list_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -44,25 +46,11 @@ async fn same_phas_records_scan_in_record_type_list_order() {
         .unwrap()
         .0;
 
-    let out_sink = tempfile::NamedTempFile::new().expect("stdout capture");
-    // SAFETY: nextest runs this test in its own process; nothing else holds
-    // fd 1 while it is swapped.
-    let saved_out = unsafe {
-        let saved = libc::dup(1);
-        libc::dup2(out_sink.as_file().as_raw_fd(), 1);
-        saved
-    };
+    let out_sink = own_process::FdCapture::new(1);
     let owner = epics_base_rs::server::scan::ScanOwner::start(db.clone());
     epics_base_rs::runtime::task::sleep(Duration::from_millis(1500)).await;
     drop(owner);
-    // SAFETY: restoring the descriptor this test replaced, before anything
-    // can panic.
-    unsafe {
-        libc::dup2(saved_out, 1);
-        libc::close(saved_out);
-    }
-
-    let out = std::fs::read_to_string(out_sink.path()).unwrap();
+    let out = out_sink.finish();
     let scanned: Vec<&str> = out
         .lines()
         .filter_map(|l| l.split_once(": dbProcess of '")?.1.strip_suffix('\''))

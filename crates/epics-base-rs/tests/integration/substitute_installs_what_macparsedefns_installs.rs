@@ -39,14 +39,7 @@ use epics_base_rs::server::db_loader::{DbFaults, DbLoadConfig, MacroDefs, expand
 
 /// Flatten a one-file include tree with fd 2 pointed at a temporary file.
 fn expanded(path: &Path, macros: &MacroDefs) -> String {
-    let sink = tempfile::NamedTempFile::new().expect("capture file");
-    let saved = unsafe { libc::dup(2) };
-    assert!(saved >= 0, "dup(2) failed");
-    let fd = {
-        use std::os::fd::AsRawFd;
-        sink.as_file().as_raw_fd()
-    };
-    assert!(unsafe { libc::dup2(fd, 2) } >= 0, "dup2 onto fd 2 failed");
+    let capture = own_process::FdCapture::new(2);
 
     let config = DbLoadConfig::default();
     let macros = macros.clone();
@@ -54,10 +47,7 @@ fn expanded(path: &Path, macros: &MacroDefs) -> String {
         expand_includes(path, &macros, &config, &mut DbFaults::default())
     });
 
-    // Restore BEFORE anything can panic on the assertion, or the failure
-    // report has nowhere to go.
-    assert!(unsafe { libc::dup2(saved, 2) } >= 0, "restore fd 2 failed");
-    unsafe { libc::close(saved) };
+    drop(capture);
     String::from_utf8(ran.expect("the expansion").expect("the flattened text")).expect("ASCII")
 }
 
@@ -82,8 +72,10 @@ fn through_the_reader(text: &str, macros: &[(&str, &str)]) -> String {
 /// One line carries both, because the two rules meet in `macParseDefns`'s
 /// `del[]` array and a port can pass either alone.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn quotes_come_off_a_name_and_a_bare_name_deletes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = through_the_reader(
         "substitute \"'A'=1,B\"\n#A=[$(A)] B=[$(B)]\n",
         &[("B", "preset")],
@@ -98,8 +90,10 @@ fn quotes_come_off_a_name_and_a_bare_name_deletes() {
 /// through, and the value keeps it until `trans` discards it at level 1 —
 /// so what comes out is a literal `"1"`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_escaped_quote_survives_the_directive_and_the_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = through_the_reader("substitute \"A=\\\"1\\\",B=2\"\n#A=[$(A)] B=[$(B)]\n", &[]);
     assert_eq!(got, "\n#A=[\"1\"] B=[2]\n");
 }
@@ -111,8 +105,10 @@ fn an_escaped_quote_survives_the_directive_and_the_value() {
 /// character, so `\"A\"` is a macro whose name is `"A"`, quotes included,
 /// and `$(A)` finds nothing.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_escaped_quote_in_a_name_is_a_literal_quote() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = through_the_reader("substitute \"\\\"A\\\"=1\"\n#A=[$(A)]\n", &[]);
     assert_eq!(got, "\n#A=[$(A,undefined)]\n");
 }
@@ -122,8 +118,10 @@ fn an_escaped_quote_in_a_name_is_a_literal_quote() {
 /// `=1` is a definition, not a syntax error to drop: `msi` on `substitute
 /// "=1,B=2"` resolves `$()` to `1`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn an_empty_name_is_a_name() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = through_the_reader("substitute \"=1,B=2\"\n#empty:[$()] B=[$(B)]\n", &[]);
     assert_eq!(got, "\n#empty:[1] B=[2]\n");
 }
@@ -134,8 +132,10 @@ fn an_empty_name_is_a_name() {
 /// entry outright and leaves nothing behind it. Measured with `msi -V -M
 /// X=outer`: `after:[$(X,undefined)]`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_deletion_removes_the_callers_definition_too() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = through_the_reader(
         "substitute \"X=1\"\n#mid:[$(X)]\nsubstitute \"X\"\n#after:[$(X)]\n",
         &[("X", "outer")],
@@ -149,7 +149,6 @@ fn a_deletion_removes_the_callers_definition_too() {
 /// line; anything else and the line was never a command, so it reaches the
 /// grammar as ordinary text, which has no `substitute`.
 #[test]
-#[serial_test::serial(db_load_stderr)]
 fn a_line_with_trailing_text_is_not_a_directive() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("sub.db");

@@ -141,9 +141,9 @@ impl Throttle {
         }
         self.delay_active = self.dly > 0.0;
         if self.delay_active {
-            actions.push(ProcessAction::ValuePutAfter(Duration::from_secs_f64(
-                self.dly,
-            )));
+            actions.push(ProcessAction::ValuePutAfter(
+                epics_base_rs::runtime::time::duration_from_secs(self.dly),
+            ));
         }
     }
 

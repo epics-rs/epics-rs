@@ -160,7 +160,7 @@ async fn an_abort_after_the_delay_expired_finishes_the_sequence_once() {
     let db = ioc().await;
     process(&db, "Q").await;
     let band = BusyBand::take();
-    expired(Duration::from_secs_f64(0.1)).await;
+    expired(Duration::from_millis(100)).await;
     // A plain put, as `caput` makes: a put-notify waits for the sequence.
     db.put_record_field_from_ca_no_notify("Q", "ABORT", EpicsValue::Short(1))
         .await

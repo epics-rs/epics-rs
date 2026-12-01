@@ -62,7 +62,10 @@ async fn settle(db: &PvDatabase, done: impl Fn(&PvDatabase) -> bool) {
 }
 
 async fn sleep_until(t0: Instant, secs: f64) {
-    let at = epics_base_rs::runtime::time::deadline_after(t0, Duration::from_secs_f64(secs));
+    let at = epics_base_rs::runtime::time::deadline_after(
+        t0,
+        epics_base_rs::runtime::time::duration_from_secs(secs),
+    );
     if let Some(left) = at.checked_duration_since(Instant::now()) {
         epics_base_rs::runtime::task::sleep(left).await;
     }

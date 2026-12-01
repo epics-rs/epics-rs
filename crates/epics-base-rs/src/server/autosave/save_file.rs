@@ -1240,7 +1240,7 @@ mod tests {
     /// boundaries is 11, and 10.9 s within 10 of them is 10.
     #[test]
     fn the_file_time_difference_is_of_whole_seconds() {
-        let at = |s: f64| std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(s);
+        let at = |s: f64| std::time::UNIX_EPOCH + crate::runtime::time::duration_from_secs(s);
         assert_eq!(file_time_difference(at(20.1), at(9.9)), Some(11.0));
         assert_eq!(file_time_difference(at(20.95), at(10.05)), Some(10.0));
         assert_eq!(file_time_difference(at(5.0), at(7.0)), Some(-2.0));

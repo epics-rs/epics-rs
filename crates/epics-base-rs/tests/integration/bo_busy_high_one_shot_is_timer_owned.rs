@@ -249,7 +249,7 @@ fn the_timer_body_matches_my_callback_func() {
         // PACT set, VAL=1, HIGH>0 -> C's `if (prec->pact)` branch: re-arm, no zero.
         assert_eq!(
             rec.delayed_callback_fire(DelayedCallback::ONLY, true),
-            DelayedCallbackOutcome::Rearm(Duration::from_secs_f64(5.0)),
+            DelayedCallbackOutcome::Rearm(Duration::from_secs(5)),
             "{label}: a PACT-held fire re-arms"
         );
         assert_eq!(
@@ -309,7 +309,7 @@ fn a_high_beyond_duration_rearms_at_the_unreachable_deadline() {
         // Representable: still re-arms.
         assert_eq!(
             build(1e8).delayed_callback_fire(DelayedCallback::ONLY, true),
-            DelayedCallbackOutcome::Rearm(Duration::from_secs_f64(1e8)),
+            DelayedCallbackOutcome::Rearm(Duration::from_secs(100_000_000)),
             "{label}: 1e8 s is inside the cap and must still re-arm"
         );
         // Past the runtime's "never", inside `Duration` or not.

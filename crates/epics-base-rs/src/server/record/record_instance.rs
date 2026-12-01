@@ -13713,10 +13713,9 @@ mod aftc_filter_tests {
     //! Codeathon (epics-base `824d37811`), C `aiRecord.c:355-401`.
 
     use crate::server::records::alarm_filter::aftc_filter;
-    use std::time::Duration;
 
     fn at(secs: f64) -> crate::types::WallTime {
-        crate::types::WallTime::UNIX_EPOCH + Duration::from_secs_f64(secs)
+        crate::types::WallTime::UNIX_EPOCH + crate::runtime::time::duration_from_secs(secs)
     }
 
     #[test]

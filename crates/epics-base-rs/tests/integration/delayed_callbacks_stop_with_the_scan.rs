@@ -25,7 +25,7 @@ use epics_base_rs::server::record::{ProcessAction, ProcessActions, ProcessOutcom
 use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::EpicsValue;
 
-const DELAY: f64 = 0.3;
+const DELAY: Duration = Duration::from_millis(300);
 
 /// C throttle's cooldown reduced to its timer: each `process()` arms
 /// `delayFuncCb` for `DLY`, and `FIRES` counts the `delayFuncCallback` runs.
@@ -41,7 +41,9 @@ impl Record for Cooldown {
     }
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         Ok(ProcessOutcome::complete_with(vec![
-            ProcessAction::ValuePutAfter(Duration::from_secs_f64(self.dly)),
+            ProcessAction::ValuePutAfter(epics_base_rs::runtime::time::duration_from_secs(
+                self.dly,
+            )),
         ]))
     }
     fn delayed_value_put(&mut self) -> ProcessActions {
@@ -175,7 +177,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 /// Past the delay with margin: a callback still due would have run by now.
 async fn past_the_delay() {
     // absence-window: a callback refused at its expiry leaves nothing to wait on.
-    epics_base_rs::runtime::task::sleep(Duration::from_secs_f64(DELAY * 2.0)).await;
+    epics_base_rs::runtime::task::sleep(DELAY * 2).await;
 }
 
 /// A delay of at most `DELAY` armed before this call has expired and made its
@@ -185,7 +187,7 @@ async fn the_delay_expired() {
     let flag = expired.clone();
     drop(spawn_background_after(
         CallbackPriority::High,
-        Duration::from_secs_f64(DELAY),
+        DELAY,
         async move { flag.store(true, Ordering::Release) },
     ));
     until("the delay expired", || expired.load(Ordering::Acquire)).await;

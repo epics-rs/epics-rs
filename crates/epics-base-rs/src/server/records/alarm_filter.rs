@@ -98,10 +98,9 @@ pub fn aftc_filter(
 mod tests {
     use super::aftc_filter;
     use crate::types::WallTime;
-    use std::time::Duration;
 
     fn at(secs: f64) -> WallTime {
-        let d = Duration::from_secs_f64(secs);
+        let d = crate::runtime::time::duration_from_secs(secs);
         WallTime::from_unix(d.as_secs(), d.subsec_nanos())
     }
 

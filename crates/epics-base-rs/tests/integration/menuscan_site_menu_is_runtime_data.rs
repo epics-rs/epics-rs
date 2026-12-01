@@ -67,7 +67,7 @@ fn a_site_menuscan_replaces_the_rates_the_ioc_scans_at() {
     );
     assert_eq!(
         ScanType::from_u16(5).interval(),
-        Some(Duration::from_secs_f64(1.0 / 60.0))
+        Some(Duration::from_nanos(16_666_667))
     );
 
     // The labels a client is served with `.SCAN`, and the reverse direction a

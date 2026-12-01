@@ -27,17 +27,34 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
-/// How long the server keeps recording after the client's last call.
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
-    Create { sid: u32, cid: u32 },
-    Init { sid: u32, ioid: u32 },
-    DestroyChannel { sid: u32, cid: u32 },
-    DestroyRequest { sid: u32, ioid: u32 },
+    Create {
+        sid: u32,
+        cid: u32,
+    },
+    Init {
+        sid: u32,
+        ioid: u32,
+    },
+    /// A GET past its INIT.
+    Exec {
+        sid: u32,
+    },
+    DestroyChannel {
+        sid: u32,
+        cid: u32,
+    },
+    DestroyRequest {
+        sid: u32,
+        ioid: u32,
+    },
+    /// The client closed the circuit.
+    Closed,
 }
 
 fn app_frame(cmd: u8, payload: Vec<u8>) -> Vec<u8> {
@@ -92,10 +109,9 @@ async fn serve_conn(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let Ok(n) = sock.read(&mut chunk).await else {
-            return;
-        };
+        let n = sock.read(&mut chunk).await.unwrap_or(0);
         if n == 0 {
+            let _ = seen.send(Seen::Closed);
             return;
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -129,6 +145,7 @@ async fn serve_conn(
                     let _ = seen.send(Seen::Init { sid, ioid });
                     epics_pva_rs::pvdata::encode::encode_type_desc(&intro, ORDER, &mut p);
                 } else {
+                    let _ = seen.send(Seen::Exec { sid });
                     p.put_u8(0x01); // bitset: one byte follows
                     p.put_u8(0x02); // bit 1 = `value`
                     p.extend_from_slice(&1.0f64.to_le_bytes());
@@ -197,62 +214,85 @@ fn client(addr: std::net::SocketAddr) -> PvaClient {
         .build()
 }
 
-/// Every frame the server records within [`WINDOW`].
-async fn frames(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
-    let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        frames.push(ev);
-    }
-    frames
-}
-
 /// Asserts that the client destroyed `chan`, once, and sent no
-/// DESTROY_REQUEST for its op.
-async fn assert_destroyed(entry: &str, chan: &Opened, seen: &mut mpsc::UnboundedReceiver<Seen>) {
-    let frames = frames(seen).await;
-    let want = Seen::DestroyChannel {
+/// DESTROY_REQUEST for its op. `other` is a channel on the same circuit.
+async fn assert_destroyed(
+    entry: &str,
+    client: &PvaClient,
+    other: &Opened,
+    chan: &Opened,
+    seen: &mut mpsc::UnboundedReceiver<Seen>,
+) {
+    let destroy_channel = Seen::DestroyChannel {
         sid: chan.sid,
         cid: chan.cid,
     };
-    assert_eq!(
-        frames.iter().filter(|f| **f == want).count(),
-        1,
+    let destroy_request = Seen::DestroyRequest {
+        sid: chan.sid,
+        ioid: chan.ioid,
+    };
+    let what = format!(
         "{entry}: want one DESTROY_CHANNEL(sid={}, cid={:#x}) (pvxs Channel::disconnect, \
-         client.cpp:176-186). Frames: {frames:?}",
-        chan.sid,
-        chan.cid
+         client.cpp:176-186) and no DESTROY_REQUEST for its op {:#x} (client.cpp:197-203)",
+        chan.sid, chan.cid, chan.ioid
+    );
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
+        frames.push(ev);
+        if ev == destroy_channel {
+            break;
+        }
+    }
+    assert_eq!(
+        frames.last(),
+        Some(&destroy_channel),
+        "{what}. Frames: {frames:?}"
     );
     assert!(
-        !frames.contains(&Seen::DestroyRequest {
-            sid: chan.sid,
-            ioid: chan.ioid
-        }),
-        "{entry}: the destroyed channel's op {:#x} sent a DESTROY_REQUEST too. Frames: {frames:?}",
-        chan.ioid
+        !frames.contains(&destroy_request),
+        "{what}. Frames: {frames:?}"
     );
+    // The circuit is FIFO, so a second DESTROY_CHANNEL or a DESTROY_REQUEST
+    // the destroy queued reaches the server ahead of this GET.
+    tokio::time::timeout(FACT_BUDGET, client.pvget("B52:OTHER"))
+        .await
+        .expect("the barrier pvget timed out")
+        .expect("the barrier pvget");
+    fact_budget::barrier::until_async(
+        &what,
+        |f| *f == destroy_channel || *f == destroy_request,
+        |f| matches!(f, Seen::Init { sid, .. } | Seen::Exec { sid } if *sid == other.sid),
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disconnected_channel_sends_destroy_channel() {
     let (addr, mut seen) = spawn_server().await;
     let client = client(addr);
-    open(&client, "B52:OTHER", &mut seen).await;
+    let other = open(&client, "B52:OTHER", &mut seen).await;
     let chan = open(&client, "B52:PV", &mut seen).await;
     client
         .cache_clear_action("B52:PV", CacheAction::Disconnect)
         .await;
-    assert_destroyed("disconnected channel", &chan, &mut seen).await;
+    assert_destroyed("disconnected channel", &client, &other, &chan, &mut seen).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_dropped_from_the_cache_sends_destroy_channel() {
     let (addr, mut seen) = spawn_server().await;
     let client = client(addr);
-    open(&client, "B52:OTHER", &mut seen).await;
+    let other = open(&client, "B52:OTHER", &mut seen).await;
     let chan = open(&client, "B52:PV", &mut seen).await;
     client.cache_clear_action("B52:PV", CacheAction::Drop).await;
-    assert_destroyed("dropped channel", &chan, &mut seen).await;
+    assert_destroyed("dropped channel", &client, &other, &chan, &mut seen).await;
 }
 
 /// The sweep marks an unused channel and collects it on its next pass.
@@ -260,11 +300,11 @@ async fn a_channel_dropped_from_the_cache_sends_destroy_channel() {
 async fn a_channel_the_cache_sweep_collects_sends_destroy_channel() {
     let (addr, mut seen) = spawn_server().await;
     let client = client(addr);
-    open(&client, "B52:OTHER", &mut seen).await;
+    let other = open(&client, "B52:OTHER", &mut seen).await;
     let chan = open(&client, "B52:PV", &mut seen).await;
     client.cache_clear("B52:PV").await;
     client.cache_clear("B52:PV").await;
-    assert_destroyed("swept channel", &chan, &mut seen).await;
+    assert_destroyed("swept channel", &client, &other, &chan, &mut seen).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -274,12 +314,17 @@ async fn closing_the_client_sends_no_destroy_channel() {
     open(&client, "B52:OTHER", &mut seen).await;
     open(&client, "B52:PV", &mut seen).await;
     client.close();
-    let frames = frames(&mut seen).await;
-    assert!(
-        !frames
-            .iter()
-            .any(|f| matches!(f, Seen::DestroyChannel { .. })),
+    fact_budget::barrier::until_async(
         "closing the client sent DESTROY_CHANNEL; pvxs closes the circuits first \
-         (client.cpp:707-718). Frames: {frames:?}"
-    );
+         (client.cpp:707-718)",
+        |f| matches!(f, Seen::DestroyChannel { .. }),
+        |f| *f == Seen::Closed,
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
 }

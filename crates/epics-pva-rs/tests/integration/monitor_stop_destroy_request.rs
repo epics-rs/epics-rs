@@ -27,11 +27,10 @@ use epics_pva_rs::proto::{
     encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
-/// How long the server keeps recording after the stop.
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -76,12 +75,29 @@ fn update_body(value: f64) -> Vec<u8> {
     body
 }
 
-/// Serves the one circuit the client opens. `destroy_channel` makes it send
-/// DESTROY_CHANNEL for [`SID`] followed by a control ECHO_REQUEST, whose
-/// response the client's reader sends only after handling the destroy.
+/// DESTROY_CHANNEL for [`SID`].
+#[cfg(tokio_backend)]
+fn destroy_channel() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.put_u32(SID, ORDER);
+    p.put_u32(1, ORDER);
+    app_frame(Command::DestroyChannel.code(), p)
+}
+
+/// A control ECHO_REQUEST. The client's reader answers it only after
+/// handling what came before it, on the circuit's one send queue.
+#[cfg(tokio_backend)]
+fn echo_request() -> Vec<u8> {
+    let mut out = Vec::new();
+    PvaHeader::control(true, ORDER, ControlCommand::EchoRequest.code(), 0).write_into(&mut out);
+    out
+}
+
+/// Serves the one circuit the client opens, and writes each frame `pokes`
+/// hands it.
 async fn serve_conn(
     mut sock: tokio::net::TcpStream,
-    mut destroy_channel: mpsc::UnboundedReceiver<()>,
+    mut pokes: mpsc::UnboundedReceiver<Vec<u8>>,
     seen: mpsc::UnboundedSender<Seen>,
 ) {
     let mut hello = Vec::new();
@@ -102,13 +118,7 @@ async fn serve_conn(
     loop {
         let got = tokio::select! {
             got = sock.read(&mut chunk) => got,
-            Some(()) = destroy_channel.recv() => {
-                let mut p = Vec::new();
-                p.put_u32(SID, ORDER);
-                p.put_u32(1, ORDER);
-                let mut out = app_frame(Command::DestroyChannel.code(), p);
-                PvaHeader::control(true, ORDER, ControlCommand::EchoRequest.code(), 0)
-                    .write_into(&mut out);
+            Some(out) = pokes.recv() => {
                 if sock.write_all(&out).await.is_err() {
                     return;
                 }
@@ -193,9 +203,9 @@ struct Held {
     seen: mpsc::UnboundedReceiver<Seen>,
 }
 
-/// A subscription whose first callback is running and held. Each message on
-/// `destroy_rx` makes the server destroy the channel.
-async fn held_subscription(destroy_rx: mpsc::UnboundedReceiver<()>) -> Held {
+/// A subscription whose first callback is running and held, on a server
+/// that writes what `pokes` hands it.
+async fn held_subscription(pokes: mpsc::UnboundedReceiver<Vec<u8>>) -> Held {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind scripted server");
@@ -203,7 +213,7 @@ async fn held_subscription(destroy_rx: mpsc::UnboundedReceiver<()>) -> Held {
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         if let Ok((sock, _)) = listener.accept().await {
-            serve_conn(sock, destroy_rx, seen_tx).await;
+            serve_conn(sock, pokes, seen_tx).await;
         }
     });
     let client = PvaClient::builder()
@@ -246,29 +256,27 @@ async fn held_subscription(destroy_rx: mpsc::UnboundedReceiver<()>) -> Held {
     }
 }
 
-/// Every frame the server records within [`WINDOW`].
-async fn frames_within_window(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
-    let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        frames.push(ev);
-    }
-    frames
-}
-
 /// A subscription stopped on a live channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_monitor_destroys_its_op() {
-    // The sender is dropped at once: this server never destroys the channel.
+    // The sender is dropped at once: this server sends nothing unasked.
     let mut h = held_subscription(mpsc::unbounded_channel().1).await;
     h.handle.stop();
     drop(h.release);
-    let frames = frames_within_window(&mut h.seen).await;
+    let want = Seen::Destroy {
+        sid: SID,
+        ioid: h.ioid,
+    };
+    let mut frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, h.seen.recv()).await {
+        frames.push(ev);
+        if ev == want {
+            break;
+        }
+    }
     assert!(
-        frames.contains(&Seen::Destroy {
-            sid: SID,
-            ioid: h.ioid
-        }),
+        frames.contains(&want),
         "the stopped monitor {:#x} sent no DESTROY_REQUEST (pvxs _cancel from \
          Running, clientmon.cpp:317-318): {frames:?}",
         h.ioid
@@ -283,9 +291,10 @@ async fn a_stopped_monitor_destroys_its_op() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
-    let (destroy_channel, destroy_rx) = mpsc::unbounded_channel();
-    let mut h = held_subscription(destroy_rx).await;
-    destroy_channel.send(()).expect("server running");
+    let (poke, pokes) = mpsc::unbounded_channel();
+    let mut h = held_subscription(pokes).await;
+    poke.send([destroy_channel(), echo_request()].concat())
+        .expect("server running");
     let wait = async {
         loop {
             match h.seen.recv().await {
@@ -300,12 +309,24 @@ async fn a_monitor_stopped_after_its_channel_is_destroyed_sends_no_destroy() {
         .expect("the client never answered the ECHO_REQUEST after DESTROY_CHANNEL");
     h.handle.stop();
     drop(h.release);
-    let frames = frames_within_window(&mut h.seen).await;
-    assert!(
-        !frames.iter().any(|f| matches!(f, Seen::Destroy { .. })),
+    let _ = tokio::time::timeout(FACT_BUDGET, h.handle.wait_terminal())
+        .await
+        .expect("the stopped monitor's task never ended");
+    // Every frame the stopped op sent is queued ahead of this echo's answer.
+    poke.send(echo_request()).expect("server running");
+    fact_budget::barrier::until_async(
         "a monitor whose channel the server destroyed sent DESTROY_REQUEST (pvxs \
          moved it to Connecting, clientmon.cpp:420-421, and _cancel sends only from \
-         Idle or Running, :317-318): {frames:?}"
-    );
+         Idle or Running, :317-318)",
+        |f| matches!(f, Seen::Destroy { .. }),
+        |f| *f == Seen::EchoResponse,
+        async |remaining| {
+            tokio::time::timeout(remaining, h.seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
     drop(h.client);
 }

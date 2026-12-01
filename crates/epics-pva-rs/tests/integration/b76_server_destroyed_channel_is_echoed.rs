@@ -22,11 +22,10 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
-/// How long the server keeps recording after the client has its value.
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -176,13 +175,17 @@ async fn a_channel_the_server_destroys_is_answered_with_destroy_channel() {
     assert!(got.is_ok(), "pvget: {got:?}");
 
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
+    let mut destroyed = None;
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
+        match ev {
+            Seen::Destroyed { sid, cid } if destroyed.is_none() => destroyed = Some((sid, cid)),
+            Seen::Echo { sid, cid } if destroyed == Some((sid, cid)) => break,
+            _ => {}
+        }
     }
-    let Some(&Seen::Destroyed { sid, cid }) =
-        frames.iter().find(|f| matches!(f, Seen::Destroyed { .. }))
-    else {
+    let Some((sid, cid)) = destroyed else {
         panic!("the server destroyed no channel: {frames:?}");
     };
     assert!(

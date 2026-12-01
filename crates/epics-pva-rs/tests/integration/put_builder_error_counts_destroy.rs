@@ -27,12 +27,11 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
 const PV: &str = "B44:PV";
-/// How long the server keeps recording after the client has its result.
-const WINDOW: Duration = Duration::from_secs(2);
 
 /// An op frame the client sent; `len` is its length on the wire, header
 /// included.
@@ -168,10 +167,10 @@ fn chan_tx(client: &PvaClient) -> u64 {
 }
 
 /// Everything the server recorded up to the first DESTROY, or the end of
-/// [`WINDOW`].
+/// [`FACT_BUDGET`].
 async fn drain(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if matches!(ev, Seen::Destroy { .. }) {

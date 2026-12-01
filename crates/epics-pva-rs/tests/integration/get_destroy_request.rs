@@ -42,12 +42,11 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 /// The first channel's SID; each CREATE_CHANNEL after it gets the next one.
 const SID: u32 = 42;
-/// How long the server keeps recording after the client has its result.
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -73,6 +72,11 @@ enum Seen {
     Destroy {
         sid: u32,
         ioid: u32,
+    },
+    /// The circuit ended; bit `sid - SID` of `sids` is set for each channel
+    /// it created.
+    Closed {
+        sids: u64,
     },
 }
 
@@ -159,12 +163,9 @@ async fn serve_conn(
     let mut cids = std::collections::HashMap::new();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
-        let Ok(n) = sock.read(&mut chunk).await else {
-            return;
-        };
+    'serve: while let Ok(n) = sock.read(&mut chunk).await {
         if n == 0 {
-            return;
+            break;
         }
         buf.extend_from_slice(&chunk[..n]);
         while buf.len() >= 8 {
@@ -237,7 +238,7 @@ async fn serve_conn(
                             out.extend_from_slice(&destroy_channel());
                             Some(out)
                         }
-                        Exec::CloseCircuit => return,
+                        Exec::CloseCircuit => break 'serve,
                     }
                 }
             } else if cmd == Command::DestroyRequest.code() {
@@ -252,10 +253,12 @@ async fn serve_conn(
             if let Some(out) = reply
                 && sock.write_all(&out).await.is_err()
             {
-                return;
+                break 'serve;
             }
         }
     }
+    let sids = cids.keys().fold(0, |m, sid| m | 1u64 << (sid - SID));
+    let _ = seen.send(Seen::Closed { sids });
 }
 
 fn client(addr: std::net::SocketAddr) -> PvaClient {
@@ -265,26 +268,49 @@ fn client(addr: std::net::SocketAddr) -> PvaClient {
         .build()
 }
 
-/// Asserts that, within [`WINDOW`] of the client's last call, the client
-/// sent no DESTROY_REQUEST for the op whose channel the server destroyed.
-async fn assert_no_destroy_after(entry: &str, seen: &mut mpsc::UnboundedReceiver<Seen>) {
+/// Asserts that the client sent no DESTROY_REQUEST for the op whose channel
+/// the server destroyed, up to the end of the circuit that carried it, and
+/// closes `client`.
+async fn assert_no_destroy_after(
+    entry: &str,
+    client: &PvaClient,
+    seen: &mut mpsc::UnboundedReceiver<Seen>,
+) {
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        frames.push(ev);
-    }
-    let Some(&Seen::DestroyedChannel { sid, ioid }) = frames
-        .iter()
-        .find(|f| matches!(f, Seen::DestroyedChannel { .. }))
-    else {
-        panic!("{entry}: the server destroyed no channel: {frames:?}");
+    let (sid, ioid) = loop {
+        match tokio::time::timeout(FACT_BUDGET, seen.recv()).await {
+            Ok(Some(Seen::DestroyedChannel { sid, ioid })) => break (sid, ioid),
+            Ok(Some(f)) => frames.push(f),
+            _ => panic!("{entry}: the server destroyed no channel: {frames:?}"),
+        }
     };
-    assert!(
-        !frames.contains(&Seen::Destroy { sid, ioid }),
+    let what = format!(
         "{entry}: the client sent DESTROY_REQUEST(sid={sid}, ioid={ioid:#x}) for an op the \
          server had destroyed with its channel (pvxs GPROp::disconnected, \
-         clientget.cpp:380-404). Frames: {frames:?}"
+         clientget.cpp:380-404)"
     );
+    // The op's DESTROY could travel only on the circuit that carried its
+    // channel, whose frames the server records in order up to its Closed.
+    // Closing drops frames still queued, so a GET first flushes the circuit
+    // it runs on.
+    tokio::time::timeout(FACT_BUDGET, client.pvget("B23:PV"))
+        .await
+        .unwrap_or_else(|_| panic!("{entry}: the barrier pvget timed out"))
+        .unwrap_or_else(|e| panic!("{entry}: the barrier pvget: {e}"));
+    client.close();
+    let carried = 1u64 << (sid - SID);
+    fact_budget::barrier::until_async(
+        &what,
+        |f| *f == Seen::Destroy { sid, ioid },
+        |f| matches!(f, Seen::Closed { sids } if sids & carried != 0),
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
 }
 
 /// The second GET EXEC is answered with DESTROY_CHANNEL.
@@ -307,7 +333,7 @@ async fn a_cold_get_on_a_destroyed_channel_sends_no_destroy() {
     let got = tokio::time::timeout(Duration::from_secs(10), client.pvget("B23:PV"))
         .await
         .expect("cold pvget timed out");
-    assert_no_destroy_after("cold pvget", &mut seen).await;
+    assert_no_destroy_after("cold pvget", &client, &mut seen).await;
     assert!(got.is_ok(), "cold pvget: {got:?}");
 }
 
@@ -323,7 +349,7 @@ async fn a_warm_get_on_a_destroyed_channel_sends_no_destroy() {
             .unwrap_or_else(|_| panic!("pvget #{n} timed out"));
         assert!(got.is_ok(), "pvget #{n}: {got:?}");
     }
-    assert_no_destroy_after("warm pvget", &mut seen).await;
+    assert_no_destroy_after("warm pvget", &client, &mut seen).await;
 }
 
 /// `pvget_many`'s warm GET: the first call caches the op, the second sends
@@ -341,7 +367,7 @@ async fn a_pvget_many_warm_get_on_a_destroyed_channel_sends_no_destroy() {
             assert!(got[0].is_ok(), "pvget_many #1: {:?}", got[0]);
         }
     }
-    assert_no_destroy_after("pvget_many", &mut seen).await;
+    assert_no_destroy_after("pvget_many", &client, &mut seen).await;
 }
 
 /// The bytes the client counted against channel `name` since its last report.
@@ -382,20 +408,27 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
 
     pvget(2).await;
     let counted = chan_tx(&client, "B25:PV");
-    let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
+    let first = tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .ok()
+        .flatten();
+    let Some(first @ Seen::Exec { ioid: warm, .. }) = first else {
+        panic!("the second pvget sent no warm GET first: {first:?}");
+    };
+    let mut frames = vec![first];
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
+        if matches!(ev, Seen::Destroy { ioid, .. } if ioid == warm) {
+            break;
+        }
     }
-    let Some(&Seen::Exec { ioid: warm, .. }) = frames.first() else {
-        panic!("the second pvget sent no warm GET first: {frames:?}");
-    };
     assert!(
-        frames
-            .iter()
-            .any(|f| matches!(f, Seen::Destroy { ioid, .. } if *ioid == warm)),
+        matches!(frames.last(), Some(Seen::Destroy { ioid, .. }) if *ioid == warm),
         "the refused warm GET's op was not destroyed: {frames:?}"
     );
+    // The server recorded every GET of the second pvget before answering it.
+    frames.extend(std::iter::from_fn(|| seen.try_recv().ok()));
     let sent: usize = frames
         .iter()
         .map(|f| match f {
@@ -427,11 +460,11 @@ async fn cache_op(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedRece
     ioid.expect("the caching pvget sent no INIT")
 }
 
-/// Asserts that, within [`WINDOW`], the client sent DESTROY_REQUEST for
+/// Asserts that, within [`FACT_BUDGET`], the client sent DESTROY_REQUEST for
 /// the cached op `ioid`.
 async fn assert_destroyed(entry: &str, ioid: u32, seen: &mut mpsc::UnboundedReceiver<Seen>) {
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + WINDOW;
+    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if matches!(ev, Seen::Destroy { ioid: i, .. } if i == ioid) {

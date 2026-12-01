@@ -41,12 +41,11 @@ use epics_pva_rs::proto::{
 };
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
 const REFUSAL: &str = "B33: PUT INIT refused";
-/// How long the server waits for a DESTROY after the client has the error.
-const DESTROY_WINDOW: Duration = Duration::from_secs(2);
 
 /// What the client sent after the handshake, in arrival order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,39 +190,31 @@ where
         other => panic!("{entry}: expected RemoteError({REFUSAL:?}), got {other:?}"),
     }
 
-    let init = match seen.recv().await {
-        Some(Seen::PutInit { sid, ioid }) => (sid, ioid),
-        other => panic!("{entry}: expected the PUT INIT first, got {other:?}"),
+    let first = tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .ok()
+        .flatten();
+    let Some(Seen::PutInit { sid, ioid }) = first else {
+        panic!("{entry}: expected the PUT INIT first, got {first:?}");
     };
 
-    let mut after = Vec::new();
-    let deadline = tokio::time::Instant::now() + DESTROY_WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        after.push(ev);
-        if ev
-            == (Seen::Destroy {
-                sid: init.0,
-                ioid: init.1,
-            })
-        {
-            break;
-        }
-    }
-    assert!(
-        after.contains(&Seen::Destroy {
-            sid: init.0,
-            ioid: init.1
-        }),
-        "{entry}: no DESTROY_REQUEST(sid={}, ioid={:#x}) within {DESTROY_WINDOW:?} of \
-         the INIT error; pvxs sends one (clientget.cpp:529 -> :592 -> :339). \
-         Frames seen after the INIT: {after:?}",
-        init.0,
-        init.1,
-    );
-    assert!(
-        !after.iter().any(|e| matches!(e, Seen::PutOther { .. })),
-        "{entry}: the client went on with a refused PUT: {after:?}"
-    );
+    // The op's frames reach the server in send order, so a PUT step sent
+    // after the refused INIT lands ahead of the op's DESTROY.
+    fact_budget::barrier::until_async(
+        &format!(
+            "{entry}: a refused INIT ends the op with DESTROY_REQUEST(sid={sid}, \
+             ioid={ioid:#x}) (clientget.cpp:529 -> :592 -> :339) and no further PUT step"
+        ),
+        |e| matches!(e, Seen::PutOther { .. }),
+        |e| *e == Seen::Destroy { sid, ioid },
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
     drop(client);
 }
 

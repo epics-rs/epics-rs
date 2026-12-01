@@ -39,12 +39,11 @@ use epics_pva_rs::proto::{
     Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+use fact_budget::FACT_BUDGET;
 
 const ORDER: epics_pva_rs::proto::ByteOrder = epics_pva_rs::proto::ByteOrder::Little;
 const SID: u32 = 42;
 const REFUSAL: &str = "B34: PUT readback refused";
-/// How long the server keeps recording after the client has its result.
-const WINDOW: Duration = Duration::from_secs(2);
 
 /// What the client sent after the handshake, in arrival order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,36 +176,38 @@ fn client(addr: std::net::SocketAddr) -> PvaClient {
         .build()
 }
 
-/// Everything the server recorded, up to its DESTROY for the PUT's ioid or
-/// the end of [`WINDOW`], and that ioid.
-async fn drain(seen: &mut mpsc::UnboundedReceiver<Seen>) -> (u32, Vec<Seen>) {
-    let mut frames = Vec::new();
-    let mut ioid = None;
-    let deadline = tokio::time::Instant::now() + WINDOW;
-    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
-        frames.push(ev);
-        match ev {
-            Seen::PutInit { ioid: i } => ioid = Some(i),
-            Seen::Destroy { ioid: i, .. } if Some(i) == ioid => break,
-            _ => {}
-        }
-    }
-    let ioid = ioid.unwrap_or_else(|| panic!("the server saw no PUT INIT: {frames:?}"));
-    (ioid, frames)
-}
-
 /// Asserts the wire side of `clientget.cpp:529`: the refused readback was
 /// the last op frame, and the op was destroyed.
-fn assert_destroyed_without_exec(entry: &str, ioid: u32, frames: &[Seen]) {
-    assert!(
-        !frames.contains(&Seen::PutExec { ioid }),
-        "{entry}: the client sent the PUT EXEC after a refused readback; pvxs \
-         reaches BuildPut only on success (clientget.cpp:557-563). Frames: {frames:?}"
-    );
-    assert!(
-        frames.contains(&Seen::Destroy { sid: SID, ioid }),
-        "{entry}: no DESTROY_REQUEST(ioid={ioid:#x}) within {WINDOW:?} of the refused \
-         readback (clientget.cpp:529 -> :592 -> :339). Frames: {frames:?}"
+async fn assert_destroyed_without_exec(entry: &str, seen: &mut mpsc::UnboundedReceiver<Seen>) {
+    let first = tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .ok()
+        .flatten();
+    let Some(Seen::PutInit { ioid }) = first else {
+        panic!("{entry}: the server saw no PUT INIT: {first:?}");
+    };
+    // The op's frames reach the server in send order, so a PUT EXEC sent
+    // after the refused readback lands ahead of the op's DESTROY.
+    let frames = fact_budget::barrier::until_async(
+        &format!(
+            "{entry}: a refused readback ends the op with DESTROY_REQUEST(ioid={ioid:#x}) \
+             (clientget.cpp:529 -> :592 -> :339) and no PUT EXEC, which pvxs reaches only \
+             on success (:557-563)"
+        ),
+        |f| *f == Seen::PutExec { ioid },
+        |f| matches!(f, Seen::Destroy { ioid: i, .. } if *i == ioid),
+        async |remaining| {
+            tokio::time::timeout(remaining, seen.recv())
+                .await
+                .ok()
+                .flatten()
+        },
+    )
+    .await;
+    assert_eq!(
+        frames.last(),
+        Some(&Seen::Destroy { sid: SID, ioid }),
+        "{entry}: the DESTROY_REQUEST named the wrong channel. Frames: {frames:?}"
     );
 }
 
@@ -232,7 +233,6 @@ async fn pvput_build_readback_error_fails_the_put() {
     )
     .await
     .expect("pvput_build: the PUT timed out");
-    let (ioid, frames) = drain(&mut seen).await;
 
     match &got {
         Err(PvaError::RemoteError(s)) => {
@@ -240,7 +240,7 @@ async fn pvput_build_readback_error_fails_the_put() {
         }
         other => panic!(
             "pvput_build: expected RemoteError({REFUSAL:?}) from the refused readback, \
-             got {other:?} (builder ran: {}). Frames: {frames:?}",
+             got {other:?} (builder ran: {})",
             built.load(Ordering::SeqCst)
         ),
     }
@@ -248,7 +248,7 @@ async fn pvput_build_readback_error_fails_the_put() {
         !built.load(Ordering::SeqCst),
         "pvput_build: the builder ran on a refused readback"
     );
-    assert_destroyed_without_exec("pvput_build", ioid, &frames);
+    assert_destroyed_without_exec("pvput_build", &mut seen).await;
 }
 
 /// `op_put_begin`: the two-phase PUT asked to fetch the present value.
@@ -275,6 +275,5 @@ async fn pvput_begin_readback_error_fails_the_begin() {
         ),
         Err(e) => panic!("pvput_begin: expected RemoteError({REFUSAL:?}), got {e:?}"),
     }
-    let (ioid, frames) = drain(&mut seen).await;
-    assert_destroyed_without_exec("pvput_begin", ioid, &frames);
+    assert_destroyed_without_exec("pvput_begin", &mut seen).await;
 }

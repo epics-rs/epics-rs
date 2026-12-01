@@ -28,9 +28,9 @@ use super::resolver::CaLinkResolver;
 /// `pdbRecordType->link_ind[j]` — every link field of the record type, with
 /// no `dbfType` filter — and prints each one whose `plink->type` is
 /// `CA_LINK` (`dbCaTest.c:88-136`). An `FLNK="OTHER.PROC CA"` is such a
-/// link (`dbLink.c:118-136` reaches `dbCaAddLink` for `DBF_FWDLINK` too), so
-/// hiding it here would under-report exactly the links `dbcar` exists to
-/// show.
+/// link (`dbInitLink` reaches `dbCaAddLink` for `DBF_FWDLINK` too,
+/// `dbLink.c:118-142`), so hiding it here would under-report exactly the
+/// links `dbcar` exists to show.
 pub fn db_dbcaxr_command(resolver: CaLinkResolver) -> CommandDef {
     CommandDef::new(
         "dbcaxr",

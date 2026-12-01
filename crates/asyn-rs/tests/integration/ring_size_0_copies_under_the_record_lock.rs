@@ -11,9 +11,9 @@
 //! fires the callback and puts on this thread, then lets the band go.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::register_port;
 use asyn_rs::interfaces::InterfaceType;
@@ -24,6 +24,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime_unclaimed;
+use asyn_rs::trace::{TraceFile, TraceMask};
 use epics_base_rs::runtime::task::CallbackPriority;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
@@ -304,6 +305,16 @@ async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
         }"#,
     )
     .await;
+    // The callback prints its IO_DEVICE line before its copy takes the hold.
+    let dir = tempfile::tempdir().expect("trace dir");
+    let path = dir.path().join("trace.log");
+    let file = Arc::new(Mutex::new(std::fs::File::create(&path).unwrap()));
+    handle
+        .trace()
+        .set_trace_file(Some("rs0Leave"), TraceFile::File(file));
+    handle
+        .trace()
+        .set_trace_mask(Some("rs0Leave"), TraceMask::IO_DEVICE);
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let scan = EpicsValue::String("Passive".into());
@@ -315,9 +326,14 @@ async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
                 InterfaceType::Octet,
             )
         });
-        // Long enough for the copy to reach the hold; shorter only lets the
-        // test pass without one in progress.
-        std::thread::sleep(Duration::from_millis(300));
+        let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+        while !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("interruptCallback")
+        {
+            assert!(Instant::now() < deadline, "the callback never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         db.put_record_field_from_ca_already_locked(held, scan)
             .expect("put accepted");
         let _ = done.send("put returned");

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alloc_count::named::{self, Name};
 use asyn_rs::error::{AsynError, AsynStatus};
@@ -86,7 +86,7 @@ async fn cycle(db: &PvDatabase, case: &Case, n: usize) {
     db.put_record_field_from_ca_no_notify("SI", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
     while case.reads.load(Ordering::SeqCst) < n
         || db.get_record("SI").unwrap().read().is_processing()
     {

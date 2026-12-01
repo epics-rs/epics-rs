@@ -19,7 +19,7 @@ use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unc
 use asyn_rs::user::AsynUser;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 struct Device {
     base: PortDriverBase,
@@ -79,6 +79,14 @@ fn val(db: &PvDatabase, name: &str) -> Option<EpicsValue> {
     db.get_record(name).unwrap().read().record.get_field("VAL")
 }
 
+#[derive(Debug)]
+enum Seen {
+    /// The driver took a write.
+    Write,
+    /// A record's callback pass posted VAL; `left` records have not yet.
+    Posted { left: usize },
+}
+
 #[epics_base_rs::epics_test]
 async fn an_array_output_takes_its_driver_callback_without_writing() {
     let writes = Arc::new(AtomicUsize::new(0));
@@ -94,6 +102,16 @@ async fn an_array_output_takes_its_driver_callback_without_writing() {
     db.ioc_init().await;
     db.scan_control().run();
 
+    let mut posts: Vec<_> = NAMES
+        .iter()
+        .map(|&name| {
+            db.get_record(name)
+                .unwrap()
+                .write()
+                .add_subscriber("VAL", 1, DbFieldType::Long, 0x07)
+                .expect("VAL is subscribable")
+        })
+        .collect();
     runtime.port_handle().interrupts().notify(InterruptValue {
         reason: 0,
         addr: 0,
@@ -109,10 +127,29 @@ async fn an_array_output_takes_its_driver_callback_without_writing() {
         }
         assert_eq!(val(&db, name), want, "{name} takes the callback value");
     }
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        writes.load(Ordering::SeqCst),
-        0,
-        "no callback value goes back to the driver"
-    );
+    // MPST Always: each record's callback pass posts VAL after its dset
+    // call, which on a port that cannot block writes inside the pass.
+    fact_budget::barrier::until_async(
+        "no callback value goes back to the driver",
+        |s| matches!(s, Seen::Write),
+        |s| matches!(s, Seen::Posted { left: 0 }),
+        async |remaining| {
+            let deadline = Instant::now() + remaining;
+            loop {
+                let posted = posts.iter_mut().position(|r| r.try_recv().is_ok());
+                if writes.load(Ordering::SeqCst) > 0 {
+                    return Some(Seen::Write);
+                }
+                if let Some(at) = posted {
+                    posts.swap_remove(at);
+                    return Some(Seen::Posted { left: posts.len() });
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+            }
+        },
+    )
+    .await;
 }

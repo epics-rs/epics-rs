@@ -1389,6 +1389,11 @@ mod tests {
     fn a_user_of_a_missing_port_prints_on_the_global_trace() {
         use crate::trace::TraceFile;
 
+        // The global trace is every portless print's sink in the process,
+        // and the file must end with this test's line.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let path = std::env::temp_dir().join(format!("syncio-global-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         let trace = PortServices::global().trace().clone();

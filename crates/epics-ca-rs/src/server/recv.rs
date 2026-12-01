@@ -156,14 +156,14 @@ pub(crate) struct GateError {
 }
 
 impl GateError {
-    /// C `bad_tcp_cmd_action` (`camessage.c:342-357`): `ECA_INTERNAL` with
+    /// C `bad_tcp_cmd_action` (`camessage.c:337-352`): `ECA_INTERNAL` with
     /// the same text as diagnostic and `log_header` context, and `RSRV_ERROR`.
     pub(crate) fn bad_tcp_command(hdr: CaHeader) -> Self {
         GateError {
             hdr,
             status: ECA_INTERNAL,
             diagnostic: BAD_TCP_COMMAND_DIAGNOSTIC.to_string(),
-            // `bad_tcp_cmd_action` passes 0 (`camessage.c:346`).
+            // `bad_tcp_cmd_action` passes 0 (`camessage.c:341`).
             context: BAD_TCP_COMMAND_DIAGNOSTIC,
             mnum: 0,
         }

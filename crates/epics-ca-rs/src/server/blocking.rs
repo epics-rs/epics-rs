@@ -5071,7 +5071,7 @@ mod tests {
 
     /// A body with no NUL, short or empty, is RSRV_ERROR:
     /// `epicsStrnLen(pPayload, m_postsize) >= m_postsize`
-    /// (camessage.c:761-766), and the record keeps its value.
+    /// (camessage.c:761-766 @8f5015b66), and the record keeps its value.
     #[test]
     fn write_scalar_string_without_nul_drops_the_circuit() {
         for body in [&b"AAAAAAAA"[..], b""] {
@@ -5081,9 +5081,9 @@ mod tests {
         }
     }
 
-    /// epics-base PR #944 (camessage.c:764, :1696): a scalar DBR_STRING put
-    /// must hold a NUL within `m_postsize`, at any length, or it is
-    /// RSRV_ERROR with no reply and no put. softIoc 8f5015b66 drops the
+    /// epics-base PR #944 (camessage.c:764, :1696 @8f5015b66): a scalar
+    /// DBR_STRING put must hold a NUL within `m_postsize`, at any length, or
+    /// it is RSRV_ERROR with no reply and no put. softIoc 8f5015b66 drops the
     /// circuit for each body below on both opcodes and keeps the old value.
     #[test]
     fn a_scalar_string_put_without_a_nul_drops_the_circuit() {
@@ -5331,7 +5331,7 @@ mod tests {
 
     /// C `event_add_action` installs a read-denied monitor disabled, and
     /// `read_reply` answers its initial update with `no_read_access_event`
-    /// (`camessage.c:516-535`): status ECA_NORDACCESS in `m_cid`, no value.
+    /// (`camessage.c:529-535`): status ECA_NORDACCESS in `m_cid`, no value.
     #[test]
     fn a_read_denied_monitor_starts_with_nordaccess() {
         const ACF: &str =
@@ -5368,7 +5368,7 @@ mod tests {
     /// An ACF reload under a live channel moves both what the server enforces
     /// and the `CA_PROTO_ACCESS_RIGHTS` its client holds: rsrv's
     /// `casAccessRightsCB` and the event task's `rsrv_extra_labor`
-    /// (`camessage.c:1070-1138`, `:1502-1508`).
+    /// (`camessage.c:1039-1107`, `:1471-1477`).
     #[test]
     fn an_acf_reload_moves_a_live_channels_rights() {
         use crate::protocol::{CA_PROTO_ACCESS_RIGHTS, ECA_NORMAL, ECA_NOWTACCESS};
@@ -5892,7 +5892,7 @@ mod tests {
 
     /// A compound buffer type on a WRITE_NOTIFY is a **failed put**, not a
     /// protocol violation. C `write_notify_action` lets every type at or below
-    /// `LAST_BUFFER_TYPE` past `INVALID_DB_REQ` (`camessage.c:1678`) and only
+    /// `LAST_BUFFER_TYPE` past its type check (`camessage.c:1647-1651`) and only
     /// `db_put_process` then fails it (`mapOldType` returns -1 for compound
     /// types), so the client gets ECA_PUTFAIL (`camessage.c:1386-1388`) on a
     /// circuit that stays up.
@@ -6055,7 +6055,7 @@ mod tests {
     /// C arms the put-log bracket before it can know whether the put will
     /// succeed: `asTrapWriteWithData` runs unconditionally ahead of
     /// `dbChannel_put` (`camessage.c:768-773`) and ahead of `dbProcessNotify`
-    /// (`:1795-1802`), with the matching `asTrapWriteAfter` right behind. So a
+    /// (`:1745-1752`), with the matching `asTrapWriteAfter` right behind. So a
     /// put-log listener sees even the buffer types `dbChannel_put` refuses —
     /// which is the whole point of a put-log: the attempt is the record, not
     /// the outcome.
@@ -6246,7 +6246,7 @@ mod tests {
     /// A put callback waiting on its channel's previous one is postponed with
     /// the client lock released, so a PV destroy that wakes the event thread
     /// meanwhile cannot stall the completion that ends the wait: C waits for
-    /// `blockSem` outside `putNotifyLock` (camessage.c:1711-1712).
+    /// `blockSem` outside `putNotifyLock` (camessage.c:1667-1668).
     #[test]
     fn a_pv_destroy_does_not_stall_a_put_callback_its_successor_waits_on() {
         use crate::protocol::ECA_NORMAL;
@@ -6688,7 +6688,7 @@ mod tests {
         accept.join().unwrap().unwrap();
     }
 
-    /// C `clear_channel_reply` (`rsrv/camessage.c:1890-1903`) drains the
+    /// C `clear_channel_reply` (`rsrv/camessage.c:1891-1904`) drains the
     /// channel's `eventq` and calls `db_cancel_event` on every subscription
     /// before it sends the delete-confirmed echo, so a cleared channel stops
     /// producing monitor updates. This driver keeps its subscriptions in its
@@ -6735,7 +6735,7 @@ mod tests {
             pv.subscriber_count(),
             0,
             "CLEAR_CHANNEL must cancel the channel's monitors (C `db_cancel_event` \
-             per pevext, `camessage.c:1899`)"
+             per pevext, `camessage.c:1901`)"
         );
 
         // And no update may reach the wire for the cleared channel.

@@ -513,7 +513,7 @@ struct PutNotifyCompletion {
     /// token dies — which is AFTER the circuit's event consumer has staged the
     /// reply it owns, the token riding with the frame as its hold. C
     /// signals `client->blockSem` from the tail of `write_notify_reply`
-    /// (`camessage.c:1460`), once every queued reply is committed, for exactly
+    /// (`camessage.c:1429`), once every queued reply is committed, for exactly
     /// that reason: a successor woken at claim time can put its own reply on
     /// the socket ahead of the predecessor's.
     settled: std::sync::Mutex<Option<tokio::sync::watch::Sender<()>>>,
@@ -646,7 +646,7 @@ impl PutNotifyWait {
 /// for. Each wait is returned as one of these instead and taken by the driver
 /// with the client let go — pcas lets `casClientMutex` go with the request
 /// held (casStrmClient.cc:115-125), and C rsrv lets `putNotifyLock` go before
-/// its `blockSem` wait (camessage.c:1711-1712).
+/// its `blockSem` wait (camessage.c:1667-1668).
 pub(crate) enum Blocked {
     /// The PV ended no IO yet (pcas `S_casApp_postponeAsyncIO`). The request
     /// runs again from the top, gates included, as pcas re-processes it
@@ -693,7 +693,7 @@ impl Blocked {
 /// clamp, write access, size — on arrival. Only that function makes one, so a
 /// put callback resumed from its channel's put-callback wait through
 /// [`write_admitted`] meets none of them again: C `write_notify_action` runs
-/// `rsrvCheckPut` once, before its `blockSem` wait (camessage.c:1687, :1712),
+/// `rsrvCheckPut` once, before its `blockSem` wait (camessage.c:1653, :1668),
 /// and an access change during the wait does not refuse it.
 pub(crate) struct AdmittedPut {
     grant: crate::server::access_token::WriteGranted,
@@ -753,7 +753,7 @@ impl PutNotifySlot {
     }
 
     /// C `db_flush_extra_labor_event` for a channel being cleared
-    /// (`camessage.c:1960`): the wait for a reply its put-callback was
+    /// (`camessage.c:1906`): the wait for a reply its put-callback was
     /// answered with that the circuit's event consumer has not staged yet,
     /// which the CLEAR_CHANNEL reply must not overtake. `None` once it is
     /// staged, or while the put-callback is unanswered: C's flush waits only
@@ -828,7 +828,7 @@ impl PutNotifySlot {
             return Ok(None);
         };
         // C logs the saved `msg`, copied after the count clamp
-        // (`camessage.c:1775`), before the frame (`:1742-1745`).
+        // (`camessage.c:1731`), before the frame (`:1698-1701`).
         let mut msg = reg.reply.req_hdr;
         if msg.extended_count.is_some() {
             msg.extended_count = Some(reg.reply.write_count);
@@ -965,11 +965,11 @@ struct ChannelEntry {
     final_element_count: u32,
     /// The field's own element count, C `paddr->no_elements`: what an
     /// autosize request reads, whatever the filters make of the log
-    /// (`camessage.c:512-514`).
+    /// (`camessage.c:507-509`).
     field_element_count: u32,
     /// The subscriptions installed on this channel, and their one owner on
     /// either driver — C `pciu->eventq`, the per-channel `event_ext` list
-    /// `clear_channel_reply` drains (`camessage.c:1945-1958`). In install
+    /// `clear_channel_reply` drains (`camessage.c:1891-1904`). In install
     /// order: a sub_id may be installed twice and EVENT_CANCEL takes the first.
     subscriptions: Vec<ChannelMonitor>,
     /// The deferred writes made on this channel, C `pciu->pPutNotify`: taking
@@ -1027,7 +1027,7 @@ impl Drop for ProducerRow {
 
 impl ChannelEntry {
     /// Cancel every subscription on this channel, as C walks `pciu->eventq`
-    /// (`clear_channel_reply`, `camessage.c:1945-1958`; `destroyAllChannels`,
+    /// (`clear_channel_reply`, `camessage.c:1891-1904`; `destroyAllChannels`,
     /// `caservertask.c:1163-1179`).
     fn cancel_subscriptions(
         &mut self,
@@ -1366,7 +1366,7 @@ impl ChannelRights {
     }
 
     /// C `asCheckGet`, which `read_reply` calls per event
-    /// (`camessage.c:498`).
+    /// (`camessage.c:493`).
     pub(crate) fn can_read(&self) -> bool {
         matches!(self.level().0, AccessLevel::Read | AccessLevel::ReadWrite)
     }
@@ -1660,7 +1660,7 @@ impl ClientState {
         }
     }
 
-    /// C `claim_ciu_action` (`camessage.c:1027-1042`): one process-wide
+    /// C `claim_ciu_action` (`camessage.c:997-1011`): one process-wide
     /// `bucketID++` from 0, skipping an id still in use — here also one this
     /// circuit retired, which a request in flight can still name.
     fn alloc_sid(&self) -> u32 {
@@ -1675,7 +1675,7 @@ impl ClientState {
 
     /// The type-state-wrapped access token for a SID, which every op
     /// handler checks through: [`ChannelRights::access`] for its channel
-    /// (`camessage.c:2608-2617`). A SID with no channel is denied.
+    /// (`camessage.c:2540-2551`). A SID with no channel is denied.
     fn current_access(&self, sid: u32) -> crate::server::access_token::CaAccessChecked {
         use crate::server::access_token::CaAccessChecked;
         let Some(entry) = self.channels.get(&sid) else {
@@ -3051,7 +3051,7 @@ where
 /// The single owner of "this channel is gone".
 ///
 /// Index cleanup (channel table, access token, trap mask),
-/// pending put-callback free (C `rsrvFreePutNotify`, `camessage.c:1943`)
+/// pending put-callback free (C `rsrvFreePutNotify`, `camessage.c:1889`)
 /// and subscription cancel all live here, so the two events that retire a
 /// channel — the client asking with `CA_PROTO_CLEAR_CHANNEL`, and the
 /// database destroying what the channel serves — cannot drift apart by one
@@ -3078,7 +3078,7 @@ fn destroy_channel(
     }
 
     // C `clear_channel_reply` frees the put-callback first
-    // (`rsrvFreePutNotify`, `camessage.c:1943`): a busy record is cancelled
+    // (`rsrvFreePutNotify`, `camessage.c:1889`): a busy record is cancelled
     // and handed to the client queued on it, and the cleared ioid is never
     // answered. The free is out of line, and a channel seldom has a write.
     if !entry.writes.is_empty() {
@@ -3089,7 +3089,7 @@ fn destroy_channel(
 
     // Before the caller queues CLEAR_CHANNEL's delete-confirmed echo (or
     // SERVER_DISCONN), as C `clear_channel_reply` calls `db_cancel_event` for
-    // every pevext on the channel before SEND_LOCK (`camessage.c:1945-1958`).
+    // every pevext on the channel before SEND_LOCK (`camessage.c:1891-1904`).
     entry.cancel_subscriptions(peer, conn_events);
     Some(entry)
 }
@@ -3290,7 +3290,7 @@ pub(crate) fn on_read(
         Some(e) => e,
         None => {
             // C `read_action` (camessage.c:608-611) and
-            // `read_notify_action` (707-711) bad-SID:
+            // `read_notify_action` (700-703) bad-SID:
             // `if (!pciu) { logBadId; return RSRV_ERROR; }`.
             // `logBadId` (camessage.c:307-320) is NOT log-only —
             // it calls `send_err(ECA_INTERNAL, "Bad Resource ID
@@ -3356,7 +3356,7 @@ pub(crate) fn on_read(
 
     // C `read_action` and `read_reply` frame the header from the
     // request before the access check and the get
-    // (`camessage.c:629-638`, `:510-528`); a READ_NOTIFY autosize
+    // (`camessage.c:622-631`, `:510-528`); a READ_NOTIFY autosize
     // stands for every element of the field.
     let item_count = match requested_count {
         0 if is_notify => entry.field_element_count,
@@ -3496,7 +3496,7 @@ pub(crate) async fn dispatch_message(
 ) -> CaResult<Dispatched> {
     // The "client version too old" (ECA_DEFUNCT) gate is not here: it is
     // `RecvAccumulator::next_message`'s, shared with the blocking driver.
-    // C runs it at `camessage.c:2427` — before the alignment test at 2520 —
+    // C runs it at `camessage.c:2427` — before the alignment test at 2452 —
     // and it needs the receive buffer's drain bookkeeping
     // (`client->recvBytesToDrain`) to swallow the rest of the rejected
     // message. Running it here would put it after alignment, giving a
@@ -3732,7 +3732,7 @@ pub(crate) async fn dispatch_message(
         }
 
         CA_PROTO_CREATE_CHAN => {
-            // C `claim_ciu_action` (camessage.c:1235-1239): logged, circuit kept.
+            // C `claim_ciu_action` (camessage.c:1204-1208): logged, circuit kept.
             if hdr.actual_postsize() <= 1 {
                 log_request(state, hdr, crate::server::udp::EMPTY_PV_NAME);
                 return Ok(Dispatched::Done);
@@ -3778,7 +3778,7 @@ pub(crate) async fn dispatch_message(
                 .unwrap_or(scan_end);
             let client_cid = hdr.cid;
             let pv_name = &payload[..end];
-            // C `claim_ciu_action` (`camessage.c:1242-1251`): a channel
+            // C `claim_ciu_action` (`camessage.c:1211-1220`): a channel
             // `dbChannel_create` refuses is CREATE_CH_FAIL, and the sid is
             // claimed only after it succeeds (`casCreateChannel`).
             let created = epics_base_rs::server::database::channel_io::channel_create(
@@ -3819,7 +3819,7 @@ pub(crate) async fn dispatch_message(
             // DoS guard: refuse new channels once an opt-in per-client
             // cap is hit, where C's `casCreateChannel` fails: after
             // `dbChannel_create`, with `RECORD_NAME(dbch)`
-            // (`camessage.c:1264`). Default-unbounded (`None`) — C
+            // (`camessage.c:1233`). Default-unbounded (`None`) — C
             // `claim_ciu_action` imposes no per-client channel count
             // limit (see `ServerCaps`). When no cap is configured the
             // whole block is inert, so a legitimate large-fan-out client
@@ -3844,12 +3844,12 @@ pub(crate) async fn dispatch_message(
                 if state.channels.len() >= cap {
                     metrics::counter!("ca_server_channel_limit_rejects_total").increment(1);
                     log_request(state, hdr, "no memory to create new channel");
-                    // C parity: `claim_ciu_action` (rsrv/camessage.c:1256-1271)
+                    // C parity: `claim_ciu_action` (rsrv/camessage.c:1225-1240)
                     // routes channel-allocation failure through
                     // `send_err(mp, ECA_ALLOCMEM, …)`, NOT
                     // CREATE_CH_FAIL. CREATE_CH_FAIL is reserved for the
                     // `dbChannel_create` (PV/field not found) branch
-                    // (camessage.c:1242-1251). libca
+                    // (camessage.c:1211-1220). libca
                     // `exceptionRespAction` surfaces the ECA_ALLOCMEM
                     // status to the user-level callback so the client
                     // knows "server out of resources" vs CREATE_CH_FAIL's
@@ -3867,7 +3867,7 @@ pub(crate) async fn dispatch_message(
                         target.rsrv_record_name(),
                         state.client_minor_version(),
                     )?;
-                    // C `claim_ciu_action` (camessage.c:1256-1271): when
+                    // C `claim_ciu_action` (camessage.c:1225-1240): when
                     // the server's channel-allocation pool is exhausted,
                     // send_err(ECA_ALLOCMEM) is followed by RSRV_ERROR
                     // which tears the connection down. The Rust per-
@@ -4026,7 +4026,7 @@ pub(crate) async fn dispatch_message(
                 &[],
                 state.client_minor_version(),
             ) else {
-                // `read_sync_reply` (`camessage.c:2111-2116`).
+                // `read_sync_reply` (`camessage.c:2057-2062`).
                 return Err(epics_base_rs::error::CaError::Protocol(format!(
                     "READ_SYNC count {} needs an extended header (C read_sync_reply RSRV_ERROR)",
                     hdr.actual_count()
@@ -4056,7 +4056,7 @@ pub(crate) async fn dispatch_message(
             //
             // A pre-V49 client's 16-bit count of 0xffff needs the extended
             // form it cannot parse; C sends nothing and keeps the circuit
-            // (`camessage.c:416-424`).
+            // (`camessage.c:411-419`).
             if let Ok(frame) = copy_in_header(
                 CA_PROTO_ECHO,
                 hdr.data_type,
@@ -4085,7 +4085,7 @@ pub(crate) async fn dispatch_message(
                     hdr.actual_count()
                 )));
             }
-            // C `search_reply_tcp` (rsrv/camessage.c:2297-2301) rejects
+            // C `search_reply_tcp` (rsrv/camessage.c:2246-2250) rejects
             // SEARCH whose `m_postsize <= 1` with `log_header` and returns
             // RSRV_OK, so an empty-name SEARCH burst cannot drive
             // `db.has_name("")` per frame nor a NOT_FOUND reply.
@@ -4162,7 +4162,7 @@ pub(crate) async fn dispatch_message(
                     state.client_minor_version(),
                 ) {
                     Ok(frame) => writer.push(frame),
-                    // `camessage.c:2133-2139`, `__FILE__`/`__LINE__` as softIoc
+                    // `camessage.c:2079-2085`, `__FILE__`/`__LINE__` as softIoc
                     // prints them; the circuit stays.
                     Err(ExtendedHeaderUnsupported) => epics_base_rs::runtime::log::errlog_printf(
                         "../rsrv/camessage.c at 2138: should always get sufficient space for \
@@ -4208,7 +4208,7 @@ pub(crate) async fn dispatch_message(
                     &[],
                     state.client_minor_version(),
                 ) else {
-                    // `clear_channel_reply` (`camessage.c:1966-1971`); the
+                    // `clear_channel_reply` (`camessage.c:1912-1917`); the
                     // teardown takes the rest of the circuit's channels.
                     return Err(epics_base_rs::error::CaError::Protocol(format!(
                         "CLEAR_CHANNEL count {} needs an extended header (C clear_channel_reply \
@@ -4218,7 +4218,7 @@ pub(crate) async fn dispatch_message(
                 };
                 // C frees the put-callback, flushes the event task's extra
                 // labor and only then commits this, on the receive thread
-                // (`camessage.c:1943`, `:1960`, `:1965`): a WRITE_NOTIFY
+                // (`camessage.c:1889`, `:1906`, `:1911`): a WRITE_NOTIFY
                 // answered first goes out first, and nothing read after the
                 // CLEAR_CHANNEL is answered ahead of it.
                 if let Some(wait) = entry.put_notify_slot.flush() {
@@ -4437,7 +4437,7 @@ enum AcceptedWriteType {
 }
 
 /// The text of the error a write the access check refused carries: rsrv's
-/// record name (camessage.c:771-781), pcas's fixed string
+/// record name (camessage.c:741-750), pcas's fixed string
 /// (casStrmClient.cc:1067-1077).
 fn write_denied_text(target: &ChannelTarget) -> &[u8] {
     match target {
@@ -4523,7 +4523,7 @@ impl AcceptedWriteType {
 ///
 /// Both variants are *put results*, reached only after the trap-write bracket
 /// is armed: C runs `asTrapWriteWithData` before `dbChannel_put` /
-/// `dbProcessNotify` unconditionally (`rsrv/camessage.c:768-773`, `:1795-1802`), so
+/// `dbProcessNotify` unconditionally (`rsrv/camessage.c:768-773`, `:1745-1752`), so
 /// a put-log listener sees the attempt whether or not the buffer type has a
 /// put arm. Deciding refusal *here* rather than at the type gate is what keeps
 /// that bracket around it.
@@ -4875,8 +4875,9 @@ pub(crate) async fn serve_write_head(
     // the port dropped the circuit where C accepts the put.
     //
     // Scalar DBR_STRING is checked for a NUL within the received bytes
-    // instead (camessage.c:761-766, :1696-1701): libca frames it as
-    // `CA_MESSAGE_ALIGN(strlen + 1)` (comQueSend.cpp:332-341), not 40 bytes.
+    // instead (camessage.c:761-766, :1696-1701 @8f5015b66): libca frames it
+    // as `CA_MESSAGE_ALIGN(strlen + 1)` (comQueSend.cpp:332-341), not 40
+    // bytes.
     let size_check = || -> CaResult<()> {
         if hdr.data_type == epics_base_rs::types::DBR_STRING && write_count == 1 {
             if payload.contains(&0) {
@@ -5057,7 +5058,7 @@ async fn write_admitted(
                     Err(e) => PutStatus::of_failure(e),
                 };
                 // C runs an ACKT/ACKS put callback through `dbProcessNotify`
-                // like any other (`camessage.c:1802`), so it is busy and
+                // like any other (`camessage.c:1752`), so it is busy and
                 // answered from extra labor too.
                 let reply = WriteNotifyReply {
                     write_type: hdr.data_type,
@@ -5104,7 +5105,7 @@ async fn write_admitted(
     // same `entry` borrow. C keeps it as `pciu->pPutNotify`'s
     // `dbChannel` for exactly one purpose: `rsrvFreePutNotify` needs something
     // to hand `dbNotifyCancel` when the client dies still busy
-    // (`camessage.c:1630-1638`). See [`PendingWriteNotify`]'s `Drop`.
+    // (`camessage.c:1599-1607`). See [`PendingWriteNotify`]'s `Drop`.
     let notify_record = match &entry.target {
         ChannelTarget::SimplePv(_) => None,
         ChannelTarget::RecordField { record, .. } => Some(record.name().clone()),
@@ -5151,8 +5152,8 @@ async fn write_admitted(
     // This port carries both, so they are named by commit. One closure so
     // that drop rule cannot fork between the native and compound decoders.
     //
-    // A decode failure is C's `caNetConvert` failure (`camessage.c:788`,
-    // `:1788`), which logs where the size checks above stay silent. Neither
+    // A decode failure is C's `caNetConvert` failure (`camessage.c:757`,
+    // `:1738`), which logs where the size checks above stay silent. Neither
     // can run: `size_check` guarantees every length the decoders test, and
     // caNetConvert refuses only the types the type gate already dropped.
     let value_or_drop = |decoded: CaResult<EpicsValue>| -> CaResult<EpicsValue> {
@@ -5498,7 +5499,7 @@ async fn write_admitted(
 /// Everything the deferred WRITE_NOTIFY completion reply echoes: the framed
 /// type/count, the request ioid, and the request header. Not the minor: C
 /// frames the reply at the circuit's as it stands then (`write_notify_reply`,
-/// `camessage.c:1438`). One value so the shared completion tail and the
+/// `camessage.c:1407`). One value so the shared completion tail and the
 /// in-flight-slot install pass a single descriptor rather than four loose
 /// scalars. `Copy` so it can be captured by an `async move` completion task
 /// and still be read by the in-flight-slot install afterwards.
@@ -5569,7 +5570,7 @@ enum CompletionRoute {
     /// `event_task`'s extra labor, behind the monitor updates the put posted
     /// (`camessage.c:1342-1346`). The reply token rides with it and releases
     /// the channel's next put-callback once it is staged, as C signals
-    /// `blockSem` after `cas_commit_msg` (`camessage.c:1452-1460`).
+    /// `blockSem` after `cas_commit_msg` (`camessage.c:1421-1429`).
     Events,
     /// pcas, for a simple PV: `writeNotifyResponse` answers on the stream as
     /// the write ends (casStrmClient.cc:1213-1233).
@@ -5754,7 +5755,7 @@ fn register_put_notify(
 }
 
 /// [`register_put_notify`] for a put-callback answered as it is made: C sets
-/// `busy` for every one (`camessage.c:1772`) and clears it only once the
+/// `busy` for every one (`camessage.c:1729`) and clears it only once the
 /// reply is committed, so the channel's next put-callback waits for that
 /// reply as it would for a deferred one. The reply token, for the reply to
 /// carry; `None` for a simple PV, which registers nothing.
@@ -5885,7 +5886,7 @@ impl DeferredReply {
     }
 }
 
-/// C `rsrvFreePutNotify` (`rsrv/camessage.c:1630-1638`): a client torn down
+/// C `rsrvFreePutNotify` (`rsrv/camessage.c:1599-1607`): a client torn down
 /// with `pNotify->busy` still set has its put-callback cancelled, which frees
 /// every record the notify owns and hands each one to its restart-list head.
 ///
@@ -5927,7 +5928,7 @@ impl PendingWriteNotify {
     /// A WRITE_NOTIFY's reply is posted to `events` with the reply token as
     /// its hold, so the channel's next put-callback is released only once
     /// the circuit's event consumer has staged it: C signals `blockSem` after
-    /// `cas_commit_msg` (`camessage.c:1452-1460`). A plain WRITE's error goes
+    /// `cas_commit_msg` (`camessage.c:1421-1429`). A plain WRITE's error goes
     /// to `writer`.
     pub(crate) fn settle(
         &mut self,
@@ -5995,7 +5996,7 @@ impl DeferredWrite {
 
 /// A deferred write as its channel owns it, C `pciu->pPutNotify`. Taking it
 /// off the channel frees the write, whatever takes it: C `rsrvFreePutNotify`
-/// (`camessage.c:1621-1660`) cancels a busy notify, takes it off the
+/// (`camessage.c:1590-1629`) cancels a busy notify, takes it off the
 /// completion queue, then closes its put-log bracket.
 pub(crate) struct ChannelWrite(DeferredWrite);
 
@@ -6086,7 +6087,7 @@ pub(crate) enum SubscriptionOutcome {
 }
 
 /// Validate and install a CA subscription on its channel (C
-/// `event_add_action`, `rsrv/camessage.c:1812-1920`): the caps / dedup /
+/// `event_add_action`, `rsrv/camessage.c:1762-1866`): the caps / dedup /
 /// DBR-type / mask / PR-#934 count-clamp / access / filter-chain parity logic
 /// plus the initial `db_post_single_event` snapshot, shared by the async TCP
 /// dispatch and the blocking (RTEMS) driver. It emits no connection events —
@@ -6169,7 +6170,7 @@ pub(crate) fn register_subscription(
 
     // DoS guard: cap subscriptions per channel, where C's `event_ext`
     // allocation fails: after `MPTOPCIU`, with `RECORD_NAME(dbch)`
-    // (`camessage.c:1840-1851`). Default-unbounded
+    // (`camessage.c:1790-1801`). Default-unbounded
     // (`None`) — C `event_add_action` imposes no per-channel
     // subscription count limit (see `ServerCaps`).
     if let Some(cap) = state.caps.subs_per_channel {
@@ -6275,7 +6276,7 @@ pub(crate) fn register_subscription(
     });
     let context: epics_base_rs::server::event_queue::DeliveryContext = monitor.clone();
     // C `event_add_action` queues the initial value with
-    // `db_post_single_event` (`camessage.c:1904`), through the monitor's own
+    // `db_post_single_event` (`camessage.c:1853`), through the monitor's own
     // pre-chain and into the circuit's ring, so EVENTS_OFF holds it like any
     // update and `read_reply` answers it with `no_read_access_event` when
     // read access is denied.
@@ -6302,7 +6303,7 @@ pub(crate) fn register_subscription(
     };
 
     // C `event_add_action` links the new `event_ext` onto `pciu->eventq`
-    // (`camessage.c:1863`).
+    // (`camessage.c:1809`).
     let id = rx.id();
     let sub = ChannelMonitor {
         monitor,
@@ -6316,7 +6317,7 @@ pub(crate) fn register_subscription(
     Ok(SubscriptionOutcome::Installed { mask })
 }
 
-/// Shared EVENT_CANCEL (C `event_cancel_reply`, `rsrv/camessage.c:2035-2102`):
+/// Shared EVENT_CANCEL (C `event_cancel_reply`, `rsrv/camessage.c:1981-2048`):
 /// validates the addressed channel and monitor id, cancels the monitor and
 /// queues the cancel acknowledgement. Bad SID / bad mon-id already pushed the
 /// CA_PROTO_ERROR frame and return `Err` (C `RSRV_ERROR` → the circuit ends).
@@ -6348,7 +6349,7 @@ fn cancel_subscription_reply(
         )));
     };
     // C walks the channel's eventq for the first matching sub-id
-    // (`camessage.c:2057-2063`); one not on it draws ECA_BADMONID + RSRV_ERROR.
+    // (`camessage.c:2003-2009`); one not on it draws ECA_BADMONID + RSRV_ERROR.
     let Some(at) = entry
         .subscriptions
         .iter()
@@ -6373,12 +6374,12 @@ fn cancel_subscription_reply(
             sub_id, req_channel_sid
         )));
     };
-    // C unlinks it, then `db_cancel_event` (`camessage.c:2061-2087`), and only
+    // C unlinks it, then `db_cancel_event` (`camessage.c:2007-2033`), and only
     // then takes SEND_LOCK for the echo, so no monitor frame for it can follow.
     let sub = entry.subscriptions.remove(at);
     let (data_type, data_count) = (sub.monitor.data_type, sub.monitor.data_count);
     drop(sub);
-    // C `event_cancel_reply` (`camessage.c:2089-2095`): echo the stored
+    // C `event_cancel_reply` (`camessage.c:2035-2041`): echo the stored
     // EVENT_ADD request — m_dataType / m_count / m_cid (the SID) / m_available —
     // with a zero payload. A pre-V49 client's 16-bit count of 0xffff needs the
     // extended form, which ends the circuit.
@@ -6537,7 +6538,7 @@ async fn next_event_step(
 /// rsrv's event task is also where an access change lands: asLib's
 /// `casAccessRightsCB` queues the channel and posts extra labor, and the
 /// event task sends its `CA_PROTO_ACCESS_RIGHTS` (`rsrv_extra_labor`,
-/// `camessage.c:1070-1138`, `:1502-1508`).
+/// `camessage.c:1039-1107`, `:1471-1477`).
 pub(crate) trait ChannelTable {
     /// Resolves with the next reason to take the table.
     async fn wake(&mut self) -> TableWake;
@@ -6872,7 +6873,7 @@ pub(crate) async fn run_event_task(
     let _closed = CloseReplies(&events);
     loop {
         // C `read_reply` sends a delivered frame only `if (!eventsRemaining)`
-        // (`camessage.c:525`, `:536`, `:593`), below. The frames the other
+        // (`camessage.c:520`, `:531`, `:588`), below. The frames the other
         // arms stage go out when the task is about to wait, never per frame
         // and never on a timer.
         let step = {
@@ -7111,7 +7112,7 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         if entry.subscriptions.is_empty() {
             continue;
         }
-        // C `casAccessRightsCB` (`camessage.c:1114-1122`): a monitor losing
+        // C `casAccessRightsCB` (`camessage.c:1083-1091`): a monitor losing
         // read access posts a single event, which `read_reply` answers with
         // `no_read_access_event`, and is then disabled; one regaining it is
         // enabled and then posts the current value. Both posts take the
@@ -7158,12 +7159,12 @@ enum NotifyReplyKind {
 impl NotifyReplyKind {
     fn unframed_report(self) -> &'static str {
         match self {
-            // `camessage.c:1527`, `__FILE__`/`__LINE__` as softIoc prints them.
+            // `camessage.c:1496`, `__FILE__`/`__LINE__` as softIoc prints them.
             NotifyReplyKind::Error => {
                 "../rsrv/camessage.c at 1528: should always get sufficient space for put \
                  notify error reply\n"
             }
-            // `camessage.c:1444`.
+            // `camessage.c:1416`.
             NotifyReplyKind::Completion => "CA server corrupted - put call back(s) discarded\n",
         }
     }
@@ -7267,7 +7268,7 @@ pub(crate) fn report_gate_error(
     );
 }
 
-/// C `log_header` (`camessage.c:282-307`), which every receive-gate refusal
+/// C `log_header` (`camessage.c:272-302`), which every receive-gate refusal
 /// prints after its `send_err`. `paddr` is the channel `m_cid` names on this
 /// circuit, as `MPTOPCIU` finds it; glibc prints a NULL one as `(nil)`.
 pub(crate) fn print_log_header(
@@ -7338,13 +7339,13 @@ pub(crate) fn print_forcing_disconnect(peer: SocketAddr) {
     ));
 }
 
-/// C `read_reply` without read access (`camessage.c:534-535`): a monitor
+/// C `read_reply` without read access (`camessage.c:529-530`): a monitor
 /// entry is answered with `no_read_access_event`. While denied the subscriber
 /// is disabled, so what reaches here is the single-event post the access
 /// change queued, and entries queued before it. The frame is sized from the
 /// subscription's own count, so an autosize request is denied with count 0
-/// (`event_add_action` `camessage.c:1853-1858`, `no_read_access_event`
-/// `:473-475`), not read_reply's `no_elements`.
+/// (`event_add_action` `camessage.c:1803-1805`, `no_read_access_event`
+/// `:468-470`), not read_reply's `no_elements`.
 pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, minor: u16) {
     if refuse_unframeable_update(
         outbox,
@@ -7380,7 +7381,7 @@ pub(crate) fn send_denied_event(m: &CircuitMonitor, outbox: &impl FrameSink, min
 /// type so libca-style clients see the correct callback metadata even
 /// on the error path.
 /// C `read_reply` on a subscription update whose `dbChannel_get` failed
-/// (`camessage.c:545-561`): a zeroed update, count 0 when autosized, with
+/// (`camessage.c:540-557`): a zeroed update, count 0 when autosized, with
 /// `m_cid = ECA_GETFAIL`. The subscription stays.
 pub(crate) fn send_get_fail_event(
     writer: &impl FrameSink,
@@ -7733,7 +7734,7 @@ pub(crate) struct CircuitMonitor {
     pub(crate) stage: super::DeliveryStage,
     pub(crate) target: ChannelTarget,
     /// The channel's, asked per update as C `read_reply` calls `asCheckGet`
-    /// per event (`camessage.c:498`). Off the first line: the check reads
+    /// per event (`camessage.c:493`). Off the first line: the check reads
     /// the circuit's identity and the policy generation from lines of their
     /// own anyway.
     pub(crate) rights: Arc<ChannelRights>,
@@ -8894,9 +8895,9 @@ impl<'a> RefusalChannel<'a> {
 /// Which C reply a refused frame was: the two `send_err` texts differ.
 #[derive(Clone, Copy)]
 pub(crate) enum UnloadedReply {
-    /// `read_action` (`camessage.c:632-638`).
+    /// `read_action` (`camessage.c:625-631`).
     Read,
-    /// `read_reply` (`camessage.c:516-528`), for an update and a READ_NOTIFY.
+    /// `read_reply` (`camessage.c:511-524`), for an update and a READ_NOTIFY.
     /// Its check precedes the access check, so a denied reply draws this text
     /// and `no_read_access_event`'s own is never reached.
     ReadReply,
@@ -9172,7 +9173,7 @@ pub(crate) fn send_16k_array_client_err(
     )
 }
 
-/// The rsrv handler whose `logBadId` (`camessage.c:60-61`) refused a request
+/// The rsrv handler whose `logBadId` (`camessage.c:58-59`) refused a request
 /// naming no channel of this client.
 #[derive(Clone, Copy)]
 pub(crate) enum LogBadId {
@@ -9185,7 +9186,7 @@ pub(crate) enum LogBadId {
     EventCancel,
 }
 
-/// C `logBadIdWithFileAndLineno` (`camessage.c:312-325`): `log_header`,
+/// C `logBadIdWithFileAndLineno` (`camessage.c:307-320`): `log_header`,
 /// then ECA_INTERNAL, cid 0xffffffff, and the `__FILE__.__LINE__` of the
 /// handler's `logBadId` as softIoc 8f5015b66 sends them.
 pub(crate) fn send_bad_resource_id(
@@ -9448,9 +9449,9 @@ fn dbr_size_n(data_type: u16, count: u32) -> usize {
 /// fail at the same stages.
 #[derive(Clone, Copy)]
 enum InstallFailure {
-    /// The `event_ext` allocation (`camessage.c:1840-1851`).
+    /// The `event_ext` allocation (`camessage.c:1790-1801`).
     EventExt,
-    /// `db_add_event` returning NULL (`camessage.c:1868-1877`).
+    /// `db_add_event` returning NULL (`camessage.c:1814-1823`).
     DbAddEvent,
 }
 
@@ -9798,7 +9799,7 @@ mod write_notify_queue_tests {
 
     /// `CA_PROTO_CLEAR_CHANNEL` takes out the cleared channel's pending
     /// put-callbacks and nothing else — C `rsrvFreePutNotify`
-    /// (`rsrv/camessage.c:1943`). The freed ones answer nothing, so a stuck
+    /// (`rsrv/camessage.c:1889`). The freed ones answer nothing, so a stuck
     /// record cannot later emit a completion carrying a freed channel's ioid.
     #[cfg(tokio_backend)]
     #[tokio::test]
@@ -9967,7 +9968,7 @@ mod write_notify_queue_tests {
     /// The event task stages a completion before the channel's next
     /// put-callback is released, so the dispatch thread's reply to that one
     /// cannot be staged ahead of it (C signals `blockSem` after
-    /// `cas_commit_msg`, `camessage.c:1452-1460`).
+    /// `cas_commit_msg`, `camessage.c:1421-1429`).
     #[test]
     fn a_completion_is_staged_before_its_successor_is_released() {
         let (completion, settled) = PutNotifyCompletion::new(None);
@@ -10330,7 +10331,7 @@ mod put_notify_serialize_tests {
 mod postponed_put_resume_tests {
     //! A put callback held behind its channel's predecessor resumes where it
     //! was held: rsrv `write_notify_action` runs `rsrvCheckPut` once, before
-    //! the `blockSem` wait (camessage.c:1687, :1712), so what changes while
+    //! the `blockSem` wait (camessage.c:1653, :1668), so what changes while
     //! it waits does not refuse it.
     use super::non_graceful_disconnect_teardown_tests::{
         create_chan_frame, read_create_chan_sid, version_frame,
@@ -11232,7 +11233,7 @@ mod pre_v49_peer_tests {
 
     /// C `vsend_err` chooses the echo's form from the request's real size
     /// and count, and its condition is an OR over BOTH
-    /// (`camessage.c:210-211`). A normal-form request carrying
+    /// (`camessage.c:201-202`). A normal-form request carrying
     /// `m_count == 0xffff` therefore gets the 24-byte echo, even though it
     /// arrived in 16 bytes with no annex of its own.
     ///
@@ -12174,7 +12175,7 @@ mod non_graceful_disconnect_teardown_tests {
 
     /// A SimplePv monitor whose get fails keeps its subscription, as softIoc
     /// does for `stringin GF "abc"` under a DBR_DOUBLE count-0 EVENT_ADD
-    /// (`camessage.c:545-561`): two zeroed count-0 ECA_GETFAIL updates for
+    /// (`camessage.c:540-557`): two zeroed count-0 ECA_GETFAIL updates for
     /// "abc" and "def", then the value of "1.5".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn simple_pv_failed_get_keeps_the_monitor() {
@@ -16637,7 +16638,7 @@ mod destroyed_channel_teardown_tests {
     }
 
     /// C `claim_ciu_action` takes each sid from `bucketID++`
-    /// (`camessage.c:1027-1042`), so a retired channel's sid does not come
+    /// (`camessage.c:997-1011`), so a retired channel's sid does not come
     /// back for the next channel, and a request already in flight when
     /// `CA_PROTO_SERVER_DISCONN` left cannot land on it.
     #[cfg(tokio_backend)]
@@ -16829,7 +16830,7 @@ mod destroyed_channel_teardown_tests {
     }
 
     /// C `read_reply` sends only once `eventsRemaining` is 0
-    /// (`camessage.c:593-594`): frames that are ready together are staged
+    /// (`camessage.c:588-589`): frames that are ready together are staged
     /// together and go out in ONE send, made when the event thread is about
     /// to wait. `k` channels one sweep retires are `k` ready frames; the
     /// boundary is one frame against several.
@@ -18265,8 +18266,8 @@ record(ai, "AK") { field(INP, "5") }"#,
 mod scalar_string_without_nul_tests {
     //! The six raw-socket rows of softIoc 8f5015b66 (qa's long-string pins):
     //! a DBR_STRING count-1 put whose 40-byte body holds no NUL, then an
-    //! ECHO. C answers neither, drops the circuit (camessage.c:764, :1696)
-    //! and keeps `"x"` (LEN 2 on an lso).
+    //! ECHO. C answers neither, drops the circuit (camessage.c:764, :1696
+    //! @8f5015b66) and keeps `"x"` (LEN 2 on an lso).
     use super::non_graceful_disconnect_teardown_tests::{create_chan_frame, version_frame};
     use super::*;
     use epics_base_rs::server::database::PvDatabase;
@@ -18569,7 +18570,7 @@ mod circuit_event_order_tests {
 #[cfg(test)]
 mod access_change_walk_tests {
     //! C `casAccessRightsCB` walks the channel's own `pciu->eventq`
-    //! (`camessage.c:1111-1126`), so a monitor whose producer the blocking
+    //! (`camessage.c:1080-1095`), so a monitor whose producer the blocking
     //! driver holds, outside `ClientState::subscriptions`, is re-armed too.
     use super::*;
     use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_VERSION, pad_string};
@@ -18729,7 +18730,7 @@ mod access_change_walk_tests {
         assert_eq!(access(&lossy), AccessLevel::NoAccess);
     }
 
-    /// `search_reply_tcp` looks the name up by its bytes (camessage.c:2221),
+    /// `search_reply_tcp` looks the name up by its bytes (camessage.c:2254),
     /// so `a\xff` does not find a PV named `a\u{FFFD}`.
     #[tokio::test]
     async fn a_non_utf8_tcp_search_name_is_not_decoded_lossily() {
@@ -18900,7 +18901,7 @@ mod unrouted_command_tests {
 mod access_change_tests {
     //! asLib updates a client's access before it notifies anyone
     //! (`asLibRoutines.c:1056-1059`): rsrv's checks read the new value at
-    //! once (`camessage.c:2608-2617`), and the event task sends the
+    //! once (`camessage.c:2540-2551`), and the event task sends the
     //! `CA_PROTO_ACCESS_RIGHTS` ahead of its queued updates
     //! (`dbEvent.c:1051`, `:1059`).
     use super::*;
@@ -19146,7 +19147,7 @@ mod access_change_tests {
 
     /// A put to a record's `special(SPC_NOMOD)` field under a read-write ACF
     /// never reaches `dbPut`: `rsrvCheckPut` refuses it first
-    /// (`camessage.c:772-781`, `:1696-1699`), so both opcodes answer
+    /// (`camessage.c:741-750`, `:1653-1656`), so both opcodes answer
     /// ECA_NOWTACCESS rather than `dbPut`'s `S_db_noMod` folded to ECA_PUTFAIL.
     // RTEMS-EXEC-MODEL-ALLOW(1): runs and passes under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
@@ -19249,7 +19250,7 @@ mod access_change_tests {
     /// A circuit whose loop is parked writing to a client that stopped
     /// reading cannot take an ACF change's notice; a value posted after the
     /// revoke still reaches that client only as a no-read-access event, as C
-    /// `read_reply` checks `asCheckGet` per event (`camessage.c:498`).
+    /// `read_reply` checks `asCheckGet` per event (`camessage.c:493`).
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_value_posted_after_a_revoke_is_withheld_while_the_loop_is_parked() {
@@ -19507,7 +19508,7 @@ mod access_change_tests {
 mod clear_channel_revoke_tests {
     //! C `clear_channel_reply` runs `db_cancel_event` for every monitor on
     //! the channel before it writes the delete-confirmed echo
-    //! (`camessage.c:1890-1903`), so no update can follow the confirmation.
+    //! (`camessage.c:1891-1904`), so no update can follow the confirmation.
     use super::*;
     use crate::protocol::{CA_MINOR_VERSION, CA_PROTO_VERSION, pad_string};
     use epics_base_rs::server::database::PvDatabase;

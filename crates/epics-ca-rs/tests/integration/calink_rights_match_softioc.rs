@@ -90,7 +90,7 @@ impl LinkHolder {
 }
 
 /// rsrv sends ACCESS_RIGHTS before the CREATE_CHAN reply
-/// (`camessage.c:1180`, `:1201`), so dbCa's `accessRightsCallback` finds
+/// (`camessage.c:1149`, `:1170`), so dbCa's `accessRightsCallback` finds
 /// the channel unconnected and a read-only connect processes the CP
 /// holder for its first value only; a later rights change does process
 /// it. Both counts are softIoc's own, read off a C link-holder beside the

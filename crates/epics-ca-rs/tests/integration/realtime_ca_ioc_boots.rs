@@ -766,7 +766,7 @@ mod exec_model {
 
     /// The receive gate's other arm, a refusal that keeps the circuit: a
     /// message before any VERSION is from a client too old to serve
-    /// (`camessage.c:2491-2501`), and softIoc 8f5015b66 printed `log_header`'s
+    /// (`camessage.c:2428-2441`), and softIoc 8f5015b66 printed `log_header`'s
     /// three lines on stderr for this ECHO, then nothing once the client
     /// closed.
     #[test]
@@ -809,7 +809,7 @@ mod exec_model {
     }
 
     /// `tcp_version_action` refuses a minor version below 4 and a priority
-    /// above 99 with `RSRV_ERROR` and no line (`camessage.c:368-375`, the
+    /// above 99 with `RSRV_ERROR` and no line (`camessage.c:366-373`, the
     /// first under `DLOG(2)` only): softIoc 8f5015b66 printed the disconnect
     /// alone for each.
     #[test]

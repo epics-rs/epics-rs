@@ -114,7 +114,7 @@ struct ClientState {
 ```
 
 A sid comes from one process-wide counter, C's `bucketID++`
-(`camessage.c:1027-1042`), which skips a sid this circuit holds or has
+(`camessage.c:997-1011`), which skips a sid this circuit holds or has
 retired.
 
 `hostname` is the circuit's access-security identity, and its *source* is

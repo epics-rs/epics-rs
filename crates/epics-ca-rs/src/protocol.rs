@@ -52,7 +52,7 @@ pub fn declares_supported_version(hdr: &CaHeader) -> bool {
 }
 
 /// The minor version a VERSION or SEARCH declares: `msg.m_count`, which an
-/// extended header carries in its annex (`camessage.c:2464-2471`).
+/// extended header carries in its annex (`camessage.c:2410-2417`).
 pub fn declared_minor(hdr: &CaHeader) -> u16 {
     minor_from(hdr.actual_count())
 }

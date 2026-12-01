@@ -2,7 +2,7 @@
 //! whoever is queued behind it.**
 //!
 //! C does this from the teardown itself: `rsrvFreePutNotify` sees
-//! `pNotify->busy` and calls `dbNotifyCancel` (`rsrv/camessage.c:1630-1638`),
+//! `pNotify->busy` and calls `dbNotifyCancel` (`rsrv/camessage.c:1599-1607`),
 //! whose `notifyProcessInProgress` arm runs `restartCheck` on every record the
 //! notify owned (`dbNotify.c:428-434`) — and `restartCheck` pops the record's
 //! restart list and gives the record to its head (`:156-168`).
@@ -20,11 +20,11 @@
 //! represents. A client that gives up instead is exactly the teardown here.
 //!
 //! `CA_PROTO_CLEAR_CHANNEL` frees it the same way: `clear_channel_reply` calls
-//! `rsrvFreePutNotify` before it replies (`camessage.c:1943`), so the queued
+//! `rsrvFreePutNotify` before it replies (`camessage.c:1889`), so the queued
 //! client gets the record and the cleared channel's ioid is never answered.
 //! A clear that races the put-callback's own completion leaves the ioid
 //! answered before the CLEAR_CHANNEL reply or not at all, since that reply
-//! also waits for `db_flush_extra_labor_event` (`:1960`).
+//! also waits for `db_flush_extra_labor_event` (`:1906`).
 //!
 //! Both receive loops are driven, because each hands the completion to a
 //! different owner — the async loop to the circuit's write-notify queue, the

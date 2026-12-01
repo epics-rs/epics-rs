@@ -565,7 +565,7 @@ fn a_dbr_enum_monitor_on_a_stringin_is_getfail_per_update() {
 }
 
 /// A misaligned frame is refused by the receive gate with `log_header`'s
-/// three lines before the disconnect (camessage.c:2452-2463, 282-307).
+/// three lines before the disconnect (camessage.c:2452-2463, 272-302).
 /// softIoc 8f5015b66 prints these for the same frame sent on its own after
 /// the handshake, which is why N is 0.
 #[test]
@@ -747,7 +747,8 @@ fn a_bad_command_prints_log_header_before_the_disconnect() {
     accept.join().unwrap();
 }
 
-/// A scalar DBR_STRING put with no NUL is RSRV_ERROR (camessage.c:764), and
+/// A scalar DBR_STRING put with no NUL is RSRV_ERROR (camessage.c:764
+/// @8f5015b66), and
 /// RSRV ends every such circuit with `CAS: forcing disconnect from <peer>`
 /// (camsgtask.c:151), as softIoc 8f5015b66 prints for this put.
 #[test]

@@ -159,7 +159,7 @@ fn versionless_datagrams() -> Vec<Vec<u8>> {
 }
 
 /// Behind a VERSION(13) every header may be extended, and its version is the
-/// annex `m_count` (`camessage.c:2464-2471`), 32 bits wide (`server.h:100`):
+/// annex `m_count` (`camessage.c:2410-2417`), 32 bits wide (`server.h:100`):
 /// softIoc answers 0x41, 0x43, 0x45, 0x46 and 0x47. An annex VERSION of 4
 /// leaves the next header unextended, so its 0xffff postsize misaligns.
 fn extended_minor_datagrams() -> Vec<Vec<u8>> {
@@ -191,7 +191,7 @@ fn reply_version(udp: SocketAddr, version: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// `udp_version_action` keeps a V4.11 VERSION's `m_cid` whatever its
-/// `m_dataType` (`camessage.c:2157-2158`), and `cas_send_dg_msg` marks the
+/// `m_dataType` (`camessage.c:2103-2104`), and `cas_send_dg_msg` marks the
 /// echo `sequenceNoIsValid` (`caserverio.c:194-196`), as softIoc answers.
 fn version_echoes(udp: SocketAddr) -> Vec<Option<Vec<u8>>> {
     [(0, 13, 0), (0, 13, 7), (1, 13, 7), (5, 13, 7), (1, 10, 7)]
@@ -207,7 +207,7 @@ fn softioc_version_echoes() -> Vec<Option<Vec<u8>>> {
 
 /// The datagram's last VERSION decides the reply header, an unsupported one
 /// included: `udp_version_action` stores its minor before refusing it
-/// (`camessage.c:2150-2153`).
+/// (`camessage.c:2096-2100`).
 fn last_version_echoes(udp: SocketAddr) -> Vec<Option<Vec<u8>>> {
     let v = |minor, cid| hdr(CA_PROTO_VERSION, 0, 0, minor, cid, 0);
     [
@@ -281,7 +281,7 @@ async fn the_async_responder_reports_a_partial_datagram() {
     assert!(cids.contains(&7), "the SEARCH before the tail: {cids:x?}");
 }
 
-/// `camessage.c:2432-2449`: a UDP client is unidentified until a supported
+/// `camessage.c:2427-2446`: a UDP client is unidentified until a supported
 /// VERSION in the same datagram (`cast_server.c:197` resets it), and its
 /// other messages end the datagram silently until then.
 #[test]

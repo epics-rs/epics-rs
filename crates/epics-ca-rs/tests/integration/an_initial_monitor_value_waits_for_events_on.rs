@@ -2,7 +2,7 @@
 //! EVENTS_ON.**
 //!
 //! `event_add_action` queues the initial value through `db_post_single_event`
-//! (`camessage.c:1904`) onto the circuit's event queue, which EVENTS_OFF
+//! (`camessage.c:1853`) onto the circuit's event queue, which EVENTS_OFF
 //! holds. Against C softIoc a raw client sending EVENTS_OFF, EVENT_ADD and a
 //! READ_NOTIFY sees the read reply and no EVENT_ADD frame; after EVENTS_ON it
 //! sees exactly one, carrying the value at the add. The wire shape here is

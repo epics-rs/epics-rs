@@ -4,7 +4,7 @@
 //! rsrv does not wait for the receive loop to come back for the reply: the
 //! completion queues it on `putNotifyQue` (`write_notify_done_callback`,
 //! `rsrv/camessage.c:1342`) and the event task commits it and flushes the
-//! client's send buffer itself (`rsrv_extra_labor`, `camessage.c:1502-1508`),
+//! client's send buffer itself (`rsrv_extra_labor`, `camessage.c:1471-1477`),
 //! so a later put that blocks the receive loop in record processing (an sscan
 //! PV-name special waiting for a connect) does not hold an earlier reply.
 //!

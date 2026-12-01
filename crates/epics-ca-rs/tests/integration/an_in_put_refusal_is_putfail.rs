@@ -1,8 +1,8 @@
 //! A put the database refuses inside `dbPutField`, on a field whose address
 //! is not `SPC_NOMOD`, passes `rsrvCheckPut`, so C answers it ECA_PUTFAIL:
-//! `write_action` folds `dbChannel_put`'s `-1` (`camessage.c:804-821`,
+//! `write_action` folds `dbChannel_put`'s `-1` (`camessage.c:773-789`,
 //! `db_access.c:980`) and the put-notify completion folds a non-`notifyOK`
-//! status (`camessage.c:1417-1421`).
+//! status (`camessage.c:1386-1390`).
 //!
 //! - mbboDirect `B0` with `OMSL=closed_loop`: `special` returns `S_db_noMod`
 //!   (`mbboDirectRecord.c:263-269`).

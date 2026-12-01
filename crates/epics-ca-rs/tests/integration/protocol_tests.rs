@@ -1287,7 +1287,7 @@ async fn server_tcp_version_below_minimum_drops_connection() {
     );
 }
 
-/// C `write_notify_action` (`rsrv/camessage.c:1678-1682`) emits a
+/// C `write_notify_action` (`rsrv/camessage.c:1647-1651`) emits a
 /// CA_PROTO_WRITE_NOTIFY error reply (`putNotifyErrorReply` with
 /// `m_cid = ECA_BADTYPE`) when the WRITE_NOTIFY data type exceeds
 /// `LAST_BUFFER_TYPE` (= DBR_CLASS_NAME = 38), then returns
@@ -2061,7 +2061,7 @@ async fn mr_r7_rejected_queued_datagram_does_not_reparse_stale_buffer() {
     );
 }
 
-/// C `read_notify_action` (`rsrv/camessage.c:693-697`): `INVALID_DB_REQ`
+/// C `read_notify_action` (`rsrv/camessage.c:695-697`): `INVALID_DB_REQ`
 /// (data_type > LAST_BUFFER_TYPE = 38) returns RSRV_ERROR WITHOUT
 /// emitting any wire frame — only the deprecated `read_action`
 /// (`camessage.c:616-620`) calls `send_err(ECA_BADTYPE)` here.

@@ -3945,8 +3945,8 @@ async fn run_coordinator(
                             search_attempts.remove(&cid);
 
                             // Rights, then Connected: rsrv sends ACCESS_RIGHTS
-                            // before the CREATE_CHAN reply (`camessage.c:1180`,
-                            // `:1201`) and `nciu::connect` notifies in that order
+                            // before the CREATE_CHAN reply (`camessage.c:1149`,
+                            // `:1170`) and `nciu::connect` notifies in that order
                             // (`nciu.cpp:145-158`), so dbCa's rights handler sees
                             // the channel unconnected and dispatches nothing.
                             ch.announce_connected(&snapshots);

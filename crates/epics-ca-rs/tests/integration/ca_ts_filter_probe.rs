@@ -1,6 +1,6 @@
 //! A `ts` value mode claims the type and count its `channelRegisterPost`
-//! probe ends at (`ts.c:343-362`, `camessage.c:1202`), and an autosize
-//! request reads the field's own count (`camessage.c:512-514`). softIoc
+//! probe ends at (`ts.c:343-362`, `camessage.c:1171`), and an autosize
+//! request reads the field's own count (`camessage.c:507-509`). softIoc
 //! R7.0.10 on `record(ai, "T") { field(VAL, "1") field(PINI, "YES") }`:
 //!
 //! ```text

@@ -2,9 +2,9 @@
 //!
 //! C `clear_channel_reply` commits the CLEAR_CHANNEL reply on the receive
 //! thread, after freeing the put-callback and flushing the event task's extra
-//! labor, before the next request is read (`rsrv/camessage.c:1943`, `:1960`,
-//! `:1965`). An ECHO is the probe: C `tcp_echo_action` commits it on that same
-//! thread (`camessage.c:410-425`).
+//! labor, before the next request is read (`rsrv/camessage.c:1889`, `:1906`,
+//! `:1911`). An ECHO is the probe: C `tcp_echo_action` commits it on that same
+//! thread (`camessage.c:405-420`).
 //!
 //! A put-callback is pipelined ahead of the clear on both records: `ai`
 //! answers it at once, so its reply is owed when the CLEAR_CHANNEL is read;

@@ -2,7 +2,7 @@
 //! with `ECA_PUTFAIL`, and a `WRITE_NOTIFY` to the same record normally.
 //!
 //! `write_action` sends `ECA_PUTFAIL` when `dbChannel_put` is negative
-//! (`camessage.c:812`), which it is for every non-zero `dbPutField` status
+//! (`camessage.c:781`), which it is for every non-zero `dbPutField` status
 //! (`db_access.c:980`); `write_notify_action` goes through `dbNotify`, which
 //! never reads the process status. Measured on softIocPVX with
 //! `record(ao,"F:ao"){field(OUT,"NOPV:X CA")}`: `caput F:ao.PROC 1` raises

@@ -2,7 +2,7 @@
 //! ahead of the CLEAR_CHANNEL reply.**
 //!
 //! C `clear_channel_reply` commits its reply only after `rsrvFreePutNotify`
-//! and `db_flush_extra_labor_event` (`rsrv/camessage.c:1943`, `:1960`), and a
+//! and `db_flush_extra_labor_event` (`rsrv/camessage.c:1889`, `:1906`), and a
 //! put-callback's reply is that extra labor (`write_notify_reply`), so the
 //! cleared channel's WRITE_NOTIFY goes out before the CLEAR_CHANNEL reply or
 //! not at all. A record's put-callback reply waits in the circuit's event

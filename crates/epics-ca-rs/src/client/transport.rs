@@ -3765,7 +3765,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 }
                 CA_PROTO_ERROR => {
                     // CA_PROTO_ERROR wire layout per C `vsend_err`
-                    // (`rsrv/camessage.c:149-233`):
+                    // (`rsrv/camessage.c:139-223`):
                     //   resp.m_cid       = channel cid (or
                     //                      0xFFFFFFFF for non-channel-
                     //                      scoped commands like SEARCH
@@ -3853,7 +3853,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             // subscription STAYS INSTALLED. Read/write use
                             // `ioExceptionNotifyAndUninstall` instead; the
                             // asymmetry is deliberate, because rsrv keeps
-                            // re-posting the monitor (`camessage.c:513-522`
+                            // re-posting the monitor (`camessage.c:515-524`
                             // emits this ERROR on every send-buffer-load
                             // failure while the circuit stays up), so the
                             // subscription must survive to receive the next
@@ -5209,7 +5209,7 @@ mod error_echo_dispatch_tests {
     //! (`cac.cpp:93-97`): EVENT_ADD → `eventAddExcep` → `ioExceptionNotify`
     //! (`cac.cpp:1027-1035`) — status delivered, subscription NOT
     //! uninstalled. rsrv emits this frame whenever a monitor update will
-    //! not fit the send buffer (`camessage.c:513-522`) with the circuit
+    //! not fit the send buffer (`camessage.c:515-524`) with the circuit
     //! staying up, so a swallowed error is a silently stalled monitor.
     use super::*;
     use std::time::Duration;

@@ -3,7 +3,8 @@
 //! `caput -a PV 0` puts `CA_PROTO_WRITE`/`CA_PROTO_WRITE_NOTIFY` on the wire
 //! with `m_count == 0` and `m_postsize == 0`. C sizes the frame with
 //! `dbr_size_n(mp->m_dataType, mp->m_count)` (`camessage.c:768` for
-//! `write_action`, `:1692` for `write_notify_action`) and that macro is
+//! `write_action`, `:1692` for `write_notify_action` @8f5015b66) and that
+//! macro is
 //!
 //! ```text
 //! #define dbr_size_n(TYPE,COUNT)\

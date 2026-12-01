@@ -47,7 +47,7 @@ impl Mock {
 
         // `m_dataType` is the circuit port, as EPICS_CA_SERVER_PORT is (B90).
         // A pre-4.4 server sets the channel up here, keeping the client's
-        // cid for its claim reply (`camessage.c:2240-2245`).
+        // cid for its claim reply (`camessage.c:2187-2191`).
         let halt = stop.clone();
         let searched = cid.clone();
         threads.push(thread::spawn(move || {

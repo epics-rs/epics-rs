@@ -605,9 +605,10 @@ mod sys {
     use std::time::Duration;
 
     /// How long a blocking `recv_from` may sit before the pump re-reads the
-    /// stop flag. Only a clean-stop seam — the same 200 ms the blocking CA
-    /// server's SEARCH responder uses, and invisible to the protocol.
-    const PUMP_WAKE_INTERVAL: Duration = Duration::from_millis(200);
+    /// stop flag, where `Drop`'s shutdown does not dislodge it. Only a
+    /// clean-stop seam — the same 200 ms the blocking CA server's SEARCH
+    /// responder uses, and invisible to the protocol.
+    pub(super) const PUMP_WAKE_INTERVAL: Duration = Duration::from_millis(200);
 
     /// IPv4's maximum datagram, matching every other SEARCH receive buffer in
     /// the workspace.
@@ -826,13 +827,16 @@ mod sys {
         /// here makes the release happen by construction rather than
         /// eventually.
         ///
-        /// The wait is bounded by [`PUMP_WAKE_INTERVAL`]: the socket carries
-        /// that as its read timeout, so the pump re-reads the flag at least
-        /// that often. There is no cheaper wake — `shutdown(2)` on an
-        /// unconnected `SOCK_DGRAM` reports `ENOTCONN` on Linux and does not
-        /// interrupt the blocked `recvfrom`.
+        /// The join must not wait out the pump's read timeout: a client drops
+        /// its engine's sockets on the callback band every client shares, so
+        /// each wait there stalls every other client's work. `shutdown(SHUT_RD)`
+        /// dislodges the blocked receive at once on Linux and on libbsd
+        /// (`soshutdown` still runs `sorflush` for an unconnected datagram
+        /// socket) while returning `ENOTCONN`; where a stack ignores it,
+        /// [`PUMP_WAKE_INTERVAL`] still bounds the wait.
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
+            dislodge_reader(&self.socket);
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
@@ -1023,7 +1027,13 @@ mod sys {
     ) {
         let mut buf = vec![0u8; RECV_BUF];
         while !stop.load(Ordering::Acquire) {
-            match recv_with_pktinfo(socket, &mut buf) {
+            let received = recv_with_pktinfo(socket, &mut buf);
+            // A receive that `Drop`'s shutdown dislodged returns an empty read
+            // or an address error, neither of which is a datagram.
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match received {
                 Ok((n, src, pktinfo)) => {
                     if tx.send((buf[..n].to_vec(), src, pktinfo)).is_err() {
                         return;
@@ -1138,6 +1148,16 @@ mod sys {
         Ok(socket)
     }
 
+    #[cfg(unix)]
+    fn dislodge_reader(socket: &UdpSocket) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the fd is owned by `socket` and outlives the call.
+        unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };
+    }
+
+    #[cfg(not(unix))]
+    fn dislodge_reader(_socket: &UdpSocket) {}
+
     /// `SO_REUSEADDR` + `SO_REUSEPORT`, both or the error.
     #[cfg(unix)]
     fn set_fanout(socket: &UdpSocket) -> io::Result<()> {
@@ -1224,6 +1244,28 @@ mod tests {
         for a in &addrs {
             assert_ne!(a.port(), 0, "ephemeral bind assigns a real port: {a}");
         }
+    }
+
+    /// Dropping a socket dislodges its pump instead of waiting out the read
+    /// timeout, for a beacon on a shared port as for an ephemeral socket.
+    #[cfg(all(exec_backend, any(target_os = "linux", target_os = "rtems")))]
+    #[epics_macros_rs::epics_test]
+    async fn a_dropped_socket_does_not_wait_out_its_pump() {
+        let (_server, port) = crate::net::fanout::held_fanout_port();
+        let searches: Vec<_> = (0..4).map(|_| bind()).collect();
+        let beacons: Vec<_> = (0..4)
+            .map(|_| {
+                BeaconUdpSocket::bind(port, "test-BEACON", ThreadPriority::Medium)
+                    .expect("beacon bind")
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        drop((searches, beacons));
+        let took = start.elapsed();
+        assert!(
+            took < sys::PUMP_WAKE_INTERVAL,
+            "eight drops took {took:?}, at least one waited out its pump's read timeout"
+        );
     }
 
     /// A fixed-port beacon listener binds and reports that port while a

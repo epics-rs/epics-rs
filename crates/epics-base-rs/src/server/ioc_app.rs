@@ -4555,6 +4555,9 @@ mod tests {
     /// served provider.
     #[test]
     fn dbloadgroup_startup_command_queues_and_removes() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // Process-global queue: drain any leftover so this test is isolated.
         let _ = take_group_load_requests();
 

@@ -2301,6 +2301,9 @@ mod tests {
     /// spawning the post-init shell, leaving them dead.
     #[test]
     fn command_def_is_clone_and_handler_shared() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -3090,6 +3093,9 @@ mod tests {
 
     #[test]
     fn test_register_custom_command() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         shell.register(CommandDef::new(
             "myCmd",
@@ -3137,6 +3143,9 @@ mod tests {
     /// command's own lines; another thread's print stays on the console.
     #[test]
     fn a_redirect_reaches_a_print_with_no_context() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let shell = make_shell();
         shell.register(CommandDef::new(
             "deepPrint",

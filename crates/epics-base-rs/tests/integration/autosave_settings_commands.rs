@@ -84,6 +84,9 @@ fn get(v: &std::sync::atomic::AtomicI32) -> i32 {
 
 #[test]
 fn each_setter_writes_its_global() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let s = run(&[
         "save_restoreSet_Debug(2)",
         "save_restoreSet_NumSeqFiles(5)",
@@ -134,6 +137,9 @@ fn the_permissions_and_a_refused_timeout_are_printed() {
 /// outside epicsThreadPriorityMin..Max, and C's default of 20 kept.
 #[test]
 fn a_task_priority_out_of_range_is_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let s = run(&["set_saveTask_priority(100)", "set_saveTask_priority(-1)"]);
     assert_eq!(s.task_priority(), 20);
     let s = run(&["set_saveTask_priority(99)"]);

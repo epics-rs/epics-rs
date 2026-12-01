@@ -16,7 +16,8 @@ use epics_base_rs::server::iocsh::registry::{
 use super::resolver::CaLinkResolver;
 
 /// `dbcaxr [<recordName>]` — print CA-link debug info. With no
-/// argument prints resolver-level stats (open-link count); with a
+/// argument, an empty one or `*`, as C `dbcar` takes all three
+/// (`dbCaTest.c:72`), prints resolver-level stats (open-link count); with a
 /// record name walks every link-shaped String field on that record
 /// and dumps connection / value / alarm / time state for each
 /// ` CA`-modified or non-local link via the registered
@@ -40,7 +41,7 @@ pub fn db_dbcaxr_command(resolver: CaLinkResolver) -> CommandDef {
         "dbcaxr [<recordName>]",
         move |args: &[ArgValue], ctx: &CommandContext| {
             let target = match args.first() {
-                Some(ArgValue::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(ArgValue::String(s)) if !s.is_empty() && s != "*" => Some(s.clone()),
                 _ => None,
             };
             ctx.println(&format!(
@@ -110,5 +111,24 @@ mod tests {
         let cmds = register_calink_commands(r);
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["dbcaxr"]);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn dbcaxr_star_reports_all_records() {
+        let cmd = db_dbcaxr_command(dummy_resolver());
+        let ctx = CommandContext::new(
+            std::sync::Arc::new(epics_base_rs::server::database::PvDatabase::new()),
+            epics_base_rs::runtime::task::BlockingBridge::capture(),
+        );
+        let report = |arg: &str| {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            epics_base_rs::runtime::stdio::redirect_stdout(
+                std::fs::File::create(tmp.path()).unwrap(),
+                || cmd.handler.call(&[ArgValue::String(arg.into())], &ctx),
+            )
+            .unwrap();
+            std::fs::read_to_string(tmp.path()).unwrap()
+        };
+        assert_eq!(report("*"), report(""));
     }
 }

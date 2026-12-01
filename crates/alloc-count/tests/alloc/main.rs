@@ -182,10 +182,10 @@ fn exempt_hides_a_call_from_both_windows_and_ends_with_its_outermost_call() {
 
 #[test]
 fn a_thread_counts_in_the_first_slot_it_matches_and_in_no_other() {
-    let exact = Worker::start(Some("ac-one"), one);
-    let prefixed = Worker::start(Some("ac-two"), two);
+    let exact = Worker::start(Some("slot-one"), one);
+    let prefixed = Worker::start(Some("slot-two"), two);
     let unnamed = Worker::start(None, two);
-    let window = named::open(&[Name::Exact("ac-one"), Name::Prefix("ac-")]);
+    let window = named::open(&[Name::Exact("slot-one"), Name::Prefix("slot-")]);
     exact.run();
     prefixed.run();
     unnamed.run();

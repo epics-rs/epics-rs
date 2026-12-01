@@ -4101,17 +4101,24 @@ mod tests {
         assert!(out.exists(), "'wait' continues the script after the stall");
     }
 
-    /// One unit of `on error wait`, long enough that the boundary between
-    /// "stalled once" and "stalled once per line" survives a loaded box.
-    const WAIT_UNIT: f64 = 0.4;
+    const WAIT_UNIT: f64 = 0.01;
 
-    /// Write `body` to a script in `dir` and time running it.
-    fn timed_script(shell: &IocShell, dir: &std::path::Path, body: &str) -> std::time::Duration {
+    /// Run `body` as a script in `dir` and count the `on error wait` stalls
+    /// it took, one `Waiting` line each.
+    fn script_waits(shell: &IocShell, dir: &std::path::Path, body: &str) -> usize {
         let script = dir.join("st.cmd");
         std::fs::write(&script, body).unwrap();
-        let start = std::time::Instant::now();
-        let _ = shell.execute_script(script.display().to_string());
-        start.elapsed()
+        let captured = dir.join("captured.err");
+        let _ = shell
+            .ctx
+            .with_error(std::fs::File::create(&captured).unwrap(), || {
+                shell.execute_script(script.display().to_string())
+            });
+        std::fs::read_to_string(&captured)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("iocsh Error: Waiting "))
+            .count()
     }
 
     /// C reads `scope.errored` at the TOP of every pass of the line loop
@@ -4126,14 +4133,14 @@ mod tests {
     fn on_error_wait_stalls_once_per_line_that_dispatches_nothing() {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
-        let elapsed = timed_script(
-            &shell,
-            dir.path(),
-            &format!("on error wait {WAIT_UNIT}\nnonexistent_cmd\n# one\n# two\n"),
-        );
-        assert!(
-            elapsed.as_secs_f64() >= WAIT_UNIT * 2.0,
-            "two comments and the loop's last pass must each stall again: {elapsed:?}"
+        assert_eq!(
+            script_waits(
+                &shell,
+                dir.path(),
+                &format!("on error wait {WAIT_UNIT}\nnonexistent_cmd\n# one\n# two\n"),
+            ),
+            3,
+            "two comments and the loop's last pass must each stall again"
         );
     }
 
@@ -4145,7 +4152,7 @@ mod tests {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("after.txt");
-        let elapsed = timed_script(
+        let waits = script_waits(
             &shell,
             dir.path(),
             &format!(
@@ -4154,9 +4161,9 @@ mod tests {
             ),
         );
         assert!(out.exists(), "'wait' continues the script after the stall");
-        assert!(
-            elapsed.as_secs_f64() < WAIT_UNIT * 2.0,
-            "the `dbl` clears the failure, so nothing after it stalls: {elapsed:?}"
+        assert_eq!(
+            waits, 1,
+            "the `dbl` clears the failure, so nothing after it stalls"
         );
     }
 
@@ -4173,7 +4180,7 @@ mod tests {
         let out = dir.path().join("inner.txt");
         let inner = dir.path().join("inner.cmd");
         std::fs::write(&inner, format!("dbl > {}\n", script_token(&out))).unwrap();
-        let elapsed = timed_script(
+        let waits = script_waits(
             &shell,
             dir.path(),
             &format!(
@@ -4182,9 +4189,9 @@ mod tests {
             ),
         );
         assert!(out.exists(), "the include itself must have run");
-        assert!(
-            elapsed.as_secs_f64() >= WAIT_UNIT * 2.0,
-            "the include line dispatched nothing of the caller's own: {elapsed:?}"
+        assert_eq!(
+            waits, 2,
+            "the include line dispatched nothing of the caller's own"
         );
     }
 
@@ -4195,16 +4202,16 @@ mod tests {
     fn the_on_command_clears_a_pending_error() {
         let shell = make_shell();
         let dir = tempfile::tempdir().unwrap();
-        let elapsed = timed_script(
-            &shell,
-            dir.path(),
-            &format!(
-                "on error wait {WAIT_UNIT}\nnonexistent_cmd\non error wait {WAIT_UNIT}\n# one\n"
+        assert_eq!(
+            script_waits(
+                &shell,
+                dir.path(),
+                &format!(
+                    "on error wait {WAIT_UNIT}\nnonexistent_cmd\non error wait {WAIT_UNIT}\n# one\n"
+                ),
             ),
-        );
-        assert!(
-            elapsed.as_secs_f64() < WAIT_UNIT * 2.0,
-            "the second `on error` cleared the failure: {elapsed:?}"
+            1,
+            "the second `on error` cleared the failure"
         );
     }
 

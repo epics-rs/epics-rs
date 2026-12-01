@@ -118,7 +118,7 @@ const BEACON_PERIOD_ALPHA: f64 = 0.125;
 fn update_average_period(average: Option<Duration>, current: Duration) -> Duration {
     match average {
         None => current,
-        Some(prev) => Duration::from_secs_f64(
+        Some(prev) => crate::estdlib::duration_from_secs(
             current.as_secs_f64() * BEACON_PERIOD_ALPHA
                 + prev.as_secs_f64() * (1.0 - BEACON_PERIOD_ALPHA),
         ),
@@ -1301,7 +1301,7 @@ mod tests {
         //   10 * 0.125 + 2 * 0.875 = 3.0 s   (alpha = 0.25 gives 4.0 s)
         assert_eq!(
             update_average_period(Some(Duration::from_secs(2)), Duration::from_secs(10)),
-            Duration::from_secs_f64(3.0),
+            Duration::from_secs(3),
             "0.125 smoothing: a single long sample moves the average by an eighth"
         );
 
@@ -1309,7 +1309,7 @@ mod tests {
         //   2 * 0.125 + 10 * 0.875 = 9.0 s
         assert_eq!(
             update_average_period(Some(Duration::from_secs(10)), Duration::from_secs(2)),
-            Duration::from_secs_f64(9.0),
+            Duration::from_secs(9),
         );
 
         // A constant cadence is a fixed point of the EMA at any alpha —

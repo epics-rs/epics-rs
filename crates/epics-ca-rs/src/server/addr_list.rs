@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_tiny_positive_beacon_period_is_honoured_verbatim() {
-        beacon_period_is("0.05", Duration::from_secs_f64(0.05));
+        beacon_period_is("0.05", Duration::from_millis(50));
     }
 
     /// C `caservertask.c:281-287, 415-427` parity for AUTO_BEACON=NO:

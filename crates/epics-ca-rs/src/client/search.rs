@@ -3913,7 +3913,7 @@ mod tests {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
             let accepted = Instant::now();
             // not-a-wait: the header's place in the scenario, 0.9 CONN_TMO after accept.
-            std::thread::sleep(conn_tmo.mul_f64(0.9));
+            std::thread::sleep(conn_tmo * 9 / 10);
             let mut version = CaHeader::new(CA_PROTO_VERSION);
             version.count = CA_MINOR_VERSION;
             stream
@@ -3922,7 +3922,7 @@ mod tests {
             let idle_deadline = epics_libcom_rs::runtime::time::deadline_from_now(conn_tmo);
             // not-a-wait: the peer starts draining at 1.3 CONN_TMO, the scenario's stall.
             std::thread::sleep(
-                epics_libcom_rs::runtime::time::deadline_after(accepted, conn_tmo.mul_f64(1.3))
+                epics_libcom_rs::runtime::time::deadline_after(accepted, conn_tmo * 13 / 10)
                     .saturating_duration_since(Instant::now()),
             );
 

@@ -82,7 +82,9 @@ mod inner {
                     .await
                     .expect("writer");
                 let writes = writes_done.clone();
-                let interval = Duration::from_secs_f64(1.0 / args.writes_per_sec as f64);
+                let interval = epics_libcom_rs::runtime::time::duration_from_secs(
+                    1.0 / args.writes_per_sec as f64,
+                );
                 tasks.push(tokio::spawn(async move {
                     let mut counter: i32 = 0;
                     loop {

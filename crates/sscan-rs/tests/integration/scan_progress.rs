@@ -136,6 +136,9 @@ async fn eventually(secs: u64, mut probe: impl FnMut() -> bool) -> bool {
 /// `init` resets every progress PV and publishes the version (:124-155).
 #[epics_base_rs::epics_test]
 async fn init_publishes_the_version_and_clears_the_progress() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     db.put_pv(&format!("{P}Ntotal"), EpicsValue::Long(5))
         .await
@@ -156,6 +159,9 @@ async fn init_publishes_the_version_and_clears_the_progress() {
 /// weights each outer point by the points inside it (:225-285).
 #[epics_base_rs::epics_test]
 async fn a_two_dimensional_scan_counts_points_across_both() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     for (n, npts) in [(1, 10.0), (2, 3.0), (3, 7.0)] {
         scan(&db, n, "NPTS", npts).await;
@@ -199,6 +205,9 @@ async fn a_two_dimensional_scan_counts_points_across_both() {
 /// clears `paused` and books the pause time (:220-223, :289-312, :417-435).
 #[epics_base_rs::epics_test]
 async fn a_pause_is_counted_once_and_released() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     scan(&db, 1, "NPTS", 10.0).await;
     let tid = start(&db);
@@ -224,6 +233,9 @@ async fn a_pause_is_counted_once_and_released() {
 /// pause: `paused` waits for the inner BUSY to drop (:401-409, :538-547).
 #[epics_base_rs::epics_test]
 async fn an_outer_pause_waits_for_the_inner_scan() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     scan(&db, 1, "NPTS", 10.0).await;
     scan(&db, 2, "NPTS", 3.0).await;

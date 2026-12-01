@@ -20,13 +20,11 @@ use crate::physics::MovingDotImageConfig;
 
 use super::params::MovingDotParams;
 use super::task::{AcqCommand, AcquisitionContext, start_acquisition_task};
-use super::types::DirtyFlags;
 
 /// MovingDot area detector driver.
 pub struct MovingDotDetector {
     pub ad: ADDriverBase,
     pub dot_params: MovingDotParams,
-    dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     acq_tx: rt::CommandSender<AcqCommand>,
 }
 
@@ -37,7 +35,6 @@ impl MovingDotDetector {
         max_size_y: i32,
         max_memory: usize,
         acq_tx: rt::CommandSender<AcqCommand>,
-        dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     ) -> AsynResult<Self> {
         // ASYN_CANBLOCK=0: no C driver; acquisition runs on its own thread like simDetector.
         let mut ad = ADDriverBase::new(
@@ -87,12 +84,9 @@ impl MovingDotDetector {
         base.set_float64_param(dot_params.slit_top, 0, 0.0)?;
         base.set_float64_param(dot_params.slit_bottom, 0, 480.0)?;
 
-        dirty.lock().set();
-
         Ok(Self {
             ad,
             dot_params,
-            dirty,
             acq_tx,
         })
     }
@@ -139,12 +133,6 @@ impl PortDriver for MovingDotDetector {
             self.ad
                 .port_base
                 .set_int32_param(reason, user.addr, value)?;
-            if reason == self.dot_params.shutter_open
-                || reason == self.ad.params.bin_x
-                || reason == self.ad.params.bin_y
-            {
-                self.dirty.lock().set();
-            }
             // motor_x_pos is the driver's first parameter; ADDriver::writeInt32
             // owns the ones below it (ADDriver.cpp:84-116).
             if reason < self.dot_params.motor_x_pos {
@@ -161,20 +149,6 @@ impl PortDriver for MovingDotDetector {
         self.ad
             .port_base
             .set_float64_param(reason, user.addr, value)?;
-
-        if reason == self.dot_params.motor_x_pos
-            || reason == self.dot_params.motor_y_pos
-            || reason == self.dot_params.beam_current
-            || reason == self.ad.params.acquire_time
-            || reason == self.ad.params.acquire_period
-            || reason == self.dot_params.slit_left
-            || reason == self.dot_params.slit_right
-            || reason == self.dot_params.slit_top
-            || reason == self.dot_params.slit_bottom
-        {
-            self.dirty.lock().set();
-        }
-
         self.ad.port_base.call_param_callback(0, reason)?;
         Ok(())
     }
@@ -249,10 +223,7 @@ pub fn create_moving_dot_with_config(
 ) -> AsynResult<MovingDotRuntime> {
     let port_name = claim.name();
     let (acq_tx, acq_rx) = rt::command_channel(16);
-    let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-    dirty.lock().set();
-
-    let det = MovingDotDetector::new(port_name, size_x, size_y, max_memory, acq_tx, dirty.clone())?;
+    let det = MovingDotDetector::new(port_name, size_x, size_y, max_memory, acq_tx)?;
 
     let ad_params = det.ad.params;
     let dot_params = det.dot_params;
@@ -266,7 +237,6 @@ pub fn create_moving_dot_with_config(
         acq_rx,
         port_handle: runtime_handle.port_handle().clone(),
         publisher: ArrayPublisher::new(shared_output.clone()),
-        dirty,
         ad: ad_params,
         image_config,
         pool: pool.clone(),
@@ -291,8 +261,7 @@ mod tests {
     #[test]
     fn test_port_carries_only_the_addriver_masks() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-        let det = MovingDotDetector::new("DOT_MASKS", 8, 8, 1_000_000, acq_tx, dirty).unwrap();
+        let det = MovingDotDetector::new("DOT_MASKS", 8, 8, 1_000_000, acq_tx).unwrap();
         let interrupts = InterfaceMask::INT32
             | InterfaceMask::FLOAT64
             | InterfaceMask::OCTET
@@ -310,9 +279,7 @@ mod tests {
     #[test]
     fn test_write_int32_hands_a_base_param_to_ad_driver() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-        let mut det =
-            MovingDotDetector::new("DOT_PREALLOC", 8, 8, 1_000_000, acq_tx, dirty).unwrap();
+        let mut det = MovingDotDetector::new("DOT_PREALLOC", 8, 8, 1_000_000, acq_tx).unwrap();
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);

@@ -1,5 +1,4 @@
 use asyn_rs::param::ParamValue;
-use std::sync::Arc;
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::time::duration_from_secs;
@@ -20,7 +19,6 @@ use ad_core_rs::timestamp::EpicsTimestamp;
 use crate::physics::{self, MovingDotImageConfig};
 
 use super::params::MovingDotConfigSnapshot;
-use super::types::DirtyFlags;
 
 const MIN_DELAY_SECS: f64 = 1e-5;
 
@@ -35,7 +33,6 @@ pub(crate) struct AcquisitionContext {
     pub acq_rx: rt::CommandReceiver<AcqCommand>,
     pub port_handle: PortHandle,
     pub publisher: ArrayPublisher,
-    pub dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     pub ad: ADBaseParams,
     pub image_config: MovingDotImageConfig,
     pub pool: DriverPool,
@@ -175,16 +172,10 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
         loop {
             let start_time = std::time::Instant::now();
 
-            // Take dirty flags
-            let dirty_flags = ctx.dirty.lock().take();
-            let reset = dirty_flags.any;
-
-            if reset {
-                // If the read fails (e.g. port busy with CP link writes during motor move),
-                // keep the previous config rather than aborting acquisition.
-                if let Ok(cfg) = MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                    config = cfg;
-                }
+            // If the read fails (e.g. port busy with CP link writes during motor move),
+            // keep the previous config rather than aborting acquisition.
+            if let Ok(cfg) = MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
+                config = cfg;
             }
 
             // Generate the image

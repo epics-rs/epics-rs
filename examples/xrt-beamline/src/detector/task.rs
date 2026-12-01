@@ -1,5 +1,4 @@
 use asyn_rs::param::ParamValue;
-use std::sync::Arc;
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::time::duration_from_secs;
@@ -16,7 +15,6 @@ use ad_core_rs::runtime as rt;
 use crate::beamline_sim::{self, SimConfig};
 
 use super::params::{XrtConfigSnapshot, XrtDetectorParams};
-use super::types::DirtyFlags;
 
 /// Commands sent from the driver to the acquisition task.
 pub enum AcqCommand {
@@ -29,7 +27,6 @@ pub(crate) struct AcquisitionContext {
     pub acq_rx: rt::CommandReceiver<AcqCommand>,
     pub port_handle: PortHandle,
     pub publisher: ArrayPublisher,
-    pub dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     pub ad: ADBaseParams,
     pub xrt: XrtDetectorParams,
     pub sim_config: SimConfig,
@@ -164,7 +161,6 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
             .await
             .unwrap_or(0);
 
-        // Read initial config
         let mut config = match XrtConfigSnapshot::read_via_handle(&ctx.port_handle).await {
             Ok(cfg) => cfg,
             Err(_) => continue,
@@ -173,12 +169,8 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
         loop {
             let start_time = std::time::Instant::now();
 
-            // Take dirty flags
-            let dirty_flags = ctx.dirty.lock().take();
-            if dirty_flags.any {
-                if let Ok(cfg) = XrtConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                    config = cfg;
-                }
+            if let Ok(cfg) = XrtConfigSnapshot::read_via_handle(&ctx.port_handle).await {
+                config = cfg;
             }
 
             // Accumulate ray tracing over acquire_time
@@ -215,13 +207,10 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
                     Err(rt::TryRecvError::Empty) => {}
                 }
 
-                // Check dirty flags for motor changes
-                let dirty_flags = ctx.dirty.lock().take();
-                if dirty_flags.any {
-                    if let Ok(cfg) = XrtConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                        config = cfg;
-                    }
-                    // Reset accumulator on motor change
+                if let Ok(cfg) = XrtConfigSnapshot::read_via_handle(&ctx.port_handle).await
+                    && cfg.motors != config.motors
+                {
+                    config.motors = cfg.motors;
                     accum.fill(0.0);
                     total_captured = 0;
                     n_iterations = 0;

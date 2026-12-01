@@ -1,5 +1,4 @@
 use asyn_rs::param::ParamValue;
-use std::sync::Arc;
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::time::duration_from_secs;
@@ -20,7 +19,6 @@ use ad_core_rs::timestamp::EpicsTimestamp;
 use crate::physics::{self, MovingDotImageConfig};
 
 use super::params::MovingDotConfigSnapshot;
-use super::types::DirtyFlags;
 
 const MIN_DELAY_SECS: f64 = 1e-5;
 
@@ -35,7 +33,6 @@ pub(crate) struct AcquisitionContext {
     pub acq_rx: rt::CommandReceiver<AcqCommand>,
     pub port_handle: PortHandle,
     pub publisher: ArrayPublisher,
-    pub dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     pub ad: ADBaseParams,
     pub image_config: MovingDotImageConfig,
     pub pool: DriverPool,
@@ -191,25 +188,13 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
             .await
             .unwrap_or(0);
 
-        // Read initial config
-        let mut config = match MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-            Ok(cfg) => cfg,
-            Err(_) => continue,
-        };
-
         loop {
             let start_time = std::time::Instant::now();
 
-            // Take dirty flags
-            let dirty_flags = ctx.dirty.lock().take();
-            let reset = dirty_flags.any;
-
-            if reset {
-                config = match MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                    Ok(cfg) => cfg,
-                    Err(_) => break,
-                };
-            }
+            let config = match MovingDotConfigSnapshot::read_via_handle(&ctx.port_handle).await {
+                Ok(cfg) => cfg,
+                Err(_) => break,
+            };
 
             // Generate the image; it stays in pArrays[0] through the
             // exposure wait.

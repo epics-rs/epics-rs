@@ -1,6 +1,5 @@
 pub mod params;
 pub mod task;
-pub mod types;
 
 use std::sync::Arc;
 
@@ -24,14 +23,11 @@ use crate::beamline_sim::{MotorPositions, SimConfig};
 
 use params::XrtDetectorParams;
 use task::{AcqCommand, AcquisitionContext, start_acquisition_task};
-use types::DirtyFlags;
 
 /// XRT beamline detector driver (AreaDetector).
 pub struct XrtDetector {
     pub ad: ADDriverBase,
     pub xrt_params: XrtDetectorParams,
-    motor_param_set: Vec<usize>,
-    dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     acq_tx: rt::CommandSender<AcqCommand>,
 }
 
@@ -42,7 +38,6 @@ impl XrtDetector {
         size_y: i32,
         max_memory: usize,
         acq_tx: rt::CommandSender<AcqCommand>,
-        dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     ) -> AsynResult<Self> {
         // ASYN_CANBLOCK=0: no C driver; acquisition runs on its own thread like simDetector.
         let mut ad = ADDriverBase::new(
@@ -54,7 +49,6 @@ impl XrtDetector {
             InterfaceMask::NONE,
         )?;
         let xrt_params = XrtDetectorParams::create(&mut ad.port_base)?;
-        let motor_param_set = xrt_params.motor_params();
 
         let base = &mut ad.port_base;
         base.set_string_param(ad.params.base.manufacturer, 0, "XRT Beamline")?;
@@ -97,13 +91,9 @@ impl XrtDetector {
         base.set_float64_param(xrt_params.vfm_r_major, 0, defaults.vfm_r_major)?;
         base.set_float64_param(xrt_params.vfm_r_minor, 0, defaults.vfm_r_minor)?;
 
-        dirty.lock().set();
-
         Ok(Self {
             ad,
             xrt_params,
-            motor_param_set,
-            dirty,
             acq_tx,
         })
     }
@@ -165,11 +155,6 @@ impl PortDriver for XrtDetector {
         self.ad
             .port_base
             .set_float64_param(reason, user.addr, value)?;
-
-        if self.motor_param_set.contains(&reason) {
-            self.dirty.lock().set();
-        }
-
         self.ad.port_base.call_param_callback(0, reason)?;
         Ok(())
     }
@@ -225,10 +210,7 @@ pub fn create_xrt_detector(
 ) -> AsynResult<XrtDetectorRuntime> {
     let port_name = claim.name();
     let (acq_tx, acq_rx) = rt::command_channel(16);
-    let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-    dirty.lock().set();
-
-    let det = XrtDetector::new(port_name, size_x, size_y, max_memory, acq_tx, dirty.clone())?;
+    let det = XrtDetector::new(port_name, size_x, size_y, max_memory, acq_tx)?;
 
     let ad_params = det.ad.params;
     let xrt_params = det.xrt_params;
@@ -242,7 +224,6 @@ pub fn create_xrt_detector(
         acq_rx,
         port_handle: runtime_handle.port_handle().clone(),
         publisher: ArrayPublisher::new(shared_output.clone()),
-        dirty,
         ad: ad_params,
         xrt: xrt_params,
         sim_config,
@@ -268,8 +249,7 @@ mod tests {
     #[test]
     fn test_write_int32_hands_a_base_param_to_ad_driver() {
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
-        let mut det = XrtDetector::new("XRT_PREALLOC", 8, 8, 1_000_000, acq_tx, dirty).unwrap();
+        let mut det = XrtDetector::new("XRT_PREALLOC", 8, 8, 1_000_000, acq_tx).unwrap();
         let pre_alloc = det.ad.params.base.pool_pre_alloc;
         det.write_int32(&mut AsynUser::new(pre_alloc), 1).unwrap();
         assert_eq!(det.ad.port_base.get_int32_param(pre_alloc, 0).unwrap(), 0);

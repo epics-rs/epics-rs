@@ -91,7 +91,7 @@ impl UndulatorConfig {
 }
 
 /// All motor positions for one simulation step.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MotorPositions {
     // Undulator
     pub und_gap: f64, // mm

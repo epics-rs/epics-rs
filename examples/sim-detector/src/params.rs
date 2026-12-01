@@ -113,6 +113,7 @@ pub struct SimConfigSnapshot {
     pub num_images: i32,
     pub array_callbacks: bool,
     pub wait_for_plugins: bool,
+    pub reset_image: bool,
 }
 
 /// The layout C `simDetector::computeImage` draws for `NDColorMode`
@@ -130,10 +131,15 @@ impl SimConfigSnapshot {
     /// [`Self::read_from`] under one hold of the port, as C `simTask` reads
     /// its whole config with `getIntegerParam` between one `lock()` and
     /// `unlock()`; a round trip per parameter kept Acquire busy for each one.
+    /// SimResetImage is taken with the read, so a write made while the frame
+    /// computes stays set for the next one.
     pub async fn read_via_handle(handle: &PortHandle) -> AsynResult<Self> {
         handle
             .with_driver(|d: &mut SimDetector| {
-                Self::read_from(&d.ad.port_base, &d.ad.params, &d.sim_params)
+                let config = Self::read_from(&d.ad.port_base, &d.ad.params, &d.sim_params)?;
+                d.ad.port_base
+                    .set_int32_param(d.sim_params.reset_image, 0, 0)?;
+                Ok(config)
             })
             .await?
     }
@@ -220,6 +226,7 @@ impl SimConfigSnapshot {
                 != 0,
             wait_for_plugins: undefined_as_zero(base.get_int32_param(ad.base.wait_for_plugins, 0))?
                 != 0,
+            reset_image: undefined_as_zero(base.get_int32_param(sim.reset_image, 0))? != 0,
         })
     }
 }

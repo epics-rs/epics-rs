@@ -21,11 +21,11 @@ SimDetector (PortDriver)
     ├── params.rs        32 asyn parameters (gains, offsets, modes)
     ├── compute.rs       Pixel-level image generation per mode
     ├── task.rs          Acquisition thread (continuous frame generation)
-    ├── types.rs         SimMode, SineOperation, DirtyFlags
+    ├── types.rs         SimMode, SineOperation
     └── ioc_support.rs   simDetectorConfig iocsh command
 ```
 
-The driver uses a dirty flag system to avoid recomputing caches unnecessarily. Changing a gain parameter only invalidates the gain cache, not the peak positions.
+As in C, each frame reads its settings fresh. Writing DataType, ColorMode, SimMode, a peak start or step, Gain, or any of the driver's Float64 parameters sets ResetImage, so the next frame recomputes the base image.
 
 ## Acquisition Task API
 

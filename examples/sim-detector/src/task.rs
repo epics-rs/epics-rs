@@ -1,5 +1,4 @@
 use asyn_rs::param::ParamValue;
-use std::sync::Arc;
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::time::duration_from_secs;
@@ -22,7 +21,6 @@ use ad_core_rs::timestamp::EpicsTimestamp;
 
 use crate::compute::{self, SineState};
 use crate::params::SimConfigSnapshot;
-use crate::types::DirtyFlags;
 
 const MIN_DELAY_SECS: f64 = 1e-5;
 
@@ -37,7 +35,6 @@ pub(crate) struct AcquisitionContext {
     pub acq_rx: rt::CommandReceiver<AcqCommand>,
     pub port_handle: PortHandle,
     pub publisher: ArrayPublisher,
-    pub dirty: Arc<parking_lot::Mutex<DirtyFlags>>,
     pub ad: ADBaseParams,
     pub pool: DriverPool,
 }
@@ -82,6 +79,9 @@ struct TaskState {
     bufs: Option<SimBuffers>,
     sine_state: SineState,
     use_background: bool,
+    /// SimResetImage, taken with a config whose frame the pool refused; C
+    /// clears it only once the image is converted (simDetector.cpp:713).
+    reset_pending: bool,
 }
 
 impl TaskState {
@@ -91,13 +91,7 @@ impl TaskState {
             bufs: None,
             sine_state: SineState::new(),
             use_background: false,
-        }
-    }
-
-    fn apply_dirty(&mut self, dirty: &DirtyFlags) {
-        if dirty.reallocate_buffers {
-            // C releases the previous buffers before allocating the new ones.
-            self.bufs = None;
+            reset_pending: false,
         }
     }
 
@@ -108,8 +102,13 @@ impl TaskState {
         &mut self,
         pool: &DriverPool,
         config: &SimConfigSnapshot,
-        reset: bool,
     ) -> Option<PublishedArray> {
+        let reset = config.reset_image || self.reset_pending;
+        if reset {
+            // C releases the previous buffers before allocating the new ones.
+            self.bufs = None;
+            self.reset_pending = true;
+        }
         let layout = ColorLayout {
             color_mode: config.color_mode,
             size_x: config.max_size_x,
@@ -151,7 +150,7 @@ impl TaskState {
         let size_x = config.size_x.min(config.max_size_x - min_x).max(1);
         let size_y = config.size_y.min(config.max_size_y - min_y).max(1);
 
-        pool.owner().replace_array(0, || {
+        let frame = pool.owner().replace_array(0, || {
             let mut frame = crop_roi(pool, &b.raw, &layout, min_x, min_y, size_x, size_y).ok()?;
             // C computeImage labels every image (simDetector.cpp:171); the
             // attribute is what `NDArray::info` reads the layout from.
@@ -162,7 +161,9 @@ impl TaskState {
                 NDAttrValue::Int32(config.color_mode as i32),
             ));
             pool.adopt(frame)
-        })
+        })?;
+        self.reset_pending = false;
+        Some(frame)
     }
 }
 
@@ -249,30 +250,16 @@ async fn acquisition_loop_async(mut ctx: AcquisitionContext) {
             .await
             .unwrap_or(0);
 
-        // Read initial config
-        let mut config = match SimConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-            Ok(cfg) => cfg,
-            Err(_) => continue,
-        };
-
         loop {
             let start_time = std::time::Instant::now();
 
-            // Take dirty flags (shared with driver)
-            let dirty_flags = ctx.dirty.lock().take();
-            let reset = dirty_flags.any();
-
-            // Only re-read config when parameters changed
-            if reset {
-                config = match SimConfigSnapshot::read_via_handle(&ctx.port_handle).await {
-                    Ok(cfg) => cfg,
-                    Err(_) => break,
-                };
-            }
-            task_state.apply_dirty(&dirty_flags);
+            let config = match SimConfigSnapshot::read_via_handle(&ctx.port_handle).await {
+                Ok(cfg) => cfg,
+                Err(_) => break,
+            };
 
             // It stays in pArrays[0] through the exposure wait.
-            let Some(frame) = task_state.compute_frame(&ctx.pool, &config, reset) else {
+            let Some(frame) = task_state.compute_frame(&ctx.pool, &config) else {
                 continue;
             };
 
@@ -420,6 +407,7 @@ mod tests {
     use crate::driver::create_sim_detector;
     use ad_core_rs::ndarray::NDDataType;
     use ad_core_rs::plugin::channel::NDArrayOutput;
+    use std::sync::Arc;
 
     #[test]
     fn test_single_mode_auto_stop() {
@@ -469,7 +457,6 @@ mod tests {
     fn each_rgb_mode_puts_the_colour_axis_where_c_does() {
         use ad_core_rs::driver::ColorMode;
         let (acq_tx, _acq_rx) = rt::command_channel(1);
-        let dirty = Arc::new(parking_lot::Mutex::new(DirtyFlags::default()));
         let mut det = crate::driver::SimDetector::new(
             "SIM_RGB_DIMS",
             8,
@@ -477,7 +464,6 @@ mod tests {
             NDDataType::UInt8 as i32,
             1_000_000,
             acq_tx,
-            dirty,
         )
         .unwrap();
         for (mode, dims) in [
@@ -493,11 +479,9 @@ mod tests {
             let config =
                 SimConfigSnapshot::read_from(&det.ad.port_base, &det.ad.params, &det.sim_params)
                     .unwrap();
-            let mut state = TaskState::new();
-            let mut all = DirtyFlags::default();
-            all.set_all();
-            state.apply_dirty(&all);
-            let frame = state.compute_frame(&det.ad.pool, &config, true).unwrap();
+            let frame = TaskState::new()
+                .compute_frame(&det.ad.pool, &config)
+                .unwrap();
             let got: Vec<usize> = frame.dims.iter().map(|d| d.size).collect();
             assert_eq!(got, dims, "{mode:?}");
         }
@@ -885,5 +869,48 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    /// C reads ImageMode at the top of every frame (simDetector.cpp:762) and
+    /// the geometry in computeImage (:524-529), so SizeX or ImageMode written
+    /// while acquiring shapes the next frame.
+    #[test]
+    fn a_setting_written_while_acquiring_takes_effect_on_the_next_frame() {
+        let rt = create_sim_detector(
+            &asyn_rs::registry::claim_port("SIM_LIVE_SETTINGS").unwrap(),
+            16,
+            16,
+            NDDataType::UInt8 as i32,
+            1_000_000,
+            NDArrayOutput::new(),
+        )
+        .unwrap();
+        let h = rt.port_handle();
+        let p = rt.ad_params;
+        h.write_int32_blocking(p.image_mode, 0, ImageMode::Continuous as i32)
+            .unwrap();
+        h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
+        h.write_float64_blocking(p.acquire_period, 0, 0.002)
+            .unwrap();
+        h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("no first frame", &|| {
+            h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= 1
+        });
+        h.write_int32_blocking(p.size_x, 0, 8).unwrap();
+        wait_for("SizeX 8 never reached a frame", &|| {
+            h.read_int32_blocking(p.base.array_size_x, 0).unwrap() == 8
+        });
+        h.write_int32_blocking(p.image_mode, 0, ImageMode::Single as i32)
+            .unwrap();
+        wait_for("ImageMode Single never ended the run", &|| {
+            h.read_int32_blocking(p.acquire, 0).unwrap() == 0
+        });
     }
 }

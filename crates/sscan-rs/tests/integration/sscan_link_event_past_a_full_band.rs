@@ -91,6 +91,9 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
 /// `recDynLink` thread connects S's trigger before X's.
 #[epics_base_rs::epics_test]
 async fn a_trigger_link_connects_after_a_full_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

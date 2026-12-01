@@ -24,6 +24,7 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 [dev-dependencies]
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }
+own-process = { path = "../own-process" }
 tempfile = "3"
 epics-ca-rs = { workspace = true }
 tokio = { version = "1", features = ["full", "test-util"] }

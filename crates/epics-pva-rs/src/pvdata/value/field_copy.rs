@@ -1,0 +1,302 @@
+//! pvxs `Value::copyIn` into a field, for the client's typed put
+//! (`typed_leaf_into_field`), its only caller.
+
+use super::{Src, copy_in, same_type};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
+
+/// pvxs `Value::copyIn` of `src`, of type `src_ty`, into an empty field of
+/// type `dst`, not a structure (`data.cpp:544-729`); `None` is its
+/// `NoConvert`. A union, `any` or structure is copied in as the value it
+/// holds ([`Src::of`]). An undeclared `src` is of type `dst` when it is a
+/// value of it, else of the type its value names.
+pub(crate) fn copy_in_field(
+    dst: &FieldDesc,
+    src_ty: Option<&FieldDesc>,
+    src: &PvField,
+) -> Option<PvField> {
+    if src_ty.is_none_or(|t| t == dst) && copies_as_is(src, dst) {
+        return Some(src.clone());
+    }
+    // A scalar array is copied by its elements' type whatever it is
+    // declared, so it is not walked for one.
+    let src_ty = src_ty.or_else(|| {
+        (!matches!(dst, FieldDesc::ScalarArray(_)) && value_matches_descriptor(src, dst).is_ok())
+            .then_some(dst)
+    });
+    copy_in(dst, None, Src::of(src_ty, src)).ok()
+}
+
+/// Whether `v`, of type `d`, copies into a field of type `d` as itself:
+/// every member of its exact type in declared order, and every union
+/// selecting the first member of its type, as [`union_in`](super::union_in) reselects.
+fn copies_as_is(v: &PvField, d: &FieldDesc) -> bool {
+    match (v, d) {
+        (PvField::Scalar(sv), FieldDesc::Scalar(t)) => sv.scalar_type() == *t,
+        // An empty one comes out untyped.
+        (PvField::ScalarArrayTyped(a), FieldDesc::ScalarArray(t)) => {
+            a.scalar_type() == *t && !a.is_empty()
+        }
+        (PvField::ScalarArray(items), FieldDesc::ScalarArray(t)) => {
+            items.iter().all(|e| e.scalar_type() == *t)
+        }
+        (PvField::Structure(s), FieldDesc::Structure { struct_id, fields }) => {
+            struct_as_is(s, struct_id, fields)
+        }
+        (PvField::StructureArray(items), FieldDesc::StructureArray { struct_id, fields }) => {
+            items.iter().all(|it| {
+                it.as_ref()
+                    .is_none_or(|s| struct_as_is(s, struct_id, fields))
+            })
+        }
+        (
+            PvField::Union {
+                selector,
+                variant_name,
+                value,
+            },
+            FieldDesc::Union { variants, .. },
+        ) => union_as_is(variants, *selector, variant_name, value),
+        (PvField::UnionArray(items), FieldDesc::UnionArray { variants, .. }) => {
+            items.iter().all(|it| {
+                it.as_ref()
+                    .is_none_or(|u| union_as_is(variants, u.selector, &u.variant_name, &u.value))
+            })
+        }
+        // An `any` with a type and no value, or a value and no type,
+        // comes out null.
+        (PvField::Variant(vv), FieldDesc::Variant) => {
+            vv.desc.is_some() != matches!(vv.value, PvField::Null)
+        }
+        (PvField::VariantArray(_), FieldDesc::VariantArray) => true,
+        _ => false,
+    }
+}
+
+fn struct_as_is(s: &PvStructure, struct_id: &str, fields: &[(String, FieldDesc)]) -> bool {
+    s.struct_id == struct_id
+        && s.fields.len() == fields.len()
+        && s.fields
+            .iter()
+            .zip(fields)
+            .all(|((n, v), (m, d))| n == m && copies_as_is(v, d))
+}
+
+fn union_as_is(
+    variants: &[(String, FieldDesc)],
+    selector: i32,
+    name: &str,
+    value: &PvField,
+) -> bool {
+    match usize::try_from(selector) {
+        Err(_) => name.is_empty() && matches!(value, PvField::Null),
+        Ok(i) => variants.get(i).is_some_and(|(n, d)| {
+            n == name
+                && copies_as_is(value, d)
+                && !variants[..i].iter().any(|(_, e)| same_type(e, d))
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pvdata::{ScalarType, ScalarValue, UnionItem, VariantValue};
+
+    fn pt(x: PvField) -> PvStructure {
+        let mut s = PvStructure::new("pt");
+        s.fields.push(("x".into(), x));
+        s
+    }
+
+    fn pt_desc(x: ScalarType) -> FieldDesc {
+        FieldDesc::Structure {
+            struct_id: "pt".into(),
+            fields: vec![("x".into(), FieldDesc::Scalar(x))].into(),
+        }
+    }
+
+    fn int(x: i32) -> PvField {
+        PvField::Scalar(ScalarValue::Int(x))
+    }
+
+    // Undeclared and not of the field's type, each element is typed by the
+    // value it holds.
+    #[test]
+    fn copy_in_field_reselects_each_union_array_element_by_type() {
+        let dst = FieldDesc::UnionArray {
+            struct_id: String::new(),
+            variants: vec![
+                ("s".into(), FieldDesc::Scalar(ScalarType::String)),
+                ("i".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ],
+        };
+        let item = |selector| {
+            Some(UnionItem {
+                selector,
+                variant_name: "i".into(),
+                value: int(5),
+            })
+        };
+        let src = PvField::UnionArray(vec![item(0), None]);
+        assert_eq!(
+            copy_in_field(&dst, None, &src),
+            Some(PvField::UnionArray(vec![item(1), None]))
+        );
+    }
+
+    #[test]
+    fn copy_in_field_rebuilds_structure_array_elements_in_the_field_schema() {
+        let dst = FieldDesc::StructureArray {
+            struct_id: "pt".into(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("y".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let src = PvField::StructureArray(vec![Some(pt(int(1))), None]);
+        let mut want = pt(PvField::Scalar(ScalarValue::Double(1.0)));
+        want.fields.push(("y".into(), int(0)));
+        assert_eq!(
+            copy_in_field(&dst, None, &src),
+            Some(PvField::StructureArray(vec![Some(want), None]))
+        );
+    }
+
+    #[test]
+    fn copy_in_field_converts_compound_array_elements_across_kinds() {
+        let structs = PvField::StructureArray(vec![Some(pt(int(1))), None]);
+        let anys = PvField::VariantArray(vec![
+            Some(VariantValue {
+                desc: Some(pt_desc(ScalarType::Int)),
+                value: PvField::Structure(pt(int(1))),
+            }),
+            None,
+        ]);
+        let unions = FieldDesc::UnionArray {
+            struct_id: String::new(),
+            variants: vec![
+                ("n".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("p".into(), pt_desc(ScalarType::Int)),
+            ],
+        };
+        let cases = [
+            (
+                "struct[] into union[]",
+                unions,
+                &structs,
+                PvField::UnionArray(vec![
+                    Some(UnionItem {
+                        selector: 1,
+                        variant_name: "p".into(),
+                        value: PvField::Structure(pt(int(1))),
+                    }),
+                    None,
+                ]),
+            ),
+            (
+                "any[] into struct[]",
+                FieldDesc::StructureArray {
+                    struct_id: "pt".into(),
+                    fields: vec![("x".into(), FieldDesc::Scalar(ScalarType::Long))].into(),
+                },
+                &anys,
+                PvField::StructureArray(vec![
+                    Some(pt(PvField::Scalar(ScalarValue::Long(1)))),
+                    None,
+                ]),
+            ),
+            (
+                "struct[] into any[]",
+                FieldDesc::VariantArray,
+                &structs,
+                anys.clone(),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, dst, src, want) in &cases {
+            let got = copy_in_field(dst, None, src);
+            if got.as_ref() != Some(want) {
+                wrong.push(format!("{what}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Of a declared type, a union's member is copied into an `any` as
+    /// that type, which a nested union or an untyped empty array cannot
+    /// name, and a union[] into an `any[]` as union-typed anys.
+    #[test]
+    fn copy_in_field_copies_by_the_declared_source_type() {
+        let inner = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![("a".into(), FieldDesc::Scalar(ScalarType::Int))],
+        };
+        let strings = FieldDesc::ScalarArray(ScalarType::String);
+        let variants = vec![
+            ("u".to_string(), inner.clone()),
+            ("s".to_string(), strings.clone()),
+        ];
+        let one = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: variants.clone(),
+        };
+        let many = FieldDesc::UnionArray {
+            struct_id: String::new(),
+            variants,
+        };
+        let nested = PvField::Union {
+            selector: 0,
+            variant_name: "a".into(),
+            value: Box::new(int(3)),
+        };
+        let empty = PvField::ScalarArray(Vec::new());
+        let held = |selector: i32, name: &str, value: &PvField| PvField::Union {
+            selector,
+            variant_name: name.into(),
+            value: Box::new(value.clone()),
+        };
+        let any = |desc: &FieldDesc, value: PvField| VariantValue {
+            desc: Some(desc.clone()),
+            value,
+        };
+        let cases = [
+            (
+                "a nested union into an any",
+                FieldDesc::Variant,
+                &one,
+                held(0, "u", &nested),
+                PvField::Variant(Box::new(any(&inner, nested.clone()))),
+            ),
+            (
+                "an empty array into an any",
+                FieldDesc::Variant,
+                &one,
+                held(1, "s", &empty),
+                PvField::Variant(Box::new(any(&strings, empty.clone()))),
+            ),
+            (
+                "union[] into any[]",
+                FieldDesc::VariantArray,
+                &many,
+                PvField::UnionArray(vec![
+                    Some(UnionItem {
+                        selector: 0,
+                        variant_name: "u".into(),
+                        value: nested.clone(),
+                    }),
+                    None,
+                ]),
+                PvField::VariantArray(vec![Some(any(&one, held(0, "u", &nested))), None]),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, dst, ty, src, want) in &cases {
+            let got = copy_in_field(dst, Some(ty), src);
+            if got.as_ref() != Some(want) {
+                wrong.push(format!("{what}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}

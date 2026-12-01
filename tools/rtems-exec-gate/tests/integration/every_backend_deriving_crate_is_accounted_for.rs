@@ -174,6 +174,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/b106_transform_refusal_is_status_one.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/alloc/connected_pva_link_lset_calls_allocate_nothing.rs",
     ),
     (

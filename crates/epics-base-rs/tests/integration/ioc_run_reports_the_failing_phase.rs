@@ -16,6 +16,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, IocRunFailure};
 /// Past C's `try` block: `softMain.cpp:250-253` exits 1 here.
 #[epics_macros_rs::epics_test]
 async fn a_protocol_runner_failure_is_the_serving_phase() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let failure = IocApplication::new()
         .run_phased(|_config| async move { Err(CaError::Shutdown) })
         .await
@@ -31,6 +34,9 @@ async fn a_protocol_runner_failure_is_the_serving_phase() {
 /// to its own argv.
 #[epics_macros_rs::epics_test]
 async fn an_unreadable_script_is_the_startup_script_phase() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let failure = IocApplication::new()
         .startup_script("/nonexistent/phase-no-such-st.cmd")
         .run_phased(|_config| async move { Ok(()) })
@@ -47,6 +53,9 @@ async fn an_unreadable_script_is_the_startup_script_phase() {
 /// A runner that never fails leaves no phase to report.
 #[epics_macros_rs::epics_test]
 async fn a_clean_run_reports_no_phase() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // An IOC that never initialised is Ok with no runner at all.
     let ran = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&ran);

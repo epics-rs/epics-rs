@@ -106,6 +106,9 @@ async fn the_scan_owner_processes_each_cp_holder_once_on_connect() {
 /// The `IocApplication` bring-up: PINI runs in iocBuild, this pass at iocRun.
 #[epics_macros_rs::epics_test]
 async fn ioc_init_processes_each_cp_holder_once_on_connect() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cp.db");
     std::fs::write(&path, DB).expect("write db");

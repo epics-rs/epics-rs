@@ -119,6 +119,9 @@ async fn the_put(db: &PvDatabase, puts: &Puts, rec: &str) -> (EpicsValue, LinkPu
 /// `DB_LINK` and rescinds it for any other type (:912-926).
 #[epics_base_rs::epics_test]
 async fn sseq_does_not_wait_on_a_pva_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, puts) = build(LinkDbfType::Double, 1).await;
     assert_eq!(the_put(&db, &puts, "S").await.1, LinkPutOp::Plain);
     assert_eq!(read(&db, "S.WTG1"), 0);
@@ -129,6 +132,9 @@ async fn sseq_does_not_wait_on_a_pva_link() {
 /// branch that puts with a callback and sets PACT.
 #[epics_base_rs::epics_test]
 async fn scalcout_does_not_wait_on_a_pva_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, puts) = build(LinkDbfType::Double, 1).await;
     assert_eq!(the_put(&db, &puts, "W").await.1, LinkPutOp::Plain);
     assert_eq!(read(&db, "W.PACT"), 0);
@@ -140,6 +146,9 @@ async fn scalcout_does_not_wait_on_a_pva_link() {
 /// target.
 #[epics_base_rs::epics_test]
 async fn scalcout_puts_osv_to_a_pva_target() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, puts) = build(LinkDbfType::Double, 1).await;
     let put = the_put(&db, &puts, "C").await;
     let osv = db.get_pv("C.OSV").unwrap();
@@ -152,6 +161,9 @@ async fn scalcout_puts_osv_to_a_pva_target() {
 /// TRUE, the state link's string put.
 #[epics_base_rs::epics_test]
 async fn scalcout_puts_osv_to_a_state_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = build(LinkDbfType::Double, 1).await;
     db.process_record_with_links("SS", &mut ProcStack::new())
         .await
@@ -169,6 +181,9 @@ async fn scalcout_puts_osv_to_a_state_link() {
 /// array.
 #[epics_base_rs::epics_test]
 async fn acalcout_puts_its_array_to_a_pva_array_target() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, puts) = build(LinkDbfType::Double, 4).await;
     assert_eq!(
         the_put(&db, &puts, "A").await,

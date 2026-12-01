@@ -35,6 +35,9 @@ fn epics_main_adopts_its_runtime() {
 
 #[test]
 fn run_adopts_the_iocs_runtime() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("iocRt")
         .enable_all()

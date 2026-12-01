@@ -99,6 +99,9 @@ async fn sleep(ms: u64) {
 /// link, a CA link to a local name included, and posts the move.
 #[epics_macros_rs::epics_test]
 async fn a_calcout_reads_a_connected_ca_link_ok_once_it_processes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let db = build(&up).await;
     settled(&db, "K:CL.INBV", LOC).await;
@@ -133,6 +136,9 @@ async fn a_calcout_reads_a_connected_ca_link_ok_once_it_processes() {
 /// them, as in C.)
 #[epics_macros_rs::epics_test]
 async fn a_dropped_calcout_link_is_rechecked_until_it_reconnects() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let db = build(&up).await;
     settled(&db, "K:CL.INBV", LOC).await;
@@ -153,6 +159,9 @@ async fn a_dropped_calcout_link_is_rechecked_until_it_reconnects() {
 /// re-check moves a remote link that connected meanwhile.
 #[epics_macros_rs::epics_test]
 async fn a_scalcout_ca_link_is_local_by_name_and_rechecked_after_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let db = build(&up).await;
     settled(&db, "K:S.INAV", LOC).await;

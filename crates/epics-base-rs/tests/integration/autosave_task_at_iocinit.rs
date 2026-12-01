@@ -12,6 +12,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
 #[epics_macros_rs::epics_test]
 async fn the_script_after_iocinit_runs_with_the_task_saving() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     std::fs::write(d.join("a.db"), "record(ao, \"A\") { field(VAL, \"2\") }\n").unwrap();

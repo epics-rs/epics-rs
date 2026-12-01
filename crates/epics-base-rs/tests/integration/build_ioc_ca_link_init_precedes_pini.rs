@@ -29,6 +29,9 @@ impl LinkSet for RemoteLset {
 
 #[epics_macros_rs::epics_test]
 async fn a_pini_record_reads_its_external_link_as_an_unconnected_ca_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_link_type("ca", |db| async move {
             db.register_link_set("ca", Arc::new(RemoteLset)).await;

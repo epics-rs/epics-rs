@@ -73,24 +73,36 @@ fn status_right_after(db: &PvDatabase, rec: &str, link: &str, to: &str) -> i16 {
 
 #[epics_base_rs::epics_test]
 async fn a_dol_put_naming_a_local_pv_reads_local_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SA", "DOL1", "L"), LOCAL);
 }
 
 #[epics_base_rs::epics_test]
 async fn a_lnk_put_naming_a_local_pv_reads_local_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SA", "LNK1", "L"), LOCAL);
 }
 
 #[epics_base_rs::epics_test]
 async fn a_dol_put_naming_a_ca_pv_reads_ext_nc_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SB", "DOL1", "R:X CA"), EXT_NC);
 }
 
 #[epics_base_rs::epics_test]
 async fn a_lnk_put_naming_a_ca_pv_reads_ext_nc_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = build().await;
     assert_eq!(status_right_after(&db, "SB", "LNK1", "R:Y CA"), EXT_NC);
 }

@@ -45,6 +45,9 @@ async fn next_value(values: &mpsc::Receiver<f64>) -> Option<f64> {
 
 #[epics_macros_rs::epics_test]
 async fn a_task_waiting_on_an_in_process_channel_keeps_its_subscription() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let ctx = db.ca_client();
     let (tx, values) = mpsc::channel();

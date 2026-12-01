@@ -9,6 +9,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome, ioc_pause, ioc_
 
 #[epics_macros_rs::epics_test]
 async fn ioc_application_announces_softioc_init_hooks() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     oracle::register();
     let outcome = IocApplication::new()
         .port(0)

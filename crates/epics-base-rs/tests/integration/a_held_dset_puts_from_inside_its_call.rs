@@ -175,6 +175,9 @@ fn get(db: &PvDatabase, pv: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn read_begin_and_write_begin_put_through_the_lent_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     PUTS.lock().unwrap().clear();
     db.put_record_field_from_ca_no_notify("A", "PROC", EpicsValue::Long(1))
@@ -209,6 +212,9 @@ async fn read_begin_and_write_begin_put_through_the_lent_record() {
 /// aai inits its dset in pass 0 (aaiRecord.c:108-120), ai and ao in pass 1.
 #[epics_macros_rs::epics_test]
 async fn init_puts_through_the_lent_record_in_either_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let mut inits = INITS.lock().unwrap().clone();
     inits.sort();

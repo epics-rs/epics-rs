@@ -139,6 +139,9 @@ async fn run(contexts: impl Fn(&PvDatabase) -> (CaClientContext, CaClientContext
 
 #[epics_macros_rs::epics_test]
 async fn one_contexts_callbacks_run_one_at_a_time_in_post_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let steps = run(|db| {
         let ctx = db.ca_client();
         (ctx.clone(), ctx)
@@ -162,6 +165,9 @@ async fn one_contexts_callbacks_run_one_at_a_time_in_post_order() {
 /// 'a' has returned from it.
 #[epics_macros_rs::epics_test]
 async fn two_contexts_callbacks_run_together() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let steps = run(|db| (db.ca_client(), db.ca_client())).await;
     let at = |step| steps.iter().position(|s| *s == step).unwrap();
     for v in [1, 2] {

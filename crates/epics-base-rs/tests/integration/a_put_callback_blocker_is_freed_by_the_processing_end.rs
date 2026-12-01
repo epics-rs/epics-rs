@@ -47,6 +47,9 @@ async fn join<T>(t: std::thread::JoinHandle<T>) -> T {
 /// after its own.
 #[epics_macros_rs::epics_test]
 async fn a_second_put_callback_behind_a_held_completion_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, chan) = open().await;
     let first = chan.put(EpicsValue::Double(1.0), true);
     let t0 = Instant::now();
@@ -71,6 +74,9 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
 /// processing and is issued.
 #[epics_macros_rs::epics_test]
 async fn a_plain_thread_second_put_callback_is_issued_once_the_first_processing_ends() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (_db, chan) = open().await;
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
@@ -97,6 +103,9 @@ async fn a_plain_thread_second_put_callback_is_issued_once_the_first_processing_
 /// still holds the blocker, so a plain thread's put callback waits for it.
 #[epics_macros_rs::epics_test]
 async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, chan) = open().await;
     drop(chan.put(EpicsValue::Double(1.0), true).expect("first"));
     let c = Arc::clone(&chan);
@@ -121,6 +130,9 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
 /// thread answers.
 #[epics_macros_rs::epics_test]
 async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, chan) = open().await;
     let first = chan
         .put(EpicsValue::Double(1.0), true)
@@ -151,6 +163,9 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
 /// callback in flight, and they land in its order.
 #[epics_macros_rs::epics_test]
 async fn a_facility_thread_put_behind_a_driven_put_callback_lands_in_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, chan) = open().await;
     let first = chan
         .put(EpicsValue::Double(1.0), true)

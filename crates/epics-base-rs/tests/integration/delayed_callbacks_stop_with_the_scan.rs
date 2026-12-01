@@ -319,6 +319,9 @@ async fn put(db: &PvDatabase, rec: &str, v: f64) {
 
 #[epics_macros_rs::epics_test]
 async fn a_swait_input_change_after_shutdown_never_processes_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = swait_ioc().await;
     put(&db, "SRC", 3.0).await;
     until("W.A=3", || read(&db, "W.A") == 3.0).await;
@@ -334,6 +337,9 @@ async fn a_swait_input_change_after_shutdown_never_processes_it() {
 
 #[epics_macros_rs::epics_test]
 async fn a_swait_input_change_before_shutdown_processes_it_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = swait_ioc().await;
     let band = BusyBand::take();
     put(&db, "SRC", 5.0).await;

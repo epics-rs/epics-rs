@@ -53,6 +53,9 @@ fn script(name: &str, lines: &[&str]) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_failed_server_init_stops_every_script_level() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ran = Arc::new(Mutex::new(Vec::new()));
     let inner = script(
         "server_init_failure_inner.cmd",
@@ -82,6 +85,9 @@ async fn a_failed_server_init_stops_every_script_level() {
 
 #[epics_macros_rs::epics_test]
 async fn a_server_init_hands_its_state_to_the_runner() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let got = Arc::new(Mutex::new(None));
     let seen = got.clone();
     register_probe(server_init(|args: ServerInitArgs| async move {
@@ -110,6 +116,9 @@ async fn a_server_init_hands_its_state_to_the_runner() {
 /// `_main_` of its own instead of waiting behind the parked one forever.
 #[epics_macros_rs::epics_test]
 async fn a_job_after_the_failed_ioc_init_runs_on_a_main_of_its_own() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_probe(failing_init());
     let err = IocApplication::new()
         .port(0)

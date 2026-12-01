@@ -13,6 +13,9 @@ record(calc, "PER") { field(SCAN, ".1 second") field(CALC, "VAL+1") }
 
 #[epics_macros_rs::epics_test]
 async fn a_built_ioc_scans_only_after_ioc_run() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

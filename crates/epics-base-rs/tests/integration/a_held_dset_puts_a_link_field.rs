@@ -121,6 +121,9 @@ fn set_id(db: &PvDatabase, record: &str) -> u64 {
 
 #[epics_macros_rs::epics_test]
 async fn a_held_db_put_field_rewires_a_link_and_db_put_refuses_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     assert_eq!(set_id(&db, "L"), set_id(&db, "T1"));
     let flnk = get(&db, "L.FLNK");

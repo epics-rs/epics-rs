@@ -8,6 +8,9 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 
 #[epics_macros_rs::epics_test]
 async fn unused_dsets_init_in_record_type_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     probe::register();
     let _ioc = IocBuilder::new().build_ioc().await.unwrap();
     probe::assert_logged(true);

@@ -33,6 +33,9 @@ const ACF: &str =
 /// runner would never be entered.
 #[epics_macros_rs::epics_test]
 async fn script_asinit_lands_in_the_run_config_cell() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let acf_file = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
     write!(acf_file.as_file(), "{ACF}").unwrap();
 

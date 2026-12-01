@@ -13,6 +13,9 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 /// initialised.
 #[epics_macros_rs::epics_test]
 async fn an_isolated_build_initialises_no_server() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::server::db_server::{DbServer, db_register_server, server_init};
     let inits = Arc::new(AtomicUsize::new(0));
     let counted = inits.clone();
@@ -64,6 +67,9 @@ impl epics_base_rs::server::database::LinkSet for Network {
 /// the network half is never reached.
 #[epics_macros_rs::epics_test]
 async fn an_isolated_ca_link_never_reaches_the_network() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let asked = Arc::new(AtomicUsize::new(0));
     let network = asked.clone();
     let ioc = IocBuilder::new()

@@ -114,6 +114,9 @@ fn monitor(
 /// `B` reaches the context's monitor of `B`.
 #[epics_macros_rs::epics_test]
 async fn a_monitor_lands_while_a_put_on_another_record_is_held() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -143,6 +146,9 @@ async fn a_monitor_lands_while_a_put_on_another_record_is_held() {
 /// forward link after posting; it does once the put is released.
 #[epics_macros_rs::epics_test]
 async fn a_puts_own_record_monitor_waits_for_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -167,6 +173,9 @@ async fn a_puts_own_record_monitor_waits_for_the_put() {
 /// sscan's `saveData` and motor's `motorUtil` put.
 #[epics_macros_rs::epics_test]
 async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();
@@ -194,6 +203,9 @@ async fn a_create_channel_puts_own_record_monitor_waits_for_the_put() {
 /// record's value queued, returns, and that value lands after it.
 #[epics_macros_rs::epics_test]
 async fn delivering_inside_a_put_callbacks_issued_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let gate = Arc::new(Gate::default());
     let db = ioc(&gate).await;
     let ctx = db.ca_client();

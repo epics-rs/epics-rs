@@ -74,6 +74,9 @@ async fn done_at_completion(db: &PvDatabase, rec: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn the_put_callback_fires_the_forward_link() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(DB, &HashMap::new())

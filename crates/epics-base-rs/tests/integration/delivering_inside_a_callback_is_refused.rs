@@ -128,6 +128,9 @@ impl Caller {
 /// other's context: both are refused and return.
 #[epics_macros_rs::epics_test]
 async fn callers_delivering_each_others_context_inside_a_callback_are_refused() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let ctxs = [db.ca_client(), db.ca_client()];
     let ins = [Arc::new(Flag::default()), Arc::new(Flag::default())];

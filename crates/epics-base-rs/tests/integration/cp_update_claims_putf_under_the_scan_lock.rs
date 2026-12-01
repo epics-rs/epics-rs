@@ -17,6 +17,9 @@ record(calc, "H") { field(INPA, "S CP") field(CALC, "A") }
 
 #[epics_macros_rs::epics_test]
 async fn cp_update_claims_putf_under_the_scan_lock() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

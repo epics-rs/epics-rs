@@ -96,6 +96,9 @@ async fn until(db: &PvDatabase, what: &str, fact: impl Fn(&PvDatabase) -> bool) 
 /// event queue posts SRC's change before MARK's.
 #[epics_macros_rs::epics_test]
 async fn an_input_change_on_a_full_band_still_processes_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

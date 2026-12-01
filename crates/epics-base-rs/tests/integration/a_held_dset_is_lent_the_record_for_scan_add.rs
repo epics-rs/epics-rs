@@ -160,6 +160,9 @@ fn adds(log: &Log) -> Vec<(String, bool)> {
 
 #[epics_macros_rs::epics_test]
 async fn scan_init_lends_the_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = ioc().await;
     assert_eq!(adds(&log), [("L".to_string(), true)]);
     assert_eq!(get(&db, "L.DESC"), "add");
@@ -168,6 +171,9 @@ async fn scan_init_lends_the_record() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_put_lends_the_record_and_posts_scan_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = ioc().await;
     adds(&log);
     for (rec, joined) in [("P", true), ("PR", false)] {
@@ -192,6 +198,9 @@ async fn a_scan_put_lends_the_record_and_posts_scan_once() {
 
 #[epics_macros_rs::epics_test]
 async fn the_simm_swap_lends_the_record_and_posts_no_scan() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = ioc().await;
     adds(&log);
     for (rec, joined) in [("S", true), ("SR", false)] {
@@ -214,6 +223,9 @@ async fn the_simm_swap_lends_the_record_and_posts_no_scan() {
 
 #[epics_macros_rs::epics_test]
 async fn a_device_link_put_lends_the_restored_add() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, log) = ioc().await;
     adds(&log);
     let mut posts = scan_posts(&db, "L");

@@ -52,6 +52,9 @@ async fn a_script_that_never_says_ioc_init_serves_nothing() {
 
 #[epics_macros_rs::epics_test]
 async fn a_script_that_only_builds_serves_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(
         served(Some(&["iocBuild"])).await,
         RunOutcome::NeverInitialised
@@ -60,10 +63,16 @@ async fn a_script_that_only_builds_serves_nothing() {
 
 #[epics_macros_rs::epics_test]
 async fn a_script_that_says_ioc_init_serves() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(served(Some(&["iocInit"])).await, RunOutcome::Served);
 }
 
 #[epics_macros_rs::epics_test]
 async fn an_application_with_no_script_is_built_by_run() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     assert_eq!(served(None).await, RunOutcome::Served);
 }

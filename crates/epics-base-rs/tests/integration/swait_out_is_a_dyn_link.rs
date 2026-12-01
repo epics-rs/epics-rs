@@ -86,6 +86,9 @@ async fn settle(db: &PvDatabase, done: impl Fn(&PvDatabase) -> bool) {
 
 #[epics_macros_rs::epics_test]
 async fn the_output_is_a_ca_put_that_processes_its_target() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(DB, &HashMap::new())

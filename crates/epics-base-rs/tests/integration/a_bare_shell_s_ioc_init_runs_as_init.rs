@@ -49,6 +49,9 @@ fn alice(cell: &AcfCell) -> AccessLevel {
 
 #[epics_macros_rs::epics_test]
 async fn ioc_init_loads_the_acf_the_script_named() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let db = Arc::new(PvDatabase::new());
     let ok = run(
@@ -74,6 +77,9 @@ async fn ioc_init_loads_the_acf_the_script_named() {
 /// IOC never reaches `iocBuilt`.
 #[epics_macros_rs::epics_test]
 async fn an_unreadable_acf_fails_ioc_init() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(PvDatabase::new());
     let ok = run(
@@ -92,6 +98,9 @@ async fn an_unreadable_acf_fails_ioc_init() {
 /// refused (`asDbLib.c:130-134`).
 #[epics_macros_rs::epics_test]
 async fn an_acf_named_after_ioc_init_is_not_enabled() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let db = Arc::new(PvDatabase::new());
     let ok = run(
@@ -111,6 +120,9 @@ async fn an_acf_named_after_ioc_init_is_not_enabled() {
 /// (`asDbLib.c:135-147`).
 #[epics_macros_rs::epics_test]
 async fn a_policy_loaded_before_ioc_init_is_re_inited() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let db = Arc::new(PvDatabase::new());
     db.acf()
@@ -132,6 +144,9 @@ async fn a_policy_loaded_before_ioc_init_is_re_inited() {
 /// the named file over it.
 #[epics_macros_rs::epics_test]
 async fn another_database_s_first_as_init_does_not_refuse_this_ioc() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let other = Arc::new(PvDatabase::new());
     assert_eq!(run(&other, vec!["asInit".into()]), [true]);
@@ -231,6 +246,9 @@ async fn another_database_s_filename_does_not_redirect_this_ioc_s_reload() {
 /// after `iocInit`'s no-file first `asInit` a later one re-inits.
 #[epics_macros_rs::epics_test]
 async fn a_policy_cleared_before_ioc_init_is_re_inited_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let db = Arc::new(PvDatabase::new());
     db.acf()

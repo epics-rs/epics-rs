@@ -21,6 +21,9 @@ fn get(db: &PvDatabase, name: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn cp_update_sets_putf_on_an_idle_holder() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

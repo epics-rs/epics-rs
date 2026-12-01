@@ -18,6 +18,9 @@ record(calcout, "CO") { field(CALC, "A") field(ODLY, "0.4") }
 
 #[epics_macros_rs::epics_test]
 async fn a_put_behind_a_put_callback_in_flight_is_issued_in_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -59,6 +62,9 @@ async fn a_put_behind_a_put_callback_in_flight_is_issued_in_order() {
 /// put's, is still issued.
 #[epics_macros_rs::epics_test]
 async fn a_queued_put_whose_completion_is_dropped_still_lands() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

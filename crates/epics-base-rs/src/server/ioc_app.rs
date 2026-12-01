@@ -4469,11 +4469,6 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Serialises the initHooks tests — `HOOKS` is process-global, so
-    /// two tests announcing at once would observe each other's
-    /// callbacks. The state machine here is small; a mutex is enough.
-    static INIT_HOOK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
-
     /// `iocInit.c:188-190`, byte for byte, terminator included.
     ///
     /// Measured on stderr from `softIoc` R7.0.10.1-DEV with an unreadable
@@ -4634,7 +4629,9 @@ mod tests {
     /// delivers states in the order they were announced.
     #[test]
     fn init_hook_register_and_announce_in_order() {
-        let _guard = INIT_HOOK_TEST_LOCK.lock().unwrap();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         init_hooks::init_hook_free();
 
         let seen: Arc<StdMutex<Vec<InitHookState>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -4667,7 +4664,9 @@ mod tests {
     /// semantics).
     #[test]
     fn init_hook_reentrant_register_does_not_deadlock() {
-        let _guard = INIT_HOOK_TEST_LOCK.lock().unwrap();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         init_hooks::init_hook_free();
 
         let inner_calls = Arc::new(AtomicUsize::new(0));

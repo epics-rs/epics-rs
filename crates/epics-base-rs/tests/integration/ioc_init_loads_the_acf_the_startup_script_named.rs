@@ -15,6 +15,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
 #[epics_macros_rs::epics_test]
 async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut acf = tempfile::Builder::new().suffix(".acf").tempfile().unwrap();
     writeln!(
         acf,
@@ -43,6 +46,9 @@ async fn a_startup_script_s_own_acf_is_live_by_the_time_the_server_starts() {
 /// builds. The boundary that keeps the call above from failing every boot.
 #[epics_macros_rs::epics_test]
 async fn an_ioc_that_names_no_acf_still_builds() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let outcome = IocApplication::new()
         .port(0)
         .run_outcome(|config| async move {

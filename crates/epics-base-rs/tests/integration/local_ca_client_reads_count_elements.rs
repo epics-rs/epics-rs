@@ -65,6 +65,9 @@ async fn next(
 
 #[epics_macros_rs::epics_test]
 async fn a_counted_request_is_truncated_or_zero_padded() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

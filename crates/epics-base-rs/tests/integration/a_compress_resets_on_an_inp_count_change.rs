@@ -427,6 +427,9 @@ impl LinkSet for Uncounted {
 /// and no count yet, or a count of 0, fails the same test.
 #[epics_macros_rs::epics_test]
 async fn a_refused_count_is_no_read() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_link_type("pva", |db| async move {
             db.register_link_set("pva", Arc::new(Uncounted)).await;

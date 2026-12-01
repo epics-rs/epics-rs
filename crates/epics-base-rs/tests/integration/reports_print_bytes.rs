@@ -43,6 +43,9 @@ fn lines(out: &[u8]) -> Vec<&[u8]> {
 
 #[epics_macros_rs::epics_test]
 async fn reports_print_latin1_names_and_values_as_bytes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("rep.db"), DB).unwrap();
     let db = Arc::new(PvDatabase::new());

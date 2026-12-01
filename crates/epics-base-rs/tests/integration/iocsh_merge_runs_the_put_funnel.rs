@@ -74,6 +74,9 @@ async fn process(db: &PvDatabase, rec: &str) {
 
 #[epics_macros_rs::epics_test]
 async fn a_merged_block_is_seen_by_the_next_cycle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = merged().await;
     for (rec, want) in [("AM", 5.0), ("DM", 7.0), ("CO1", 7.0), ("CO", 7.0)] {
         process(&db, rec).await;
@@ -89,6 +92,9 @@ async fn a_merged_block_is_seen_by_the_next_cycle() {
 /// record declared in one block.
 #[epics_macros_rs::epics_test]
 async fn a_merged_oif_increments_like_the_single_block_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = merged().await;
     for rec in ["AI3", "AI2"] {
         let mut seen = Vec::new();

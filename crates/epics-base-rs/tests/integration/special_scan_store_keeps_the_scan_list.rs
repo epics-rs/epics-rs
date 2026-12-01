@@ -102,6 +102,9 @@ fn scan_of(db: &PvDatabase) -> u16 {
 
 #[epics_macros_rs::epics_test]
 async fn a_stored_scan_leaves_the_record_on_its_periodic_list() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, processed) = ioc().await;
     assert!(on(&db, ScanType::SEC01).await);
 
@@ -119,6 +122,9 @@ async fn a_stored_scan_leaves_the_record_on_its_periodic_list() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_put_after_the_store_leaves_it_on_both_lists() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = ioc().await;
     db.put_pv("R.CMND", EpicsValue::Short(1)).await.unwrap();
     db.put_pv("R.SCAN", EpicsValue::String("1 second".into()))
@@ -130,6 +136,9 @@ async fn a_scan_put_after_the_store_leaves_it_on_both_lists() {
 
 #[epics_macros_rs::epics_test]
 async fn a_scan_put_moves_the_record_off_its_list() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = ioc().await;
     db.put_pv("R.SCAN", EpicsValue::String("Passive".into()))
         .await

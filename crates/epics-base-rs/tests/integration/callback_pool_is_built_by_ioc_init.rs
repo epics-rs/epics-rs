@@ -74,6 +74,9 @@ fn st_cmd(name: &str, lines: &[&str]) -> String {
 /// third entry.
 #[epics_macros_rs::epics_test]
 async fn the_script_owns_the_queue_size_until_ioc_init_builds_the_pool() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = st_cmd(
         "callback_pool.cmd",

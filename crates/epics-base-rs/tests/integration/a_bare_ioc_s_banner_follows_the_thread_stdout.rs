@@ -24,6 +24,9 @@ impl Write for Sink {
 
 #[epics_macros_rs::epics_test]
 async fn the_banner_goes_to_the_building_thread_s_stdout() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let bridge = BlockingBridge::capture();
     let sink = Sink::default();
     let out = sink.clone();

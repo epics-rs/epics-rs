@@ -59,6 +59,9 @@ fn text(db: &PvDatabase, name: &str) -> String {
 /// initial UDF / INVALID.
 #[epics_macros_rs::epics_test]
 async fn a_restored_value_keeps_the_unprocessed_alarm() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted("record(ao, \"A\") { }\n", 1, "A 5\n", |db| {
         (
             num(db, "A.VAL"),
@@ -74,6 +77,9 @@ async fn a_restored_value_keeps_the_unprocessed_alarm() {
 /// The rontec `SetMode` shape: an mbbo with states.
 #[epics_macros_rs::epics_test]
 async fn a_restored_mbbo_keeps_the_unprocessed_alarm() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(mbbo, \"M\") { field(ZRVL, \"0\") field(ZRST, \"Off\") field(ONVL, \"1\") field(ONST, \"On\") }\n",
         1,
@@ -95,6 +101,9 @@ async fn a_restored_mbbo_keeps_the_unprocessed_alarm() {
 /// stores ULIM alone, so WDTH keeps what init_record derived.
 #[epics_macros_rs::epics_test]
 async fn a_restored_field_runs_no_special() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(histogram, \"H\") { field(NELM, \"10\") field(LLIM, \"0\") field(ULIM, \"10\") }\n",
         1,
@@ -108,6 +117,9 @@ async fn a_restored_field_runs_no_special() {
 /// "Can't restore link field (%s) in pass 1." (dbrestore.c:280).
 #[epics_macros_rs::epics_test]
 async fn a_link_is_not_restored_in_pass_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted("record(ao, \"A\") { }\n", 1, "A.DOL B\n", |db| {
         text(db, "A.DOL")
     })
@@ -117,6 +129,9 @@ async fn a_link_is_not_restored_in_pass_1() {
 
 #[epics_macros_rs::epics_test]
 async fn a_link_is_restored_in_pass_0() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted("record(ao, \"A\") { }\n", 0, "A.DOL B\n", |db| {
         text(db, "A.DOL")
     })
@@ -127,6 +142,9 @@ async fn a_link_is_restored_in_pass_0() {
 /// "No array write in pass 0." (dbrestore.c:723).
 #[epics_macros_rs::epics_test]
 async fn an_array_is_not_restored_in_pass_0() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(waveform, \"W\") { field(NELM, \"4\") field(FTVL, \"DOUBLE\") }\n",
         0,
@@ -139,6 +157,9 @@ async fn an_array_is_not_restored_in_pass_0() {
 
 #[epics_macros_rs::epics_test]
 async fn an_array_is_restored_in_pass_1() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(waveform, \"W\") { field(NELM, \"4\") field(FTVL, \"DOUBLE\") }\n",
         1,
@@ -153,6 +174,9 @@ async fn an_array_is_restored_in_pass_1() {
 /// `scalar_restore`'s switch has no `DBF_DEVICE` arm (dbrestore.c:306-311).
 #[epics_macros_rs::epics_test]
 async fn a_dtyp_is_not_restored() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(ao, \"A\") { }\n",
         0,
@@ -168,6 +192,9 @@ async fn a_dtyp_is_not_restored() {
 /// through. menuScan has 10 choices.
 #[epics_macros_rs::epics_test]
 async fn a_menu_index_outside_the_menu_is_not_restored() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(ao, \"A\") { field(SSCN, \"Event\") }\nrecord(ao, \"B\") { }\nrecord(ao, \"C\") { }\nrecord(ao, \"D\") { }\n",
         1,
@@ -189,6 +216,9 @@ async fn a_menu_index_outside_the_menu_is_not_restored() {
 /// 6 choices as menuScan's 10; an index inside each menu is stored.
 #[epics_macros_rs::epics_test]
 async fn every_menu_field_keeps_the_bound() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let read = booted(
         "record(ao, \"A\") { field(DISS, \"MINOR\") field(PINI, \"YES\") }\nrecord(ao, \"B\") { }\n",
         1,

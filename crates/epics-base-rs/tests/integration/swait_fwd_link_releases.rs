@@ -85,6 +85,9 @@ async fn ioc(db: &str, swait: &str) -> std::sync::Arc<PvDatabase> {
 
 #[epics_macros_rs::epics_test]
 async fn the_put_callback_forwards_the_putf() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(PB_DB, "PB:S").await;
     // PB:S's FLNK lands on PB:T in its delay, from the put callback, with the
     // put's PUTF: PB:T takes an RPRO and runs again (dbDbLink.c:475-487).
@@ -106,6 +109,9 @@ async fn the_put_callback_forwards_the_putf() {
 
 #[epics_macros_rs::epics_test]
 async fn the_put_callback_restarts_the_rpro() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(RP_DB, "RP:S").await;
     // The put in RP:S's delay leaves an RPRO, which waits for the callback of
     // the delay-end put on RP:T: the second cycle's put finds none in

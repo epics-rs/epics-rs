@@ -94,6 +94,9 @@ fn is_time(text: &str) -> bool {
 /// so it stays INIT, which is worse than the first item's FAIL.
 #[epics_macros_rs::epics_test]
 async fn a_file_named_twice_reads_cs_unknown() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (code, text, time) = reboot_pvs(
         dir.path(),
@@ -112,6 +115,9 @@ async fn a_file_named_twice_reads_cs_unknown() {
 /// dbrestore.c:827-831.
 #[epics_macros_rs::epics_test]
 async fn a_missing_file_fails() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (code, text, _) = reboot_pvs(dir.path(), &["set_pass0_restoreFile(\"s.sav\")"]).await;
     assert_eq!((code, text.as_str()), (1.0, "Can't open save file."));
@@ -121,6 +127,9 @@ async fn a_missing_file_fails() {
 /// task's own OK "Ok", so "Ok" stands (save_restore.c:866).
 #[epics_macros_rs::epics_test]
 async fn a_good_restore_is_no_errors() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), "# h\nT:A 2\n<END>\n").unwrap();
     let (code, text, _) = reboot_pvs(
@@ -137,6 +146,9 @@ async fn a_good_restore_is_no_errors() {
 /// No restore file leaves the task's own "Ok" (save_restore.c:855-856).
 #[epics_macros_rs::epics_test]
 async fn no_restore_file_is_ok() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (code, text, time) = reboot_pvs(dir.path(), &[]).await;
     assert_eq!((code, text.as_str()), (4.0, "Ok"));
@@ -146,6 +158,9 @@ async fn no_restore_file_is_ok() {
 /// PVs the database does not have (dbrestore.c:966-974).
 #[epics_macros_rs::epics_test]
 async fn pv_errors_warn() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("s.sav"),
@@ -160,6 +175,9 @@ async fn pv_errors_warn() {
 /// count.
 #[epics_macros_rs::epics_test]
 async fn an_error_message_line_warns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("s.sav"),
@@ -176,6 +194,9 @@ async fn an_error_message_line_warns() {
 /// The line warns whatever count it states: C sets WARN on reading it.
 #[epics_macros_rs::epics_test]
 async fn an_error_message_line_counting_zero_warns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("s.sav"),

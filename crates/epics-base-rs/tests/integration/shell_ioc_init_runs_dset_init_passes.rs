@@ -11,6 +11,9 @@ use epics_base_rs::server::iocsh::IocShell;
 
 #[epics_macros_rs::epics_test]
 async fn unused_dsets_init_in_record_type_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     probe::register();
     let db = Arc::new(PvDatabase::new());
     let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();

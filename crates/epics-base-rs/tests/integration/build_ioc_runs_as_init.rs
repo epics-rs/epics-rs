@@ -48,6 +48,9 @@ fn alice(cell: &AcfCell) -> AccessLevel {
 
 #[epics_macros_rs::epics_test]
 async fn build_ioc_loads_the_acf_named_before_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let ioc = IocBuilder::new()
         .as_set_filename(&file.path().display().to_string())
@@ -70,6 +73,9 @@ async fn build_ioc_loads_the_acf_named_before_it() {
 /// `iocBuilding` and its servers are never initialised.
 #[epics_macros_rs::epics_test]
 async fn an_unreadable_acf_fails_build_ioc() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let Err(err) = IocBuilder::new()
         .as_set_filename(&dir.path().join("absent.acf").display().to_string())
@@ -87,6 +93,9 @@ async fn an_unreadable_acf_fails_build_ioc() {
 /// servers enforce stays empty.
 #[epics_macros_rs::epics_test]
 async fn an_acf_named_after_build_ioc_is_not_enabled() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let ioc = IocBuilder::new().build_ioc().await.unwrap();
     let ok = run(
@@ -104,6 +113,9 @@ async fn an_acf_named_after_build_ioc_is_not_enabled() {
 /// `asInit` (`asDbLib.c:135-147`), in the cell the servers enforce.
 #[epics_macros_rs::epics_test]
 async fn a_shell_as_init_reloads_the_build_s_cell() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (first, second) = (acf_file(ACF), acf_file(READ_ONLY));
     let ioc = IocBuilder::new()
         .as_set_filename(&first.path().display().to_string())
@@ -128,6 +140,9 @@ async fn a_shell_as_init_reloads_the_build_s_cell() {
 /// (`asLibRoutines.c:169`), so a later `asInit` re-inits it.
 #[epics_macros_rs::epics_test]
 async fn a_policy_loaded_after_the_build_is_re_inited() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let ioc = IocBuilder::new().build_ioc().await.unwrap();
     let cell = ioc.database().acf();
@@ -148,6 +163,9 @@ async fn a_policy_loaded_after_the_build_is_re_inited() {
 /// another database's cell does not turn this IOC's access security on.
 #[epics_macros_rs::epics_test]
 async fn a_loaded_policy_on_another_database_does_not_re_init_an_ioc_that_never_turned_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let ioc = IocBuilder::new().build_ioc().await.unwrap();
     let other = Arc::new(PvDatabase::new());
@@ -171,6 +189,9 @@ async fn a_loaded_policy_on_another_database_does_not_re_init_an_ioc_that_never_
 /// the other database's on.
 #[epics_macros_rs::epics_test]
 async fn another_database_s_refused_cell_does_not_refuse_an_ioc_that_turned_on() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (first, second) = (acf_file(ACF), acf_file(READ_ONLY));
     let other = Arc::new(PvDatabase::new());
     assert_eq!(run(&other, vec!["asInit".into()]), [true]);
@@ -196,6 +217,9 @@ async fn another_database_s_refused_cell_does_not_refuse_an_ioc_that_turned_on()
 /// take this IOC's first call: the build still loads the file it names.
 #[epics_macros_rs::epics_test]
 async fn another_database_s_first_as_init_leaves_the_build_s_first() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let other = Arc::new(PvDatabase::new());
     other
@@ -216,6 +240,9 @@ async fn another_database_s_first_as_init_leaves_the_build_s_first() {
 /// `asInit`.
 #[epics_macros_rs::epics_test]
 async fn build_ioc_s_file_is_not_another_database_s() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let file = acf_file(ACF);
     let ioc = IocBuilder::new()
         .as_set_filename(&file.path().display().to_string())
@@ -232,6 +259,9 @@ async fn build_ioc_s_file_is_not_another_database_s() {
 /// servers enforce, so its `asInit` reaches them.
 #[epics_macros_rs::epics_test]
 async fn a_second_shell_s_as_init_reaches_the_ioc_s_servers() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (first, second) = (acf_file(ACF), acf_file(READ_ONLY));
     let ioc = IocBuilder::new()
         .as_set_filename(&first.path().display().to_string())

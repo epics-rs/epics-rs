@@ -22,6 +22,9 @@ impl DriverSupport for Drv {
 
 #[epics_macros_rs::epics_test]
 async fn driver_init_runs_in_registration_order_before_its_announce() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_driver_support("drvA", Arc::new(Drv("drvA")));
     register_driver_support("drvB", Arc::new(Drv("drvB")));
     init_hook_register(Arc::new(|state| {

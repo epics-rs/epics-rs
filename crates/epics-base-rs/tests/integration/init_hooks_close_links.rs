@@ -19,6 +19,9 @@ const C_ISOLATED: &str = include_str!("../fixtures/softioc/isolated.out");
 
 #[epics_macros_rs::epics_test]
 async fn close_links_leaves_softioc_records_pact() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     oracle::register();
     let builder = IocBuilder::new()
         .register_link_type("ca", oracle::installer)
@@ -43,6 +46,9 @@ async fn close_links_leaves_softioc_records_pact() {
 
 #[epics_macros_rs::epics_test]
 async fn an_isolated_build_follows_c_iocbuildisolated() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     oracle::register();
     let ioc = IocBuilder::new()
         .build_mode(BuildMode::Isolated)
@@ -105,6 +111,9 @@ impl epics_base_rs::server::database::LinkSet for Removals {
 /// `removeLink` (`dbLink.c:202-213`), once, at the shutdown.
 #[epics_macros_rs::epics_test]
 async fn close_links_removes_a_json_link_from_its_lset() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = std::sync::Arc::new(epics_base_rs::server::database::PvDatabase::new());
     let lset = std::sync::Arc::new(Removals(std::sync::Mutex::new(Vec::new())));
     db.register_link_set("pva", lset.clone()).await;
@@ -133,6 +142,9 @@ async fn close_links_removes_a_json_link_from_its_lset() {
 /// every other record.
 #[epics_macros_rs::epics_test]
 async fn a_shutdown_from_a_record_s_own_processing_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = std::sync::Arc::new(epics_base_rs::server::database::PvDatabase::new());
     let lset = std::sync::Arc::new(Removals(std::sync::Mutex::new(Vec::new())));
     db.register_link_set("pva", lset.clone()).await;
@@ -172,6 +184,9 @@ record(calc,"CL:pva"){field(INPA,{pva:"X"})}"#,
 /// `devExtend`) is not.
 #[epics_macros_rs::epics_test]
 async fn close_links_asks_the_bound_dset_not_the_dtyp() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(
             r#"record(ai,"CL:was-soft"){field(INP,"1.5")}

@@ -59,6 +59,9 @@ async fn settled(db: &PvDatabase, pv: &str, want: i16) {
 
 #[epics_macros_rs::epics_test]
 async fn a_calcout_reads_a_hardware_out_constant_and_a_state_link_local() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_device_support("calcout", &HW, || Box::new(Hw))
         .db_string(DB, &HashMap::new())

@@ -165,6 +165,9 @@ fn assert_no_pass_early(armed: Instant, seen: &[Instant]) {
 /// moves them to `Ext PV OK` and takes the channel's type, with no process.
 #[epics_macros_rs::epics_test]
 async fn an_sseq_ca_link_reads_ok_once_connected_without_a_process() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let db = build(&up).await;
     settled(&db, "Q:SQ.DOL2V", LOC).await;
@@ -184,6 +187,9 @@ async fn an_sseq_ca_link_reads_ok_once_connected_without_a_process() {
 /// statuses; the pass that finds it connected arms no further one.
 #[epics_macros_rs::epics_test]
 async fn a_down_sseq_link_is_rechecked_until_it_connects() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let armed = Instant::now();
     let db = build(&up).await;
@@ -217,6 +223,9 @@ async fn a_down_sseq_link_is_rechecked_until_it_connects() {
 /// and a connected CA link keeps `Ext PV OK`.
 #[epics_macros_rs::epics_test]
 async fn a_wait_put_keeps_a_connected_ca_link_ok() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     settled(&db, "Q:SQ.LNK1V", EXT_OK).await;
@@ -239,6 +248,9 @@ async fn a_wait_put_keeps_a_connected_ca_link_ok() {
 /// `DBF_unknown`.
 #[epics_macros_rs::epics_test]
 async fn init_leaves_werr_and_types_to_the_1s_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     // Before init arms the pass, so the pass is at least 1 s after it.
     let start = Instant::now();
@@ -259,6 +271,9 @@ async fn init_leaves_werr_and_types_to_the_1s_pass() {
 /// `WERRn` 0.
 #[epics_macros_rs::epics_test]
 async fn an_all_local_sseq_runs_no_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     settled(&db, "Q:SL.LNK1V", LOC).await;
@@ -269,6 +284,9 @@ async fn an_all_local_sseq_runs_no_pass() {
 /// A `WAITn` put arms the pass 0.5 s out (`sseqRecord.c:1092`).
 #[epics_macros_rs::epics_test]
 async fn a_wait_put_moves_werr_after_half_a_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     settled(&db, "Q:SQ.WERR2", 1).await;
@@ -291,6 +309,9 @@ async fn a_wait_put_moves_werr_after_half_a_second() {
 /// `WERRn` 0.5 s out (`sseqRecord.c:1073`).
 #[epics_macros_rs::epics_test]
 async fn a_link_put_sets_werr_after_half_a_second() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     sleep(1500).await;
@@ -314,6 +335,9 @@ async fn a_link_put_sets_werr_after_half_a_second() {
 /// falls through to (`dbLink.c:118-130`), so `checkLinks` rechecks it.
 #[epics_macros_rs::epics_test]
 async fn a_plain_link_to_a_name_not_here_is_rechecked_as_ca() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(false));
     let db = build(&up).await;
     sleep(200).await;
@@ -331,6 +355,9 @@ async fn a_plain_link_to_a_name_not_here_is_rechecked_as_ca() {
 /// rescinds the `WERRn` a DB link would carry.
 #[epics_macros_rs::epics_test]
 async fn a_put_of_a_name_not_here_is_rechecked_as_ca() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     db.put_record_field_from_ca("Q:SP", "LNK1", EpicsValue::String("R:V.VAL".into()))
@@ -352,6 +379,9 @@ async fn a_put_of_a_name_not_here_is_rechecked_as_ca() {
 /// its own pass (`sseqRecord.c:1018`), which re-arms until the link connects.
 #[epics_macros_rs::epics_test]
 async fn a_put_of_a_down_ca_link_after_init_is_rechecked() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let up = Arc::new(AtomicBool::new(true));
     let db = build(&up).await;
     settled(&db, "Q:SQ.LNK1V", EXT_OK).await;

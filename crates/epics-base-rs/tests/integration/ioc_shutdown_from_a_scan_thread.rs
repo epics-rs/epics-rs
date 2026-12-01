@@ -9,6 +9,9 @@ use std::sync::{Mutex, mpsc};
 
 #[epics_macros_rs::epics_test]
 async fn a_shutdown_from_a_periodic_record_returns() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(Some(tx));
     let ioc = IocBuilder::new()

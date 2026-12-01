@@ -34,6 +34,9 @@ fn num(db: &PvDatabase, pv: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn the_forward_link_reads_the_cycles_alarm() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .register_record_type("swait", || Box::new(SwaitRecord::default()))
         .db_string(DB, &HashMap::new())

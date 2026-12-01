@@ -20,6 +20,9 @@ fn get(db: &PvDatabase, name: &str) -> f64 {
 
 #[epics_macros_rs::epics_test]
 async fn cp_update_to_active_holder_sets_rpro() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ioc = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()

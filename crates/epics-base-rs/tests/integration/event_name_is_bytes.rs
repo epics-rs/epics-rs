@@ -32,6 +32,9 @@ fn run(db: &Arc<PvDatabase>, dir: &std::path::Path, line: &[u8]) -> Vec<u8> {
 
 #[epics_macros_rs::epics_test]
 async fn a_latin1_event_name_posts_only_its_own_bytes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("ev.db"),

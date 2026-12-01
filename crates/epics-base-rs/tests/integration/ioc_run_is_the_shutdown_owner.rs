@@ -25,6 +25,9 @@ use epics_base_rs::server::ioc_app::{IocApplication, RunOutcome};
 
 #[epics_macros_rs::epics_test]
 async fn every_way_out_of_run_runs_the_shutdown_callbacks() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let ran = Arc::new(AtomicUsize::new(0));
 
     // ---- the runner finishes ------------------------------------------

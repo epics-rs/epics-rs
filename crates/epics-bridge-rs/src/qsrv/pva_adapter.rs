@@ -42,6 +42,21 @@ fn ctx_to_creds(ctx: &epics_pva_rs::server_native::source::ChannelContext) -> Cl
     }
 }
 
+fn put_not_permitted(
+    checked: &epics_pva_rs::server_native::source::AccessChecked,
+    ctx: &epics_pva_rs::server_native::source::ChannelContext,
+) -> OpError {
+    let detail = format!(
+        "'{}' from {}@{}",
+        checked.pv_name(),
+        ctx.creds.account,
+        ctx.creds.host
+    );
+    OpError::denied(super::put_status::wire_message(
+        &super::put_status::put_not_permitted(&detail),
+    ))
+}
+
 /// pvxs's `qsrvGroup` source, backed by a qsrv [`BridgeProvider`].
 ///
 /// Serves group composite PVs and nothing else: single records are
@@ -410,12 +425,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let cache = self.channel_cache.clone();
         async move {
             if !checked.allows_write() {
-                return Err(OpError::denied(format!(
-                    "PUT denied by access security: '{}' from {}@{}",
-                    checked.pv_name(),
-                    ctx.creds.account,
-                    ctx.creds.host
-                )));
+                return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
             let pv = match value {
@@ -496,12 +506,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let cache = self.channel_cache.clone();
         async move {
             if !checked.allows_write() {
-                return Err(OpError::denied(format!(
-                    "PUT denied by access security: '{}' from {}@{}",
-                    checked.pv_name(),
-                    ctx.creds.account,
-                    ctx.creds.host
-                )));
+                return Err(put_not_permitted(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
             let init_req = match ctx.pv_request {

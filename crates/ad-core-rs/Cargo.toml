@@ -45,3 +45,7 @@ alloc-count = { path = "../alloc-count" }
 # Dev-only and `path`-only too: the re-run that gives a test reading
 # process-wide state a process of its own under `cargo test`.
 own-process = { path = "../own-process" }
+
+# `libc::EILSEQ`, the errno APFS refuses a non-UTF-8 file name with.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

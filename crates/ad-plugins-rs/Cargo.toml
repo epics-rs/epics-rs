@@ -66,3 +66,7 @@ ioc = ["dep:epics-ca-rs", "ad-core-rs/ioc"]
 pva = ["dep:epics-pva-rs", "dep:epics-bridge-rs"]
 parallel = ["rayon", "dep:libc"]
 simd = ["dep:fearless_simd", "dep:fearless_simd_macros", "ad-core-rs/simd"]
+
+# `libc::EILSEQ`, the errno APFS refuses a non-UTF-8 file name with.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

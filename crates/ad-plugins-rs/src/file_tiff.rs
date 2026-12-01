@@ -1243,9 +1243,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_frame_is_saved_under_a_non_utf8_path() {
-        use crate::test_util::{auto_save_to, publish, running, wait_saved};
+        use crate::test_util::{auto_save_to, holds_non_utf8_names, publish, running, wait_saved};
         use std::os::unix::ffi::OsStrExt;
         let root = tempfile::tempdir().unwrap();
+        if !holds_non_utf8_names(root.path()) {
+            return;
+        }
         let dir = root.path().join(std::ffi::OsStr::from_bytes(b"d\xff"));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(std::ffi::OsStr::from_bytes(b"f\xfe.tif"));

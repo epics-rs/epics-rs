@@ -3,6 +3,30 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+/// Whether `dir`'s filesystem holds a name that is not UTF-8. APFS, the
+/// macOS default, refuses one with EILSEQ, so a byte-path test has nothing
+/// to check there; any other refusal, and any refusal off macOS, fails the
+/// test, so Linux never skips.
+#[cfg(unix)]
+pub(crate) fn holds_non_utf8_names(dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let probe = dir.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            std::fs::remove_dir(&probe).unwrap();
+            true
+        }
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) => {
+            epics_libcom_rs::stderr_println!(
+                "skipped: {} refuses a non-UTF-8 name: {e}",
+                dir.display()
+            );
+            false
+        }
+        Err(e) => panic!("{}: {e}", probe.display()),
+    }
+}
+
 /// Whether `write` returns while `writer` is held, as by a file write in
 /// progress.
 pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Send) -> bool {

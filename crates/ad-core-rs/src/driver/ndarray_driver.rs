@@ -4431,15 +4431,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// A fresh temp dir whose filesystem holds a name that is not UTF-8, or
+    /// `None` on macOS, where APFS refuses one with EILSEQ and a byte-path
+    /// test has nothing to check. Any other refusal, and any refusal off
+    /// macOS, fails the test, so Linux never skips.
     #[cfg(unix)]
-    fn raw_temp_dir(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
+    fn non_utf8_temp_dir(tag: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!(
             "ad_core_rs_{tag}_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ))
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let probe = base.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
+        match std::fs::create_dir(&probe) {
+            Ok(()) => {
+                std::fs::remove_dir(&probe).unwrap();
+                Some(base)
+            }
+            Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EILSEQ) => {
+                epics_libcom_rs::stderr_println!(
+                    "skipped: {} refuses a non-UTF-8 name: {e}",
+                    base.display()
+                );
+                std::fs::remove_dir(&base).unwrap();
+                None
+            }
+            Err(e) => panic!("{}: {e}", probe.display()),
+        }
     }
 
     #[cfg(unix)]
@@ -4455,7 +4477,9 @@ pub(crate) mod tests {
             InterfaceMask::NONE,
         )
         .unwrap();
-        let base = raw_temp_dir("raw_path");
+        let Some(base) = non_utf8_temp_dir("raw_path") else {
+            return;
+        };
         let mut path = base.as_os_str().as_bytes().to_vec();
         path.extend_from_slice(b"/d\xe9/");
         drv.port_base
@@ -4499,8 +4523,9 @@ pub(crate) mod tests {
             InterfaceMask::NONE,
         )
         .unwrap();
-        let base = raw_temp_dir("raw_attrs");
-        std::fs::create_dir_all(&base).unwrap();
+        let Some(base) = non_utf8_temp_dir("raw_attrs") else {
+            return;
+        };
         let file = base.join(std::ffi::OsStr::from_bytes(b"a\xe9.xml"));
         std::fs::write(
             &file,

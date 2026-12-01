@@ -949,6 +949,16 @@ mod tests {
         }
     }
 
+    /// Wait for `task` to park between polls: a task starts SCHEDULED, so
+    /// IDLE means it has polled and is waiting for a wake.
+    fn parked<T>(task: &Task<T>) {
+        let by = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        while task.state.load(Ordering::Acquire) != IDLE {
+            assert!(std::time::Instant::now() < by, "the task never parked");
+            std::thread::yield_now();
+        }
+    }
+
     /// Suspends, waking itself each poll, until the flag is set — the
     /// unbounded [`YieldN`]. For tests whose subject is *that* a task is
     /// suspended rather than how often: a fixed count makes the test thread
@@ -1070,11 +1080,11 @@ mod tests {
         // no tokio runtime present.
         let pool = CallbackPool::new();
         let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
-        let jf = spawn_future(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
+        let (jf, task) = spawn_task(&pool.handle(), DEFAULT_SPAWN_PRIORITY, async move {
             rx.await.unwrap()
         });
-        // Send from the test thread after the task has already yielded.
-        std::thread::sleep(Duration::from_millis(20));
+        // Send from the test thread once the task has polled rx and parked.
+        parked(&task);
         tx.send(7).unwrap();
         assert_eq!(join(jf).unwrap(), 7);
     }
@@ -1352,14 +1362,10 @@ mod tests {
         // it, so this is what proves `request_abort` schedules.
         let pool = CallbackPool::new();
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let (ran_tx, ran_rx) = mpsc::channel();
-        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
-            ran_tx.send(()).unwrap();
+        let (jf, task) = spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
             let _ = rx.await;
         });
-        // The task has run at least once and yielded.
-        ran_rx.recv_timeout(T).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        parked(&task);
 
         jf.abort();
         let err = join(jf_reborrow(&jf)).unwrap_err();
@@ -1457,11 +1463,11 @@ mod tests {
     fn abort_handle_cancels_the_task() {
         let pool = CallbackPool::new();
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let jf = spawn_future(&pool.handle(), CallbackPriority::Medium, async move {
+        let (jf, task) = spawn_task(&pool.handle(), CallbackPriority::Medium, async move {
             let _ = rx.await;
         });
         let ah = jf.abort_handle();
-        std::thread::sleep(Duration::from_millis(20));
+        parked(&task);
         assert!(!ah.is_finished());
         ah.abort();
         assert!(join(jf).unwrap_err().is_cancelled());
@@ -1660,6 +1666,9 @@ mod tests {
 
     #[test]
     fn a_task_parked_with_no_waker_lives_until_its_band_shuts_down() {
+        // The marker runs after the poll that parked the task: one worker
+        // serves the band in order.
+        assert_eq!(DEFAULT_THREADS_PER_PRIORITY, 1);
         let mut pool = CallbackPool::new();
         let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
         let (polled_tx, polled_rx) = mpsc::channel::<()>();
@@ -1669,8 +1678,30 @@ mod tests {
             std::future::pending::<()>().await;
         });
         polled_rx.recv_timeout(T).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!jf.is_finished(), "the parked task ended with its band up");
+        let (marker_tx, marker_rx) = mpsc::channel();
+        pool.request(
+            CallbackPriority::Medium,
+            Box::new(move || marker_tx.send(()).unwrap()),
+        )
+        .unwrap();
+        #[derive(Debug)]
+        enum Seen {
+            Finished,
+            Marker,
+        }
+        fact_budget::barrier::until(
+            "the parked task ended with its band up",
+            |s| matches!(s, Seen::Finished),
+            |s| matches!(s, Seen::Marker),
+            |remaining| {
+                marker_rx.recv_timeout(remaining).ok()?;
+                Some(if jf.is_finished() {
+                    Seen::Finished
+                } else {
+                    Seen::Marker
+                })
+            },
+        );
 
         pool.shutdown();
         assert!(join(jf).unwrap_err().is_cancelled());

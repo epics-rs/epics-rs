@@ -815,7 +815,7 @@ mod tests {
             CallbackPriority::Medium,
             Box::new(|| {}),
         );
-        std::thread::sleep(Duration::from_millis(50));
+        asleep_on_the_head(&timer.handle());
         let (tx, rx) = mpsc::channel();
         timer.schedule(
             Duration::from_millis(10),
@@ -828,52 +828,17 @@ mod tests {
 
     /// Boundary: a request behind the head. The thread sleeps on the head
     /// deadline, so waking it for this one is a context switch for nothing.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_request_behind_the_head_leaves_the_timer_asleep() {
         let pool = CallbackPool::new();
         let timer = DelayedTimer::new(pool.handle());
         let handle = timer.handle();
-
-        // The timer thread's tid, read on that thread by an inline wake.
-        let (tx, rx) = mpsc::channel();
-        let key = handle.schedule_wake(
-            Duration::ZERO,
-            Box::new(move || {
-                let link = std::fs::read_link("/proc/thread-self").unwrap();
-                tx.send(link.file_name().unwrap().to_owned()).unwrap();
-            }),
-        );
-        let tid = rx.recv_timeout(T).unwrap();
-        handle.cancel_wake(key.unwrap());
-        let status = format!("/proc/self/task/{}/status", tid.to_str().unwrap());
-        let switches = || -> u64 {
-            let s = std::fs::read_to_string(&status).unwrap();
-            let line = s
-                .lines()
-                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
-                .unwrap();
-            line.trim().parse().unwrap()
-        };
-
         timer.schedule(
             Duration::from_secs(60),
             CallbackPriority::Medium,
             Box::new(|| {}),
         );
-        // Parked on the head: the count stops moving.
-        let mut before = switches();
-        let settle = Instant::now() + T;
-        loop {
-            std::thread::sleep(Duration::from_millis(20));
-            let now = switches();
-            if now == before {
-                break;
-            }
-            assert!(Instant::now() < settle, "the timer thread never parked");
-            before = now;
-        }
-
+        let before = handle.inner.wake.wakes_for_test();
         for _ in 0..100 {
             timer.schedule(
                 Duration::from_secs(120),
@@ -881,9 +846,8 @@ mod tests {
                 Box::new(|| {}),
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
-            switches(),
+            handle.inner.wake.wakes_for_test(),
             before,
             "a request behind the head woke the timer thread"
         );
@@ -1191,44 +1155,14 @@ mod tests {
         gate_tx
     }
 
-    /// The timer thread's voluntary context switches, read from procfs.
-    #[cfg(target_os = "linux")]
-    fn timer_thread_switches(handle: &TimerHandle) -> impl Fn() -> u64 {
-        let (tx, rx) = mpsc::channel();
-        let key = handle.schedule_wake(
-            Duration::ZERO,
-            Box::new(move || {
-                let link = std::fs::read_link("/proc/thread-self").unwrap();
-                tx.send(link.file_name().unwrap().to_owned()).unwrap();
-            }),
-        );
-        let tid = rx.recv_timeout(T).unwrap();
-        handle.cancel_wake(key.unwrap());
-        let status = format!("/proc/self/task/{}/status", tid.to_str().unwrap());
-        move || {
-            let s = std::fs::read_to_string(&status).unwrap();
-            let line = s
-                .lines()
-                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
-                .unwrap();
-            line.trim().parse().unwrap()
-        }
-    }
-
-    /// The count once it stops moving: the thread has parked.
-    #[cfg(target_os = "linux")]
-    fn parked(switches: &impl Fn() -> u64) -> u64 {
-        let mut before = switches();
-        let settle = Instant::now() + T;
-        loop {
-            std::thread::sleep(Duration::from_millis(20));
-            let now = switches();
-            if now == before {
-                return now;
-            }
-            assert!(Instant::now() < settle, "the timer thread never parked");
-            before = now;
-        }
+    /// Wait for the timer thread to sleep on the queue's head. The drain takes
+    /// it out of every wait it was in, so the next park it announces is on
+    /// what the queue holds.
+    fn asleep_on_the_head(handle: &TimerHandle) {
+        drain(handle);
+        wait_for("the timer thread sleeps on the head", || {
+            handle.inner.wake.announced_for_test()
+        });
     }
 
     #[test]
@@ -1282,7 +1216,7 @@ mod tests {
         let handle = timer.handle();
         let (cell, rx) = probe();
         cell.start(&handle, CallbackPriority::Medium, Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(50));
+        asleep_on_the_head(&handle);
         cell.start(&handle, CallbackPriority::Medium, Duration::from_millis(10));
         assert_eq!(rx.recv_timeout(T), Ok(true));
     }
@@ -1290,18 +1224,16 @@ mod tests {
     /// Boundary: restarts that do not move the earliest deadline earlier — of
     /// a cell behind the head, and of the head itself to later. The thread
     /// finds a later deadline when the one it sleeps on passes.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_restart_that_keeps_the_earliest_deadline_leaves_the_timer_asleep() {
         let pool = CallbackPool::new();
         let timer = DelayedTimer::new(pool.handle());
         let handle = timer.handle();
-        let switches = timer_thread_switches(&handle);
         let (head, _head_rx) = probe();
         let (behind, _behind_rx) = probe();
         head.start(&handle, CallbackPriority::Medium, Duration::from_secs(60));
         behind.start(&handle, CallbackPriority::Medium, Duration::from_secs(120));
-        let before = parked(&switches);
+        let before = handle.inner.wake.wakes_for_test();
         for n in 0..100 {
             behind.start(
                 &handle,
@@ -1314,8 +1246,11 @@ mod tests {
                 Duration::from_secs(60 + n),
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(switches(), before, "a restart woke the timer thread");
+        assert_eq!(
+            handle.inner.wake.wakes_for_test(),
+            before,
+            "a restart woke the timer thread"
+        );
         assert_eq!(handle.scheduled_count(), 2);
     }
 
@@ -2027,9 +1962,9 @@ mod tests {
             ran: Mutex::new(tx),
         });
         cell.body().me.set(Arc::downgrade(&cell)).unwrap();
-        cell.start(&handle, CallbackPriority::Low, Duration::from_millis(1));
+        cell.start(&handle, CallbackPriority::Low, Duration::from_secs(60));
+        handle.expire_all();
         drain(&handle);
-        std::thread::sleep(Duration::from_millis(20));
         no_run_before_the_marker(
             "a fire whose admits panicked ran the cell",
             &rx,

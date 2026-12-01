@@ -4390,9 +4390,7 @@ mod tests {
         inner_ready.store(true, Ordering::Release);
         inner_waker.lock().unwrap().take().unwrap().wake();
         assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_ok(),
+            done_rx.recv_timeout(fact_budget::FACT_BUDGET).is_ok(),
             "the outer drive parked through the wake it was owed"
         );
     }
@@ -4420,7 +4418,7 @@ mod tests {
         cancel.store(true, Ordering::Release);
         waker.lock().unwrap().take().unwrap().wake();
         assert_eq!(
-            done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            done_rx.recv_timeout(fact_budget::FACT_BUDGET),
             Ok(true),
             "a cancelled, woken drive must return None"
         );
@@ -4452,7 +4450,7 @@ mod tests {
             let _ = done.send(());
         });
         assert!(
-            result.recv_timeout(Duration::from_secs(5)).is_ok(),
+            result.recv_timeout(fact_budget::FACT_BUDGET).is_ok(),
             "the drive parked through a wake an inner park consumed"
         );
     }
@@ -4491,7 +4489,6 @@ mod tests {
     fn a_bound_executor_takes_the_spawned_future_off_the_callback_pool() {
         use crate::runtime::background::DedicatedExecutor;
         use std::sync::mpsc;
-        use std::time::Duration;
 
         fn worker_name_of(reactor: &Reactor) -> String {
             let (tx, rx) = mpsc::channel();
@@ -4502,7 +4499,7 @@ mod tests {
                     .to_string();
                 tx.send(name).expect("send");
             });
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the future ran")
         }
 
@@ -4531,7 +4528,6 @@ mod tests {
     fn the_last_reactor_clone_dropped_on_its_executors_worker_joins_nothing() {
         use crate::runtime::background::DedicatedExecutor;
         use std::sync::mpsc;
-        use std::time::Duration;
 
         struct DropClone {
             reactor: Option<Reactor>,
@@ -4565,13 +4561,13 @@ mod tests {
             let _ = wake_rx.await;
         });
         parked_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the future ran");
         drop(reactor);
         drop(exec);
         let _ = wake_tx.send(());
         let clean = clean_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the future holding the clone was dropped");
         assert!(clean, "dropping the last reactor clone panicked");
     }
@@ -5027,7 +5023,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         let (name, value) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the dedicated thread must complete, not panic");
         assert_eq!(name.as_deref(), Some("dedicated-with-runtime"));
         assert_eq!(
@@ -5074,7 +5070,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))
+            rx.recv_timeout(fact_budget::FACT_BUDGET)
                 .expect("the dedicated thread must complete, not panic"),
             Some(9),
             "a dedicated thread must be able to park under a current-thread \
@@ -5104,7 +5100,7 @@ mod tests {
         .expect("dedicated thread spawned");
 
         let (name, value) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("the dedicated thread must run with no runtime to capture");
         assert_eq!(name.as_deref(), Some("dedicated-no-runtime"));
         assert_eq!(value, Some(5));
@@ -5145,7 +5141,7 @@ mod tests {
             let _ = report.send(block_on_sync(async move { park_here.recv().await }));
         });
 
-        let got = outcome.recv_timeout(Duration::from_secs(5));
+        let got = outcome.recv_timeout(fact_budget::FACT_BUDGET);
         // Release a worker the gate failed to protect, so the assertions below
         // report a failure instead of hanging `CallbackPool::drop`'s join.
         let _ = release.try_send(());
@@ -5181,7 +5177,7 @@ mod tests {
             let _ = report.send(block_on_sync(async move { park_here.recv().await }));
         });
 
-        let got = outcome.recv_timeout(Duration::from_secs(5));
+        let got = outcome.recv_timeout(fact_budget::FACT_BUDGET);
         let _ = release.try_send(());
 
         match got {
@@ -5209,7 +5205,7 @@ mod tests {
             Box::new(move || tx.send(1u32).unwrap()),
         )
         .expect("the band accepts the callback");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap(), 1);
         assert_eq!(
             block_on_sync(async { 5u32 }),
             Ok(5),
@@ -5230,7 +5226,7 @@ mod tests {
             Box::new(move || tx.send(ParkToken::here().is_none()).unwrap()),
         )
         .expect("the band accepts the callback");
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(true));
     }
 
     /// A token cannot be taken inside a runtime of either flavor, whether the
@@ -6904,7 +6900,7 @@ mod tests {
             "C epicsThreadResume on a suspended thread"
         );
         woke_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("resumed");
         thread.join().unwrap();
     }
@@ -7140,6 +7136,6 @@ mod tests {
                 Box::new(move || tx.send(1u8).unwrap()),
             )
             .unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap(), 1);
     }
 }

@@ -31,7 +31,7 @@ fn a_panicking_listener_does_not_hang_process_exit() {
         .env(CHILD, "1")
         .spawn()
         .expect("spawn the child");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("try_wait") {
             assert!(status.success(), "the child failed: {status}");
@@ -41,5 +41,8 @@ fn a_panicking_listener_does_not_hang_process_exit() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    panic!("the child still runs 10 s after exit");
+    panic!(
+        "the child still runs {:?} after exit",
+        fact_budget::FACT_BUDGET
+    );
 }

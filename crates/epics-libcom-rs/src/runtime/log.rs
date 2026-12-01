@@ -3573,7 +3573,7 @@ mod tests {
     }
 
     /// Run `body` in a child process of this test binary, which must succeed
-    /// and exit within 10 s. A worker that never stops leaves the child
+    /// and exit within `FACT_BUDGET`. A worker that never stops leaves the child
     /// waiting in a flush or in its exit handler, and a parent with no
     /// deadline would wait with it.
     #[cfg(not(target_os = "rtems"))]
@@ -3589,7 +3589,7 @@ mod tests {
                 .env(ROLE, test)
                 .spawn()
                 .expect("re-exec the test binary");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
         while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 assert!(status.success(), "{test} failed in its child: {status}");
@@ -3599,7 +3599,10 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
-        panic!("{test}: the child still runs 10 s after it started");
+        panic!(
+            "{test}: the child still runs {:?} after it started",
+            fact_budget::FACT_BUDGET
+        );
     }
 
     /// Boundary: a listener that panics. The listeners on either side of it

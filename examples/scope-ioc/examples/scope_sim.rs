@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use asyn_rs::port::DrvUserRequest;
-use asyn_rs::runtime::sync::Notify;
+use epics_libcom_rs::runtime::sync::EpicsEvent;
 
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
@@ -19,9 +19,9 @@ async fn main() {
     println!("=== asyn-rs Scope Simulator ===");
     println!("Port of EPICS testAsynPortDriver (digital oscilloscope simulator)\n");
 
-    // 1. Claim the name, then create Notify + Driver
+    // 1. Claim the name, then create the event + Driver
     let claim = asyn_rs::asyn_record::claim_port("scopeSim").expect("the port name is free");
-    let notify = Arc::new(Notify::new());
+    let notify = Arc::new(EpicsEvent::new());
     let driver = ScopeSimulator::new("scopeSim", notify.clone());
     let indices = driver.param_indices();
 
@@ -48,12 +48,9 @@ async fn main() {
         .publish(port_handle.clone(), &asyn_rs::registry::open_owner())
         .expect("a fresh port has no owner");
 
-    // 5. Spawn background simulation task
-    let sim_handle = port_handle.clone();
-    let sim_notify = notify.clone();
-    asyn_rs::runtime::task::spawn(async move {
-        sim_task_handle(sim_handle, sim_notify, indices).await;
-    });
+    // 5. Start the background simulation thread
+    start_sim_task(port_handle.clone(), notify.clone(), indices)
+        .expect("the simulation thread must start");
 
     // 6. Set update time to 0.2s and start running
     port_handle

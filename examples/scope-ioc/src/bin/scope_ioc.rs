@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use epics_base_rs::runtime::sync::Notify;
+use epics_libcom_rs::runtime::sync::EpicsEvent;
 
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime};
@@ -27,7 +27,7 @@ use epics_libcom_rs::cfmt::CFloat;
 
 struct DriverHolder {
     runtime: std::sync::Mutex<Option<PortRuntimeHandle>>,
-    notify: std::sync::Mutex<Option<Arc<Notify>>>,
+    notify: std::sync::Mutex<Option<Arc<EpicsEvent>>>,
     indices: std::sync::Mutex<Option<ParamIndices>>,
 }
 
@@ -43,7 +43,6 @@ impl DriverHolder {
 
 struct ConfigHandler {
     holder: Arc<DriverHolder>,
-    handle: epics_base_rs::runtime::task::RuntimeHandle,
 }
 
 impl CommandHandler for ConfigHandler {
@@ -56,7 +55,7 @@ impl CommandHandler for ConfigHandler {
         println!("scopeSimulatorConfig: port={port_name}");
 
         let claim = asyn_rs::manager::claim_port_driver(&port_name).map_err(|e| e.to_string())?;
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(EpicsEvent::new());
         let driver = ScopeSimulator::new(&port_name, notify.clone());
         let indices = driver.param_indices();
 
@@ -74,11 +73,7 @@ impl CommandHandler for ConfigHandler {
             )
             .map_err(|e| e.to_string())?;
 
-        // Start background simulation task using the PortHandle API
-        let sim_notify = notify.clone();
-        self.handle.spawn(async move {
-            sim_task_handle(port_handle, sim_notify, indices).await;
-        });
+        start_sim_task(port_handle, notify.clone(), indices).map_err(|e| e.to_string())?;
 
         *self.holder.runtime.lock().unwrap() = Some(runtime_handle);
         *self.holder.notify.lock().unwrap() = Some(notify);
@@ -176,7 +171,6 @@ async fn main() -> CaResult<()> {
     let holder = DriverHolder::new();
     let holder_for_config = holder.clone();
     let holder_for_report = holder.clone();
-    let handle = epics_base_rs::runtime::task::runtime_handle();
 
     // The server port comes from `IocApplication::new()`, which resolves
     // EPICS_CAS_SERVER_PORT / EPICS_CA_SERVER_PORT through C
@@ -195,7 +189,6 @@ async fn main() -> CaResult<()> {
         "scopeSimulatorConfig portName - Configure scope simulator driver",
         ConfigHandler {
             holder: holder_for_config,
-            handle,
         },
     ));
 

@@ -11,13 +11,13 @@ use asyn_rs::param::ParamValue;
 use asyn_rs::request::ParamSetValue;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
-use asyn_rs::runtime::sync::Notify;
 use asyn_rs::trace::{TraceFile, TraceMask};
+use epics_libcom_rs::runtime::sync::EpicsEvent;
 use scope_ioc::driver::ScopeSimulator;
 
 #[epics_base_rs::epics_test]
 async fn a_short_update_time_is_raised_with_cs_warning() {
-    let driver = ScopeSimulator::new("scopeUpdWarn", Arc::new(Notify::new()));
+    let driver = ScopeSimulator::new("scopeUpdWarn", Arc::new(EpicsEvent::new()));
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeUpdWarn").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -56,7 +56,7 @@ async fn a_short_update_time_is_raised_with_cs_warning() {
 
 #[epics_base_rs::epics_test]
 async fn a_float64_write_posts_every_changed_parameter() {
-    let driver = ScopeSimulator::new("scopeWriteFlush", Arc::new(Notify::new()));
+    let driver = ScopeSimulator::new("scopeWriteFlush", Arc::new(EpicsEvent::new()));
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeWriteFlush").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
@@ -100,7 +100,7 @@ async fn a_float64_write_posts_every_changed_parameter() {
 /// (testAsynPortDriver.cpp:346-357), the trace as well as the time base.
 #[epics_base_rs::epics_test]
 async fn the_waveform_read_is_cut_to_max_points() {
-    let driver = ScopeSimulator::new("scopeMaxPts", Arc::new(Notify::new()));
+    let driver = ScopeSimulator::new("scopeMaxPts", Arc::new(EpicsEvent::new()));
     let idx = driver.param_indices();
     let claim = asyn_rs::registry::claim_port("scopeMaxPts").unwrap();
     let (runtime, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();

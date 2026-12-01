@@ -12,8 +12,8 @@ use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
-use asyn_rs::runtime::sync::Notify;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::sync::EpicsEvent;
 use scope_ioc::driver::ScopeSimulator;
 
 async fn enum_table(handle: &PortHandle, reason: usize) -> Option<Vec<(String, i32)>> {
@@ -37,7 +37,7 @@ fn expected(strings: [&str; 4], values: [i32; 4]) -> Vec<(String, i32)> {
 
 #[epics_base_rs::epics_test]
 async fn the_selects_are_c_s_int32_parameters() {
-    let driver = ScopeSimulator::new("scopeSelects", Arc::new(Notify::new()));
+    let driver = ScopeSimulator::new("scopeSelects", Arc::new(EpicsEvent::new()));
     let p = (
         driver.p_time_per_div_select,
         driver.p_time_per_div,

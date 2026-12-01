@@ -313,18 +313,15 @@ pub(super) const PVA_CLIENT_PRIORITY: epics_base_rs::runtime::task::ThreadPriori
 static PVA_DIAL_POOL: epics_base_rs::runtime::blocking_io::DialPool =
     epics_base_rs::runtime::blocking_io::DialPool::new("PVAC-dial", PVA_CLIENT_PRIORITY);
 
-/// The most concurrent PVA circuits this process serves with blocking pumps —
-/// a bound on thread *creations*, so a client that redials the same server
-/// reuses its two pump threads rather than leaking 2 × 176 B per reconnect on
-/// RTEMS. Past the bound a circuit's pumps are refused (`EAGAIN`), which the
-/// caller sees as a failed connect. Generous: a PVA client legitimately holds a
-/// circuit per distinct server.
-const PVA_CIRCUIT_POOL_CAPACITY: usize = 64;
-
-/// The pumps for every PVA circuit, borrowed from a bounded set of permanent
-/// threads. pvxs runs one reactor band for both directions, so both roles take
-/// `PVA_CLIENT_PRIORITY`; per band, so it is a separate pool from the CA
-/// client's.
+/// The pumps for every PVA circuit, borrowed from a set of permanent threads, so
+/// a client that redials the same server reuses its two pump threads rather
+/// than leaking 2 × 176 B per reconnect on RTEMS. pvxs runs one reactor band
+/// for both directions, so both roles take `PVA_CLIENT_PRIORITY`; per band, so
+/// it is a separate pool from the CA client's.
+///
+/// No count bound: pvxs has none, a client holds a circuit per distinct
+/// server, and the process's thread-memory reservation and its descriptors
+/// are the resources a circuit actually spends.
 static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool::WorkerPool<2>> =
     std::sync::LazyLock::new(|| {
         epics_base_rs::runtime::worker_pool::WorkerPool::new(
@@ -333,7 +330,7 @@ static PVA_CIRCUIT_POOL: std::sync::LazyLock<epics_base_rs::runtime::worker_pool
                 PVA_CLIENT_PRIORITY,
                 PVA_CLIENT_PRIORITY,
             ),
-            PVA_CIRCUIT_POOL_CAPACITY,
+            usize::MAX,
         )
     });
 

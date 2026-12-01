@@ -5582,21 +5582,75 @@ pub(crate) trait FieldMetaSource {
         self.enum_string_form(field).map(|form| form.render(idx))
     }
 
-    /// C `getDoubleString`'s precision for `field` holding `value`: seeded 6
-    /// and overwritten by the rset's `get_precision` — the answer the
-    /// DBR_STRING encoder reads off [`Snapshot::precision`].
-    ///
-    /// [`Snapshot::precision`]: crate::server::snapshot::Snapshot::precision
+    /// C `getDoubleString`'s precision for `field` holding `value`, from the
+    /// same [`Self::rset_precision`] a served snapshot carries.
     fn dbr_string_precision(&self, field: &str, value: &EpicsValue) -> u16 {
-        let meta = self.meta();
-        let support = meta.slots.narrowed_to_field(value.db_field_type(), false);
-        if !support.precision {
-            return 6;
+        let support = self
+            .meta()
+            .slots
+            .narrowed_to_field(value.db_field_type(), false);
+        let written = support.precision.then(|| {
+            let literal = self
+                .rec()
+                .field_metadata_override(field)
+                .and_then(|ov| ov.precision);
+            // The backing link is not resolved under the read's hold, so it
+            // answers as an unresolved one: C's `dbGetPrecision` on a live DB
+            // link would supply the target's precision here.
+            let link_backed = self
+                .rec()
+                .link_backed_metadata_field(&upper_field(field))
+                .is_some();
+            self.rset_precision(field, literal, link_backed, None)
+        });
+        crate::types::codec::dbr_string_precision(written.flatten())
+    }
+
+    /// What C `get_precision` writes for `field`, or `None` where it writes
+    /// nothing and the caller's seed stands — 0 for the `DBR_PRECISION` leaf
+    /// (`dbAccess.c:388`), 6 for a `DBR_STRING` conversion
+    /// (`dbConvert.c:778`). `literal` is the field's
+    /// [`Record::field_metadata_override`] precision, `link_precision`
+    /// `dbGetPrecision` on the backing link when it answered.
+    fn rset_precision(
+        &self,
+        field: &str,
+        literal: Option<i16>,
+        link_backed: bool,
+        link_precision: Option<i16>,
+    ) -> Option<i16> {
+        if literal.is_some() {
+            return literal;
         }
-        self.rec()
-            .field_metadata_override(field)
-            .and_then(|ov| ov.precision)
-            .unwrap_or_else(|| self.metadata_limit(meta.prec) as i16) as u16
+        let rtype = self.rec().record_type();
+        let f: &str = &upper_field(field);
+        if RecordInstance::precision_seed_stands(rtype, f) {
+            return None;
+        }
+        // All five link-routing types seed `*pprecision = prec->prec` and
+        // overwrite it only when `dbGetPrecision` on the backing link SUCCEEDS
+        // (`calcRecord.c:184-203`, `aSubRecord.c:323-348`).
+        let mut precision = match link_precision {
+            Some(p) if link_backed => p,
+            _ => self.metadata_limit(self.meta().prec) as i16,
+        };
+        // C `get_precision`'s SHARED TAIL — `recGblGetPrec`
+        // (`recGbl.c:119-144`), which for a float or double field clamps a
+        // PREC outside `0..=15` to 15. `dbAccess.c:388-389` never asks for
+        // any other type, which keeps the tail's integer arm unobservable.
+        let field_type = self.static_field_type(field);
+        if matches!(
+            field_type,
+            Some(crate::types::DbFieldType::Float | crate::types::DbFieldType::Double)
+        ) && !RecordInstance::precision_explicit_field(
+            rtype,
+            f,
+            link_backed,
+            link_precision.is_some(),
+        ) {
+            precision = crate::server::recgbl::rec_gbl_get_prec(field_type, precision);
+        }
+        Some(precision)
     }
 
     /// The record's VAL metadata into `snap`, read from its fields as they
@@ -5809,16 +5863,23 @@ pub(crate) trait FieldMetaSource {
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         let explicit_alarm = self.build_metadata(snap);
+        let ov = self.rec().field_metadata_override(field);
 
         // That is the record's VAL metadata. C routes PER FIELD, so
         // a non-VAL-class field does NOT get VAL's limits — see
         // [`Self::route_field_metadata`], which owns that decision.
-        self.route_field_metadata(field, backing, explicit_alarm, snap);
+        self.route_field_metadata(
+            field,
+            backing,
+            explicit_alarm,
+            ov.as_ref().and_then(|ov| ov.precision),
+            snap,
+        );
 
-        // Per-field RSET metadata (C get_units/get_precision/
+        // Per-field RSET metadata (C get_units/
         // get_graphic_double/get_control_double/get_alarm_double key on
         // dbGetFieldIndex) patches the record-level metadata for this field.
-        self.apply_field_metadata_override(field, snap);
+        self.apply_field_metadata_override(field, ov, snap);
 
         // DBF_MENU field (a shared menu such as `SCAN`/`OMSL`/`HHSV`/... or
         // a record-specific menu such as `sel.SELM`): carry the menu index
@@ -5883,6 +5944,7 @@ pub(crate) trait FieldMetaSource {
         field: &str,
         backing: LinkBacking<'_>,
         explicit_alarm: (f64, f64, f64, f64),
+        literal_precision: Option<i16>,
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         // The rset slots this record type actually supplies. A NULL slot makes
@@ -5929,48 +5991,17 @@ pub(crate) trait FieldMetaSource {
             }
         }
 
-        // C `get_precision`'s link arm, which the port had no arm for at all.
-        // All five link-routing types seed `*pprecision = prec->prec` — the
-        // record's own PREC, already in the record-level metadata — and overwrite it
-        // only when `dbGetPrecision` on the backing link SUCCEEDS
-        // (`calcRecord.c:184-203`, `aSubRecord.c:323-348`). So an unresolved or
-        // constant link means "leave it alone", which is the `None`
-        // arm here.
+        // C `get_precision`, link arm and literal arms included — see
+        // [`Self::rset_precision`].
         if slots.precision {
-            let link_precision = link_meta.and_then(|m| m.precision);
-            if link_backed.is_some()
-                && let Some(precision) = link_precision
-            {
-                snap.display.get_or_insert_with(Default::default).precision = precision;
-            }
-            // C `get_precision`'s SHARED TAIL — `recGblGetPrec`
-            // (`recGbl.c:119-144`), which every one of these bodies hands the
-            // fields it did not name. For a field that can carry a precision
-            // (`dbAccess.c:388-389` gates `DBR_PRECISION` on
-            // `DBF_FLOAT`/`DBF_DOUBLE`) the tail does one thing: clamp a PREC
-            // outside `0..=15` to 15. Applied here rather than per record so
-            // "does this field take the tail" has one owner —
-            // [`RecordInstance::precision_explicit_field`] — instead of thirty
-            // `field_metadata_override`s that each have to remember it.
-            //
-            // Gated on the field being float or double so the tail runs
-            // exactly where C's does: `dbAccess.c:388-389` refuses to call
-            // `get_precision` at all for any other type, which is what keeps
-            // `recGblGetPrec`'s integer arm (`*precision = 0`) unobservable —
-            // it must stay unobservable here too.
-            let field_type = self.static_field_type(field);
-            if matches!(
-                field_type,
-                Some(crate::types::DbFieldType::Float | crate::types::DbFieldType::Double)
-            ) && !RecordInstance::precision_explicit_field(
-                rtype,
-                f,
+            let written = self.rset_precision(
+                field,
+                literal_precision,
                 link_backed.is_some(),
-                link_precision.is_some(),
-            ) {
-                let d = snap.display.get_or_insert_with(Default::default);
-                d.precision = crate::server::recgbl::rec_gbl_get_prec(field_type, d.precision);
-            }
+                link_meta.and_then(|m| m.precision),
+            );
+            snap.display.get_or_insert_with(Default::default).precision = written.unwrap_or(0);
+            snap.precision_seeded = written.is_none();
         }
 
         // C `get_control_double`'s last arm. No base record routes control
@@ -6081,6 +6112,7 @@ pub(crate) trait FieldMetaSource {
     fn apply_field_metadata_override(
         &self,
         field: &str,
+        ov: Option<super::FieldMetadataOverride>,
         snap: &mut super::super::snapshot::Snapshot,
     ) {
         if let Some(display) = snap.display.as_mut()
@@ -6088,20 +6120,13 @@ pub(crate) trait FieldMetaSource {
         {
             display.form = 0;
         }
-        let Some(ov) = self.rec().field_metadata_override(field) else {
+        let Some(ov) = ov else {
             return;
         };
-        if ov.units.is_some()
-            || ov.precision.is_some()
-            || ov.disp_limits.is_some()
-            || ov.alarm_limits.is_some()
-        {
+        if ov.units.is_some() || ov.disp_limits.is_some() || ov.alarm_limits.is_some() {
             let d = snap.display.get_or_insert_with(Default::default);
             if let Some(units) = ov.units {
                 d.units = units;
-            }
-            if let Some(precision) = ov.precision {
-                d.precision = precision;
             }
             if let Some((upper, lower)) = ov.disp_limits {
                 d.upper_disp_limit = upper;
@@ -11675,7 +11700,7 @@ impl RecordInstance {
     ///
     /// The literal arms (`bo.HIGH`, `seq.DLYn`, `calcout.ODLY`,
     /// `histogram.SDEL`, `motor.VERS`, …) need no entry: they are
-    /// [`Record::field_metadata_override`]s, which run after this and win, and
+    /// [`Record::field_metadata_override`]s, which win before this is asked, and
     /// every literal C uses is already inside `0..=15`.
     ///
     /// `link_supplied` is `dbGetPrecision`'s status on the backing link, and
@@ -11752,11 +11777,8 @@ impl RecordInstance {
             "epid" => f == "CVAL",
             // The five cases that answer `prec->prec`
             // (`histogramRecord.c:424-430`). `SDEL` is the sixth case and a
-            // literal, so the override covers it. Note that histogram's tail
-            // gets an UNSEEDED `precision` — the record never assigns
-            // `prec->prec` before the switch — so C answers `dbAccess.c:387`'s
-            // zeroed buffer there, not a clamped PREC; `SDLY` is histogram's
-            // only such field and carries its own `Some(0)` override.
+            // literal, so the override covers it; the tail gets the caller's
+            // seed, see [`Self::precision_seed_stands`].
             "histogram" => matches!(f, "ULIM" | "LLIM" | "SGNL" | "SVAL" | "WDTH"),
             // `BPTR` returns, and the four calibration fields answer a literal
             // 6 (`mcaRecord.c:898-905`).
@@ -11772,6 +11794,25 @@ impl RecordInstance {
             // (`selRecord.c:159-160`) — so the test never matches and every
             // `sel` argument reaches `recGblGetPrec`. Transcribed as C
             // behaves, not as it reads.
+            _ => false,
+        }
+    }
+
+    /// Whether C's `get_precision` writes nothing for `field` (upper-case), so
+    /// the caller's seed stands. These bodies assign no `prec->prec` up front
+    /// and hand each field they do not name to `recGblGetPrec`, which leaves a
+    /// float field's seed in place (`recGbl.c:135-139`). The named fields
+    /// other than histogram's PREC cases are literals, answered first by
+    /// [`Record::field_metadata_override`].
+    fn precision_seed_stands(rtype: &str, field: &str) -> bool {
+        match rtype {
+            // `HIGH` only (`boRecord.c:301-308`, `busyRecord.c:277-284`).
+            "bo" | "busy" => true,
+            // `VAL` only, as `nobt` (`mbbiDirectRecord.c:199-207`,
+            // `mbboDirectRecord.c:297-305`).
+            "mbbiDirect" | "mbboDirect" => field != "VAL",
+            // Five PREC cases and the `SDEL` literal (`histogramRecord.c:420-439`).
+            "histogram" => !matches!(field, "ULIM" | "LLIM" | "SGNL" | "SVAL" | "WDTH"),
             _ => false,
         }
     }
@@ -13358,6 +13399,41 @@ mod metadata_tests {
                 ctrl_limits: Some((4.0, 1.0)),
                 alarm_limits: Some((9.0, 8.0, -8.0, -9.0)),
             })
+        }
+    }
+
+    /// `boRecord.c:301-308` and `histogramRecord.c:420-439` write no precision
+    /// for `SDLY`, so `getDoubleString` keeps its seed 6 (`dbConvert.c:778`)
+    /// while the `DBR_PRECISION` leaf keeps its seed 0 (`dbAccess.c:388`).
+    #[test]
+    fn dbr_string_of_a_field_get_precision_leaves_alone_renders_at_6() {
+        use crate::server::records::{bo::BoRecord, histogram::HistogramRecord};
+        let records: [Box<dyn Record>; 2] = [
+            Box::new(BoRecord::default()),
+            Box::new(HistogramRecord::default()),
+        ];
+        for rec in records {
+            let rtype = rec.record_type();
+            let mut inst = RecordInstance::new_boxed("R", rec);
+            for (put, want) in [(None, "-1.000000"), (Some(1.5), "1.500000")] {
+                if let Some(v) = put {
+                    inst.record
+                        .put_field("SDLY", EpicsValue::Double(v))
+                        .unwrap();
+                }
+                let snap = inst.snapshot_for_field("SDLY").unwrap();
+                assert_eq!(snap.precision(), Some(0), "{rtype}.SDLY DBR_PRECISION");
+                assert_eq!(
+                    crate::types::codec::snapshot_value_as(&snap, DbFieldType::String).unwrap(),
+                    EpicsValue::String(want.into()),
+                    "{rtype}.SDLY served as DBR_STRING"
+                );
+                assert_eq!(
+                    inst.field_as_dbr_string("SDLY"),
+                    Some(want.into()),
+                    "{rtype}.SDLY read as DBR_STRING over a DB link"
+                );
+            }
         }
     }
 

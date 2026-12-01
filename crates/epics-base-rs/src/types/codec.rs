@@ -165,24 +165,7 @@ fn convert_value_to_dbr_string(
     value: &EpicsValue,
     snapshot: &crate::server::snapshot::Snapshot,
 ) -> CaResult<EpicsValue> {
-    // C `getDoubleString` (`dbConvert.c:772-790`) opens with
-    // `long precision = 6;` and overwrites it only `if (prset &&
-    // prset->get_precision)`. The 6 is therefore the answer for every record
-    // type that NULLs the slot — `biRecord.c:58` is literally
-    // `#define get_precision NULL`, and sixteen siblings say the same — and
-    // `Snapshot::precision` is what reports that, `None` for an unsupplied
-    // slot. Reading `display.precision` raw could not: `DisplayInfo` is minted
-    // for every snapshot (the DESC leaf, which pvxs fills for every record
-    // type), so its `Option` says nothing about the rset and the seed was
-    // unreachable.
-    //
-    // A NEGATIVE PREC is not clamped: C hands the `long precision` straight to
-    // `cvtDoubleToString(double, char*, epicsUInt16 precision)`
-    // (`dbConvert.c:786`), and the implicit conversion REINTERPRETS it — PREC=-1
-    // arrives as 65535, which takes the `precision > 8` branch, caps at 17 and
-    // renders `%*.*e` (compiled: `caget -S` of a PREC=-1 ai gives
-    // ` 3.70000000000000018e+00`). Clamping to 0 printed `4` instead.
-    let prec = snapshot.precision().map(|p| p as u16).unwrap_or(6);
+    let prec = snapshot.dbr_string_precision();
     if let Some(rendered) = dbr_string_at_precision(value, prec) {
         return Ok(rendered);
     }
@@ -197,6 +180,23 @@ fn convert_value_to_dbr_string(
         }
         other => other.get_convert(DbFieldType::String)?,
     })
+}
+
+/// C `getDoubleString`/`getFloatString`'s precision, given what the rset's
+/// `get_precision` wrote. Both open with `long precision = 6;`
+/// (`dbConvert.c:778`, `:737`) and only the rset overwrites it, so the 6
+/// stands for a type that NULLs the slot (`biRecord.c:58`) and for a field the
+/// slot leaves alone (`boRecord.c:301-308` on `SDLY`) — unlike the
+/// `DBR_PRECISION` leaf, whose seed is `dbAccess.c:388`'s memset 0.
+///
+/// A NEGATIVE PREC is not clamped: C hands the `long precision` straight to
+/// `cvtDoubleToString(double, char*, epicsUInt16 precision)`
+/// (`dbConvert.c:786`), and the implicit conversion REINTERPRETS it — PREC=-1
+/// arrives as 65535, which takes the `precision > 8` branch, caps at 17 and
+/// renders `%*.*e` (compiled: `caget -S` of a PREC=-1 ai gives
+/// ` 3.70000000000000018e+00`). Clamping to 0 printed `4` instead.
+pub(crate) fn dbr_string_precision(written: Option<i16>) -> u16 {
+    written.map_or(6, |p| p as u16)
 }
 
 /// C `dbGet` of a channel's value as `target`: the `DBR_STRING` column

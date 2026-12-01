@@ -243,6 +243,11 @@ pub struct Snapshot {
     /// the actual recordType (`ai`, `bo`, `waveform`, …) rather than an
     /// empty string. `None` for non-record-backed channels.
     pub class_name: Option<String>,
+    /// The record's `get_precision` wrote nothing for this field, so the
+    /// caller's seed stands: `display.precision` holds the `DBR_PRECISION`
+    /// seed 0 (`dbAccess.c:388`) and a `DBR_STRING` conversion keeps its own
+    /// seed 6 (`dbConvert.c:778`).
+    pub(crate) precision_seeded: bool,
 }
 
 /// Split `time`'s nanoseconds across `nanoseconds` / `userTag` along
@@ -310,6 +315,7 @@ impl Snapshot {
             properties: PropertySupport::NONE,
             user_tag: 0,
             class_name: None,
+            precision_seeded: false,
         }
     }
 
@@ -326,6 +332,14 @@ impl Snapshot {
     pub fn precision(&self) -> Option<i16> {
         let d = self.display.as_ref()?;
         self.properties.precision.then_some(d.precision)
+    }
+
+    /// The precision a `DBR_STRING` conversion of this channel's float value
+    /// renders with — C `getDoubleString`/`getFloatString`.
+    pub(crate) fn dbr_string_precision(&self) -> u16 {
+        crate::types::codec::dbr_string_precision(
+            self.precision().filter(|_| !self.precision_seeded),
+        )
     }
 
     /// `(lower, upper)` display limits, or `None` when the record type has

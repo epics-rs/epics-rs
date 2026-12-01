@@ -2580,6 +2580,15 @@ const POLL_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 /// (`epicsThreadSleep(0.1)`, drvModbusAsyn.cpp:1665).
 const INTERRUPT_ACCEPT_RECHECK: Duration = Duration::from_millis(100);
 
+/// How long the poller waits for a period of `secs`, or `None` for C's
+/// block-until-signalled mode.
+///
+/// C's whole rule is `pollDelay_ > 0.0` (drvModbusAsyn.cpp:1631), which zero,
+/// any negative value and NaN all fail.
+fn poll_period(secs: f64) -> Option<Duration> {
+    (secs > 0.0).then(|| epics_base_rs::runtime::time::duration_from_secs(secs))
+}
+
 /// The read-poller task — port of the C `readPoller` thread's loop control
 /// (drvModbusAsyn.cpp:1627-1935). It waits the live poll period, then triggers
 /// one poll cycle by writing the `MODBUS_READ` parameter (C signals
@@ -2592,21 +2601,6 @@ const INTERRUPT_ACCEPT_RECHECK: Duration = Duration::from_millis(100);
 /// alarms the records and a recovered link brings them back with no IOC restart.
 /// The cycle asks for the 1.0 s backoff (`poll_backoff`) once the error is
 /// persistent, exactly as C sleeps before its next `doModbusIO`.
-/// Longest poll period the poller will represent as a `Duration`. Past this
-/// the wait is indistinguishable from block-until-signalled.
-const MAX_POLL_DELAY_SECS: f64 = u32::MAX as f64;
-
-/// How long the poller waits for a period of `secs`, or `None` for C's
-/// block-until-signalled mode.
-///
-/// C's whole rule is `pollDelay_ > 0.0` (drvModbusAsyn.cpp:1631), which zero,
-/// any negative value and NaN all fail. The clamp keeps `from_secs_f64` from
-/// panicking on a `caput POLL_DELAY 1e300`; past that bound a timed wait and
-/// waiting for a signal are the same thing at any real poll rate.
-fn poll_period(secs: f64) -> Option<Duration> {
-    (secs > 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_POLL_DELAY_SECS)))
-}
-
 async fn read_poller(
     handle: asyn_rs::port_handle::PortHandle,
     read_reason: usize,
@@ -4344,7 +4338,7 @@ mod tests {
         assert_eq!(stored(&driver), 0.0002);
         assert_eq!(
             poll_period(stored(&driver)),
-            Some(Duration::from_secs_f64(0.0002)),
+            Some(Duration::from_micros(200)),
             "a sub-millisecond period is still a timed wait, not on-demand"
         );
 

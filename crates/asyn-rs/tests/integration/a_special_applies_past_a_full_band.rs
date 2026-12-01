@@ -106,6 +106,11 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
 /// queue on one port, whose thread runs `L`'s before `H`'s.
 #[epics_base_rs::epics_test]
 async fn a_special_result_lands_after_a_full_band_frees() {
+    // The pool's ring size and low worker count are the process's, and the
+    // full low band refuses every other test's low-band request.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

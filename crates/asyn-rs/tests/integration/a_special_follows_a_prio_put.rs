@@ -99,6 +99,11 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
 /// cycle since, a special while the low band is full.
 #[epics_base_rs::epics_test]
 async fn a_special_lands_on_the_band_a_prio_put_chose() {
+    // The pool's ring size and low worker count are the process's, and the
+    // full low band refuses every other test's low-band request.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

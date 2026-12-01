@@ -218,7 +218,7 @@ mod tests {
             .write_int32_blocking(rt.ad_params.acquire, 0, 1)
             .unwrap();
 
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while handle.read_int32_blocking(rt.ad_params.acquire, 0).unwrap() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -432,7 +432,7 @@ mod tests {
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < 1
             || h.read_int32_blocking(p.acquire, 0).unwrap() != 0
         {
@@ -469,7 +469,7 @@ mod tests {
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 1.0).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < 1 {
             assert!(std::time::Instant::now() < deadline, "no image");
             std::thread::sleep(Duration::from_millis(5));
@@ -550,7 +550,7 @@ mod tests {
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < 1
             || h.read_int32_blocking(p.acquire, 0).unwrap() != 0
         {
@@ -647,7 +647,7 @@ mod tests {
             .write_int32_blocking(rt.ad_params.acquire, 0, 1)
             .unwrap();
 
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while handle
             .read_int32_blocking(rt.ad_params.base.array_counter, 0)
             .unwrap()
@@ -736,7 +736,7 @@ mod tests {
                 .unwrap();
             h.write_int32_blocking(p.acquire, 0, 1).unwrap();
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             // Exposing until the stop, or waiting out the period after a
             // frame (simDetector.cpp:855-860).
             let (status, frames) = if acquire_time.is_finite() {
@@ -785,7 +785,7 @@ mod tests {
         h.write_float64_blocking(p.acquire_period, 0, 0.002)
             .unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "{what}");
@@ -849,7 +849,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "{what}");
@@ -939,16 +939,31 @@ mod tests {
             .unwrap();
         h.write_int32_blocking(p.image_mode, 0, ImageMode::Single as i32)
             .unwrap();
-        h.write_float64_blocking(p.acquire_period, 0, 0.05).unwrap();
+        let period = 0.05;
+        h.write_float64_blocking(p.acquire_period, 0, period)
+            .unwrap();
+        let started = std::time::Instant::now();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let computes = std::fs::read_to_string(log.path())
-            .unwrap()
-            .matches("simDetector:computeImage: error allocating")
-            .count();
+        let computes = || {
+            std::fs::read_to_string(log.path())
+                .unwrap()
+                .matches("simDetector:computeImage: error allocating")
+                .count()
+        };
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut seen = computes();
+        while seen < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{seen} computes: the refused frame was not retried"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            seen = computes();
+        }
+        let elapsed = started.elapsed().as_secs_f64();
         assert!(
-            (1..=12).contains(&computes),
-            "{computes} computes in 0.5 s at a 0.05 s period"
+            seen as f64 <= elapsed / period + 2.0,
+            "{seen} computes in {elapsed} s at a {period} s period"
         );
         assert_eq!(
             h.read_int32_blocking(p.status, 0).unwrap(),
@@ -957,7 +972,7 @@ mod tests {
         assert_eq!(h.read_int32_blocking(p.base.array_counter, 0).unwrap(), 0);
 
         h.write_int32_blocking(p.acquire, 0, 0).unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.status, 0).unwrap() != ADStatus::Aborted as i32
             || h.read_int32_blocking(p.acquire_busy, 0).unwrap() != 0
         {
@@ -985,7 +1000,7 @@ mod tests {
         .unwrap();
         let h = rt.port_handle();
         let p = rt.ad_params;
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "{what}");

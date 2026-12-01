@@ -231,7 +231,7 @@ mod tests {
                 .unwrap();
             h.write_int32_blocking(p.acquire, 0, 1).unwrap();
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             // Exposing until the stop, or waiting out the period after a frame.
             let (status, frames) = if acquire_time.is_finite() {
                 (ADStatus::Waiting, 1)

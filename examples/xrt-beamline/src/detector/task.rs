@@ -230,7 +230,7 @@ mod tests {
                 .unwrap();
             h.write_int32_blocking(p.acquire, 0, 1).unwrap();
             let deadline =
-                epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let waiting = || {
                 h.read_int32_blocking(p.status, 0).unwrap() == ADStatus::Waiting as i32
                     && h.read_int32_blocking(p.base.array_counter, 0).unwrap() >= 1

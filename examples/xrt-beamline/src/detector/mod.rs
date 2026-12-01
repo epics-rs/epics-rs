@@ -336,8 +336,7 @@ mod tests {
         claim
             .publish(h.clone(), &asyn_rs::registry::open_owner())
             .unwrap();
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "{what}");

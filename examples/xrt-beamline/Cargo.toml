@@ -25,6 +25,9 @@ xrt-sources = { git = "https://github.com/physwkim/xrt-rs.git" }
 xrt-materials = { git = "https://github.com/physwkim/xrt-rs.git" }
 xrt-oes = { git = "https://github.com/physwkim/xrt-rs.git" }
 
+[dev-dependencies]
+fact-budget = { path = "../../crates/fact-budget" }
+
 [[bin]]
 name = "xrt-ioc"
 path = "src/bin/xrt_ioc.rs"

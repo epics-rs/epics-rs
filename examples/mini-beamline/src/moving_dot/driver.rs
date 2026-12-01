@@ -358,8 +358,7 @@ mod tests {
         claim
             .publish(h.clone(), &asyn_rs::registry::open_owner())
             .unwrap();
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             while !done() {
                 assert!(std::time::Instant::now() < deadline, "{what}");
@@ -423,8 +422,7 @@ mod tests {
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < 1
             || h.read_int32_blocking(p.acquire, 0).unwrap() != 0
         {
@@ -502,8 +500,7 @@ mod tests {
             .unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 1.0).unwrap();
         h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while h.read_int32_blocking(p.base.array_counter, 0).unwrap() < 1 {
             assert!(std::time::Instant::now() < deadline, "no image");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -546,8 +543,7 @@ mod tests {
         handle
             .write_int32_blocking(rt.ad_params.acquire, 0, 1)
             .unwrap();
-        let deadline =
-            epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while handle.read_int32_blocking(rt.ad_params.acquire, 0).unwrap() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,

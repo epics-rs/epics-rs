@@ -1328,6 +1328,9 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn a_refused_ca_link_init_installs_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());

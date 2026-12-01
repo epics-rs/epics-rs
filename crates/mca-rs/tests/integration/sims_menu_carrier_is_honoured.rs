@@ -62,6 +62,7 @@ record(waveform, "SIM:SPEC") {
 record(ai, "SIM:SCALAR") {
 }
 record(mca, "MCA:INVALID") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -69,6 +70,7 @@ record(mca, "MCA:INVALID") {
     field(SIMS, "INVALID")
 }
 record(mca, "MCA:MINOR") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -76,6 +78,7 @@ record(mca, "MCA:MINOR") {
     field(SIMS, "MINOR")
 }
 record(mca, "MCA:NONE") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")

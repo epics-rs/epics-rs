@@ -21,7 +21,7 @@ use epics_base_rs::types::{EpicsValue, PvString};
 
 const DB: &str = r#"
 record(waveform, "SW") { field(FTVL, "STRING") field(NELM, "3") }
-record(mca, "MCD") { field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") field(SIMM, "YES") field(SIOL, "SW") }
+record(mca, "MCD") { field(DTYP, "Soft Channel") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") field(SIMM, "YES") field(SIOL, "SW") }
 "#;
 
 async fn build() -> Arc<PvDatabase> {

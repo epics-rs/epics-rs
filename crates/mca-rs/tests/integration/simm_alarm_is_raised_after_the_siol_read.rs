@@ -70,6 +70,7 @@ use epics_base_rs::types::EpicsValue;
 /// IOC here carries — the read fails and raises LINK_ALARM/INVALID.
 const DB_BROKEN_SIOL: &str = r#"
 record(mca, "MCA:BROKEN") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -86,6 +87,7 @@ record(longin, "LI:BROKEN") {
 /// is pending at all and both orders must agree on LINK_ALARM.
 const DB_NO_SIMS: &str = r#"
 record(mca, "MCA:NOSIMS") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -104,6 +106,7 @@ record(waveform, "SIM:OK:SPEC") {
     field(NELM, "8")
 }
 record(mca, "MCA:OK") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")

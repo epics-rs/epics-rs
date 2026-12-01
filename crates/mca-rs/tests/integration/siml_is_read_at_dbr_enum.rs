@@ -31,13 +31,13 @@ record(waveform, "W") { field(FTVL, "LONG") field(NELM, "4") }
 record(stringin, "S:five") { field(VAL, "5") }
 record(ao, "S:n1") { field(VAL, "1") }
 record(ao, "S:nbig") { field(VAL, "70000") }
-record(mca, "M:five") { field(SIML, "S:five") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:n1") { field(SIML, "S:n1") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:nbig") { field(SIML, "S:nbig") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:five") { field(DTYP, "Soft Channel") field(SIML, "S:five") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:n1") { field(DTYP, "Soft Channel") field(SIML, "S:n1") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:nbig") { field(DTYP, "Soft Channel") field(SIML, "S:nbig") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
 record(waveform, "W0") { field(FTVL, "DOUBLE") field(NELM, "4") }
 record(waveform, "WS2") { field(FTVL, "STRING") field(NELM, "4") }
-record(mca, "M:empty") { field(SIML, "W0 NPP") field(SIMM, "YES") field(NMAX, "4") }
-record(mca, "M:two") { field(SIML, "WS2 NPP") field(NMAX, "4") }
+record(mca, "M:empty") { field(DTYP, "Soft Channel") field(SIML, "W0 NPP") field(SIMM, "YES") field(NMAX, "4") }
+record(mca, "M:two") { field(DTYP, "Soft Channel") field(SIML, "WS2 NPP") field(NMAX, "4") }
 "#;
 
 #[tokio::test]

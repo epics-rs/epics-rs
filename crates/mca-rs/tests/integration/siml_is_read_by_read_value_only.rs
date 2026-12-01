@@ -35,14 +35,14 @@ record(longin, "SW1") { field(VAL, "1") }
 record(longin, "SW0") { field(VAL, "0") }
 record(longin, "SW5") { field(VAL, "5") }
 record(stringin, "SWX") { field(VAL, "x") }
-record(mca, "M:Y") { field(SIML, "SW1") field(SIOL, "W") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:X") { field(SIML, "SWX") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:5") { field(SIML, "SW5") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:N") { field(SIML, "SW0") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:K") { field(SIMM, "YES") field(SIOL, "W") field(SIMS, "MAJOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:SF") { field(SIMM, "YES") field(SIOL, "SWX") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:E0") { field(SIMM, "YES") field(SIOL, "WE") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
-record(mca, "M:CON") { field(SIMM, "YES") field(SIOL, "5") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:Y") { field(DTYP, "Soft Channel") field(SIML, "SW1") field(SIOL, "W") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:X") { field(DTYP, "Soft Channel") field(SIML, "SWX") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:5") { field(DTYP, "Soft Channel") field(SIML, "SW5") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:N") { field(DTYP, "Soft Channel") field(SIML, "SW0") field(SIOL, "W") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:K") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "W") field(SIMS, "MAJOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:SF") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "SWX") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:E0") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "WE") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
+record(mca, "M:CON") { field(DTYP, "Soft Channel") field(SIMM, "YES") field(SIOL, "5") field(SIMS, "MINOR") field(NMAX, "4") field(NUSE, "4") field(FTVL, "LONG") }
 "#;
 
 const RECORDS: [&str; 8] = ["M:Y", "M:X", "M:5", "M:N", "M:K", "M:SF", "M:E0", "M:CON"];

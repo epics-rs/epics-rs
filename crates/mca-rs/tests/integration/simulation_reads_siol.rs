@@ -43,6 +43,7 @@ record(waveform, "SIM:SPEC") {
     field(NELM, "8")
 }
 record(mca, "MCA1") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "8")
     field(NUSE, "8")
     field(FTVL, "LONG")
@@ -57,6 +58,7 @@ record(waveform, "SIM:WIDE") {
     field(NELM, "8")
 }
 record(mca, "MCA2") {
+    field(DTYP, "Soft Channel")
     field(NMAX, "4")
     field(NUSE, "4")
     field(FTVL, "LONG")

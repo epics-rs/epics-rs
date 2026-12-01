@@ -491,6 +491,9 @@ mod tests {
     /// `device()` line's dset, whatever crate declared the record type.
     #[test]
     fn a_contributed_type_s_device_support_is_found() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::{
             ContributedDbd, DbLinkType, DevSup, Dset, register_contributed_dbd, register_device_row,
         };

@@ -41,6 +41,9 @@ impl Record for PrivRecord {
 
 #[epics_macros_rs::epics_test]
 async fn a_declared_field_with_no_value_is_a_bad_type_not_a_missing_channel() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_contributed_dbd(&DBD);
     let db = PvDatabase::new();
     db.add_record("C:PRIV", Box::new(PrivRecord)).await.unwrap();

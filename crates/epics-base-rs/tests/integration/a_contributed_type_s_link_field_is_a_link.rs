@@ -23,6 +23,9 @@ static DBD: ContributedDbd = ContributedDbd {
 
 #[test]
 fn a_type_with_no_factory_answers_its_link_class() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_contributed_dbd(&DBD);
     assert_eq!(dbf_link_class(TYPE, "INP"), Some(DbfLinkClass::InLink));
 }

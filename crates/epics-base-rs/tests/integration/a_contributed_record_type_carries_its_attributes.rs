@@ -45,6 +45,9 @@ fn run(db: &Arc<PvDatabase>, line: &str) -> String {
 
 #[epics_macros_rs::epics_test]
 async fn a_type_with_no_factory_dumps_its_attributes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_contributed_dbd(&DBD);
     let db = Arc::new(PvDatabase::new());
     assert_eq!(

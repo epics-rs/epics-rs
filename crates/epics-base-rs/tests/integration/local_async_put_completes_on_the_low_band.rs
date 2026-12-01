@@ -30,6 +30,9 @@ record(ao, "TGT") { }
 /// completing pass still runs, on the low band.
 #[epics_macros_rs::epics_test]
 async fn the_completing_pass_does_not_wait_for_the_records_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _h) = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -69,6 +72,9 @@ async fn the_completing_pass_does_not_wait_for_the_records_band() {
 /// value, and the completing pass waits for the low band, not the record's.
 #[epics_macros_rs::epics_test]
 async fn the_completing_pass_waits_for_the_low_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _h) = IocBuilder::new()
         .db_string(DB, &HashMap::new())
         .unwrap()
@@ -116,6 +122,9 @@ async fn the_completing_pass_waits_for_the_low_band() {
 /// pass runs on neither.
 #[epics_macros_rs::epics_test]
 async fn an_unprocessed_target_completes_on_the_medium_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _h) = IocBuilder::new()
         .db_string(
             r#"
@@ -220,6 +229,9 @@ fn hold(
 /// for the low band.
 #[epics_macros_rs::epics_test]
 async fn a_refused_put_that_processes_waits_for_the_low_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = refused("0").await;
     let (releases, holds) = hold(&[CallbackPriority::Low]);
 
@@ -253,6 +265,9 @@ async fn a_refused_put_that_processes_waits_for_the_low_band() {
 /// neither.
 #[epics_macros_rs::epics_test]
 async fn a_refused_put_that_does_not_process_completes_on_the_medium_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = refused("1").await;
     let (releases, holds) = hold(&[CallbackPriority::Low, CallbackPriority::High]);
 

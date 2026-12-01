@@ -154,6 +154,9 @@ async fn expired(delay: Duration) {
 /// starts another one.
 #[epics_macros_rs::epics_test]
 async fn an_abort_after_the_delay_expired_finishes_the_sequence_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     process(&db, "Q").await;
     let band = BusyBand::take();

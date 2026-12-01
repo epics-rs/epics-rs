@@ -181,6 +181,9 @@ record(calc, "HOLD") { field(INPA, "SRC CP") field(CALC, "A") }
 /// holds no other link's process.
 #[epics_macros_rs::epics_test]
 async fn a_link_opened_after_ca_run_holds_no_process() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (pulse, intr) = mpsc::channel(4);
     let device = Mutex::new(Some(Gated {
         intr: Some(intr),

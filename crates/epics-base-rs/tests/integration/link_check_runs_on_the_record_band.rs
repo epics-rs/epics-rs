@@ -74,6 +74,9 @@ fn fill_low_band() -> FullBand {
 /// pass raises WERR1 for a wait on a local DB link (`sseqRecord.c:915-920`).
 #[epics_base_rs::epics_test]
 async fn a_prio_high_sseq_link_check_runs_while_the_low_band_is_full() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

@@ -94,6 +94,9 @@ async fn zero_delay_groups_of_two_seqs_alternate() {
 /// band frees, before a request queued after the delay lapsed.
 #[epics_macros_rs::epics_test]
 async fn first_group_delay_runs_from_the_pass() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
     const DLY: Duration = Duration::from_millis(200);
     let db = IocBuilder::new()

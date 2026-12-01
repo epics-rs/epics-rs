@@ -63,6 +63,9 @@ record(seq, "S") { field(SELM, "All") field(LNK0, "T.PROC") }
 /// lapsed.
 #[epics_macros_rs::epics_test]
 async fn an_sdly_pass_runs_on_its_timer_request() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const SDLY: Duration = Duration::from_millis(200);
     let db = build(
         r#"
@@ -98,6 +101,9 @@ record(ao, "A") { field(VAL, "5") field(SIMM, "YES") field(SIOL, "S") field(SDLY
 /// queued run still resets VAL (`boRecord.c:115-117`) once the band frees.
 #[epics_macros_rs::epics_test]
 async fn a_bo_rearm_after_its_fire_leaves_the_reset_queued() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const HIGH: Duration = Duration::from_millis(50);
     let db = build(r#"record(bo, "B") { field(HIGH, "0.05") }"#).await;
     let (started_tx, started) = std::sync::mpsc::channel();

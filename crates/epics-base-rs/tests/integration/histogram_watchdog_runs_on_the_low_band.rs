@@ -12,6 +12,9 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 #[epics_base_rs::epics_test]
 async fn a_prio_high_watchdog_posts_while_the_high_band_is_busy() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackParallelThreads` before `callbackInit`.
     set_parallel_threads(1, Some(CallbackPriority::High));
     let (db, _) = IocBuilder::new()

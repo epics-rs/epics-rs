@@ -146,6 +146,9 @@ fn val(db: &PvDatabase) -> Option<EpicsValue> {
 
 #[epics_macros_rs::epics_test]
 async fn a_read_completion_on_a_full_band_ends_the_cycle() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, done, reads, full) = queued_read().await;
     done.reprocess(CallbackPriority::Low);
     drop(full);
@@ -165,6 +168,9 @@ async fn a_read_completion_on_a_full_band_ends_the_cycle() {
 
 #[epics_macros_rs::epics_test]
 async fn a_read_completed_now_runs_on_the_port_thread_past_a_full_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, done, reads, _full) = queued_read().await;
     std::thread::Builder::new()
         .name("port".into())

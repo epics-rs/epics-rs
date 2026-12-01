@@ -131,6 +131,9 @@ record(calc, "HOLD") { field(INPA, "SRC CP MS") field(CALC, "A") }
 /// `dbCaRun` releases the link: the first event reads it processed.
 #[epics_macros_rs::epics_test]
 async fn a_pending_interrupt_processes_before_the_first_event() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, pulse) = build(HIGH_PULSED).await;
     db.initialize_link_locality().await;
     setup_cp_links(&db, 1).await;

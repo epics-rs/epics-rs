@@ -120,6 +120,9 @@ async fn until(what: &str, fact: impl Fn() -> bool) {
 /// the low band is full.
 #[epics_base_rs::epics_test]
 async fn a_wake_after_a_prio_put_runs_on_the_new_band() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

@@ -238,6 +238,9 @@ async fn a_throttle_cooldown_never_fires_once_shutdown_began() {
 
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_requested_before_shutdown_runs_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let band = BusyBand::take();
     process(&db, "S").await;
@@ -252,6 +255,9 @@ async fn a_seq_group_requested_before_shutdown_runs_once_the_band_frees() {
 
 #[epics_macros_rs::epics_test]
 async fn a_seq_group_whose_delay_expired_before_shutdown_runs_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     process(&db, "S").await;
     until("A=1", || read(&db, "A") == 1.0).await;
@@ -265,6 +271,9 @@ async fn a_seq_group_whose_delay_expired_before_shutdown_runs_once_the_band_free
 
 #[epics_macros_rs::epics_test]
 async fn a_throttle_cooldown_that_expired_before_shutdown_fires_once_the_band_frees() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc().await;
     let band = BusyBand::take();
     process(&db, "U").await;

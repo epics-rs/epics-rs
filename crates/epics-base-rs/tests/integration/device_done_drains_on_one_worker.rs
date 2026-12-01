@@ -69,6 +69,9 @@ impl DeviceSupport for Queues {
 
 #[epics_macros_rs::epics_test]
 async fn passes_owed_mid_run_are_drained_by_that_run() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     epics_base_rs::runtime::background::callback_executor::set_parallel_threads(4, None);
     let ran: Ran = Arc::default();
     let queued: Queued = Arc::default();

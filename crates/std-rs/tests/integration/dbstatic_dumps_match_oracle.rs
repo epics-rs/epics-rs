@@ -129,16 +129,11 @@ fn a_std_record_type_dumps_its_field_table_dbstaticlib_c_3304() {
 }
 
 /// C's text without the six `dbDumpField` lines the port has no datum for
-/// (the four `.dbd` attributes the emitter drops and the C struct layout) and
-/// without the `Attribute:` block: `PvDatabase` seeds RTYP/VERS for base's
-/// record types only.
+/// (the four `.dbd` attributes the emitter drops and the C struct layout).
 fn without_undeclared_lines(c: &str) -> String {
     c.lines()
         .filter(|line| {
             let key = line.trim_start().split(':').next().unwrap_or("");
-            if key == "Attribute" {
-                return false;
-            }
             !matches!(
                 key,
                 "prompt" | "extra" | "base" | "promptgroup" | "size" | "offset"

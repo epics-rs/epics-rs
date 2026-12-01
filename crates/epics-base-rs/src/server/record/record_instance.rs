@@ -2650,6 +2650,8 @@ fn runtime_types_of(inst: &RecordInstance) -> Vec<Option<DbFieldType>> {
 pub(crate) struct RecordDesc {
     pub(crate) record_type: &'static str,
     pub(crate) fields: &'static [FieldDesc],
+    /// C's `papFldDes` names for the type, from the loaded `.dbd` tables.
+    declaration_order: &'static [&'static str],
     /// [`FieldDeclaration::noaccess_names`].
     noaccess: &'static [&'static str],
     /// [`Record::primary_field`] and [`Record::process_passive_fields`].
@@ -2673,6 +2675,14 @@ pub(crate) struct RecordDesc {
 }
 
 impl RecordDesc {
+    /// Whether the type's `.dbd` declares `field` — C `dbFindField` on the
+    /// type's declared list, which `pvNameLookup` (`dbChannel.c:311-329`) asks
+    /// before it falls through to the attribute table.
+    #[inline]
+    pub(crate) fn declares(&self, field: &str) -> bool {
+        self.declaration_order.contains(&field)
+    }
+
     /// Whether `field` is in [`Record::process_passive_fields`].
     #[inline]
     pub(crate) fn is_pp(&self, field: &str) -> bool {
@@ -2742,6 +2752,8 @@ impl RecordDesc {
         RecordDesc {
             record_type: record.record_type(),
             fields: record.field_list(),
+            declaration_order: super::record_declaration_order(record.record_type())
+                .unwrap_or_default(),
             noaccess: record.noaccess_names(),
             primary_field: record.primary_field(),
             pp_fields: record.process_passive_fields(),
@@ -2784,8 +2796,8 @@ impl FieldAddr {
         // same index, the slot; only a miss falls to `dbCommon`.
         let named = |f: &FieldDesc| f.name.eq_ignore_ascii_case(field);
         let fields = rec.rdes().fields;
-        let declared = declares_field(rec.rdes().record_type, field);
-        // `named` ignores case and `declares_field` does not (C
+        let declared = rec.rdes().declares(field);
+        // `named` ignores case and `declares` does not (C
         // `dbFindFieldPart`'s `strncmp`), so a mis-cased name has no slot.
         let at = fields.iter().position(named);
         let addr = FieldAddr {
@@ -3195,14 +3207,6 @@ pub(crate) fn upper_field(field: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(field)
     }
-}
-
-/// Whether `record_type`'s `.dbd` declares `field` — C `dbFindField` on the
-/// type's declared list, which `pvNameLookup` (`dbChannel.c:311-329`) asks
-/// before it falls through to the attribute table.
-pub(crate) fn declares_field(record_type: &str, field: &str) -> bool {
-    super::dbd_generated::record_declaration_order(record_type)
-        .is_some_and(|names| names.contains(&field))
 }
 
 /// The record's data, guarded by its lock set. `Sync` on exactly the bound
@@ -3714,7 +3718,7 @@ impl RecordCell {
         if rdes.fields.is_empty() {
             return crate::server::database::filters::parser::spells_a_field(field);
         }
-        declares_field(rdes.record_type, field)
+        rdes.declares(field)
             || rdes
                 .fields
                 .iter()

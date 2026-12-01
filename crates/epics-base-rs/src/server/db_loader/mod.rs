@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::error::{CaError, CaResult, JsonLexFault};
@@ -72,41 +72,15 @@ pub fn register_record_type(name: &str, factory: RecordFactory) {
 /// in, so registering it changes nothing.
 pub(crate) fn snapshot_declared_fields(name: &str, factory: &RecordFactory) {
     use crate::server::record::FieldDeclaration;
-    let fields = factory().field_list();
-    if !fields.is_empty() {
-        declared_types()
-            .lock()
-            .expect("declared record type set mutex poisoned")
-            .insert(name.to_string());
-    }
-    crate::server::record::register_declared_fields(name, fields);
+    crate::server::record::register_declared_fields(name, factory().field_list());
 }
 
-/// Every record type whose field declarations this process can reach BY NAME
-/// through the by-name registry, as opposed to through `dbd_generated`.
-///
-/// [`record_type_field_exists`] needs to tell "this type declares no such
-/// field" apart from "this process cannot see this type's declarations at
-/// all", and the by-name registry cannot: `declared_field` answers a `dbCommon`
-/// match for a type nobody ever registered. This set is that missing bit, and
-/// [`snapshot_declared_fields`] is the one funnel every registration path —
-/// [`register_record_type`], `IocBuilder` and `IocApplication` — already goes
-/// through, so recording it there keeps a single owner.
-static DECLARED_TYPES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn declared_types() -> &'static Mutex<HashSet<String>> {
-    DECLARED_TYPES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Whether this process can see `record_type`'s declarations — C's
-/// `dbFindRecordType` succeeding: the generated table's types and every type a
-/// registration published to [`declared_types`].
+/// C's `dbFindRecordType` succeeding: `pdbbase->recordTypeList` is filled by
+/// `.dbd` load alone, base's or a contributed one, and a factory for a type no
+/// `.dbd` declared is refused by `registerRecordTypes`
+/// (`registryCommon.c:43-45`), so a registration never declares a type.
 pub(crate) fn record_type_visible(record_type: &str) -> bool {
-    crate::server::record::dbd_generated::record_fields(record_type).is_some()
-        || declared_types()
-            .lock()
-            .expect("declared record type set mutex poisoned")
-            .contains(record_type)
+    crate::server::record::record_declaration_order(record_type).is_some()
 }
 
 /// C `dbFindField` (`dbStaticLib.c:1847-1859` @`R7.0.10`), asked with a record
@@ -119,13 +93,12 @@ pub(crate) fn record_type_visible(record_type: &str) -> bool {
 /// (`dbLexRoutines.c:1159-1165`) — so a type the port cannot resolve has no C
 /// behaviour to match here, and [`create_record`] is what rejects it later.
 ///
-/// Three populations answer `true`, and they are C's three:
+/// Two populations answer `true`, and they are C's two:
 ///
-/// - the field table, which for a vendored type already folds in `dbCommon`;
-/// - the `DBF_NOACCESS` names the generator drops from that table but keeps in
-///   `record_noaccess_fields` / `DB_COMMON_NOACCESS` — C keeps them in
-///   `papFldDes`, so `dbFindField` FINDS them and it is `dbPutString` that
-///   then refuses the write ([`is_declared_no_access`] is that half);
+/// - `papFldDes`, the declaration-order table: `dbCommon` spliced in and the
+///   `DBF_NOACCESS` internals kept, so `dbFindField` FINDS those and it is
+///   `dbPutString` that then refuses the write ([`is_declared_no_access`] is
+///   that half);
 /// - `RTYP` and `VERS`, which are not fields at all. `dbFindField` falls back
 ///   to `dbGetRecordAttribute` (`dbStaticLib.c:1852-1853`) and `dbReadCOM`
 ///   installs exactly those two on every record type
@@ -133,25 +106,10 @@ pub(crate) fn record_type_visible(record_type: &str) -> bool {
 ///
 /// The comparison is case-SENSITIVE: `dbFindFieldPart` binary-searches
 /// `papsortFldName` with `strncmp` (`dbStaticLib.c:1822-1824`), so
-/// `field(calc,"1")` on a calc record is NOT the `CALC` field. Asking
-/// `declared_field` (which matches case-insensitively) and then comparing the
-/// declaration's own spelling is what makes that exact.
+/// `field(calc,"1")` on a calc record is NOT the `CALC` field.
 fn record_type_field_exists(record_type: &str, field: &str) -> Option<bool> {
-    use crate::server::record::dbd_generated;
-
-    if !record_type_visible(record_type) {
-        return None;
-    }
-    if crate::server::record::declared_field(record_type, field).is_some_and(|d| d.name == field) {
-        return Some(true);
-    }
-    let listed = |names: &[&str]| names.contains(&field);
-    if dbd_generated::record_noaccess_fields(record_type).is_some_and(listed)
-        || listed(dbd_generated::DB_COMMON_NOACCESS)
-    {
-        return Some(true);
-    }
-    Some(matches!(field, "RTYP" | "VERS"))
+    let declared = crate::server::record::record_declaration_order(record_type)?;
+    Some(declared.contains(&field) || matches!(field, "RTYP" | "VERS"))
 }
 
 /// C's `dbFieldConfusionMap` (`dbLexRoutines.c:1220-1228` @`R7.0.10`): pairs of

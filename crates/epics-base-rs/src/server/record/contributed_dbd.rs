@@ -43,11 +43,10 @@ pub fn register_contributed_dbd(dbd: &'static ContributedDbd) {
     }
 }
 
-fn contributed() -> Vec<&'static ContributedDbd> {
+fn contributed() -> std::sync::RwLockReadGuard<'static, Vec<&'static ContributedDbd>> {
     CONTRIBUTED
         .read()
         .expect("contributed-dbd registry lock poisoned")
-        .clone()
 }
 
 /// C's `recordTypeList`: base's record types and each contributed crate's, in
@@ -56,7 +55,7 @@ fn contributed() -> Vec<&'static ContributedDbd> {
 /// type sits among base's (epid between dfanout and event), not after them.
 pub(crate) fn record_types() -> Vec<&'static str> {
     let mut types: Vec<&'static str> = super::dbd_generated::RECORD_TYPES.to_vec();
-    for dbd in contributed() {
+    for dbd in contributed().iter() {
         types.extend_from_slice(dbd.record_types);
     }
     types.sort_unstable();
@@ -71,11 +70,7 @@ fn first<T>(
     base: fn(&str) -> Option<T>,
     contributed_lookup: impl Fn(&ContributedDbd) -> Option<T>,
 ) -> Option<T> {
-    base(record_type).or_else(|| {
-        contributed()
-            .into_iter()
-            .find_map(|d| contributed_lookup(d))
-    })
+    base(record_type).or_else(|| contributed().iter().find_map(|d| contributed_lookup(d)))
 }
 
 /// `record_declaration_order` over base's and every contributed table.
@@ -110,7 +105,7 @@ pub(crate) fn menus() -> Vec<(
     &'static [&'static str],
 )> {
     let mut menus = super::dbd_generated::MENUS.to_vec();
-    for dbd in contributed() {
+    for dbd in contributed().iter() {
         for &menu in dbd.menus {
             if !menus.iter().any(|m| m.0 == menu.0) {
                 menus.push(menu);

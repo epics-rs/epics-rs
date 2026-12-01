@@ -127,7 +127,7 @@ fn record_type_entries() -> Vec<(String, usize)> {
 /// offered by two record types appears once, as it does in C.
 fn device_support_entries() -> Vec<(String, usize)> {
     let mut entries: Vec<(String, usize)> = Vec::new();
-    for record_type in RECORD_TYPES {
+    for record_type in crate::server::record::record_types() {
         for dtyp in merged_device_menu(record_type) {
             if !entries.iter().any(|(n, _)| n.as_str() == dtyp) {
                 entries.push((dtyp.to_string(), dtyp.as_ptr() as usize));
@@ -482,6 +482,36 @@ mod tests {
         );
         assert_eq!(
             run(&ctx, "registryDeviceSupportFind", &["nosuchdevicesupport"]).trim(),
+            "(nil)"
+        );
+    }
+
+    /// A device support for a record type only a contributed `.dbd` declares
+    /// is registered like base's: C's `registerRecordDeviceDriver` adds every
+    /// `device()` line's dset, whatever crate declared the record type.
+    #[test]
+    fn a_contributed_type_s_device_support_is_found() {
+        use crate::server::record::{
+            ContributedDbd, DbLinkType, DevSup, Dset, register_contributed_dbd, register_device_row,
+        };
+        static DBD: ContributedDbd = ContributedDbd {
+            record_types: &["registryContribType"],
+            record_declaration_order: |_| None,
+            record_fields: |_| None,
+            record_no_prompt: |_| None,
+            menus: &[],
+        };
+        static ROW: DevSup = DevSup {
+            name: "devRegistryContrib",
+            choice: "registryContribDev",
+            link_type: DbLinkType::Constant,
+            dset: Dset::new(5, &[], false),
+        };
+        register_contributed_dbd(&DBD);
+        register_device_row("registryContribType", &ROW);
+        let ctx = make_ctx();
+        assert_ne!(
+            run(&ctx, "registryDeviceSupportFind", &["registryContribDev"]).trim(),
             "(nil)"
         );
     }

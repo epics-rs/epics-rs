@@ -5837,14 +5837,18 @@ mod tests {
     /// gives. Read on the port thread from its own pthread attribute: the
     /// /proc/self/maps mapping holding its stack pointer is not its stack
     /// under glibc 2.43, whose MADV_GUARD_INSTALL guards leave adjacent thread
-    /// stacks one mapping. Needs a process of its own, as nextest gives it:
-    /// glibc serves a request from a cached stack up to 4x its size, such as
-    /// another test's freed 1 MiB one.
+    /// stacks one mapping. Runs in a process of its own: glibc serves a
+    /// request from a cached stack up to 4x its size, such as another test's
+    /// freed 1 MiB one.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn iocsh_ftdi_port_thread_runs_on_c_s_500000_byte_stack() {
         use crate::request::{CellBody, PortCalls, Unrun};
         use std::sync::mpsc;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
 
         struct StackProbe(mpsc::SyncSender<(Option<String>, Option<usize>)>);
         impl CellBody for StackProbe {

@@ -51,8 +51,12 @@ fn current_stack_bytes() -> usize {
 
 #[test]
 fn the_port_thread_takes_register_port_s_stack_size() {
-    // Every port stays up until the end: glibc hands a new thread a cached
-    // stack up to 4x the request, so a freed 1 MiB one would serve 500000.
+    // glibc hands a new thread a cached stack up to 4x the request, so a
+    // freed 1 MiB one would serve 500000: no other test may free one, and
+    // every port stays up until the end.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut live = Vec::new();
     for (raw, asked) in [
         (0, StackSizeClass::Medium.bytes()),

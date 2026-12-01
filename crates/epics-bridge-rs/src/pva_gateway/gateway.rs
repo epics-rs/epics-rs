@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::time::duration_from_secs;
 use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::config::env as pva_env;
@@ -170,7 +171,7 @@ impl PvaGatewayConfig {
             // A value that rounds to a zero `Duration` has no `Period`, so
             // it counts as 0 and the default stands.
             if let Some(period) = pva_env::parse_timeout_env("EPICS_PVA_GW_CLEANUP_INTERVAL", &s)
-                .map(Duration::from_secs_f64)
+                .map(duration_from_secs)
                 .and_then(Period::new)
             {
                 self.cleanup_interval = period;
@@ -178,7 +179,7 @@ impl PvaGatewayConfig {
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_CONNECT_TMO") {
             if let Some(secs) = pva_env::parse_timeout_env("EPICS_PVA_GW_CONNECT_TMO", &s) {
-                self.connect_timeout = Duration::from_secs_f64(secs);
+                self.connect_timeout = duration_from_secs(secs);
             }
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_MAX_CACHE_ENTRIES") {

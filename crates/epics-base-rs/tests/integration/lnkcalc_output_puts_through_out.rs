@@ -53,6 +53,9 @@ fn alarm(db: &PvDatabase, rec: &str) -> (&'static str, AlarmSeverity, String) {
 
 #[epics_macros_rs::epics_test]
 async fn an_output_calc_puts_through_its_out_child() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = IocBuilder::new()
         .db_string(DB, &Default::default())
         .unwrap()
@@ -100,6 +103,9 @@ async fn an_output_calc_puts_through_its_out_child() {
 
 #[epics_macros_rs::epics_test]
 async fn a_value_that_is_not_a_number_fails_the_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let (db, _) = IocBuilder::new()
         .db_string(DB, &Default::default())
         .unwrap()

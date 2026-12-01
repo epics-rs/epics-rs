@@ -11115,7 +11115,7 @@ impl PvDatabase {
 
     /// Process a single CP/CPP target edge, applying the CPP passive gate.
     ///
-    /// C's `CA_DBPROCESS` worker (`dbCa.c:1314-1321`) is `dbScanLock` /
+    /// C's `CA_DBPROCESS` worker (`dbCa.c:1249-1256`) is `dbScanLock` /
     /// `db_process` / `dbScanUnlock` (epics-base a4bc0db6e), so the target
     /// takes `db_process`'s PACT split: RPRO on an active one, PUTF on an
     /// idle one, through [`super::field_io::db_process_claim`].
@@ -11142,7 +11142,7 @@ impl PvDatabase {
         let Some((name, rec)) = &target_rec else {
             return;
         };
-        // `dbScanLock` before `db_process`, given up after it (`dbCa.c:1319-1321`).
+        // `dbScanLock` before `db_process`, given up after it (`dbCa.c:1254-1256`).
         let gate = self.lock_instance(rec);
         if super::field_io::db_process_claim(
             rec,
@@ -11157,7 +11157,7 @@ impl PvDatabase {
     /// set serves (a local record's included). Requested by the link's
     /// monitor callback, this is C `dbCa.c eventCallback` adding
     /// `CA_DBPROCESS` for a CP (or Passive CPP) link (`dbCa.c:958-962`) and
-    /// the worker running `db_process(prec)` (`dbCa.c:1314-1321`) — the only
+    /// the worker running `db_process(prec)` (`dbCa.c:1249-1256`) — the only
     /// trigger a CP holder has. A link removed or no longer CP/CPP processes
     /// nothing, as `dbCaRemoveLink` cancels its pending action; a link whose
     /// edge is not published yet leaves the request to its
@@ -13423,10 +13423,10 @@ impl Drop for CycleEndGuard<'_> {
     }
 }
 
-/// C `CA_DBPROCESS` in one link's `pca->link_action` (`dbCa.c:132-161`):
+/// C `CA_DBPROCESS` in one link's `pca->link_action` (`dbCa.c:130-159`):
 /// link callbacks [`Self::request`] a process of the link's CP/CPP holder,
 /// and [`Self::run_worker`], `dbCaTask`'s twin, runs it, taking the request
-/// before processing (`dbCa.c:1190-1195`). Requests raised before the worker
+/// before processing (`dbCa.c:1125-1130`). Requests raised before the worker
 /// runs are one process; one raised during it is another.
 ///
 /// The worker is the only path that processes the holder, so a callback
@@ -13455,7 +13455,7 @@ pub struct ExternalCpProcess {
     init_ready: std::sync::atomic::AtomicBool,
     /// The `dbCaRun` waits riding on this channel's first event.
     init: parking_lot::Mutex<InitWait>,
-    /// The `workListEvent` signal (`dbCa.c:160`), sent on the 0→1 edge only.
+    /// The `workListEvent` signal (`dbCa.c:158`), sent on the 0→1 edge only.
     wake: crate::runtime::sync::Notify,
     link: super::LinkSerial,
     /// A CP/CPP link: the only kind whose callbacks request a process.
@@ -13510,7 +13510,7 @@ impl ExternalCpProcess {
 
     /// Request a process. A request made while one is pending merges into
     /// it, as the OR into `link_action` does. Only a CP/CPP link's
-    /// callbacks add `CA_DBPROCESS` (`dbCa.c:866-871`, `:1008-1010`); any
+    /// callbacks add `CA_DBPROCESS` (`dbCa.c:823-828`, `:958-962`); any
     /// other link's request nothing, and never wake the worker.
     pub fn request(&self) {
         if !self.processes_holder {
@@ -13714,14 +13714,15 @@ fn seam(at: Seam) {
     }
 }
 
-/// C `dbCaCtl`'s pause and `initOutstanding` (`dbCa.c:68`, `:370-380`).
+/// C `dbCaCtl`'s pause and `initOutstanding` (`dbCa.c:68`, `:370-380` at
+/// `ef4829829`).
 /// `dbCaTask` services nothing queued before `dbCaRun`, and `dbCaRun`
 /// returns once every local link added before it has run its first event's
 /// process.
 ///
 /// At `dbCaRun` each link's `CA_CONNECT` re-queues it at the work list's
 /// tail for its monitor, and a first event's `CA_DBPROCESS` is queued
-/// behind those (`dbCa.c:1209-1236`, `:1312-1319`), so no CP process runs
+/// behind those (`dbCa.c:1209-1236`, `:1249-1256`), so no CP process runs
 /// before every local link added by then has its first event, whenever its
 /// channel opens: each [`CaLinkInit`]'s monitor half.
 ///

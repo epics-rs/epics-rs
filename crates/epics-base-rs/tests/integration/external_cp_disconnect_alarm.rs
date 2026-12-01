@@ -3,13 +3,13 @@
 //!
 //! C reference. `connectionCallback` clears `pca->isConnected` and, for a
 //! `pvlOptCP` link (or a `pvlOptCPP` link whose holder has `scan == 0`),
-//! sets `link_action |= CA_DBPROCESS` (`dbCa.c:866-871`): the intent is a
+//! sets `link_action |= CA_DBPROCESS` (`dbCa.c:823-828`): the intent is a
 //! `db_process(prec)` whose `dbCaGetLink` returns `-1` with
 //! `pca->sevr = INVALID_ALARM; pca->stat = LINK_ALARM` because
 //! `!pca->isConnected` (`dbCa.c:430-434`), so the record commits
 //! LINK/INVALID. C defect, not copied: `dbCaTask` skips a link that is not
-//! `cs_conn` (`dbCa.c:1225`) before its `CA_DBPROCESS` arm
-//! (`dbCa.c:1314-1321`), so that pass never runs and softIoc's holder keeps
+//! `cs_conn` (`dbCa.c:1160`) before its `CA_DBPROCESS` arm
+//! (`dbCa.c:1249-1256`), so that pass never runs and softIoc's holder keeps
 //! its last value with no alarm.
 //!
 //! The half this file pins is the one a unit test on the resolver cannot

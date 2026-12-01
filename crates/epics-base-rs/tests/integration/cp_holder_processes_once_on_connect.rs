@@ -1,6 +1,6 @@
 //! A CP/CPP link's holder processes once when the link connects at iocRun —
 //! C `dbCaRun` releasing the first monitor event of every CP link, whose
-//! `eventCallback` adds `CA_DBPROCESS` (`dbCa.c:1005-1012`). `VAL+1` counts
+//! `eventCallback` adds `CA_DBPROCESS` (`dbCa.c:955-962`). `VAL+1` counts
 //! the processes; every number is C softIoc's `dbgf` on the same database
 //! (R7.0.10-146), after init and after `dbpf X 1`.
 

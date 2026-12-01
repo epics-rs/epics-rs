@@ -636,7 +636,7 @@ pub enum ParsedLink {
     /// `dbLinkIsConstant` true (`dbLink.c:215-225`), a read is `dbGetLink`'s
     /// silent -1 and a put `S_db_noLSET` (`dbLink.c:336-337`, `:440-441`).
     /// The record keeps the text, and `plink->type` is what the remove left:
-    /// `PV_LINK` for a DB or CA link (`dbDbLink.c:132`, `dbCa.c:441`), the
+    /// `PV_LINK` for a DB or CA link (`dbDbLink.c:132`, `dbCa.c:412`), the
     /// parsed type for any other. No parse makes this. Declared beside
     /// `None` and `Constant`, so the three `dbLinkIsConstant` variants take
     /// adjacent niche values and [`is_constant`] stays one range compare.
@@ -928,7 +928,7 @@ impl PvaJsonLink {
 /// An external link's identity and the state C keeps on its `caLink`: a
 /// [`LinkSerial`] no other link has, set once its open is staged — the one
 /// `CA_CONNECT` `dbCaAddLink` queues per `caLink` (`dbCa.c:397-401`) — and
-/// set again once `dbCaRemoveLink` removed it (`dbCa.c:431-446`). It lives on
+/// set again once `dbCaRemoveLink` removed it (`dbCa.c:403-417`). It lives on
 /// the parse because the parse is the `caLink` — a relink makes a new one,
 /// which opens again — and it is what lets a cycle on a link that is down read
 /// state instead of staging again. Not part of the parse's value, and shared
@@ -1976,7 +1976,7 @@ pub struct CaLink {
     pub policy: LinkProcessPolicy,
     /// C `pvlOptFWD`: a `DBF_FWDLINK` whose PV names a PROC field, the only
     /// CA forward link dbCa's `scanForward` puts through (`dbLink.c:131-136`,
-    /// `:186-191`; `dbCa.c:643-648`). See [`ca_forward_flag`].
+    /// `:186-191`; `dbCa.c:614-619`). See [`ca_forward_flag`].
     pub fwd: bool,
     pub open: OpenLatch,
     /// Spelled `{ca:…}`. That JSON link type is this port's only (C base
@@ -2565,7 +2565,7 @@ impl ParsedLink {
                 ParsedLink::Db(_) => DbLinkType::DbLink,
                 ParsedLink::Ca(_) => DbLinkType::CaLink,
                 // A removed DB or CA link: `dbDbRemoveLink` / `dbCaRemoveLink`
-                // leave `PV_LINK` (`dbDbLink.c:132`, `dbCa.c:441`).
+                // leave `PV_LINK` (`dbDbLink.c:132`, `dbCa.c:412`).
                 _ => DbLinkType::PvLink,
             },
             other => other,

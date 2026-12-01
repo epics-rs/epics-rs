@@ -3,7 +3,7 @@
 //! reaches the network half another crate registers.
 //!
 //! `dbServiceIOInit` (`dbContext.cpp:59-66`, from `dbCaLinkInit`,
-//! `dbCa.c:344`) installs `dbContext` as libca's default service, so every
+//! `dbCa.c:331`) installs `dbContext` as libca's default service, so every
 //! `ca_create_channel` dbCa makes first tries `dbChannel_create`
 //! (`dbContext.cpp:87-121`). [`CaLinks`] is that first try, decided once
 //! per name: a name the database serves gets a [`LocalLink`], any other
@@ -68,9 +68,9 @@ pub(crate) struct CaLinks {
     network: RwLock<Option<DynLinkSet>>,
     /// [`Self::isolate`] ran: `network` stays empty.
     isolated: AtomicBool,
-    /// `dbCaTask` connects no channel before `dbCaRun` (`dbCa.c:1171-1173`),
+    /// `dbCaTask` connects no channel before `dbCaRun` (`dbCa.c:1106-1108`),
     /// so until then every link, local or network, reads as unconnected
-    /// (`dbCa.c:459`), whatever its channel has already delivered.
+    /// (`dbCa.c:430`), whatever its channel has already delivered.
     ca_run: Arc<super::processing::CaRunGate>,
     /// The local links' actions, `dbCaTask`'s work list.
     actions: Arc<LinkActions>,
@@ -115,7 +115,7 @@ impl CaLinks {
         }
     }
 
-    /// C `dbServiceIsolate` (`dbCa.c:343`): a name this database does not
+    /// C `dbServiceIsolate` (`dbCa.c:330`): a name this database does not
     /// serve gets `dbChannelNOOP`, a channel that never connects
     /// (`dbContext.cpp:95-97`), instead of the network context.
     pub(crate) fn isolate(&self) {
@@ -283,7 +283,7 @@ impl CaLinks {
         }
     }
 
-    /// `dbCaTask`'s `CA_CONNECT` open (`dbCa.c:1205-1223`) of a link to a
+    /// `dbCaTask`'s `CA_CONNECT` open (`dbCa.c:1140-1158`) of a link to a
     /// name this database serves, made on the `dbCaLink` thread so local
     /// links join the work list in the order they were added. `Err` hands
     /// `init` back for a link it does not serve.
@@ -305,7 +305,7 @@ impl CaLinks {
     }
 
     /// `dbCaTask`'s pass over the local links' work list
-    /// (`dbCa.c:1174-1331`), on the `dbCaLink` thread once `dbCaRun` has
+    /// (`dbCa.c:1109-1258`), on the `dbCaLink` thread once `dbCaRun` has
     /// run: each action in the order it was added.
     ///
     /// A record field's monitor takes its slot on the source's monitor list
@@ -447,7 +447,7 @@ impl LinkSet for CaLinks {
             // `init` releases `dbCaRun` rather than holding it forever.
             None => match self.network() {
                 // `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
-                // (`dbCa.c:1171-1173`), and by then `dbInitServers` has bound
+                // (`dbCa.c:1106-1108`), and by then `dbInitServers` has bound
                 // this IOC's own server: an earlier first search could be lost.
                 Some(net) => {
                     self.ca_run.reached().await;
@@ -471,7 +471,7 @@ impl LinkSet for CaLinks {
         }
     }
 
-    /// `dbCaRemoveLink` (`dbCa.c:431-446`): the link's channel is cleared,
+    /// `dbCaRemoveLink` (`dbCa.c:403-417`): the link's channel is cleared,
     /// its monitor cancelled with it.
     fn remove_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) {
         let removed = self.routes.write().remove(&link.serial());
@@ -674,10 +674,10 @@ impl LocalState {
     }
 }
 
-/// A local link's action on `dbCaTask`'s work list (`dbCa.c:1205-1313`).
+/// A local link's action on `dbCaTask`'s work list (`dbCa.c:1140-1248`).
 enum Action {
     /// `CA_CONNECT`: `connectionCallback`'s attribute get and, for a
-    /// `DBF_INLINK`, its `CA_MONITOR_NATIVE` (`dbCa.c:909-928`).
+    /// `DBF_INLINK`, its `CA_MONITOR_NATIVE` (`dbCa.c:865-880`).
     Connect,
     /// `CA_MONITOR_NATIVE` added by a link's first read.
     MonitorNative,
@@ -768,13 +768,13 @@ impl LocalLink {
         Some(local)
     }
 
-    /// `dbCaTask`'s `CA_CONNECT` for a local link (`dbCa.c:1205-1223`):
+    /// `dbCaTask`'s `CA_CONNECT` for a local link (`dbCa.c:1140-1158`):
     /// the attribute get `connectionCallback` adds, then, for a
-    /// `DBF_INLINK`, the native `DBR_TIME` monitor (`dbCa.c:1290-1294`),
+    /// `DBF_INLINK`, the native `DBR_TIME` monitor (`dbCa.c:1225-1229`),
     /// whose first event is the channel's value now (`dbSubscriptionIO`).
     /// Any other link owes `testInitReady(pca,
     /// DBCA_CALLBACK_INIT_WAIT_NATIVE)` (`dbCa.c` at `ef4829829`) and is
-    /// monitored from its first read (`dbCa.c:484-487`).
+    /// monitored from its first read (`dbCa.c:455-458`).
     ///
     /// On a record field the monitor takes its slot now and
     /// [`CaLinks::service_actions`] makes the rest. An I/O Intr source is read as a
@@ -832,7 +832,7 @@ impl LocalLink {
         })
     }
 
-    /// `CA_GET_ATTRIBUTES`' get (`dbCa.c:1274-1282`).
+    /// `CA_GET_ATTRIBUTES`' get (`dbCa.c:1209-1217`).
     fn get_attributes(&self) {
         let native = self.channel.native_type();
         let attrs = (native != DbFieldType::String)
@@ -845,7 +845,7 @@ impl LocalLink {
         ));
     }
 
-    /// `CA_MONITOR_NATIVE` or `CA_MONITOR_STRING` (`dbCa.c:1283-1313`):
+    /// `CA_MONITOR_NATIVE` or `CA_MONITOR_STRING` (`dbCa.c:1218-1248`):
     /// `dbSubscriptionIO`'s `db_add_event` and first event on the shared
     /// event user. On a record field the first event is owed, as
     /// [`Self::connect`]'s.
@@ -1238,13 +1238,13 @@ struct LinkMonitor {
 
 impl LinkMonitor {
     /// dbCa's `eventCallback`: refresh the cache, then add `CA_DBPROCESS`
-    /// (`dbCa.c:940`, `:1005-1012`); after a native monitor's first, what it
+    /// (`dbCa.c:891`, `:955-962`); after a native monitor's first, what it
     /// owes.
     fn deliver(&self, event: MonitorEvent) {
         let state = &self.state;
         match &self.feed {
             Feed::Native(first) => {
-                // dbCa's native monitor is of count 0 (`dbCa.c:1290-1293`).
+                // dbCa's native monitor is of count 0 (`dbCa.c:1225-1228`).
                 match self.notify.state_notify(event, 0) {
                     Some(snapshot) => {
                         let string_wanted = state.input_string.load(Ordering::Relaxed);
@@ -1268,7 +1268,7 @@ impl LinkMonitor {
                     None => {}
                 }
             }
-            // `CA_MONITOR_STRING` asks for one element (`dbCa.c:1239`).
+            // `CA_MONITOR_STRING` asks for one element (`dbCa.c:1240`).
             Feed::String => {
                 if self
                     .notify
@@ -1296,7 +1296,7 @@ impl LinkMonitor {
         self.state.process.notify_settled();
     }
 
-    /// `dbCaTask`'s `ca_add_array_event` failure (`dbCa.c:1295-1299`): the
+    /// `dbCaTask`'s `ca_add_array_event` failure (`dbCa.c:1230-1234`): the
     /// link stays without a value. A native monitor's init wait is
     /// released, where C's `dbCaRun` would wait for it forever.
     fn refused(&self) {
@@ -1832,7 +1832,7 @@ mod tests {
     }
 
     /// C adds `CA_DBPROCESS` from a link's events only for a CP/CPP link
-    /// (`dbCa.c:1008-1010`): an OUT link's and a plain input link's events
+    /// (`dbCa.c:958-962`): an OUT link's and a plain input link's events
     /// request nothing of the `dbCaLink` worker.
     #[epics_macros_rs::epics_test]
     async fn only_a_cp_links_events_request_a_process() {
@@ -2022,7 +2022,7 @@ record(ao, "OUT") { field(OUT, "SRC CA") }
     }
 
     /// C `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
-    /// (`dbCa.c:1171-1173`): a network link staged at iocInit opens only
+    /// (`dbCa.c:1106-1108`): a network link staged at iocInit opens only
     /// after it, so its first search finds the IOC's own server bound.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2131,7 +2131,7 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     }
 
     /// C `dbCaTask` services the links' `CA_CONNECT`s on one thread in the
-    /// order they were added (`dbCa.c:156-157`, `:1180`), so a source's monitor
+    /// order they were added (`dbCa.c:154-155`, `:1115`), so a source's monitor
     /// list holds its CP links' monitors in that order: H1's connect held
     /// is not overtaken by H2's.
     #[cfg(tokio_backend)]
@@ -2241,7 +2241,7 @@ record(calc, "H2") { field(INPA, "SRC CP") field(CALC, "A") }
     }
 
     /// C makes a connect's `db_add_event` and first event in one action
-    /// (`dbCa.c:1283-1300`, `dbSubscriptionIO.cpp:47-53`). A connect that
+    /// (`dbCa.c:1218-1235`, `dbSubscriptionIO.cpp:47-53`). A connect that
     /// waits for its I/O Intr source's turn still takes its slot at its
     /// action, ahead of a monitor `X` added while it waits, and H1's first
     /// event, held, is not overtaken by H2's.

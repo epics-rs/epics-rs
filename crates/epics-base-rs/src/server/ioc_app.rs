@@ -1835,7 +1835,7 @@ impl BuildSequence {
             "dbCaLinkInit out of iocBuild order"
         );
         if self.mode == BuildMode::Isolated {
-            // `dbCaLinkInitIsolated` (`dbCa.c:357-360`).
+            // `dbCaLinkInitIsolated` (`dbCa.c:347-350`).
             db.ca_link_isolate();
         }
         db.ca_link_init();

@@ -1,7 +1,7 @@
 //! `IocBuilder::build_ioc` registers its link sets at C `dbCaLinkInit`
 //! (`iocInit.c:217`), ahead of `iocBuild_2`, so a PINI=YES record reading an
 //! external link reads a CA link — one `dbCaRun` (`:260`) has not yet
-//! connected, so the read raises LINK/INVALID (`dbCa.c:459`).
+//! connected, so the read raises LINK/INVALID (`dbCa.c:430`).
 //! `realtime-ca-ioc` installed its CA link set after the build, so its PINI
 //! pass found none.
 

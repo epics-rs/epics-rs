@@ -1293,7 +1293,7 @@ pub enum RestoreMode {
 /// decides what a put the record refuses prints and counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaContext {
-    /// Made before iocInit's `dbServiceIOInit` (dbCa.c:344): rsrv serves
+    /// Made before iocInit's `dbServiceIOInit` (dbCa.c:331): rsrv serves
     /// the task's channels, `ca_put` returns ECA_NORMAL, and the server's
     /// refusal reaches libca's exception handler later.
     Rsrv,

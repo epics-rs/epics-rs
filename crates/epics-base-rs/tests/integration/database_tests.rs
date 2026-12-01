@@ -3593,7 +3593,7 @@ async fn test_pact_entry_guard_resets_lcnt_after_completion() {
 }
 
 // D-A: a CP/CPP burst onto a PACT target. C's `CA_DBPROCESS` worker calls
-// `db_process` (`dbCa.c:1314-1321`, epics-base a4bc0db6e), which on an active
+// `db_process` (`dbCa.c:1249-1256`, epics-base a4bc0db6e), which on an active
 // record sets RPRO and does not enter `dbProcess` (`db_access.c:1046-1057`):
 // the burst neither counts `lcnt` nor raises SCAN_ALARM, and the release
 // reprocesses once with the latest source value.
@@ -6765,7 +6765,7 @@ async fn test_cp_link_processes_nonpassive_target() {
 
 /// A CP and a CPP link from one source on one holder are two edges, each
 /// with its own gate: C gives every link its own `caLink`, so the CPP one
-/// still adds `CA_DBPROCESS` only for a Passive holder (`dbCa.c:1008-1009`).
+/// still adds `CA_DBPROCESS` only for a Passive holder (`dbCa.c:958-959`).
 #[epics_macros_rs::epics_test]
 async fn test_cp_and_cpp_on_one_holder_are_two_edges() {
     let db = epics_base_rs::server::ioc_builder::IocBuilder::new()

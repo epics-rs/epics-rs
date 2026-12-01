@@ -1,5 +1,5 @@
 //! A CA link read with an element count (`dbCaGetLink`'s `nelements`) runs
-//! `aConvert` and ignores its status (dbCa.c:507-524): the read succeeds with
+//! `aConvert` and ignores its status (dbCa.c:478-495): the read succeeds with
 //! `ntoget` elements, no LINK alarm. `getString<Type>` (dbConvert.c) stops at
 //! the first string it cannot parse, so the destination keeps what it held
 //! from that element on. A scalar read (`nelements` NULL) and a DB link still

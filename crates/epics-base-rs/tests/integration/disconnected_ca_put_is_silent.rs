@@ -2,10 +2,10 @@
 //! whole report. Ground truth, softIoc R7.0.10 with
 //! `record(ao, "R1") { field(OUT, "NOSUCH:R2.PROC CA") }` and `dbpf R1 1`:
 //! no output at all, `STAT: LINK  SEVR: INVALID  AMSG: field OUT`. C refuses
-//! at staging with a silent `-1` (`dbCa.c:558-560`) and skips a queued put
-//! whose channel dropped since (`dbCa.c:1224`); only a write to a connected
+//! at staging with a silent `-1` (`dbCa.c:529-532`) and skips a queued put
+//! whose channel dropped since (`dbCa.c:1160`); only a write to a connected
 //! channel that `ca_array_put` refuses reaches `errlogPrintf`, from the CA
-//! link set (`dbCa.c:1240-1243`). With `record(stringout, "R1") { field(OUT,
+//! link set (`dbCa.c:1175-1178`). With `record(stringout, "R1") { field(OUT,
 //! "R2.CALC CA") }` and `dbpf R1 "1+"` on a local calc R2, softIoc prints
 //! `dbCaTask ca_array_put Channel write request failed` and
 //! `R1 has DB CA link to R2.CALC`.
@@ -221,7 +221,7 @@ fn a_failed_write_the_lset_does_not_report_says_nothing() {
     );
 }
 
-/// `putComplete` ignores the status (`dbCa.c:1056-1072`).
+/// `putComplete` ignores the status (`dbCa.c:994-1010`).
 #[test]
 fn a_put_callback_the_target_refuses_says_nothing() {
     assert_eq!(

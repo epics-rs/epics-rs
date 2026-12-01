@@ -21,7 +21,7 @@ use epics_base_rs::server::records::{
 use epics_base_rs::types::EpicsValue;
 
 /// The CA link set of an IOC whose every remote channel is down: `dbCa`'s
-/// `-1` for a get or put on an unconnected link (`dbCa.c:558-560`).
+/// `-1` for a get or put on an unconnected link (`dbCa.c:529-532`).
 struct Down;
 
 #[async_trait::async_trait]

@@ -1,7 +1,7 @@
 //! At `dbCaRun` the dbCa worker services every link's `CA_MONITOR_NATIVE`
 //! before any `CA_DBPROCESS`: each `CA_CONNECT` re-queues its link's monitor
 //! at the work list's tail, and a first event's process is queued behind those
-//! (`dbCa.c:1209-1236`, `:1312-1319`). A holder with two CP inputs therefore
+//! (`dbCa.c:1209-1236`, `:1249-1256`). A holder with two CP inputs therefore
 //! never processes with its second link still unsubscribed; on the AD IOCs
 //! `PoolUsedBuffers` latched INVALID in ACKS when it did.
 

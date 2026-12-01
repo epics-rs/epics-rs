@@ -2415,7 +2415,7 @@ impl PvDatabase {
     }
 
     /// Run a link's [`ExternalCpProcess::run_worker`] on the `dbCaLink`
-    /// thread, where C `dbCaTask` runs `CA_DBPROCESS` (`dbCa.c:1314-1321`).
+    /// thread, where C `dbCaTask` runs `CA_DBPROCESS` (`dbCa.c:1249-1256`).
     pub fn spawn_cp_worker(
         &self,
         worker: impl std::future::Future<Output = ()> + Send + 'static,
@@ -2429,7 +2429,7 @@ impl PvDatabase {
         self.inner.ca_links.isolate();
     }
 
-    /// C `dbCaShutdown` (`dbCa.c:324-333`), from `iocShutdown` before
+    /// C `dbCaShutdown` (`dbCa.c:311-320`), from `iocShutdown` before
     /// `initHookAfterStopLinks`: the `dbCaLink` worker drains and is joined.
     pub(crate) fn ca_link_shutdown(&self) {
         self.inner.link_puts.shutdown();
@@ -5867,7 +5867,7 @@ mod tests {
         }
     }
 
-    /// C `dbCaLinkInit` waits for `dbCaTask` to start (`dbCa.c:355-357`):
+    /// C `dbCaLinkInit` waits for `dbCaTask` to start (`dbCa.c:342-344`):
     /// the `dbCaLink` owner has registered by the time `ca_link_init`
     /// returns, so its first poll is not left to land in record processing.
     #[cfg(tokio_backend)]
@@ -5890,7 +5890,7 @@ mod tests {
         );
     }
 
-    /// C `dbCaShutdown` then a rebuild's `dbCaLinkInit` (`dbCa.c:324-355`):
+    /// C `dbCaShutdown` then a rebuild's `dbCaLinkInit` (`dbCa.c:311-345`):
     /// the stopped worker is gone from the watchdog table and the rebuild
     /// starts a fresh one.
     #[cfg(tokio_backend)]

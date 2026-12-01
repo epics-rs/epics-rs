@@ -12,7 +12,7 @@ use epics_base_rs::server::database::{LinkPutOp, LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 
-/// Every remote channel down: `dbCa`'s -1 (`dbCa.c:558-560`).
+/// Every remote channel down: `dbCa`'s -1 (`dbCa.c:529-532`).
 struct Down;
 
 #[async_trait::async_trait]

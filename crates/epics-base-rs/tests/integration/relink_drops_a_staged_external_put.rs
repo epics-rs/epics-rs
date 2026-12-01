@@ -1,8 +1,8 @@
 //! A relink retires the value its old link still had to write. C's link put
 //! (`dbPutFieldLink`) is `dbRemoveLink` + `dbAddLink`: `dbCaRemoveLink` hands
-//! the old `caLink` `CA_CLEAR_CHANNEL` (`dbCa.c:431-446`), which `dbCaTask`
-//! services first and alone (`dbCa.c:1200-1203`), and the new link gets a
-//! fresh `caLink` with nothing pending (`dbCa.c:398`). So a value staged
+//! the old `caLink` `CA_CLEAR_CHANNEL` (`dbCa.c:403-417`), which `dbCaTask`
+//! services first and alone (`dbCa.c:1135-1138`), and the new link gets a
+//! fresh `caLink` with nothing pending (`dbCa.c:380`). So a value staged
 //! behind a write in flight is never written — not to the PV the link no
 //! longer names, and not to the same PV through the new link.
 

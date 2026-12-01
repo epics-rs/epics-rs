@@ -1,4 +1,4 @@
-//! A CA CP update processes its holder through `db_process` (dbCa.c:1320,
+//! A CA CP update processes its holder through `db_process` (dbCa.c:1255,
 //! db_access.c:1046-1057): an active holder takes RPRO and is processed
 //! again when its cycle ends, without dbProcess's LCNT count.
 

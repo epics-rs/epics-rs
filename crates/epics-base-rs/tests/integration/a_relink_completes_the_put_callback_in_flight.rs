@@ -1,8 +1,8 @@
 //! A relink completes the old link's put callback still waiting on the
 //! server: `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL` reaches `caLinkDec`, which
-//! calls `putCallback` (`dbCa.c:184-197`), and the server's later answer
+//! calls `putCallback` (`dbCa.c:182-195`), and the server's later answer
 //! completes nothing, because `putComplete` finds `plink` cleared
-//! (`dbCa.c:1063`). So that answer cannot end the record's next cycle, whose
+//! (`dbCa.c:1003`). So that answer cannot end the record's next cycle, whose
 //! put went through the new link.
 
 use std::collections::HashMap;

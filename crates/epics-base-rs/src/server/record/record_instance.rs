@@ -127,7 +127,7 @@ fn link_target_head(text: &[u8]) -> &[u8] {
 }
 
 /// [`render_link_field`] for a link `dbRemoveLink` removed, of type `ty`:
-/// the remove clears `pvlMask` (`dbDbLink.c:138`, `dbCa.c:440`), so a
+/// the remove clears `pvlMask` (`dbDbLink.c:138`, `dbCa.c:411`), so a
 /// `PV_LINK` prints its target with ` NPP NMS`, or bare in a forward link
 /// (`dbStaticLib.c:1935-1952`, `:2034-2044`); any other type keeps its text.
 fn render_removed_link(

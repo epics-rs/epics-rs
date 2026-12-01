@@ -1,4 +1,4 @@
-//! dbCa's worker holds `dbScanLock` across `db_process` (dbCa.c:1319-1321),
+//! dbCa's worker holds `dbScanLock` across `db_process` (dbCa.c:1254-1256),
 //! and the cycle clears PUTF before the lock is given up, so no other thread
 //! taking the holder's lock ever sees PUTF set.
 

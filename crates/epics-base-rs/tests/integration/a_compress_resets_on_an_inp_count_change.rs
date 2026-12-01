@@ -333,7 +333,7 @@ record(compress, "CF") { field(INP, "W.{\"arr\":{\"s\":0,\"e\":2}}") field(ALG, 
 }
 
 /// A CA INP's count is the channel's, `dbCaGetNelements`'s `pca->nelements`
-/// (`dbCa.c:662-670`). C softIoc, W=[1,2,3] NELM=16, AE an ai, CS8 an empty
+/// (`dbCa.c:633-641`). C softIoc, W=[1,2,3] NELM=16, AE an ai, CS8 an empty
 /// compress NSAM=8, reads `CCW INPN=16 NUSE=3` then `NUSE=6 VAL=1 2 3 1 2 3`,
 /// `CCA INPN=1 NUSE=2 VAL=3 3` after two passes, and `CCS INPN=8 NUSE=0
 /// LINK/INVALID`.

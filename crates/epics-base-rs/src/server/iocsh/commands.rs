@@ -6236,7 +6236,7 @@ fn cmd_dblsr() -> CommandDef {
 ///   link field as the `caLink` is.
 /// * **The `[IN IS ON OS]` columns.** `ON`/`OS` are dead at the pin — both
 ///   assignments sit inside `/* Disabled by ANJ ... */` (`dbCa.c:539-542`,
-///   `:555-558`) — so C prints them blank too. `IS` needs C's second,
+///   `:556-558`) — so C prints them blank too. `IS` needs C's second,
 ///   `DBR_STRING` monitor, which this port does not keep: it renders strings
 ///   from the one native monitor, so the column stays blank where C would
 ///   show it for an enum link read as a string.

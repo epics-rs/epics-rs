@@ -165,7 +165,7 @@ pub(crate) type ReadLeft = Option<Box<EpicsValue>>;
 
 /// An array convert into the reader's buffer `dest`, in place as
 /// `dbGetConvertRoutine` (`dbAccess.c:1007-1021`) and `dbCaGetLink`'s
-/// `aConvert` (`dbCa.c:519`) both run. Only a `DBF_STRING` source fails part
+/// `aConvert` (`dbCa.c:495`) both run. Only a `DBF_STRING` source fails part
 /// way: `getString<Type>` returns at the first element it cannot parse
 /// (`dbConvert.c:283-414`), and a string read as `DBR_ENUM` is
 /// `getStringUshort` (`dbConvert.c:1710-1712`).
@@ -208,7 +208,7 @@ fn array_into(dbr: DbFieldType, value: EpicsValue, dest: ReadDest<'_>) -> Conver
 }
 
 /// `dbCaGetLink`'s array read at a numeric or `DBR_ENUM` request
-/// (`dbCa.c:507-520`): `ntoget` elements through `aConvert`, whose status is
+/// (`dbCa.c:478-496`): `ntoget` elements through `aConvert`, whose status is
 /// ignored, so a channel the request cannot convert still reads. `dbGet`'s
 /// one-element scalar convert has no place here, so a string read as
 /// `DBR_ENUM` converts as an array does.
@@ -669,7 +669,7 @@ pub(crate) enum OutNotify<'a> {
     None,
     /// The chain the source record is in. A DB target joins it (dbNotify);
     /// an external link's put stays plain: C `dbPutLink` is `dbCaPutLink`
-    /// (`dbCa.c:627-631`), and pvxs `pvaPutValue` does not wait.
+    /// (`dbCa.c:598-602`), and pvxs `pvaPutValue` does not wait.
     Chain(&'a Arc<NotifyWaitSet>),
     /// C `dbCaPutLinkCallback` (`sseqRecord.c:720`): the writer asked for the
     /// external put's completion, which reports to the set too.
@@ -2182,7 +2182,7 @@ impl PvDatabase {
             Some(Some(value)) => LinkFetch::Value(EpicsValue::Double(value)),
             // `nReq` is not NULL, so a CA child is `dbCaGetLink`'s counted
             // read: an element `getStringDouble` refuses, or none at all,
-            // leaves `arg[i]` with status 0 (`dbCa.c:507-524`).
+            // leaves `arg[i]` with status 0 (`dbCa.c:478-495`).
             Some(None) if self.reads_through_db_ca(link) => LinkFetch::NoData,
             _ => {
                 return (
@@ -2566,7 +2566,7 @@ impl PvDatabase {
         .is_some()
     }
 
-    /// C `dbCaGetLinkDBFtype` (`dbCa.c:665-675`) of an external link: the
+    /// C `dbCaGetLinkDBFtype` (`dbCa.c:666-675`) of an external link: the
     /// connected channel's type, `None` (C -1) while it is down.
     pub(crate) fn external_link_dbf_type(
         &self,
@@ -2693,9 +2693,9 @@ impl PvDatabase {
 
     /// C `dbRemoveLink`'s `removeLink` of an external link
     /// (`dbLink.c:202-213`), a CA link's `dbCaRemoveLink` included
-    /// (`dbCa.c:431-446`). The link reads as removed before its lset hears
+    /// (`dbCa.c:403-417`). The link reads as removed before its lset hears
     /// of it, and the queue forgets it, so an open in flight leaves nothing
-    /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1200`).
+    /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1135`).
     fn remove_external_link(
         &self,
         holder: super::LinkHolder<'_>,
@@ -4219,7 +4219,7 @@ impl PvDatabase {
 
         let (scheme, lref) = self.external_put_gate(external)?;
         // `dbCaPutLinkCallback` converts into `pputNative` on the record
-        // thread and returns that status (`dbCa.c:572-590`). Only a string
+        // thread and returns that status (`dbCa.c:560-579`). Only a string
         // can fail to convert, so only a string is converted here; the lset
         // converts any other value when it sends it.
         let value = if matches!(value, EpicsValue::String(_) | EpicsValue::StringArray(_)) {
@@ -4323,7 +4323,7 @@ impl PvDatabase {
     /// `Err` unchanged so the caller can raise LINK/INVALID on the owning
     /// record (pvxs `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM)`).
     ///
-    /// A CA link is dbCa's `scanForward` (`dbCa.c:643-648`): a plain
+    /// A CA link is dbCa's `scanForward` (`dbCa.c:614-619`): a plain
     /// `dbCaPutLink` of 1 when `pvlOptFWD` is set, nothing otherwise, and its
     /// status is dropped, so it never alarms. A `pva` link runs the handle
     /// its lset opened it with ([`Self::bind_external_forward`]).
@@ -4521,7 +4521,7 @@ impl PvDatabase {
                 // connects to.
                 DbLinkAnswer::Shadowed { .. } | DbLinkAnswer::Absent { .. } => None,
             },
-            // `dbCaGetNelements` (`dbCa.c:662-670`) reads `pca->nelements`;
+            // `dbCaGetNelements` (`dbCa.c:633-641`) reads `pca->nelements`;
             // pvxs `pvaGetElements` (`pvalink_lset.cpp:243-258`).
             ParsedLink::Ca(_) | ParsedLink::Pva(_) | ParsedLink::PvaJson(_) => {
                 self.external_link_shape(link.external()?)?.element_count
@@ -8059,7 +8059,7 @@ impl CpEdge {
 #[derive(Debug)]
 pub(crate) enum ExternalPutRefusal {
     /// The link is down or read-only: C `dbCaPutLinkCallback`'s silent `-1`
-    /// (`db/dbCa.c:558-560`). The record's LINK alarm is the whole report.
+    /// (`db/dbCa.c:529-532`). The record's LINK alarm is the whole report.
     NotConnected,
     /// No link set of this scheme can carry the write, a state C cannot
     /// reach. Copy-only, as every gate refusal: a scan cycle asks the gate.
@@ -8091,7 +8091,7 @@ impl std::fmt::Display for ExternalPutRefusal {
         match self {
             Self::NotConnected => f.write_str(
                 "not connected, or connected without write access \
-                 (db/dbCa.c:558-560 (dbCaPutLinkCallback))",
+                 (db/dbCa.c:529-532 (dbCaPutLinkCallback))",
             ),
             Self::NoLinkSet(scheme) => write!(f, "no '{scheme}' link set registered"),
             Self::NoReactor => f.write_str(

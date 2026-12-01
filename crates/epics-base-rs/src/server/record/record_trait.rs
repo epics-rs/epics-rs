@@ -6709,7 +6709,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
 
     /// C's `pdest` of an [`LinkReadAs::Array`] read on `link_field`: the
     /// buffer as it stands before the read. A read keeps it from the element
-    /// that fails to convert on; CA ignores that status (`dbCa.c:519`), a DB
+    /// that fails to convert on; CA ignores that status (`dbCa.c:494-495`), a DB
     /// link fails with it. `None`, the default, keeps zeros.
     fn array_read_destination(&self, link_field: &str) -> Option<EpicsValue> {
         let _ = link_field;

@@ -3,7 +3,7 @@
 //! past what the field holds, on a get (`dbContextReadNotifyCache.cpp:86-90`)
 //! and on each event of a subscription (`dbContext.cpp:178-183`). A count of
 //! 0 reads what the field holds (`dbChannel_get_count`), as dbCa's native
-//! monitor asks (`dbCa.c:1290-1293`).
+//! monitor asks (`dbCa.c:1225-1228`).
 //!
 //! dbCa's attribute get is such a read of one element, so a link to an empty
 //! waveform still caches its units and precision.

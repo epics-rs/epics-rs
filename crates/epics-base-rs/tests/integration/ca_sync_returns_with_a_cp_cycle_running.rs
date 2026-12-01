@@ -1,4 +1,4 @@
-//! C `dbCaSync` (`dbCa.c:283`) waits for the work queued to local links
+//! C `dbCaSync` (`dbCa.c:272`) waits for the work queued to local links
 //! before the call, not for the links to go idle: a CP cycle posting
 //! forever must not hold it.
 

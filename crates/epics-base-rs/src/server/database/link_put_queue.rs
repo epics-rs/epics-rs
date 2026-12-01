@@ -128,7 +128,7 @@ pub(crate) struct LinkId {
 /// The parse the source record has installed on the link field when the put
 /// is made: C's `caLink` (`plink->value.pv_link.pvt`), which every relink
 /// replaces, same name or not (`dbCaRemoveLink` then
-/// `dbCaAddLinkCallbackOpt`, `dbCa.c:431-446`, `:389-414`). Held weakly, so
+/// `dbCaAddLinkCallback`, `dbCa.c:403-417`, `:373-395`). Held weakly, so
 /// the relink that drops the parse is what retires the values staged
 /// through it. Read from the record, never from the caller's parse, which
 /// may be a copy made for the one put.
@@ -148,7 +148,7 @@ impl LinkInstall {
     }
 
     /// C `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL`: the task drops whatever the
-    /// link still had to write (`dbCa.c:1200-1203`).
+    /// link still had to write (`dbCa.c:1135-1138`).
     fn removed(&self) -> bool {
         match self {
             Self::Installed(link) => link.strong_count() == 0,
@@ -180,8 +180,8 @@ impl std::hash::Hash for LinkInstall {
 
 /// Identity of one external link: the link plus the channel it names. The
 /// unit of latest-wins coalescing, exactly as `caLink` is in C — each link
-/// gets its own (`dbCa.c:398-414`), so two links naming one PV have two
-/// `pputNative` buffers and neither put supersedes the other (`:611`).
+/// gets its own (`dbCa.c:380-392`), so two links naming one PV have two
+/// `pputNative` buffers and neither put supersedes the other (`:582`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct LinkKey {
     pub(crate) link: LinkId,
@@ -201,7 +201,7 @@ pub(crate) struct LinkKey {
 enum PutCompletion {
     /// A `dbCaPutLinkCallback` callback: the oneshot its writer awaits.
     Notify(Option<tokio::sync::oneshot::Sender<Result<(), String>>>),
-    /// C `dbCaCallbackProcess` → `dbLinkAsyncComplete` (`dbCa.c:317-322`,
+    /// C `dbCaCallbackProcess` → `dbLinkAsyncComplete` (`dbCa.c:304-309`,
     /// `dbLink.c`): the `devXxxSoftCallback` record's completing pass, which
     /// takes no status, run on the band its put's waiter named.
     Record(Option<(super::DeviceDone, crate::runtime::task::CallbackPriority)>),
@@ -224,7 +224,7 @@ impl PutCompletion {
             Self::Record(done) => {
                 if let Some((done, band)) = done.take() {
                     // An inline `callDone` runs the completing pass on
-                    // `dbCaTask` itself, at priorityMedium (`dbCa.c:340`).
+                    // `dbCaTask` itself, at priorityMedium (`dbCa.c:327`).
                     let band = if inline {
                         crate::runtime::task::CallbackPriority::Medium
                     } else {
@@ -255,7 +255,7 @@ pub(crate) enum PutWaiter<'a> {
     /// returns.
     Notify,
     /// C `dbPutLinkAsync` from a `devXxxSoftCallback` (`dbCaPutAsync`,
-    /// `dbCa.c:537-542`): the record's own completion, on the given band.
+    /// `dbCa.c:508-513`): the record's own completion, on the given band.
     Record(
         &'a super::DeviceDone,
         crate::runtime::task::CallbackPriority,
@@ -315,7 +315,7 @@ enum LinkState {
     /// The owner took the value; a network op is running. Not in the deque.
     /// Holds the op's completion: C's `pca->putCallback`, which `putComplete`
     /// takes when the server answers and `caLinkDec` takes when the link is
-    /// removed first (`dbCa.c:1056-1072`, `:184-197`).
+    /// removed first (`dbCa.c:994-1010`, `:182-195`).
     InFlight(Option<PutCompletion>),
     /// A network op is running AND a newer value was staged behind it.
     /// Not in the deque; `finish` moves it back to `Queued` and enqueues.
@@ -351,10 +351,10 @@ struct QueueInner {
     ready: VecDeque<LinkKey>,
     /// Each `ca` link whose last put the owner dropped unsent, with the
     /// install it was dropped on: C consumes the action bits before
-    /// `dbCaTask` skips a link that is down (`dbCa.c:1195`, `:1225`) or logs
-    /// a failed `ca_array_put` (`:1246`), and no connect re-arms them —
+    /// `dbCaTask` skips a link that is down (`dbCa.c:1130`, `:1160`) or logs
+    /// a failed `ca_array_put` (`:1181`), and no connect re-arms them —
     /// `dbCaPutLinkCallback` never sets `pvlOptOutNative` (`dbCa.c:556`), so
-    /// `connectionCallback` writes nothing (`:918-923`). `newOutNative`
+    /// `connectionCallback` writes nothing (`:871-876`). `newOutNative`
     /// stays set, so the link's next put counts in `nNoWrite`
     /// (`dbCa.c:582-583`). Never pending for the `dbCaSync` barrier.
     unsent: HashMap<Site, LinkInstall>,
@@ -369,7 +369,7 @@ struct QueueInner {
     ///
     /// One entry per link field and channel, holding the install it counts
     /// for: C's counter lives as long as the `caLink`, so it outlives the
-    /// link going idle and starts over at a relink (`dbCa.c:398`).
+    /// link going idle and starts over at a relink (`dbCa.c:380`).
     coalesced: HashMap<Site, (LinkInstall, u64)>,
     /// Number of writes the owner has completed. Diagnostic.
     completed: u64,
@@ -394,7 +394,7 @@ mod owner_state {
     pub(super) const INIT: u8 = 0;
     /// The worker runs.
     pub(super) const RUN: u8 = 1;
-    /// C `dbCaCtl == ctlExit` (`dbCa.c:329`): the worker drains what is
+    /// C `dbCaCtl == ctlExit` (`dbCa.c:315`): the worker drains what is
     /// ready and returns. A put staged afterwards is queued and never
     /// serviced, as C's `workList` is, until a rebuild's `dbCaLinkInit`.
     pub(super) const STOPPED: u8 = 2;
@@ -415,7 +415,7 @@ pub(crate) struct LinkPutQueue {
     /// The `dbCaLink` thread, joined by [`Self::shutdown`].
     owner: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Woken CP workers in wake order: `workList`'s links with a
-    /// `CA_DBPROCESS` (`dbCa.c:132-161`).
+    /// `CA_DBPROCESS` (`dbCa.c:130-159`).
     cp_ready: parking_lot::Mutex<VecDeque<Arc<CpSlot>>>,
     /// The reactor the network half of this queue needs, captured where one is
     /// known to exist — construction time, which for an IOC is inside
@@ -482,7 +482,7 @@ impl LinkPutQueue {
     }
 
     /// Wake the owner for a local link action (`addAction`'s
-    /// `epicsEventSignal(workListEvent)`, `dbCa.c:159-160`).
+    /// `epicsEventSignal(workListEvent)`, `dbCa.c:157-158`).
     pub(super) fn wake(&self) {
         self.work.notify_one();
     }
@@ -587,7 +587,7 @@ impl LinkPutQueue {
     /// Owner-only: take the next ready link, moving it `Queued` → `InFlight`.
     /// Mirrors `dbCaTask` popping `workList` and clearing `link_action`
     /// before doing the work (`dbCa.c:1115-1132`). A removed link's value is
-    /// dropped instead (`dbCa.c:1200-1203`).
+    /// dropped instead (`dbCa.c:1135-1138`).
     fn take_ready(&self) -> Option<(LinkKey, WireWrite)> {
         let mut inner = self.inner.lock();
         let mut dropped = false;
@@ -665,8 +665,8 @@ impl LinkPutQueue {
             };
             (sent, wake_work, inner.is_idle())
         };
-        // A put callback dropped at `dbCa.c:1225` is left unanswered in C
-        // until `caLinkDec` completes it on a relink (`dbCa.c:184-197`), so a
+        // A put callback dropped at `dbCa.c:1160` is left unanswered in C
+        // until `caLinkDec` completes it on a relink (`dbCa.c:182-195`), so a
         // transient disconnect hangs the record PACT. That is a C defect, not
         // copied: the callback completes now, as `caLinkDec` completes it.
         if let Some(c) = sent {
@@ -680,12 +680,12 @@ impl LinkPutQueue {
         }
     }
 
-    /// C `dbCaRemoveLink` (`dbCa.c:431-446`) of every link `field` of `rec`
+    /// C `dbCaRemoveLink` (`dbCa.c:403-417`) of every link `field` of `rec`
     /// had before `current`: its `CA_CLEAR_CHANNEL` reaches `caLinkDec`,
     /// which calls the `putCallback` still waiting on the server
-    /// (`dbCa.c:184-197`), and the value staged behind it is never sent
-    /// (`dbCa.c:1200-1203`). The write in flight runs on, and its answer
-    /// completes nothing: `putComplete` finds `plink` cleared (`dbCa.c:1063`).
+    /// (`dbCa.c:182-195`), and the value staged behind it is never sent
+    /// (`dbCa.c:1135-1138`). The write in flight runs on, and its answer
+    /// completes nothing: `putComplete` finds `plink` cleared (`dbCa.c:1003`).
     pub(crate) fn remove_link(
         &self,
         rec: Option<super::RecordIdx>,
@@ -849,9 +849,9 @@ impl LinkPutQueue {
             .sum()
     }
 
-    /// C `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL` (`dbCa.c:431-446`), which
+    /// C `dbCaRemoveLink`'s `CA_CLEAR_CHANNEL` (`dbCa.c:403-417`), which
     /// `dbCaTask` services ahead of every other action on the link
-    /// (`dbCa.c:1200`): an open still queued is dropped, and what the queue
+    /// (`dbCa.c:1135`): an open still queued is dropped, and what the queue
     /// keeps per link is forgotten. An open in flight is forgotten when it
     /// returns ([`Self::finish_open`]).
     pub(crate) fn retire(&self, link: super::LinkSerial) {
@@ -887,14 +887,14 @@ impl LinkPutQueue {
 
     /// Start the single owner task on its own `dbCaLink` thread at
     /// `epicsThreadPriorityMedium`, as C `dbCaLinkInitImpl` does
-    /// (`dbCa.c:339-355`): from `INIT`, or from `STOPPED` for a rebuild, which
+    /// (`dbCa.c:326-342`): from `INIT`, or from `STOPPED` for a rebuild, which
     /// gets a fresh worker as C's does. `db` is weak so the task cannot keep the database
     /// alive; it exits when the database is dropped. The network work it
     /// dispatches goes to [`Self::reactor`] — see that field.
     ///
     /// The call that starts it gets a latch that opens once the loop has
     /// registered with the watchdog — C `dbCaLinkInit` waits for exactly
-    /// that (`dbCa.c:355-357`). `None` when the worker already runs.
+    /// that (`dbCa.c:342-344`). `None` when the worker already runs.
     pub(crate) fn start_owner(
         self: &Arc<Self>,
         db: Weak<super::PvDatabaseInner>,
@@ -928,7 +928,7 @@ impl LinkPutQueue {
     }
 
     /// Poll `worker` on the `dbCaLink` thread from now on: C `dbCaTask`
-    /// runs every link's `CA_DBPROCESS` (`dbCa.c:1314-1321`). It waits for
+    /// runs every link's `CA_DBPROCESS` (`dbCa.c:1249-1256`). It waits for
     /// the owner to start, as a staged put does. Dropping the handle drops
     /// the worker.
     pub(crate) fn spawn_cp_worker(
@@ -949,7 +949,7 @@ impl LinkPutQueue {
         self.cp_ready.lock().pop_front()
     }
 
-    /// C `dbCaShutdown` (`dbCa.c:324-333`): tell the owner to exit once it
+    /// C `dbCaShutdown` (`dbCa.c:311-320`): tell the owner to exit once it
     /// has drained what is ready, and join it. Nothing to stop when no owner
     /// runs.
     pub(crate) fn shutdown(&self) {
@@ -1078,7 +1078,7 @@ async fn owner_loop(
                 }
             }
             // `dbCaTask` services no link action before `dbCaRun`
-            // (`dbCa.c:1171-1173`).
+            // (`dbCa.c:1106-1108`).
             let ran = ca_run.as_ref().is_some_and(|gate| gate.has_run());
             if ran && let Some(inner) = db.upgrade() {
                 let ca_links = inner.ca_links.clone();
@@ -1087,7 +1087,7 @@ async fn owner_loop(
             }
             // `dbCaTask` is paused until `dbCaRun`, and a first event's
             // `CA_DBPROCESS` is queued behind every link's monitor queued by
-            // then (`dbCa.c:1171-1173`, `:1209-1236`): the queue waits whole,
+            // then (`dbCa.c:1106-1108`, `:1209-1236`): the queue waits whole,
             // in wake order.
             let serviced = ca_run.as_ref().is_none_or(|gate| gate.serviced());
             if serviced {
@@ -1096,7 +1096,7 @@ async fn owner_loop(
                 }
             }
             // C `dbCaTask` leaves once its `workList` is empty and `dbCaCtl`
-            // is `ctlExit` (`dbCa.c:1187`).
+            // is `ctlExit` (`dbCa.c:1122`).
             if q.state.load(std::sync::atomic::Ordering::Acquire) != owner_state::RUN {
                 return;
             }
@@ -1216,7 +1216,7 @@ pub(super) fn resolve_lset(inner: &super::PvDatabaseInner, scheme: &str) -> Opti
 /// captured no reactor ([`LinkPutQueue::network`]).
 ///
 /// The failure is reported the way C reports a put it could not deliver — on
-/// the task, through `errlogPrintf` (`db/dbCa.c:1111-1114`
+/// the task, through `errlogPrintf` (`db/dbCa.c:1175-1179`
 /// (`dbCaTask`); epics-base R7.0.10) — and the completion is resolved so the
 /// writer unblocks with an error instead of waiting for a wire write
 /// that will never be attempted.
@@ -1390,7 +1390,7 @@ mod tests {
     }
 
     /// Boundary: two link fields naming ONE channel. C gives each `DBLINK` its
-    /// own `caLink` and so its own `pputNative` (`dbCa.c:398-414`): neither
+    /// own `caLink` and so its own `pputNative` (`dbCa.c:380-392`): neither
     /// put supersedes the other, and both are written.
     #[test]
     fn two_links_to_one_channel_do_not_coalesce() {
@@ -1502,7 +1502,7 @@ mod tests {
     /// Boundary: a plain put the lset could not send is dropped — nothing is
     /// queued again, and it holds up no `dbCaSync` — but it leaves
     /// `newOutNative` set, so the link's next put counts in `nNoWrite`
-    /// (`dbCa.c:582-583`, `:1225`, `:1246`).
+    /// (`dbCa.c:582-583`, `:1160`, `:1181`).
     #[test]
     fn an_unsent_plain_put_is_dropped_and_counted_by_the_next_put() {
         let q = LinkPutQueue::default();
@@ -1525,7 +1525,7 @@ mod tests {
         assert_eq!(coalesced(&q, &key("A")), 1, "a sent put is not counted");
     }
 
-    /// Boundary: a relink makes a new `caLink` (`dbCa.c:398`), so a put
+    /// Boundary: a relink makes a new `caLink` (`dbCa.c:380`), so a put
     /// left unsent on the old one is not counted by the new link's first put.
     #[test]
     fn a_relink_starts_the_unsent_mark_over() {
@@ -1542,9 +1542,9 @@ mod tests {
     }
 
     /// Boundary: a relink while the old link's put callback waits on the
-    /// server. `caLinkDec` calls it then (`dbCa.c:184-197`), the value
+    /// server. `caLinkDec` calls it then (`dbCa.c:182-195`), the value
     /// staged behind it is never sent, and the server's late answer
-    /// completes nothing (`dbCa.c:1063`). Decided by the install, not by
+    /// completes nothing (`dbCa.c:1003`). Decided by the install, not by
     /// whether the old parse is still alive; the new link's put is untouched.
     #[test]
     fn a_relink_completes_the_put_callback_in_flight() {
@@ -1624,7 +1624,7 @@ mod tests {
     /// name, while the owner has not taken it. C's relink is
     /// `dbCaRemoveLink` + `dbCaAddLink`: the old `caLink` gets
     /// `CA_CLEAR_CHANNEL`, which the task services first and alone
-    /// (`dbCa.c:1200-1203`), so the pending value is never written, and the
+    /// (`dbCa.c:1135-1138`), so the pending value is never written, and the
     /// new `caLink` starts with no pending value and `nNoWrite` 0.
     #[test]
     fn a_relink_drops_the_value_staged_through_the_old_link() {

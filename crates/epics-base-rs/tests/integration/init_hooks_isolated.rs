@@ -62,7 +62,7 @@ impl epics_base_rs::server::database::LinkSet for Network {
     }
 }
 
-/// `dbCaLinkInitIsolated` (`dbCa.c:357-360`): a CA link to a name the
+/// `dbCaLinkInitIsolated` (`dbCa.c:347-350`): a CA link to a name the
 /// database does not serve gets `dbChannelNOOP` (`dbContext.cpp:95-97`), so
 /// the network half is never reached.
 #[epics_macros_rs::epics_test]

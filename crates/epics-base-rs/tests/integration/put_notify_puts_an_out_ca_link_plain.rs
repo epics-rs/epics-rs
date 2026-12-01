@@ -1,6 +1,6 @@
 //! A put-notify chain leaves an output's CA link put plain: C `dbPutLink` on
 //! a CA link is `dbCaPutLink`, which is `dbCaPutLinkCallback(..., 0, NULL)`
-//! (`dbCa.c:627-631`), a `CA_PUT`. Only `dbPutLinkAsync` asks for the
+//! (`dbCa.c:598-602`), a `CA_PUT`. Only `dbPutLinkAsync` asks for the
 //! callback. A `caput -c` to a Soft Channel ao whose OUT names a remote PV
 //! used to send a `WRITE_NOTIFY` upstream.
 

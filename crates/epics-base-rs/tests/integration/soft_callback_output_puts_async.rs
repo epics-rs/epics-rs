@@ -203,7 +203,7 @@ async fn a_db_link_puts_synchronously() {
     assert!(r.writes.lock().unwrap().is_empty());
 }
 
-/// A refused `putAsync` (`dbCa.c:558-561`, link down) returns its status:
+/// A refused `putAsync` (`dbCa.c:529-532`, link down) returns its status:
 /// `dbPutLinkAsync` raises LINK/INVALID and `write_ao` leaves PACT clear.
 #[epics_macros_rs::epics_test]
 async fn a_refused_put_raises_the_link_alarm_and_stays_idle() {

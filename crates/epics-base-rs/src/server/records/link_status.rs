@@ -464,7 +464,7 @@ pub(crate) fn classify_parsed_link(
         _ => None,
     };
     // An external link is never connected here: `init_record` runs while
-    // dbCaTask is paused until `dbCaRun` (dbCa.c:1173, iocInit.c:260), and
+    // dbCaTask is paused until `dbCaRun` (dbCa.c:1108, iocInit.c:260), and
     // `special()` does not ask. Only `checkLinks` reads the connection.
     match local {
         Some(dbf) => (LINK_LOC, dbf.map_or(DBF_NOACCESS, dbf_static_code)),

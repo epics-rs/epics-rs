@@ -1,11 +1,12 @@
 //! C `dbCaRun` waits for `initOutstanding`, one count per local CA link
-//! added before it (`dbLink.c:127-129`, `dbCa.c:370-380`), each released by
-//! that link's `CA_INIT_READY`. Here the count is a [`CaLinkInit`] the open
-//! carries: staging creates it, and dropping it is the only report. A local
-//! channel holds it until its first event's process; a name `dbChannelTest`
-//! accepts and `dbChannel_create` refuses (`X.VAL$x`) carries it to the
-//! network half, where a fake `ca` lset holds or drops it to put the report
-//! at each boundary, the earliest being the moment the open reaches it.
+//! added before it (`dbLink.c:128-130`, `dbCa.c:370-380` at `ef4829829`),
+//! each released by that link's `CA_INIT_READY`. Here the count is a
+//! [`CaLinkInit`] the open carries: staging creates it, and dropping it is
+//! the only report. A local channel holds it until its first event's
+//! process; a name `dbChannelTest` accepts and `dbChannel_create` refuses
+//! (`X.VAL$x`) carries it to the network half, where a fake `ca` lset holds
+//! or drops it to put the report at each boundary, the earliest being the
+//! moment the open reaches it.
 
 use crate::calink_ioc;
 

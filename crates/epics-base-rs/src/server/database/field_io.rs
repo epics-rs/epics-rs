@@ -7187,7 +7187,7 @@ impl PutSplit {
 }
 
 /// C `db_process`'s PACT split (`db_access.c:1046-1057`), shared by every
-/// put-driven process and every CA CP/CPP update (`dbCa.c:1320`): an active
+/// put-driven process and every CA CP/CPP update (`dbCa.c:1255`): an active
 /// record takes RPRO and is not processed; an idle one takes PUTF. Returns
 /// whether the caller goes on to process it. `held` is the record's lock
 /// set, which C holds from the claim to the end of the process.

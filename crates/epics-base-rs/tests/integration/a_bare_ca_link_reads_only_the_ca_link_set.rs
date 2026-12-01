@@ -105,7 +105,7 @@ async fn a_local_source_is_read_through_ca_on_every_event() {
                 num(&db, "CP") == v && num(&db, "CPP") == v
             })
             .await;
-            // The CA input reads its own link's monitor (`dbCa.c:1290-1294`),
+            // The CA input reads its own link's monitor (`dbCa.c:1225-1229`),
             // whose event may land after the CP and CPP holders' events.
             let deadline = deadline_from_now(FACT_BUDGET);
             loop {

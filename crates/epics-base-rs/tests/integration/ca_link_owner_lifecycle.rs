@@ -1,5 +1,5 @@
 //! The `dbCaLink` worker is started by a build's `dbCaLinkInit`
-//! (`iocInit.c:216`, `dbCa.c:339-355`) on every build path, and never by
+//! (`iocInit.c:216`, `dbCa.c:326-342`) on every build path, and never by
 //! record processing: a put staged before it runs waits in the queue, as a
 //! put on C's `workList` waits for `dbCaTask`.
 

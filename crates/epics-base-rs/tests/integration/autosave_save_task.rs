@@ -14,6 +14,8 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_base_rs::types::EpicsValue;
 
+use crate::autosave_pass::{add_probe_record, denied_before_a_later_pass, probe_list, until_seen};
+
 fn config(dir: &std::path::Path) -> SaveSetConfig {
     SaveSetConfig {
         name: "task".into(),
@@ -34,6 +36,7 @@ async fn db() -> Arc<PvDatabase> {
             .await
             .unwrap();
     }
+    add_probe_record(&db).await;
     db
 }
 
@@ -46,6 +49,8 @@ async fn start(
     for m in methods {
         builder = builder.add_set(config(dir), m);
     }
+    let (probe, probe_method) = probe_list(dir);
+    builder = builder.add_set(probe, probe_method);
     let mgr = Arc::new(builder.build().await);
     // Detached; `shutdown` ends the task.
     drop(mgr.clone().start(db.clone()));
@@ -67,13 +72,8 @@ async fn sleep(ms: u64) {
     epics_base_rs::runtime::task::sleep(Duration::from_millis(ms)).await;
 }
 
-async fn wait_for_saves(mgr: &AutosaveManager, n: u64, ms: u64) -> u64 {
-    for _ in 0..ms / 20 {
-        if saves(mgr) >= n {
-            break;
-        }
-        sleep(20).await;
-    }
+async fn wait_for_saves(mgr: &AutosaveManager, n: u64) -> u64 {
+    until_seen(&format!("{n} saves"), || saves(mgr) >= n).await;
     saves(mgr)
 }
 
@@ -91,7 +91,7 @@ async fn a_triggered_set_saves_on_the_triggers_first_event() {
         }],
     )
     .await;
-    assert_eq!(wait_for_saves(&mgr, 1, 3000).await, 1);
+    assert_eq!(wait_for_saves(&mgr, 1).await, 1);
     mgr.shutdown();
 }
 
@@ -110,13 +110,19 @@ async fn a_member_that_returns_to_its_value_within_a_window_still_saves() {
     )
     .await;
     // The first window saves the values the monitors delivered at enable.
-    assert_eq!(wait_for_saves(&mgr, 1, 3000).await, 1);
+    assert_eq!(wait_for_saves(&mgr, 1).await, 1);
     caput(&db, "TEMP", 5.0).await;
     caput(&db, "TEMP", 0.0).await;
-    assert_eq!(wait_for_saves(&mgr, 2, 3000).await, 2);
-    // And with no event, no further save.
-    sleep(2200).await;
-    assert_eq!(saves(&mgr), 2);
+    assert_eq!(wait_for_saves(&mgr, 2).await, 2);
+    denied_before_a_later_pass(
+        "a save with no event",
+        &mgr,
+        &db,
+        dir.path(),
+        |n| *n > 2,
+        || saves(&mgr),
+    )
+    .await;
     mgr.shutdown();
 }
 
@@ -146,6 +152,7 @@ async fn methods_due_in_one_pass_save_the_set_once() {
         caput(&db, "TRIG", v).await;
         sleep(50).await;
     }
+    wait_for_saves(&mgr, 1).await;
     let passes = begun.elapsed().as_secs() + 1;
     let n = saves(&mgr);
     assert!(

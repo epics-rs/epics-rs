@@ -5,10 +5,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use epics_base_rs::server::autosave::backup::BackupConfig;
-use epics_base_rs::server::autosave::manager::AutosaveBuilder;
+use epics_base_rs::server::autosave::manager::{AutosaveBuilder, AutosaveManager};
 use epics_base_rs::server::autosave::save_set::{
     ManualSource, SaveSetConfig, SaveStrategy, SrStatus, do_manual_restore,
 };
@@ -18,6 +17,8 @@ use epics_base_rs::server::autosave::{BootRestore, RestorePass, reboot_restore};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_base_rs::types::EpicsValue;
+
+use crate::autosave_pass::{add_probe_record, denied_before_a_later_pass, probe_list, until_seen};
 
 const INCOMPLETE: &str =
     "# h\nB 2\n! 1 channel(s) not connected - or not all gets were successful\nA 3\n<END>\n";
@@ -35,6 +36,7 @@ async fn db() -> Arc<PvDatabase> {
             .await
             .unwrap();
     }
+    add_probe_record(&db).await;
     db
 }
 
@@ -59,10 +61,11 @@ fn config(dir: &std::path::Path) -> SaveSetConfig {
     }
 }
 
-/// Whether a triggered save of the incomplete set wrote its file.
-async fn saved_by_the_task(ok: i32) -> bool {
+/// A task that saves the incomplete set on its trigger's first event.
+async fn task(ok: i32) -> (tempfile::TempDir, Arc<PvDatabase>, Arc<AutosaveManager>) {
     let dir = tempfile::tempdir().unwrap();
     let db = db().await;
+    let (probe, probe_method) = probe_list(dir.path());
     let mgr = Arc::new(
         AutosaveBuilder::new()
             .settings(settings(ok))
@@ -72,25 +75,33 @@ async fn saved_by_the_task(ok: i32) -> bool {
                     trigger_pv: "TRIG".into(),
                 },
             )
+            .add_set(probe, probe_method)
             .build()
             .await,
     );
     drop(mgr.clone().start(db.clone()));
-    let path = dir.path().join("s.sav");
-    for _ in 0..100 {
-        if path.exists() {
-            break;
-        }
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(20)).await;
-    }
-    mgr.shutdown();
-    path.exists()
+    (dir, db, mgr)
 }
 
 #[epics_macros_rs::epics_test]
 async fn the_task_writes_an_incomplete_set_only_when_ok() {
-    assert!(saved_by_the_task(1).await);
-    assert!(!saved_by_the_task(0).await);
+    let (dir, _db, mgr) = task(1).await;
+    let path = dir.path().join("s.sav");
+    until_seen("the incomplete set's file", || path.exists()).await;
+    mgr.shutdown();
+
+    let (dir, db, mgr) = task(0).await;
+    let path = dir.path().join("s.sav");
+    denied_before_a_later_pass(
+        "the incomplete set's file",
+        &mgr,
+        &db,
+        dir.path(),
+        |written| *written,
+        || path.exists(),
+    )
+    .await;
+    mgr.shutdown();
 }
 
 /// `manual_save`'s write_save_file is skipped, so C's status stays -1

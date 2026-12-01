@@ -249,7 +249,9 @@ async fn assert_failed_alone(
             .any(|c| c.alive),
         "the circuit closed on a {op} reply pvxs accepts"
     );
-    let until = tokio::time::Instant::now() + FACT_BUDGET;
+    let until = tokio::time::Instant::from_std(epics_libcom_rs::runtime::time::deadline_from_now(
+        FACT_BUDGET,
+    ));
     while destroyed.load(Ordering::SeqCst) < destroys && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

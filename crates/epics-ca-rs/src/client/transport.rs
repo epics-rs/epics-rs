@@ -9408,7 +9408,7 @@ mod send_timeout_watchdog_tests {
         mut read: impl FnMut() -> T,
         fact: impl Fn(&T) -> bool,
     ) -> T {
-        let give_up = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        let give_up = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         loop {
             let seen = read();
             if fact(&seen) {

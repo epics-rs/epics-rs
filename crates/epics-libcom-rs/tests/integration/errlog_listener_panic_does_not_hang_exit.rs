@@ -31,7 +31,7 @@ fn a_panicking_listener_does_not_hang_process_exit() {
         .env(CHILD, "1")
         .spawn()
         .expect("spawn the child");
-    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("try_wait") {
             assert!(status.success(), "the child failed: {status}");

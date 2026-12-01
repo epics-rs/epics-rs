@@ -232,7 +232,7 @@ async fn next_seen(
     last: &mut usize,
     remaining: Duration,
 ) -> Option<Seen> {
-    let deadline = Instant::now() + remaining;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(remaining);
     loop {
         let probes = read_syncs.load(Ordering::SeqCst);
         match events.try_recv() {
@@ -281,7 +281,7 @@ async fn a_later_client_probes_on_its_own_conn_tmo() {
     let created = Instant::now();
     let ch = client.create_channel("LEGACY:V42");
     let connected = ch.wait_connected(fact_budget::FACT_BUDGET).await;
-    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while mock.read_syncs.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
         epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
     }

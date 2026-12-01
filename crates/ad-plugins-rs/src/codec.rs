@@ -3010,7 +3010,8 @@ mod tests {
         let (ran, copy_ran) = channel();
         pool.spawn(move || {
             holding.send(()).unwrap();
-            let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let executed = loop {
                 if pool.yield_now() == Some(rayon::Yield::Executed) {
                     break true;

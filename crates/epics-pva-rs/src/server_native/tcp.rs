@@ -12695,7 +12695,7 @@ mod tests {
 
     #[cfg(test)]
     async fn pvx61_until(what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + PVX61_WAIT;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(PVX61_WAIT);
         while !ready() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -20499,7 +20499,7 @@ mod tests {
         let ctl = MonitorStartControl::new(src.clone(), "dut".into(), bfr12_anon_ctx(), exec_tx);
 
         async fn wait_len(log: &Arc<parking_lot::Mutex<Vec<bool>>>, n: usize) {
-            let deadline = std::time::Instant::now() + PVX61_WAIT;
+            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(PVX61_WAIT);
             while log.lock().len() < n {
                 if std::time::Instant::now() >= deadline {
                     panic!("gate log never reached {n} entries: {:?}", log.lock());
@@ -24724,7 +24724,8 @@ mod hosted_subscriber_tests {
             let (server, mut stream) = serve(Arc::default(), config);
             create_channel(&mut stream);
             assert_eq!(live(&server), 1);
-            let deadline = start + fact_budget::FACT_BUDGET;
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_after(start, fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
                 assert!(
                     std::time::Instant::now() < deadline,

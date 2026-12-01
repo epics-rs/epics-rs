@@ -266,7 +266,9 @@ async fn a_stopped_monitor_destroys_its_op() {
         ioid: h.ioid,
     };
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(
+        epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET),
+    );
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, h.seen.recv()).await {
         frames.push(ev);
         if ev == want {

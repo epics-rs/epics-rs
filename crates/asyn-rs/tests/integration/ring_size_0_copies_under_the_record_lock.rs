@@ -326,7 +326,7 @@ async fn a_scan_leave_returns_while_a_copy_waits_for_its_hold() {
                 InterfaceType::Octet,
             )
         });
-        let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while !std::fs::read_to_string(&path)
             .unwrap()
             .contains("interruptCallback")

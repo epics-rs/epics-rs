@@ -33,7 +33,7 @@ async fn open() -> (Arc<PvDatabase>, Arc<dyn ClientChannel>) {
 
 /// Wait for a std thread without blocking the runtime it needs.
 async fn join<T>(t: std::thread::JoinHandle<T>) -> T {
-    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !t.is_finished() {
         assert!(Instant::now() < deadline, "thread never finished");
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;

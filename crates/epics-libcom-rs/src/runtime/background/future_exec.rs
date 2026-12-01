@@ -952,7 +952,7 @@ mod tests {
     /// Wait for `task` to park between polls: a task starts SCHEDULED, so
     /// IDLE means it has polled and is waiting for a wake.
     fn parked<T>(task: &Task<T>) {
-        let by = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        let by = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while task.state.load(Ordering::Acquire) != IDLE {
             assert!(std::time::Instant::now() < by, "the task never parked");
             std::thread::yield_now();

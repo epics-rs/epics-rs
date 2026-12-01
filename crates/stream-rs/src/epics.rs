@@ -3007,7 +3007,7 @@ mod tests {
         started.recv_timeout(budget).unwrap();
         let core = stream.lock.lock();
         core.hooks.start_timer(&core, 1);
-        let fired_by = std::time::Instant::now() + budget;
+        let fired_by = epics_libcom_rs::runtime::time::deadline_from_now(budget);
         while !stream.shared.timer.is_queued() {
             assert!(
                 std::time::Instant::now() < fired_by,

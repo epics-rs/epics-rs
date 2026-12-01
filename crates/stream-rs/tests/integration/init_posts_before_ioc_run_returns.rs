@@ -74,7 +74,7 @@ fn value(e: &MonitorEvent) -> i64 {
 
 /// The next event of `sub`, waiting up to `within`.
 async fn next(sub: &mut DbSubscription, within: Duration) -> Option<i64> {
-    let deadline = Instant::now() + within;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(within);
     loop {
         if let Ok(e) = sub.try_recv_event() {
             return Some(value(&e));

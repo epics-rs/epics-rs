@@ -86,7 +86,7 @@ async fn cycle(db: &PvDatabase, case: &Case, n: usize) {
     db.put_record_field_from_ca_no_notify("SI", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
-    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while case.reads.load(Ordering::SeqCst) < n
         || db.get_record("SI").unwrap().read().is_processing()
     {

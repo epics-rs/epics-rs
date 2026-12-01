@@ -3589,7 +3589,7 @@ mod tests {
                 .env(ROLE, test)
                 .spawn()
                 .expect("re-exec the test binary");
-        let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().expect("try_wait") {
                 assert!(status.success(), "{test} failed in its child: {status}");

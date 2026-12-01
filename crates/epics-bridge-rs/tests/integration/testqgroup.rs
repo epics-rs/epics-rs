@@ -2446,7 +2446,9 @@ async fn a_dollar_text_member_serves_what_softiocpvx_serves() {
     put("again").await;
     let want = ["fp", "fs.timeStamp", "fs.value"];
     let mut posted: Vec<(String, PvField)> = Vec::new();
-    let deadline = tokio::time::Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(epics_base_rs::runtime::time::deadline_from_now(
+        fact_budget::FACT_BUDGET,
+    ));
     while !want.iter().all(|w| posted.iter().any(|(p, _)| p == w)) {
         let ev = tokio::time::timeout_at(deadline, mon.poll())
             .await

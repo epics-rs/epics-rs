@@ -23,7 +23,7 @@ fn a_worker_panic_that_ends_the_caller_is_announced_there() {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(line.to_string())
         });
-        let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         let ended = std::thread::Builder::new()
             .name("par-caller".into())
             .spawn(move || {

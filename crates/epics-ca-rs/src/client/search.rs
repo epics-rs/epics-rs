@@ -3900,14 +3900,16 @@ mod tests {
             stream
                 .write_all(&version.to_bytes())
                 .expect("write a header");
-            let idle_deadline = Instant::now() + conn_tmo;
+            let idle_deadline = epics_libcom_rs::runtime::time::deadline_from_now(conn_tmo);
             // not-a-wait: the peer starts draining at 1.3 CONN_TMO, the scenario's stall.
             std::thread::sleep(
-                (accepted + conn_tmo.mul_f64(1.3)).saturating_duration_since(Instant::now()),
+                epics_libcom_rs::runtime::time::deadline_after(accepted, conn_tmo.mul_f64(1.3))
+                    .saturating_duration_since(Instant::now()),
             );
 
             let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
-            let give_up = Instant::now() + fact_budget::FACT_BUDGET;
+            let give_up =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let mut seen: Vec<u8> = Vec::new();
             let mut buf = vec![0u8; 1 << 16];
             loop {
@@ -4047,7 +4049,7 @@ mod tests {
     /// `sendBacklogProgressNotify` holds for a name-service `tcpiiu` too.
     #[epics_macros_rs::epics_test]
     async fn a_name_server_taking_a_search_backlog_is_kept_until_it_drains() {
-        use epics_base_rs::runtime::task::{Instant, Reactor, timeout};
+        use epics_base_rs::runtime::task::{Instant, Reactor, deadline_after, timeout};
         use std::io::Read;
 
         let conn_tmo = Duration::from_secs(1);
@@ -4117,7 +4119,7 @@ mod tests {
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
         assert!(
-            retired_at <= drained_at + bound + Duration::from_secs(1),
+            retired_at <= deadline_after(drained_at, bound + Duration::from_secs(1)),
             "retired {:?} after the backlog drained, bound {bound:?}",
             retired_at - drained_at
         );
@@ -4132,7 +4134,7 @@ mod tests {
     /// after that probe, inside the retire bound.
     #[epics_macros_rs::epics_test]
     async fn only_the_echo_reply_answers_a_name_servers_probe() {
-        use epics_base_rs::runtime::task::{Instant, Reactor, timeout};
+        use epics_base_rs::runtime::task::{Instant, Reactor, deadline_after, timeout};
         use std::io::{Read, Write};
 
         let conn_tmo = Duration::from_secs(1);
@@ -4144,7 +4146,7 @@ mod tests {
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
         let start = Instant::now();
         let bound = crate::client::transport::CircuitWatchdog::retire_bound(conn_tmo);
-        let answer_until = start + bound + Duration::from_secs(2);
+        let answer_until = deadline_after(start, bound + Duration::from_secs(2));
         let circuit_reactor = reactor.clone();
         let circuit = reactor.spawn(async move {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
@@ -4214,7 +4216,7 @@ mod tests {
                     if stream.write_all(&version).is_err() {
                         return;
                     }
-                    next_chatter = Some(at + Duration::from_millis(300));
+                    next_chatter = Some(deadline_after(at, Duration::from_millis(300)));
                 }
             }
         });
@@ -4229,7 +4231,7 @@ mod tests {
             .expect("the circuit task panicked");
         assert!(matches!(end, NameserverCircuitEnd::Retired));
         assert!(
-            retired_at <= unanswered_at + bound + Duration::from_secs(1),
+            retired_at <= deadline_after(unanswered_at, bound + Duration::from_secs(1)),
             "retired {:?} after the unanswered probe, bound {bound:?}: a header \
              other than the ECHO reply answered it",
             retired_at - unanswered_at
@@ -4391,7 +4393,8 @@ mod tests {
         // circuit open after answering, until the client closes it.
         let _ns = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("mock NS: accept");
-            let give_up = Instant::now() + fact_budget::FACT_BUDGET;
+            let give_up =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let mut buf = vec![0u8; 8192];
             let mut seen: Vec<u8> = Vec::new();
             let mut answered = false;

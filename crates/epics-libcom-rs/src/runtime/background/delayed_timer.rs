@@ -1702,7 +1702,7 @@ mod tests {
     }
 
     fn wait_for(what: &str, fact: impl Fn() -> bool) {
-        let by = Instant::now() + fact_budget::FACT_BUDGET;
+        let by = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while !fact() {
             assert!(Instant::now() < by, "never: {what}");
             std::thread::yield_now();

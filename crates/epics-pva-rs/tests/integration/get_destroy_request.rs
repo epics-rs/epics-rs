@@ -416,7 +416,9 @@ async fn a_refused_warm_get_leaves_its_destroy_out_of_the_channel_tx() {
         panic!("the second pvget sent no warm GET first: {first:?}");
     };
     let mut frames = vec![first];
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(
+        epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET),
+    );
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if matches!(ev, Seen::Destroy { ioid, .. } if ioid == warm) {
@@ -464,7 +466,9 @@ async fn cache_op(client: &PvaClient, name: &str, seen: &mut mpsc::UnboundedRece
 /// the cached op `ioid`.
 async fn assert_destroyed(entry: &str, ioid: u32, seen: &mut mpsc::UnboundedReceiver<Seen>) {
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(
+        epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET),
+    );
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if matches!(ev, Seen::Destroy { ioid: i, .. } if i == ioid) {

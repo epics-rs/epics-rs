@@ -236,7 +236,9 @@ async fn assert_destroyed(
         chan.sid, chan.cid, chan.ioid
     );
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(
+        epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET),
+    );
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if ev == destroy_channel {

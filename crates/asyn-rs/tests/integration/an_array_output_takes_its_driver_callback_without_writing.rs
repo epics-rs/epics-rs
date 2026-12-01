@@ -121,7 +121,7 @@ async fn an_array_output_takes_its_driver_callback_without_writing() {
     });
     let want = Some(EpicsValue::LongArray(vec![1, 2, 3].into()));
     for name in NAMES {
-        let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while val(&db, name) != want && Instant::now() < deadline {
             epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
         }
@@ -134,7 +134,7 @@ async fn an_array_output_takes_its_driver_callback_without_writing() {
         |s| matches!(s, Seen::Write),
         |s| matches!(s, Seen::Posted { left: 0 }),
         async |remaining| {
-            let deadline = Instant::now() + remaining;
+            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(remaining);
             loop {
                 let posted = posts.iter_mut().position(|r| r.try_recv().is_ok());
                 if writes.load(Ordering::SeqCst) > 0 {

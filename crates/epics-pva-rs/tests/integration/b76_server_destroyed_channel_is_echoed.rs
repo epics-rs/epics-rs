@@ -174,7 +174,7 @@ async fn a_channel_the_server_destroys_is_answered_with_destroy_channel() {
 
     let mut frames = Vec::new();
     let mut destroyed = None;
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         match ev {

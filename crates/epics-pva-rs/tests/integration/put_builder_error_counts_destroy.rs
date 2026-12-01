@@ -168,7 +168,9 @@ fn chan_tx(client: &PvaClient) -> u64 {
 /// [`FACT_BUDGET`].
 async fn drain(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Vec<Seen> {
     let mut frames = Vec::new();
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = tokio::time::Instant::from_std(
+        epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET),
+    );
     while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, seen.recv()).await {
         frames.push(ev);
         if matches!(ev, Seen::Destroy { .. }) {

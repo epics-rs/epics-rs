@@ -82,7 +82,7 @@ async fn fire_and_watch(db: &PvDatabase, runtime: &PortRuntimeHandle, value: i32
         EpicsValue::Long(v) => v,
         other => panic!("{name}: {other:?}"),
     };
-    let deadline = Instant::now() + fact_budget::FACT_BUDGET;
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while get("NORBK:RBK") != value && Instant::now() < deadline {
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }

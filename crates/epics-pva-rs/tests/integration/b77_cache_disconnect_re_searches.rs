@@ -106,7 +106,7 @@ async fn a_monitor_runs_again_after_its_channel_is_disconnected_from_the_cache()
         .await;
 
     let mut events = Vec::new();
-    let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+    let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
     let reconnected = loop {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(Ev::Conn(MonitorConnEvent::Connected { .. }))) => break true,

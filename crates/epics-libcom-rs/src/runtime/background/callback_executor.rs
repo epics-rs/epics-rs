@@ -2533,7 +2533,7 @@ mod tests {
         });
         submit(&handle);
         let worker = Arc::try_unwrap(worker).expect("the submission reached its push");
-        let deadline = Instant::now() + T;
+        let deadline = crate::runtime::time::deadline_from_now(T);
         while !worker.is_finished() {
             assert!(Instant::now() < deadline, "the worker never exited");
             std::thread::yield_now();

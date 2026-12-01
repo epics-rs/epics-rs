@@ -1,7 +1,9 @@
 //! An `EPICS_PV` attribute takes its PV's disconnect in order with the
 //! values around it, whenever the connection handler hears of the outage:
 //! a late disconnect never undoes the reconnect's first value, and an
-//! outage too short for the handler to see is still traced.
+//! outage too short for the handler to see is still traced. The tests read
+//! the global asyn trace, which is the process's, so each runs in a process
+//! of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
@@ -234,6 +236,9 @@ impl Drop for Monitored {
 // `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn a_late_disconnect_leaves_the_reconnect_s_first_value() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let m = Monitored::start().await;
     m.value(1.5);
     assert_eq!(m.source.evaluate(), NDAttrValue::Float64(1.5));
@@ -252,6 +257,9 @@ async fn a_late_disconnect_leaves_the_reconnect_s_first_value() {
 // RTEMS-EXEC-MODEL-ALLOW(1): as above.
 #[tokio::test]
 async fn an_outage_the_connection_handler_misses_is_traced_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let m = Monitored::start().await;
     m.value(1.5);
     m.flap(2.5);

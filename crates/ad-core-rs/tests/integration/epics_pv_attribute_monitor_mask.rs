@@ -4,6 +4,8 @@
 //! A change inside MDEL that crosses ADEL posts `DBE_LOG` only, and a change
 //! inside both that moves the alarm posts `DBE_ALARM` only; both carry the
 //! new value, and C's attribute keeps the last MDEL-crossing value instead.
+//! The test counts the events on the global asyn trace, which is the
+//! process's, so it runs in a process of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
@@ -75,6 +77,9 @@ fn deadbanded(mdel: i32, adel: i32) -> LonginRecord {
 // its reactor is `#[tokio::test]`'s own, which the backend does not remove.
 #[tokio::test]
 async fn log_only_and_alarm_only_posts_leave_the_attribute_alone() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log_file = std::env::temp_dir().join(format!(
         "pv-attribute-monitor-mask-{}.log",
         std::process::id()

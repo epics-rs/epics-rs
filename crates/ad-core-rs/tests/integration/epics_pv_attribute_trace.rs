@@ -1,6 +1,7 @@
 //! An `EPICS_PV` attribute traces its connect, its monitor events and its
 //! disconnect on the global asyn trace, line for line as C's `PVAttribute`
-//! (PVAttribute.cpp:122-129, :220-222, :288-290, :304-306).
+//! (PVAttribute.cpp:122-129, :220-222, :288-290, :304-306). That trace is
+//! the process's, so the test runs in a process of its own.
 //!
 //! Needs the `ioc` feature.
 #![cfg(feature = "ioc")]
@@ -71,6 +72,9 @@ fn chan_id(line: &str) -> &str {
 // its reactor is `#[tokio::test]`'s own, which the exec backend does not remove.
 #[tokio::test]
 async fn an_epics_pv_attribute_traces_connect_monitor_and_disconnect_on_the_global_trace() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let log = std::env::temp_dir().join(format!("pv-attribute-trace-{}.log", std::process::id()));
     let services = PortServices::global();
     let trace = services.trace();

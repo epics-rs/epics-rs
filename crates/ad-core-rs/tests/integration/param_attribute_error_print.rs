@@ -1,6 +1,7 @@
 //! A source the driver's drvUserCreate refuses prints C's paramAttribute
 //! ERROR line (paramAttribute.cpp:65-69) on the global trace, as C's static
-//! asynUser on no port does (:26-30, :50).
+//! asynUser on no port does (:26-30, :50). That trace is the process's, so
+//! each test runs in a process of its own.
 
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +75,9 @@ fn errors_after(port_name: &str, xmls: &'static [&'static str]) -> String {
 
 #[test]
 fn an_unknown_param_attribute_source_prints_c_param_attribute_error() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let text = errors_after("ParamAttrError", &[XML]);
     assert!(
         text.contains("paramAttribute:paramAttribute: ERROR, cannot find parameter NOSUCH"),
@@ -85,6 +89,9 @@ fn an_unknown_param_attribute_source_prints_c_param_attribute_error() {
 /// so two loads in one call print each list's refused names once.
 #[test]
 fn two_loads_in_one_driver_call_print_each_list_refused_names_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const FIRST: &str = r#"<Attributes><Attribute name="A" type="PARAM" source="NOSUCH_A" datatype="INT"/></Attributes>"#;
     const SECOND: &str = r#"<Attributes><Attribute name="B" type="PARAM" source="NOSUCH_B" datatype="INT"/></Attributes>"#;
     let text = errors_after("ParamAttrTwice", &[FIRST, SECOND]);
@@ -102,6 +109,9 @@ fn two_loads_in_one_driver_call_print_each_list_refused_names_once() {
 /// (asynNDArrayDriver.cpp:401-473), so a refused source before it prints.
 #[test]
 fn a_refused_param_attribute_before_a_bad_one_prints() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     const XML: &str = r#"<Attributes>
         <Attribute name="Gone" type="PARAM" source="NOSUCH_EARLY" datatype="INT"/>
         <Attribute type="CONST" source="y"/>

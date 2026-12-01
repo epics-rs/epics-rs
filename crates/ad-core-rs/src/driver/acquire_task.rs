@@ -45,10 +45,8 @@ pub enum Interrupt {
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTiming {
     pub image_mode: ImageMode,
-    pub num_images: i32,
     pub acquire_time: f64,
     pub acquire_period: f64,
-    pub array_callbacks: bool,
 }
 
 /// The outcome of [`FrameSource::compute`].

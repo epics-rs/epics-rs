@@ -48,7 +48,7 @@ impl FrameSource for TaskState {
         SimConfigSnapshot::read_via_handle(port_handle).await
     }
 
-    fn timing(config: &SimConfigSnapshot) -> FrameTiming { /* ImageMode, NumImages, ... */ }
+    fn timing(config: &SimConfigSnapshot) -> FrameTiming { /* ImageMode, AcquireTime, AcquirePeriod */ }
 
     // computeImage: the frame into pArrays[0], from io.pool.
     async fn compute(&mut self, config: &mut SimConfigSnapshot, io: &mut FrameIo<'_>) -> Computed {

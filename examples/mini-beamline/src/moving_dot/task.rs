@@ -51,10 +51,8 @@ impl FrameSource for DotFrames {
     fn timing(config: &MovingDotConfigSnapshot) -> FrameTiming {
         FrameTiming {
             image_mode: config.image_mode,
-            num_images: config.num_images,
             acquire_time: config.acquire_time,
             acquire_period: config.acquire_period,
-            array_callbacks: config.array_callbacks,
         }
     }
 

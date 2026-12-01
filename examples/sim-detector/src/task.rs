@@ -149,10 +149,8 @@ impl FrameSource for TaskState {
     fn timing(config: &SimConfigSnapshot) -> FrameTiming {
         FrameTiming {
             image_mode: config.image_mode,
-            num_images: config.num_images,
             acquire_time: config.acquire_time,
             acquire_period: config.acquire_period,
-            array_callbacks: config.array_callbacks,
         }
     }
 

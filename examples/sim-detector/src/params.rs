@@ -108,8 +108,6 @@ pub struct SimConfigSnapshot {
     pub acquire_time: f64,
     pub acquire_period: f64,
     pub image_mode: ImageMode,
-    pub num_images: i32,
-    pub array_callbacks: bool,
     pub wait_for_plugins: bool,
     pub reset_image: bool,
 }
@@ -296,9 +294,6 @@ impl SimConfigSnapshot {
             image_mode: ImageMode::from_i32(undefined_as_zero(
                 base.get_int32_param(ad.image_mode, 0),
             )?),
-            num_images: undefined_as_zero(base.get_int32_param(ad.num_images, 0))?,
-            array_callbacks: undefined_as_zero(base.get_int32_param(ad.base.array_callbacks, 0))?
-                != 0,
             wait_for_plugins: undefined_as_zero(base.get_int32_param(ad.base.wait_for_plugins, 0))?
                 != 0,
             reset_image: undefined_as_zero(base.get_int32_param(sim.reset_image, 0))? != 0,

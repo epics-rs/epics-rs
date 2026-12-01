@@ -37,7 +37,7 @@ Acquisition tasks are fully async. A driver author only needs three types:
 | `ad_core_rs::plugin::channel::ArrayPublisher` | Publish a generated frame to downstream plugins: `publisher.publish(frame).await` |
 | `ad_core_rs::ndarray_pool::DriverPool` | Frames plugins receive; their queued count holds ADAcquireBusy under WaitForPlugins |
 
-The acquisition thread runs `ad_core_rs::driver::acquire_task::AcquireTask::run`, C simDetector's `simTask`: per frame it posts Acquire, Readout and Waiting, ends a Single or Multiple run Idle with "Waiting for acquisition", and on a stop posts Aborted (Idle in Continuous). A driver supplies the frame through `FrameSource`:
+The acquisition thread runs `ad_core_rs::driver::acquire_task::AcquireTask::run`, C simDetector's `simTask`: per frame it posts Acquire, Readout and Waiting, ends a Single or Multiple run Idle with "Waiting for acquisition", and on a stop posts Aborted (Idle in Continuous). A frame the pool refuses stays in Acquire and is computed again once its AcquireTime and AcquirePeriod are out, so a stop still ends the run. A driver supplies the frame through `FrameSource`:
 
 ```rust
 impl FrameSource for TaskState {
@@ -53,8 +53,9 @@ impl FrameSource for TaskState {
     // computeImage: the frame into pArrays[0], from io.pool.
     async fn compute(&mut self, config: &mut SimConfigSnapshot, io: &mut FrameIo<'_>) -> Computed {
         match self.compute_frame(io.pool, config) {
-            Some(frame) => Computed::Frame(frame),
-            None => Computed::Refused,
+            Ok(frame) => Computed::Frame(frame),
+            // After tracing computeImage's error, as C's asynPrint does.
+            Err(_) => Computed::Refused,
         }
     }
 }

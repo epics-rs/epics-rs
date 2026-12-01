@@ -55,7 +55,8 @@ pub struct FrameTiming {
 pub enum Computed {
     /// The image, left in `pArrays[0]`.
     Frame(PublishedArray),
-    /// The pool refused a buffer; the frame is not read out.
+    /// The pool refused a buffer. The frame is not read out; it is computed
+    /// again once its AcquireTime and AcquirePeriod are out.
     Refused,
     /// A frame whose computing is the exposure saw the stop.
     Interrupted(Interrupt),
@@ -210,7 +211,15 @@ impl AcquireTask {
             };
             let frame = match source.compute(config, &mut io).await {
                 Computed::Frame(frame) => frame,
-                Computed::Refused => continue,
+                // simTask tries the frame again, still in Acquire (:776-777);
+                // the retry waits out the frame's time, so a stop ends it.
+                Computed::Refused => {
+                    let slot = timing.acquire_time.max(timing.acquire_period);
+                    let delay = slot - start.elapsed().as_secs_f64();
+                    self.wait(delay.max(MIN_DELAY_SECS), timing.image_mode)
+                        .await?;
+                    continue;
+                }
                 Computed::Interrupted(interrupt) => {
                     if interrupt == Interrupt::Stop {
                         self.stopped(timing.image_mode).await;
@@ -260,17 +269,18 @@ impl AcquireTask {
                     epics_libcom_rs::stderr_println!("getAttributes error: {e}");
                     None
                 });
-            // simTask stamps pArrays[0] in place (:822-828).
-            let Ok(frame) = self.pool.owner().refill(0, frame, |frame| {
+            // simTask stamps pArrays[0] in place (:822-828). A copy the pool
+            // refused leaves the counted frame unpublished.
+            let stamped = self.pool.owner().refill(0, frame, |frame| {
                 frame.set_unique_id(array_counter);
                 frame.update_time_stamps(stamp);
                 if let Some(attributes) = &attributes {
                     frame.attributes_mut().copy_from(attributes);
                 }
-            }) else {
-                continue;
-            };
-            if timing.array_callbacks {
+            });
+            if let Ok(frame) = stamped
+                && timing.array_callbacks
+            {
                 self.publisher.publish(frame).await;
             }
 

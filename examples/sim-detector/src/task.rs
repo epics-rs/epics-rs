@@ -3,6 +3,7 @@ use rand::rngs::StdRng;
 
 use asyn_rs::error::AsynResult;
 use asyn_rs::port_handle::PortHandle;
+use asyn_rs::trace::TraceMask;
 
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
 use ad_core_rs::color_layout::ColorLayout;
@@ -48,13 +49,13 @@ impl TaskState {
     }
 
     /// C computeImage: the image is computed into pRaw_ and converted into
-    /// `pArrays[0]` (simDetector.cpp:694-699). `None` when the pool refused a
-    /// buffer; it has printed its limit line.
+    /// `pArrays[0]` (simDetector.cpp:694-699). A buffer the pool refused, after
+    /// it printed its limit line, is computeImage's error (:640-643, :700-703).
     fn compute_frame(
         &mut self,
         pool: &DriverPool,
         config: &SimConfigSnapshot,
-    ) -> Option<PublishedArray> {
+    ) -> Result<PublishedArray, &'static str> {
         let reset = config.reset_image || self.reset_pending;
         if reset {
             // C releases the previous buffers before allocating the new ones.
@@ -70,7 +71,10 @@ impl TaskState {
         let b = match &mut self.bufs {
             Some(b) => b,
             None => {
-                let alloc = || pool.alloc(layout.make_dims(), config.data_type).ok();
+                let alloc = || {
+                    pool.alloc(layout.make_dims(), config.data_type)
+                        .map_err(|_| "error allocating raw buffer")
+                };
                 self.bufs.insert(SimBuffers {
                     raw: alloc()?,
                     background: alloc()?,
@@ -102,7 +106,7 @@ impl TaskState {
         let size_x = config.size_x.min(config.max_size_x - min_x).max(1);
         let size_y = config.size_y.min(config.max_size_y - min_y).max(1);
 
-        let frame = pool.owner().replace_array(0, || {
+        let Some(frame) = pool.owner().replace_array(0, || {
             let mut frame = crop_roi(pool, &b.raw, &layout, min_x, min_y, size_x, size_y).ok()?;
             // C computeImage labels every image (simDetector.cpp:171); the
             // attribute is what `NDArray::info` reads the layout from.
@@ -113,9 +117,11 @@ impl TaskState {
                 NDAttrValue::Int32(config.color_mode as i32),
             ));
             pool.adopt(frame)
-        })?;
+        }) else {
+            return Err("error allocating buffer in convert()");
+        };
         self.reset_pending = false;
-        Some(frame)
+        Ok(frame)
     }
 }
 
@@ -138,8 +144,16 @@ impl FrameSource for TaskState {
 
     async fn compute(&mut self, config: &mut SimConfigSnapshot, io: &mut FrameIo<'_>) -> Computed {
         match self.compute_frame(io.pool, config) {
-            Some(frame) => Computed::Frame(frame),
-            None => Computed::Refused,
+            Ok(frame) => Computed::Frame(frame),
+            Err(error) => {
+                let port = io.port_handle;
+                port.trace().output(
+                    port.port_name(),
+                    TraceMask::ERROR,
+                    &format!("simDetector:computeImage: {error}\n"),
+                );
+                Computed::Refused
+            }
         }
     }
 }
@@ -764,6 +778,66 @@ mod tests {
                 states(&[ADStatus::Acquire, stopped]),
                 "{mode:?}"
             );
+        }
+    }
+
+    /// The shipped st.cmd's pool, 50 MB for 1024x1024 (scaled here to 32x32),
+    /// refuses Int32 RGB1. simTask tries a refused frame again in Acquire
+    /// (simDetector.cpp:776-777) after computeImage prints its error; the
+    /// retry was a loop that never read the stop.
+    #[test]
+    fn a_refused_frame_is_retried_each_period_until_the_stop() {
+        use ad_core_rs::driver::ColorMode;
+        use asyn_rs::trace::TraceFile;
+        let rt = create_sim_detector(
+            &asyn_rs::registry::claim_port("SIM_REFUSED").unwrap(),
+            32,
+            32,
+            NDDataType::UInt8 as i32,
+            50_000_000 / 1024,
+            NDArrayOutput::new(),
+        )
+        .unwrap();
+        let h = rt.port_handle();
+        let p = rt.ad_params;
+        let log = tempfile::NamedTempFile::new().unwrap();
+        h.trace().set_trace_file(
+            Some(h.port_name()),
+            TraceFile::File(Arc::new(std::sync::Mutex::new(log.reopen().unwrap()))),
+        );
+        h.write_int32_blocking(p.base.data_type, 0, NDDataType::Int32 as i32)
+            .unwrap();
+        h.write_int32_blocking(p.base.color_mode, 0, ColorMode::RGB1 as i32)
+            .unwrap();
+        h.write_int32_blocking(p.image_mode, 0, ImageMode::Single as i32)
+            .unwrap();
+        h.write_float64_blocking(p.acquire_period, 0, 0.05).unwrap();
+        h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let computes = std::fs::read_to_string(log.path())
+            .unwrap()
+            .matches("simDetector:computeImage: error allocating")
+            .count();
+        assert!(
+            (1..=12).contains(&computes),
+            "{computes} computes in 0.5 s at a 0.05 s period"
+        );
+        assert_eq!(
+            h.read_int32_blocking(p.status, 0).unwrap(),
+            ADStatus::Acquire as i32
+        );
+        assert_eq!(h.read_int32_blocking(p.base.array_counter, 0).unwrap(), 0);
+
+        h.write_int32_blocking(p.acquire, 0, 0).unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+        while h.read_int32_blocking(p.status, 0).unwrap() != ADStatus::Aborted as i32
+            || h.read_int32_blocking(p.acquire_busy, 0).unwrap() != 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stop never ended the retries"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

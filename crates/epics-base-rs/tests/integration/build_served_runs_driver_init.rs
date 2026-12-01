@@ -21,6 +21,9 @@ impl DriverSupport for Drv {
 
 #[epics_macros_rs::epics_test]
 async fn driver_init_runs_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_driver_support("drvBuildServedProbe", Arc::new(Drv));
     let _db = IocBuilder::new().build_served().await.unwrap();
     assert_eq!(INITS.load(Ordering::Relaxed), 1);

@@ -294,6 +294,9 @@ async fn the_verdict_does_not_depend_on_the_order_the_db_spells_the_fields() {
 /// before any link rule could apply.
 #[epics_macros_rs::epics_test]
 async fn a_dtyp_no_device_line_declares_does_not_load() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let built =
         loads("    field(DTYP, \"asynInt32\")\n    field(INP, \"@asyn(PORT,0)VALUE\")").await;
     assert!(

@@ -2295,6 +2295,16 @@ async fn server_read_sync_echoes_request_header() {
 async fn first_connect_does_not_emit_native_type_changed() {
     use epics_ca_rs::client::{CaClient, ConnectionEvent};
 
+    // `CaClient::new` reads the CA env, which a sibling test may have pointed
+    // at another server holding this PV name; only `add_address` may reach one.
+    if own_process::rerun_with_env(&[
+        ("EPICS_CA_ADDR_LIST", None),
+        ("EPICS_CA_NAME_SERVERS", None),
+        ("EPICS_CA_AUTO_ADDR_LIST", Some("NO")),
+    ]) {
+        return;
+    }
+
     // Two ACFs differing only in the level DEFAULT grants, so reloading the
     // second over the first is a genuine ReadWrite→Read transition. That is
     // what it takes to get a frame: C `asLibRoutines.c:1047-1051` fires the
@@ -2322,8 +2332,6 @@ async fn first_connect_does_not_emit_native_type_changed() {
     let run_server = server.clone();
     let _server_handle = tokio::spawn(async move { run_server.run().await });
 
-    // Target the in-process server directly (no process-global env mutation),
-    // so this test needs no `#[serial]` and cannot race the env other tests set.
     let client = CaClient::new().await.expect("client");
     client.add_address(([127, 0, 0, 1], port).into());
     // The receiver is made with the channel, before its search starts, so the

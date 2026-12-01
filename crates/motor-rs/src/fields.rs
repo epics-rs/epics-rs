@@ -54,7 +54,7 @@ pub struct ConversionFields {
     /// fields the special() handler leaves untouched.
     pub fof: i16,
     pub vof: i16,
-    pub set: bool,
+    pub set: i16,
     /// SSET/SUSE momentary command fields (C special, motorRecord.cc:
     /// 2963-2972): any write forces SET to Set/Use mode.
     pub sset: i16,
@@ -64,8 +64,8 @@ pub struct ConversionFields {
     pub eres: f64,
     pub srev: i32,
     pub urev: f64,
-    pub ueip: bool,
-    pub urip: bool,
+    pub ueip: i16,
+    pub urip: i16,
     pub rres: f64,
     pub rdbl_value: Option<f64>,
     /// Restore mode for autosaved DVAL at init (C: `2906f3d8`, PR #160).
@@ -84,11 +84,11 @@ pub struct ConversionFields {
 impl Default for ConversionFields {
     fn default() -> Self {
         Self {
-            dir: MotorDir::Pos,
-            foff: FreezeOffset::Variable,
+            dir: MotorDir::POS,
+            foff: FreezeOffset::VARIABLE,
             fof: 0,
             vof: 0,
-            set: false,
+            set: 0,
             sset: 0,
             suse: 0,
             igset: 0,
@@ -103,11 +103,11 @@ impl Default for ConversionFields {
             // "configured by the .db" and derives MRES from it; a
             // nonzero default here would clobber every loaded MRES.
             urev: 0.0,
-            ueip: false,
-            urip: false,
+            ueip: 0,
+            urip: 0,
             rres: 0.0,
             rdbl_value: None,
-            rstm: RestoreMode::NearZero,
+            rstm: RestoreMode::NEAR_ZERO,
             rdbl_error: false,
             loadpos_blocked: false,
         }
@@ -155,7 +155,7 @@ impl Default for VelocityFields {
             smax: 0.0,
             accl: 0.2,
             accs: 0.0,
-            accu: AccsUsed::Accl,
+            accu: AccsUsed::ACCL,
             bvel: 0.0,
             bacc: 0.5,
             // JVEL/HVEL have no initial() in motorRecord.dbd — 0.0 means
@@ -191,7 +191,7 @@ impl Default for RetryFields {
             rdbd: 0.0,
             spdb: 0.0,
             rtry: 10,
-            rmod: RetryMode::Default,
+            rmod: RetryMode::DEFAULT,
             rcnt: 0,
             miss: 0,
         }
@@ -253,13 +253,13 @@ pub struct ControlFields {
     pub twf: i16,
     pub twr: i16,
     pub twv: f64,
-    pub cnen: bool,
+    pub cnen: i16,
 }
 
 impl Default for ControlFields {
     fn default() -> Self {
         Self {
-            spmg: SpmgMode::Go,
+            spmg: SpmgMode::GO,
             stop: 0,
             homf: 0,
             homr: 0,
@@ -268,7 +268,7 @@ impl Default for ControlFields {
             twf: 0,
             twr: 0,
             twv: 0.0,
-            cnen: false,
+            cnen: 0,
         }
     }
 }
@@ -395,7 +395,7 @@ pub struct AlarmFields {
 #[derive(Debug, Clone)]
 pub struct TimingFields {
     pub dly: f64,
-    pub ntm: bool,
+    pub ntm: i16,
     /// C motorRecord.dbd:789 — NTMF is DBF_USHORT, not a float.
     pub ntmf: u16,
 }
@@ -404,7 +404,7 @@ impl Default for TimingFields {
     fn default() -> Self {
         Self {
             dly: 0.0,
-            ntm: true,
+            ntm: 1,
             ntmf: 2,
         }
     }

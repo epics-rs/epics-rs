@@ -280,7 +280,7 @@ fn retry_modes_arithmetic_geometric_inposition() {
     rec.retry.rdbd = 0.01;
     rec.retry.rtry = 5;
     rec.retry.frac = 0.5;
-    rec.retry.rmod = RetryMode::Arithmetic;
+    rec.retry.rmod = RetryMode::ARITHMETIC;
 
     rec.pos.dval = 10.0;
     rec.plan_motion(CommandSource::Val);
@@ -437,7 +437,7 @@ fn spmg_stop_blocks_new_commands() {
     // Bare SPMG=Stop (lspg still Go): the next pass runs the C top block
     // — STOP_AXIS goes out "just in case" and the position write is
     // discarded (motorRecord.cc:1872-1911).
-    rec.ctrl.spmg = SpmgMode::Stop;
+    rec.ctrl.spmg = SpmgMode::STOP;
 
     rec.pos.dval = 50.0;
     let effects = rec.plan_motion(CommandSource::Val);
@@ -451,7 +451,7 @@ fn spmg_stop_blocks_new_commands() {
     );
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert!(rec.stat.dmov != 0);
-    assert_eq!(rec.internal.lspg, SpmgMode::Stop);
+    assert_eq!(rec.internal.lspg, SpmgMode::STOP);
 
     // With LSPG synced, a further write is refused outright.
     let effects = rec.plan_motion(CommandSource::Val);
@@ -471,7 +471,7 @@ fn spmg_pause_sends_stop_and_arms_paused_resume() {
     motor_moving(&mut rec, 25.0);
 
     // Pause: sends STOP, sets MIP_STOP, motor still running
-    rec.ctrl.spmg = SpmgMode::Pause;
+    rec.ctrl.spmg = SpmgMode::PAUSE;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert!(rec.stat.dmov == 0); // still moving
@@ -490,7 +490,7 @@ fn spmg_pause_sends_stop_and_arms_paused_resume() {
 #[test]
 fn ntm_retargets_while_in_motion() {
     let mut rec = make_record();
-    rec.timing.ntm = true;
+    rec.timing.ntm = 1;
     rec.timing.ntmf = 2;
 
     // Start move to 50
@@ -521,7 +521,7 @@ fn set_mode_redefines_coordinates() {
     rec.pos.val = 10.0;
 
     // Enter SET mode
-    rec.conv.set = true;
+    rec.conv.set = 1;
 
     // Write VAL=100 → should update OFF, not move
     rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap();
@@ -532,13 +532,13 @@ fn set_mode_redefines_coordinates() {
     assert_eq!(rec.pos.off, 90.0); // 100 - 1*10
 
     // Exit SET mode
-    rec.conv.set = false;
+    rec.conv.set = 0;
 }
 
 #[test]
 fn frozen_offset_non_set_cascades_normally() {
     let mut rec = make_record();
-    rec.conv.foff = FreezeOffset::Frozen;
+    rec.conv.foff = FreezeOffset::FROZEN;
     rec.pos.val = 10.0;
     rec.internal.lval = 10.0;
     rec.pos.off = 5.0;
@@ -654,7 +654,7 @@ fn device_init_queues_the_rstm_restore_before_the_limits() {
     // init_controller's position load (devMotorAsyn.c:216-231) precedes
     // the record's limit writes (motorRecord.cc:717-718).
     let mut rec = make_record();
-    rec.conv.rstm = RestoreMode::NearZero;
+    rec.conv.rstm = RestoreMode::NEAR_ZERO;
     rec.retry.rdbd = 0.05;
     rec.pos.dval = 5.0; // autosave-restored target
     let commands = device_init(
@@ -852,7 +852,7 @@ fn frozen_load_on_low_limit(cdir: bool) -> (MotorRecord, crate::device_state::Sh
     let state = new_shared_state();
     state.lock().unwrap().latest_status = Some(on_low_limit_at(1, -5.0));
     let mut rec = make_record();
-    rec.conv.foff = FreezeOffset::Frozen;
+    rec.conv.foff = FreezeOffset::FROZEN;
     rec.set_device_state(state.clone());
     rec.process().unwrap(); // startup
     rec.stat.cdir = i16::from(cdir);
@@ -1271,7 +1271,7 @@ fn sub_step_move_leaves_dmov_high() {
 #[test]
 fn dir_neg_swaps_limit_mapping() {
     let mut rec = make_record();
-    rec.conv.dir = MotorDir::Neg;
+    rec.conv.dir = MotorDir::NEG;
     rec.pos.off = 0.0;
 
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
@@ -1287,7 +1287,7 @@ fn dir_neg_swaps_limit_mapping() {
 #[test]
 fn new_target_opposite_direction_stops_at_the_next_callback() {
     let mut rec = make_record();
-    rec.timing.ntm = true;
+    rec.timing.ntm = 1;
 
     // Moving forward
     rec.pos.dval = 50.0;
@@ -1429,7 +1429,7 @@ fn blinked_put_while_paused_parks_and_resumes_on_go() {
     let mut rec = make_record();
 
     // Idle at 0, then Pause.
-    rec.ctrl.spmg = SpmgMode::Pause;
+    rec.ctrl.spmg = SpmgMode::PAUSE;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert_eq!(rec.stat.mip, MipFlags::STOP);
@@ -1450,7 +1450,7 @@ fn blinked_put_while_paused_parks_and_resumes_on_go() {
     assert!(rec.stat.dmov == 0, "a stray pass leaves the parked move");
 
     // Go dispatches the parked target.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(
         effects
@@ -1903,7 +1903,7 @@ fn pp_resync_requests_forced_poll_for_held_home() {
     let mut rec = make_record();
     // dispatch_res_reanchor (SET && !IGSET) armed pp + a forced poll; the
     // forced poll lands on this Idle-arm pp-resync with a home still held.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     rec.internal.pp = 1;
     // Held from an earlier put whose own pass already ran.
     rec.ctrl.homf = 1;
@@ -1927,7 +1927,7 @@ fn pp_resync_requests_forced_poll_for_held_home() {
 #[test]
 fn pp_resync_dispatches_an_armed_jog_request() {
     let mut rec = make_record();
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     rec.internal.pp = 1;
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
@@ -1951,8 +1951,8 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     rec.retry.rdbd = 0.5;
     rec.retry.rtry = 3;
     // Motion initiated by the Move button (one-shot): SPMG = Move.
-    rec.ctrl.spmg = SpmgMode::Move;
-    rec.internal.lspg = SpmgMode::Move;
+    rec.ctrl.spmg = SpmgMode::MOVE;
+    rec.internal.lspg = SpmgMode::MOVE;
     rec.pos.dval = 10.0;
     rec.plan_motion(CommandSource::Val);
 
@@ -1963,7 +1963,7 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
     let _ = rec.check_completion();
     assert_eq!(
         rec.ctrl.spmg,
-        SpmgMode::Pause,
+        SpmgMode::PAUSE,
         "Move one-shot restores SPMG to Pause at close-enough"
     );
 
@@ -1979,7 +1979,7 @@ fn close_enough_move_oneshot_jog_waits_for_spmg_go() {
 
     // Operator presses Go: C 1916-1918 re-arms the jog from the held
     // button.
-    rec.ctrl.spmg = SpmgMode::Go;
+    rec.ctrl.spmg = SpmgMode::GO;
     let effects = rec.plan_motion(CommandSource::Spmg);
     assert!(rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR));
     assert!(
@@ -2220,7 +2220,7 @@ async fn init_does_not_clobber_live_controller_position() {
     // The poller's startup pass ran before init.
     setup.poll_loop.run_startup_pass();
     setup.record.conv.mres = 1.0; // dial == raw for a clean assertion
-    setup.record.conv.rstm = RestoreMode::NearZero;
+    setup.record.conv.rstm = RestoreMode::NEAR_ZERO;
     setup.record.retry.rdbd = 0.05;
 
     // Autosave restored a STALE DVAL (2.0) that disagrees with the hardware.
@@ -2264,7 +2264,7 @@ async fn startup_reseeds_controller_that_lost_position() {
         std::sync::Arc::new(std::sync::Mutex::new(SimMotor::new().with_position(0.0)));
     let mut setup = make_builder(motor.clone()).build();
     setup.record.conv.mres = 1.0;
-    setup.record.conv.rstm = RestoreMode::NearZero;
+    setup.record.conv.rstm = RestoreMode::NEAR_ZERO;
     setup.record.retry.rdbd = 0.05;
 
     // Autosave restored a meaningful DVAL the controller no longer holds.

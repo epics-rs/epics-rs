@@ -986,7 +986,7 @@ impl DeviceSupport for MotorDeviceSupport {
             motor_rec.set_trace(self.port.trace.clone());
             motor_rec.set_command_port(self.port.clone());
             if self.disables_ntm {
-                motor_rec.timing.ntm = false;
+                motor_rec.timing.ntm = 0;
             }
         }
 

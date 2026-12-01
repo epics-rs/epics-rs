@@ -30,11 +30,11 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "RMP" => Some(EpicsValue::Long(rec.pos.rmp)),
         "REP" => Some(EpicsValue::Long(rec.pos.rep)),
         // Conversion
-        "DIR" => Some(EpicsValue::Short(rec.conv.dir as i16)),
-        "FOFF" => Some(EpicsValue::Short(rec.conv.foff as i16)),
+        "DIR" => Some(EpicsValue::Short(rec.conv.dir.0)),
+        "FOFF" => Some(EpicsValue::Short(rec.conv.foff.0)),
         "FOF" => Some(EpicsValue::Short(rec.conv.fof)),
         "VOF" => Some(EpicsValue::Short(rec.conv.vof)),
-        "SET" => Some(EpicsValue::Short(if rec.conv.set { 1 } else { 0 })),
+        "SET" => Some(EpicsValue::Short(rec.conv.set)),
         "SSET" => Some(EpicsValue::Short(rec.conv.sset)),
         "SUSE" => Some(EpicsValue::Short(rec.conv.suse)),
         "IGSET" => Some(EpicsValue::Short(rec.conv.igset)),
@@ -42,11 +42,11 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "ERES" => Some(EpicsValue::Double(rec.conv.eres)),
         "SREV" => Some(EpicsValue::Long(rec.conv.srev)),
         "UREV" => Some(EpicsValue::Double(rec.conv.urev)),
-        "UEIP" => Some(EpicsValue::Short(if rec.conv.ueip { 1 } else { 0 })),
-        "URIP" => Some(EpicsValue::Short(if rec.conv.urip { 1 } else { 0 })),
+        "UEIP" => Some(EpicsValue::Short(rec.conv.ueip)),
+        "URIP" => Some(EpicsValue::Short(rec.conv.urip)),
         "RRES" => Some(EpicsValue::Double(rec.conv.rres)),
         "RDBL_VAL" => Some(EpicsValue::Double(rec.conv.rdbl_value.unwrap_or(0.0))),
-        "RSTM" => Some(EpicsValue::Short(rec.conv.rstm as i16)),
+        "RSTM" => Some(EpicsValue::Short(rec.conv.rstm.0)),
         "LOADPOS_BLOCK" => Some(EpicsValue::Short(if rec.conv.loadpos_blocked {
             1
         } else {
@@ -61,7 +61,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "SMAX" => Some(EpicsValue::Double(rec.vel.smax)),
         "ACCL" => Some(EpicsValue::Double(rec.vel.accl)),
         "ACCS" => Some(EpicsValue::Double(rec.vel.accs)),
-        "ACCU" => Some(EpicsValue::Short(rec.vel.accu as i16)),
+        "ACCU" => Some(EpicsValue::Short(rec.vel.accu.0)),
         "BVEL" => Some(EpicsValue::Double(rec.vel.bvel)),
         "BACC" => Some(EpicsValue::Double(rec.vel.bacc)),
         "HVEL" => Some(EpicsValue::Double(rec.vel.hvel)),
@@ -74,7 +74,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "RDBD" => Some(EpicsValue::Double(rec.retry.rdbd)),
         "SPDB" => Some(EpicsValue::Double(rec.retry.spdb)),
         "RTRY" => Some(EpicsValue::Short(rec.retry.rtry)),
-        "RMOD" => Some(EpicsValue::Short(rec.retry.rmod as i16)),
+        "RMOD" => Some(EpicsValue::Short(rec.retry.rmod.0)),
         "RCNT" => Some(EpicsValue::Short(rec.retry.rcnt)),
         "MISS" => Some(EpicsValue::Short(rec.retry.miss)),
         // Limits
@@ -92,11 +92,11 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "VERS" => Some(EpicsValue::Float(rec.internal.vers)),
         "HLSV" => Some(EpicsValue::Short(rec.limits.hlsv)),
         // Control
-        "SPMG" => Some(EpicsValue::Short(rec.ctrl.spmg as i16)),
+        "SPMG" => Some(EpicsValue::Short(rec.ctrl.spmg.0)),
         // C `pmr->lspg`, the SPMG the record last acted on
         // (motorRecord.cc:725 init, :1859 sync). Same menu as SPMG, so
         // same served form; the declared DBF_MENU makes it a DBR_ENUM.
-        "LSPG" => Some(EpicsValue::Short(rec.internal.lspg as i16)),
+        "LSPG" => Some(EpicsValue::Short(rec.internal.lspg.0)),
         "STOP" => Some(EpicsValue::Short(rec.ctrl.stop)),
         "HOMF" => Some(EpicsValue::Short(rec.ctrl.homf)),
         "HOMR" => Some(EpicsValue::Short(rec.ctrl.homr)),
@@ -105,7 +105,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "TWF" => Some(EpicsValue::Short(rec.ctrl.twf)),
         "TWR" => Some(EpicsValue::Short(rec.ctrl.twr)),
         "TWV" => Some(EpicsValue::Double(rec.ctrl.twv)),
-        "CNEN" => Some(EpicsValue::Short(if rec.ctrl.cnen { 1 } else { 0 })),
+        "CNEN" => Some(EpicsValue::Short(rec.ctrl.cnen)),
         // Status
         "DMOV" => Some(EpicsValue::Short(rec.stat.dmov)),
         "MOVN" => Some(EpicsValue::Short(rec.stat.movn)),
@@ -129,7 +129,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "SYNC" => Some(EpicsValue::Short(rec.internal.sync)),
         // Timing
         "DLY" => Some(EpicsValue::Double(rec.timing.dly)),
-        "NTM" => Some(EpicsValue::Short(if rec.timing.ntm { 1 } else { 0 })),
+        "NTM" => Some(EpicsValue::Short(rec.timing.ntm)),
         "NTMF" => Some(EpicsValue::UShort(rec.timing.ntmf)),
         // Public C motorRecord.dbd link / menu / string surface.
         "OUT" => Some(EpicsValue::String(rec.links.out.clone())),
@@ -194,7 +194,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
-            if rec.conv.set && rec.conv.igset == 0 && rec.conv.foff == FreezeOffset::Frozen {
+            if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
                 // #231: LOAD_POS blocked — refuse the Frozen-leg
                 // redefinition, which needs the controller write
                 // (C load_pos sends LOAD_POS unconditionally, 3812),
@@ -215,7 +215,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
-            if rec.conv.set && rec.conv.igset == 0 {
+            if rec.conv.set != 0 && rec.conv.igset == 0 {
                 // #231: LOAD_POS blocked — refuse SET-mode redefinition.
                 if rec.conv.loadpos_blocked {
                     return Ok(());
@@ -233,7 +233,7 @@ pub(crate) fn motor_put_field(
             // Under closed-loop OMSL with a DB-link DOL the collection
             // never reads RVAL (1994): the put stays inert, and is not a
             // SET-mode redefinition either.
-            if rec.conv.set && rec.conv.igset == 0 && !rec.closed_loop_dol_collection() {
+            if rec.conv.set != 0 && rec.conv.igset == 0 && !rec.closed_loop_dol_collection() {
                 // #231: LOAD_POS blocked — refuse SET-mode redefinition.
                 if rec.conv.loadpos_blocked {
                     return Ok(());
@@ -283,28 +283,25 @@ pub(crate) fn motor_put_field(
         "DIR" => {
             match value {
                 EpicsValue::Short(v) => {
-                    let dir = MotorDir::from_i16(v);
+                    let dir = MotorDir(v);
                     // C: branch on FOFF
-                    match rec.conv.foff {
-                        FreezeOffset::Frozen => {
-                            // FOFF=Frozen: recalculate VAL from DVAL
-                            rec.pos.val = coordinate::dial_to_user(rec.pos.dval, dir, rec.pos.off);
-                            rec.mark(m::VAL);
-                        }
-                        FreezeOffset::Variable => {
-                            // FOFF=Variable: recalculate OFF to preserve VAL.
-                            // A C defect not copied: C 2777 derives it from
-                            // the VAL or DVAL a Pause or a disabled record
-                            // holds unprocessed, so a NaN one leaves OFF, RBV
-                            // and the user limits NaN. The DIR put is dropped
-                            // like a non-finite OFF put.
-                            let Some(off) = coordinate::calc_offset(rec.pos.val, rec.pos.dval, dir)
-                            else {
-                                return Ok(());
-                            };
-                            rec.pos.off = off;
-                            rec.mark(m::OFF);
-                        }
+                    if rec.conv.foff.is_frozen() {
+                        // FOFF=Frozen: recalculate VAL from DVAL
+                        rec.pos.val = coordinate::dial_to_user(rec.pos.dval, dir, rec.pos.off);
+                        rec.mark(m::VAL);
+                    } else {
+                        // FOFF=Variable: recalculate OFF to preserve VAL.
+                        // A C defect not copied: C 2777 derives it from
+                        // the VAL or DVAL a Pause or a disabled record
+                        // holds unprocessed, so a NaN one leaves OFF, RBV
+                        // and the user limits NaN. The DIR put is dropped
+                        // like a non-finite OFF put.
+                        let Some(off) = coordinate::calc_offset(rec.pos.val, rec.pos.dval, dir)
+                        else {
+                            return Ok(());
+                        };
+                        rec.pos.off = off;
+                        rec.mark(m::OFF);
                     }
                     rec.conv.dir = dir;
                     // C special DIR (2769-2783).
@@ -324,7 +321,7 @@ pub(crate) fn motor_put_field(
         "FOF" => match value {
             EpicsValue::Short(v) => {
                 rec.conv.fof = v;
-                rec.conv.foff = FreezeOffset::Frozen;
+                rec.conv.foff = FreezeOffset::FROZEN;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -332,7 +329,7 @@ pub(crate) fn motor_put_field(
         "VOF" => match value {
             EpicsValue::Short(v) => {
                 rec.conv.vof = v;
-                rec.conv.foff = FreezeOffset::Variable;
+                rec.conv.foff = FreezeOffset::VARIABLE;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -344,7 +341,7 @@ pub(crate) fn motor_put_field(
         "SSET" => match value {
             EpicsValue::Short(v) => {
                 rec.conv.sset = v;
-                rec.conv.set = true;
+                rec.conv.set = 1;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -352,7 +349,7 @@ pub(crate) fn motor_put_field(
         "SUSE" => match value {
             EpicsValue::Short(v) => {
                 rec.conv.suse = v;
-                rec.conv.set = false;
+                rec.conv.set = 0;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -451,47 +448,47 @@ pub(crate) fn motor_put_field(
         },
         "UEIP" => match value {
             EpicsValue::Short(v) => {
-                let ueip = v != 0;
                 // C special UEIP (2934-2950) runs only on runtime puts —
                 // dbLoadRecords writes field() values raw, so a template's
                 // UEIP=Yes survives load (MSTA is still empty) until the
                 // first poll's encoder check (process_motor_info 3671-3675).
-                if ueip {
+                if v == 1 {
                     // C: if UEIP=Yes and encoder present, set URIP=No
                     // If no encoder present, override UEIP back to No
                     if rec.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
-                        rec.conv.urip = false;
+                        if rec.conv.urip == 1 {
+                            rec.conv.urip = 0;
+                        }
                     } else {
                         // No encoder available, cannot use UEIP.
                         // C special UEIP (2947-2948): only this override
                         // path MARKs M_UEIP — a plain UEIP change never
                         // fires the do_work re-anchor.
-                        rec.conv.ueip = false;
+                        rec.conv.ueip = 0;
                         rec.internal.res_reanchor = true;
                         rec.mark(m::UEIP);
                         return Ok(());
                     }
                 }
-                rec.conv.ueip = ueip;
+                rec.conv.ueip = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
         },
         "URIP" => match value {
             EpicsValue::Short(v) => {
-                let urip = v != 0;
                 // C: if URIP=Yes and UEIP=Yes, set UEIP=No.
                 // C special URIP (2955-2959): MARK(M_UEIP) only when UEIP
                 // was actually forced off. Runtime-only — at .db load both
                 // may land Yes (raw field() writes); the first poll
                 // resolves precedence (UEIP is checked first at 3676,
                 // unless the encoder check demotes it).
-                if urip && rec.conv.ueip {
-                    rec.conv.ueip = false;
+                if v == 1 && rec.conv.ueip == 1 {
+                    rec.conv.ueip = 0;
                     rec.internal.res_reanchor = true;
                     rec.mark(m::UEIP);
                 }
-                rec.conv.urip = urip;
+                rec.conv.urip = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -521,7 +518,7 @@ pub(crate) fn motor_put_field(
                 && rec.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR)
             {
                 let forward = rec.ctrl.jogr == 0;
-                let dial_forward = forward != (rec.conv.dir == MotorDir::Neg);
+                let dial_forward = forward == (rec.conv.dir == MotorDir::POS);
                 let jog = MotorCommand::JogVelocity {
                     min_velocity: rec.raw_rate(rec.effective_vbas()),
                     velocity: rec.raw_position(if dial_forward {
@@ -589,7 +586,7 @@ pub(crate) fn motor_put_field(
                 // refuses the limit (4112-4121) moves neither, and HLM
                 // goes back to that dial limit as the device left it.
                 let dial = coordinate::user_to_dial(v, rec.conv.dir, rec.pos.off);
-                if rec.conv.dir == MotorDir::Pos {
+                if rec.conv.dir == MotorDir::POS {
                     if forward_limit(rec, DialLimit::High, dial) {
                         rec.limits.dhlm = dial;
                         update_raw_from_dial_high(rec, dial);
@@ -620,7 +617,7 @@ pub(crate) fn motor_put_field(
                 // C set_user_lowlimit (motorRecord.cc:4155-4225): mirror
                 // of HLM — DLLM when DIR=Pos, DHLM when DIR=Neg.
                 let dial = coordinate::user_to_dial(v, rec.conv.dir, rec.pos.off);
-                if rec.conv.dir == MotorDir::Pos {
+                if rec.conv.dir == MotorDir::POS {
                     if forward_limit(rec, DialLimit::Low, dial) {
                         rec.limits.dllm = dial;
                         update_raw_from_dial_low(rec, dial);
@@ -671,7 +668,7 @@ pub(crate) fn motor_put_field(
         // Control
         "SPMG" => match value {
             EpicsValue::Short(v) => {
-                rec.ctrl.spmg = SpmgMode::from_i16(v);
+                rec.ctrl.spmg = SpmgMode(v);
                 rec.last_write = Some(CommandSource::Spmg);
                 Ok(())
             }
@@ -779,12 +776,12 @@ pub(crate) fn motor_put_field(
         },
         "CNEN" => match value {
             EpicsValue::Short(v) => {
-                rec.ctrl.cnen = v != 0;
+                rec.ctrl.cnen = v;
                 // C special() CNEN (3029-3040): the torque command goes
                 // out when the put lands, whatever the pass then does.
                 if rec.stat.msta.contains(MstaFlags::GAIN_SUPPORT) {
                     rec.send_special(vec![MotorCommand::SetClosedLoop {
-                        enable: rec.ctrl.cnen,
+                        enable: rec.ctrl.cnen != 0,
                     }]);
                 }
                 rec.last_write = Some(CommandSource::Cnen);
@@ -914,7 +911,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
             rec.last_write = Some(CommandSource::Rlv);
         }),
         "OFF" => as_f64(value, name).map(|v| rec.pos.off = v),
-        "DIR" => as_i16(value, name).map(|v| rec.conv.dir = MotorDir::from_i16(v)),
+        "DIR" => as_i16(value, name).map(|v| rec.conv.dir = MotorDir(v)),
         "FOF" => as_i16(value, name).map(|v| rec.conv.fof = v),
         "VOF" => as_i16(value, name).map(|v| rec.conv.vof = v),
         "SSET" => as_i16(value, name).map(|v| rec.conv.sset = v),
@@ -929,8 +926,8 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
             _ => Err(CaError::TypeMismatch(name.into())),
         },
         "UREV" => as_f64(value, name).map(|v| rec.conv.urev = v),
-        "UEIP" => as_i16(value, name).map(|v| rec.conv.ueip = v != 0),
-        "URIP" => as_i16(value, name).map(|v| rec.conv.urip = v != 0),
+        "UEIP" => as_i16(value, name).map(|v| rec.conv.ueip = v),
+        "URIP" => as_i16(value, name).map(|v| rec.conv.urip = v),
         "VELO" => as_f64(value, name).map(|v| rec.vel.velo = v),
         "VBAS" => as_f64(value, name).map(|v| rec.vel.vbas = v),
         "VMAX" => as_f64(value, name).map(|v| rec.vel.vmax = v),
@@ -962,7 +959,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "LLM" => as_f64(value, name).map(|v| rec.limits.llm = v),
         "DHLM" => as_f64(value, name).map(|v| rec.limits.dhlm = v),
         "DLLM" => as_f64(value, name).map(|v| rec.limits.dllm = v),
-        "SPMG" => as_i16(value, name).map(|v| rec.ctrl.spmg = SpmgMode::from_i16(v)),
+        "SPMG" => as_i16(value, name).map(|v| rec.ctrl.spmg = SpmgMode(v)),
         "STOP" => as_i16(value, name).map(|v| rec.ctrl.stop = v),
         "HOMF" => as_i16(value, name).map(|v| rec.ctrl.homf = v),
         "HOMR" => as_i16(value, name).map(|v| rec.ctrl.homr = v),
@@ -970,7 +967,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "JOGR" => as_i16(value, name).map(|v| rec.ctrl.jogr = v),
         "TWF" => as_i16(value, name).map(|v| rec.ctrl.twf = v),
         "TWR" => as_i16(value, name).map(|v| rec.ctrl.twr = v),
-        "CNEN" => as_i16(value, name).map(|v| rec.ctrl.cnen = v != 0),
+        "CNEN" => as_i16(value, name).map(|v| rec.ctrl.cnen = v),
         "STUP" => as_i16(value, name).map(|v| rec.stat.stup = v),
         "PCOF" => as_f64(value, name).map(|v| rec.pid.pcof = v),
         "ICOF" => as_f64(value, name).map(|v| rec.pid.icof = v),
@@ -985,14 +982,14 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "SYNC" => as_i16(value, name).map(|v| rec.internal.sync = v),
         "FOFF" => match value {
             EpicsValue::Short(v) => {
-                rec.conv.foff = FreezeOffset::from_i16(v);
+                rec.conv.foff = FreezeOffset(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
         },
         "SET" => match value {
             EpicsValue::Short(v) => {
-                rec.conv.set = v != 0;
+                rec.conv.set = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1020,7 +1017,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "RSTM" => match value {
             EpicsValue::Short(v) => {
-                rec.conv.rstm = RestoreMode::from_i16(v);
+                rec.conv.rstm = RestoreMode(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1035,7 +1032,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "ACCU" => match value {
             EpicsValue::Short(v) => {
                 // C: 63bfe5d0 — ACCU is autosave/CA-writable; does not recompute.
-                rec.vel.accu = AccsUsed::from_i16(v);
+                rec.vel.accu = AccsUsed(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1056,7 +1053,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "RMOD" => match value {
             EpicsValue::Short(v) => {
-                rec.retry.rmod = RetryMode::from_i16(v);
+                rec.retry.rmod = RetryMode(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1155,7 +1152,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "NTM" => match value {
             EpicsValue::Short(v) => {
-                rec.timing.ntm = v != 0;
+                rec.timing.ntm = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1184,7 +1181,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         // menuOmsl: 0 = supervisory, 1 = closed_loop.
         "OMSL" => match value {
             EpicsValue::Short(v) => {
-                rec.links.omsl = v.clamp(0, 1);
+                rec.links.omsl = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1221,14 +1218,14 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         // menuAlarmSevr: 0 = NO_ALARM, 1 = MINOR, 2 = MAJOR, 3 = INVALID.
         "HHSV" => match value {
             EpicsValue::Short(v) => {
-                rec.alarm.hhsv = v.clamp(0, 3);
+                rec.alarm.hhsv = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
         },
         "LLSV" => match value {
             EpicsValue::Short(v) => {
-                rec.alarm.llsv = v.clamp(0, 3);
+                rec.alarm.llsv = v;
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1313,7 +1310,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "LSPG" => match value {
             EpicsValue::Short(v) => {
-                rec.internal.lspg = SpmgMode::from_i16(v);
+                rec.internal.lspg = SpmgMode(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),

@@ -51,9 +51,10 @@ pub fn raw_to_dial(raw: i32, mres: f64) -> f64 {
 /// vice versa. An inverted pair is carried through as written, never
 /// re-ordered — C blocks all moves on it via LVIO instead.
 pub fn dial_limits_to_user(dhlm: f64, dllm: f64, dir: MotorDir, off: f64) -> (f64, f64) {
-    match dir {
-        MotorDir::Pos => (dhlm + off, dllm + off),
-        MotorDir::Neg => (-dllm + off, -dhlm + off),
+    if dir == MotorDir::POS {
+        (dhlm + off, dllm + off)
+    } else {
+        (-dllm + off, -dhlm + off)
     }
 }
 
@@ -122,42 +123,42 @@ mod tests {
 
     #[test]
     fn test_dial_to_user_pos_no_off() {
-        assert_eq!(dial_to_user(10.0, MotorDir::Pos, 0.0), 10.0);
+        assert_eq!(dial_to_user(10.0, MotorDir::POS, 0.0), 10.0);
     }
 
     #[test]
     fn test_dial_to_user_neg_no_off() {
-        assert_eq!(dial_to_user(10.0, MotorDir::Neg, 0.0), -10.0);
+        assert_eq!(dial_to_user(10.0, MotorDir::NEG, 0.0), -10.0);
     }
 
     #[test]
     fn test_dial_to_user_pos_with_off() {
-        assert_eq!(dial_to_user(10.0, MotorDir::Pos, 5.0), 15.0);
+        assert_eq!(dial_to_user(10.0, MotorDir::POS, 5.0), 15.0);
     }
 
     #[test]
     fn test_dial_to_user_neg_with_off() {
-        assert_eq!(dial_to_user(10.0, MotorDir::Neg, 5.0), -5.0);
+        assert_eq!(dial_to_user(10.0, MotorDir::NEG, 5.0), -5.0);
     }
 
     #[test]
     fn test_user_to_dial_pos_no_off() {
-        assert_eq!(user_to_dial(10.0, MotorDir::Pos, 0.0), 10.0);
+        assert_eq!(user_to_dial(10.0, MotorDir::POS, 0.0), 10.0);
     }
 
     #[test]
     fn test_user_to_dial_neg_no_off() {
-        assert_eq!(user_to_dial(-10.0, MotorDir::Neg, 0.0), 10.0);
+        assert_eq!(user_to_dial(-10.0, MotorDir::NEG, 0.0), 10.0);
     }
 
     #[test]
     fn test_user_to_dial_pos_with_off() {
-        assert_eq!(user_to_dial(15.0, MotorDir::Pos, 5.0), 10.0);
+        assert_eq!(user_to_dial(15.0, MotorDir::POS, 5.0), 10.0);
     }
 
     #[test]
     fn test_user_to_dial_neg_with_off() {
-        assert_eq!(user_to_dial(-5.0, MotorDir::Neg, 5.0), 10.0);
+        assert_eq!(user_to_dial(-5.0, MotorDir::NEG, 5.0), 10.0);
     }
 
     #[test]
@@ -193,7 +194,7 @@ mod tests {
     // dial limit straight across.
     #[test]
     fn test_dial_limits_to_user_pos() {
-        let (hlm, llm) = dial_limits_to_user(100.0, -50.0, MotorDir::Pos, 10.0);
+        let (hlm, llm) = dial_limits_to_user(100.0, -50.0, MotorDir::POS, 10.0);
         assert_eq!(hlm, 110.0);
         assert_eq!(llm, -40.0);
     }
@@ -202,7 +203,7 @@ mod tests {
     // hlm = -dllm + off, llm = -dhlm + off.
     #[test]
     fn test_dial_limits_to_user_neg_cross_maps() {
-        let (hlm, llm) = dial_limits_to_user(100.0, -50.0, MotorDir::Neg, 10.0);
+        let (hlm, llm) = dial_limits_to_user(100.0, -50.0, MotorDir::NEG, 10.0);
         assert_eq!(hlm, 60.0); // -(-50) + 10
         assert_eq!(llm, -90.0); // -(100) + 10
     }
@@ -211,7 +212,7 @@ mod tests {
     // re-orders limits; LVIO blocks moves instead.
     #[test]
     fn test_dial_limits_to_user_preserves_inverted_pair() {
-        let (hlm, llm) = dial_limits_to_user(-20.0, -10.0, MotorDir::Pos, 0.0);
+        let (hlm, llm) = dial_limits_to_user(-20.0, -10.0, MotorDir::POS, 0.0);
         assert_eq!(hlm, -20.0);
         assert_eq!(llm, -10.0);
         assert!(hlm < llm, "inverted pair must be carried through");
@@ -229,9 +230,9 @@ mod tests {
     fn test_cascade_val_normal() {
         let (dval, rval, off) = cascade_from_val(
             10.0,
-            MotorDir::Pos,
+            MotorDir::POS,
             0.0,
-            FreezeOffset::Variable,
+            FreezeOffset::VARIABLE,
             0.01,
             false,
             0.0,
@@ -246,9 +247,9 @@ mod tests {
     fn test_cascade_val_set_mode() {
         let (dval, rval, off) = cascade_from_val(
             20.0,
-            MotorDir::Pos,
+            MotorDir::POS,
             0.0,
-            FreezeOffset::Variable,
+            FreezeOffset::VARIABLE,
             0.01,
             true,
             10.0,
@@ -264,9 +265,9 @@ mod tests {
         // SET=1, writing VAL changes OFF but not DVAL
         let (dval, _rval, off) = cascade_from_val(
             100.0,
-            MotorDir::Pos,
+            MotorDir::POS,
             50.0,
-            FreezeOffset::Variable,
+            FreezeOffset::VARIABLE,
             0.01,
             true,
             25.0,

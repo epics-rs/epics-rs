@@ -131,9 +131,10 @@ impl VelocityChange {
         // C updateACCL_ACCSfromVELO (motorRecord.cc:523-546): recomputes/posts
         // the ACCU-named slave field in both the velo > vbas and velo <= vbas
         // cases.
-        match self.vel.accu {
-            AccsUsed::Accl => self.update_accs_from_accl(),
-            AccsUsed::Accs => self.update_accl_from_accs(),
+        if self.vel.accu == AccsUsed::ACCS {
+            self.update_accl_from_accs();
+        } else {
+            self.update_accs_from_accl();
         }
     }
 
@@ -485,7 +486,7 @@ mod tests {
         // C updateACCSfromACCL (motorRecord.cc:512-521).
         let mut change = below_vbas(0.2, 99.0);
         change.accl(2.0);
-        assert_eq!(change.vel.accu, AccsUsed::Accl);
+        assert_eq!(change.vel.accu, AccsUsed::ACCL);
         assert_eq!(change.vel.accs, 5.0 / 2.0);
     }
 
@@ -495,7 +496,7 @@ mod tests {
         // master it was (63bfe5d0).
         let mut change = below_vbas(99.0, 0.0);
         change.accs(4.0);
-        assert_eq!(change.vel.accu, AccsUsed::Accl);
+        assert_eq!(change.vel.accu, AccsUsed::ACCL);
         assert_eq!(change.vel.accl, 5.0 / 4.0);
     }
 }

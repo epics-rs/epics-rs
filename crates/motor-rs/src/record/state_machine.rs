@@ -111,7 +111,7 @@ impl MotorRecord {
             // postProcess, so maybeRetry re-evaluates against the intact
             // target and re-dispatches. Runs before the LVIO recompute,
             // like C's movn block preceding enter_do_work.
-            if self.timing.ntm
+            if self.timing.ntm == 1
                 && (self.pos.rdif >= 0) != (self.stat.cdir != 0)
                 && self.pos.diff.abs()
                     > self.timing.ntmf as f64 * (self.retry.bdst.abs() + self.retry.rdbd)
@@ -436,13 +436,13 @@ impl MotorRecord {
     /// jog, commanded stop with pp, LOAD_POS, limit collapse at
     /// 1405-1408) never restore.
     fn restore_spmg_move_to_pause(&mut self) {
-        if self.ctrl.spmg == SpmgMode::Move {
-            self.ctrl.spmg = SpmgMode::Pause;
+        if self.ctrl.spmg == SpmgMode::MOVE {
+            self.ctrl.spmg = SpmgMode::PAUSE;
             self.mark(m::SPMG);
             // Keep the latent-SPMG tracker in step: the restore is not
             // a user transition and must not replay through the
             // Go/Stop machinery.
-            self.internal.lspg = SpmgMode::Pause;
+            self.internal.lspg = SpmgMode::PAUSE;
         }
     }
 
@@ -517,7 +517,7 @@ impl MotorRecord {
             self.mark(m::LVIO);
         }
         let rising =
-            self.limits.lvio != 0 && old_lvio == 0 && !self.conv.set && self.conv.igset == 0;
+            self.limits.lvio != 0 && old_lvio == 0 && self.conv.set == 0 && self.conv.igset == 0;
         if rising {
             self.ctrl.stop = 1;
             self.mark(m::STOP);
@@ -594,7 +594,7 @@ impl MotorRecord {
     /// C 1368: `(rhls && cdir) || (rlls && !cdir)` — the axis rests on the
     /// limit switch in its commanded direction.
     fn limit_stopped(&self) -> bool {
-        let same_polarity = (self.conv.dir == MotorDir::Pos) == (self.conv.mres >= 0.0);
+        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         let user_cdir = (self.stat.cdir != 0) == same_polarity;
         (self.limits.hls != 0 && user_cdir) || (self.limits.lls != 0 && !user_cdir)
     }
@@ -701,7 +701,7 @@ impl MotorRecord {
     #[inline(never)]
     fn arm_retry(&mut self, effects: &mut ProcessEffects) -> BlockExit {
         self.stat.mip = MipFlags::RETRY;
-        if self.retry.rmod == RetryMode::InPosition {
+        if self.retry.rmod == RetryMode::IN_POSITION {
             // C RMOD_I re-arms the settle watchdog unconditionally (dly ==
             // 0 fires it at once). Its move block still runs the SET test
             // and too_small, then returns at the RMOD chain (2384) without

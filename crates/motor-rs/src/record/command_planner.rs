@@ -58,8 +58,8 @@ impl MotorRecord {
                 _ => {
                     self.handle_spmg_change(&mut effects, reason);
                     match self.ctrl.spmg {
-                        SpmgMode::Stop | SpmgMode::Pause => return effects,
-                        SpmgMode::Go | SpmgMode::Move => {
+                        SpmgMode::STOP | SpmgMode::PAUSE => return effects,
+                        _ => {
                             if !effects.commands.is_empty() {
                                 return effects;
                             }
@@ -298,9 +298,9 @@ impl MotorRecord {
         // (3687-3697, db5da2f0), ported in process_motor_info;
         // a refused write while moving only rolls back to the
         // in-flight target like C.
-        if self.conv.urip
+        if self.conv.urip == 1
             && self.conv.rdbl_error
-            && (!self.conv.set || self.conv.igset != 0)
+            && (self.conv.set == 0 || self.conv.igset != 0)
             && matches!(
                 src,
                 CommandSource::Val
@@ -427,7 +427,7 @@ impl MotorRecord {
         // — including deferred passes (Go/Move resume, retry, queued
         // replay). Sits right after the DIFF/RDIF recompute and before
         // too_small/LVIO, as in C.
-        if self.conv.set && self.conv.igset == 0 {
+        if self.conv.set != 0 && self.conv.igset == 0 {
             if !self.stat.mip.contains(MipFlags::LOAD_P) {
                 self.load_pos(effects);
             }
@@ -508,13 +508,19 @@ impl MotorRecord {
             self.retry.rcnt = 0;
         } else {
             let factor = match self.retry.rmod {
-                RetryMode::Arithmetic => {
+                RetryMode::ARITHMETIC => {
                     let rtry = f64::from(self.retry.rtry);
                     Some((rtry - f64::from(self.retry.rcnt) + 1.0) / rtry)
                 }
-                RetryMode::Geometric => Some(1.0 / 2.0_f64.powi(i32::from(self.retry.rcnt) - 1)),
-                RetryMode::InPosition => return,
-                RetryMode::Default => None,
+                RetryMode::GEOMETRIC => Some(1.0 / 2.0_f64.powi(i32::from(self.retry.rcnt) - 1)),
+                RetryMode::IN_POSITION => return,
+                RetryMode::DEFAULT => None,
+                RetryMode(v) => {
+                    epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                        " filename=\"../motorRecord.cc\" line number=2389 Invalid RMOD field value: = {v}"
+                    ));
+                    None
+                }
             };
             if let Some(factor) = factor {
                 let mres = self.conv.mres;
@@ -883,7 +889,7 @@ impl MotorRecord {
     pub(super) fn emit_jog(&mut self, forward: bool, effects: &mut ProcessEffects) {
         // Remember jog direction for backlash (MIP flags get cleared by stop_jog)
         self.internal.jog_was_forward = forward;
-        let dial_forward = forward != (self.conv.dir == MotorDir::Neg);
+        let dial_forward = forward == (self.conv.dir == MotorDir::POS);
         self.stat.cdir = i16::from(dial_forward != (self.conv.mres < 0.0));
         let jog = MotorCommand::MoveVelocity {
             min_velocity: self.raw_rate(self.effective_vbas()),
@@ -922,7 +928,7 @@ impl MotorRecord {
     /// start check (motorRecord.cc:2013-2014): HOMF blocked by HLS when
     /// DIR=Pos, by LLS when DIR=Neg; HOMR mirrored.
     fn home_blocked_by_limit(&self, forward: bool) -> bool {
-        if forward == (self.conv.dir == MotorDir::Pos) {
+        if forward == (self.conv.dir == MotorDir::POS) {
             self.limits.hls != 0
         } else {
             self.limits.lls != 0
@@ -1230,9 +1236,9 @@ impl MotorRecord {
         // #231: LOAD_POS blocked — refuse the Frozen-leg redefinition the
         // fold would make (C load_pos sends LOAD_POS unconditionally,
         // 3812), like the VAL put refusal.
-        if self.conv.set
+        if self.conv.set != 0
             && self.conv.igset == 0
-            && self.conv.foff == FreezeOffset::Frozen
+            && self.conv.foff.is_frozen()
             && self.conv.loadpos_blocked
         {
             return false;
@@ -1247,14 +1253,14 @@ impl MotorRecord {
         self.internal.lspg = new;
 
         match new {
-            SpmgMode::Stop => {
+            SpmgMode::STOP => {
                 // C shares one top-block stop path between SPMG=Stop and
                 // the STOP field pulse (motorRecord.cc:1872); stop_axis is
                 // that shared owner. The drive-field sync and DMOV are
                 // deferred to actual stop completion, not applied here.
                 self.stop_axis(effects);
             }
-            SpmgMode::Pause => {
+            SpmgMode::PAUSE => {
                 // C (1899-1911): the Pause pass runs unconditionally —
                 // even on an idle axis it sets mip = MIP_STOP and sends
                 // STOP_AXIS ("just in case" the driver is still settling);
@@ -1284,7 +1290,7 @@ impl MotorRecord {
                 }
                 effects.commands.push(MotorCommand::stop_axis());
             }
-            SpmgMode::Go => {
+            SpmgMode::GO => {
                 // C top-block Go branch (1913-1926) runs UNGATED — there
                 // is no idle/phase test, so a Go written while the pause
                 // stop is still decelerating acts on this very pass: a
@@ -1341,9 +1347,10 @@ impl MotorRecord {
                     }
                 }
             }
-            SpmgMode::Move => {
-                // One-shot: like Go but will restore to Pause after
-                // completion. C top-block else-branch (1927-1933) runs
+            _ => {
+                // Move, and any out-of-range ordinal: C's top-block
+                // else-branch (1927-1933). Only Move restores Pause after
+                // completion (1097). The else-branch runs
                 // ungated and assigns mip = MIP_DONE WHOLESALE with
                 // rcnt = 0 — a Move resume abandons the retry accounting
                 // AND any queued jog/home (their MIP direction bits are
@@ -1459,7 +1466,7 @@ impl MotorRecord {
         let accl = self.accl_divisor();
         let vmax = self.vel.velo.abs();
         let vmin = self.effective_vbas();
-        if self.vel.accu == AccsUsed::Accs {
+        if self.vel.accu == AccsUsed::ACCS {
             self.vel.accs
         } else if vmax > vmin {
             (vmax - vmin) / accl
@@ -1562,16 +1569,15 @@ impl MotorRecord {
         // A C defect not copied: C 3796-3798 stores a Variable offset that
         // is not finite. The redefinition is refused like a refused move
         // (2434-2452).
-        let variable_off = match self.conv.foff {
-            FreezeOffset::Frozen => None,
-            FreezeOffset::Variable => {
-                let off = coordinate::calc_offset(self.pos.val, self.pos.dval, self.conv.dir);
-                if off.is_none() {
-                    self.refuse_move_restore_lasts();
-                    return;
-                }
-                off
+        let variable_off = if self.conv.foff.is_frozen() {
+            None
+        } else {
+            let off = coordinate::calc_offset(self.pos.val, self.pos.dval, self.conv.dir);
+            if off.is_none() {
+                self.refuse_move_restore_lasts();
+                return;
             }
+            off
         };
         self.internal.ldvl = self.pos.dval;
         self.internal.lval = self.pos.val;
@@ -1648,7 +1654,7 @@ impl MotorRecord {
                 pulses: [m / eres, m / mres],
             });
         }
-        if self.conv.set && self.conv.igset == 0 {
+        if self.conv.set != 0 && self.conv.igset == 0 {
             self.internal.pp = 1;
             effects.commands.push(MotorCommand::Poll);
         } else if !self.stat.mip.contains(MipFlags::LOAD_P) {
@@ -1710,9 +1716,9 @@ impl MotorRecord {
     fn fold_rlv(&mut self) {
         // #231: LOAD_POS blocked — refuse the Frozen-leg
         // redefinition the fold would make; consume the RLV.
-        let refused = self.conv.set
+        let refused = self.conv.set != 0
             && self.conv.igset == 0
-            && self.conv.foff == FreezeOffset::Frozen
+            && self.conv.foff.is_frozen()
             && self.conv.loadpos_blocked;
         if !refused {
             self.pos.val += self.pos.rlv;
@@ -1724,7 +1730,7 @@ impl MotorRecord {
 
     fn collect_val(&mut self) -> bool {
         self.mark(m::VAL);
-        if self.conv.set && self.conv.igset == 0 && self.conv.foff == FreezeOffset::Variable {
+        if self.conv.set != 0 && self.conv.igset == 0 && !self.conv.foff.is_frozen() {
             self.set_mode_redefine_val(self.pos.val);
             return true;
         }
@@ -1773,8 +1779,8 @@ impl MotorRecord {
     /// C: use_rel = rtry != 0 && rmod != InPosition && (ueip || urip)
     pub(crate) fn use_relative_moves(&self) -> bool {
         self.retry.rtry != 0
-            && self.retry.rmod != RetryMode::InPosition
-            && (self.conv.ueip || self.conv.urip)
+            && self.retry.rmod != RetryMode::IN_POSITION
+            && (self.conv.ueip != 0 || self.conv.urip != 0)
     }
 
     /// Check if move is in the preferred direction (same as BDST sign).
@@ -1810,7 +1816,7 @@ impl MotorRecord {
     /// Whether do_work reaches its sections and move block: no pending
     /// stop for its top block (1854-1907) and no Stop/Pause (2237).
     pub fn can_accept_command(&self) -> bool {
-        self.ctrl.stop == 0 && matches!(self.ctrl.spmg, SpmgMode::Go | SpmgMode::Move)
+        self.ctrl.stop == 0 && !matches!(self.ctrl.spmg, SpmgMode::STOP | SpmgMode::PAUSE)
     }
 
     /// C clear_buttons (motorRecord.cc:4386-4408): release all four
@@ -2017,7 +2023,7 @@ impl MotorRecord {
         // idle callback.
         if !(self.stat.dmov != 0
             || self.ctrl.stop != 0
-            || matches!(self.ctrl.spmg, SpmgMode::Stop | SpmgMode::Pause)
+            || matches!(self.ctrl.spmg, SpmgMode::STOP | SpmgMode::PAUSE)
             || self.stat.mip.contains(MipFlags::RETRY))
         {
             return;
@@ -2045,7 +2051,7 @@ impl MotorRecord {
         if std::mem::take(&mut self.internal.res_reanchor) {
             let top_block_returns = self.ctrl.stop != 0
                 || (self.ctrl.spmg != self.internal.lspg
-                    && matches!(self.ctrl.spmg, SpmgMode::Stop | SpmgMode::Pause));
+                    && matches!(self.ctrl.spmg, SpmgMode::STOP | SpmgMode::PAUSE));
             if !top_block_returns {
                 let mut effects = ProcessEffects::default();
                 self.dispatch_res_reanchor(&mut effects);

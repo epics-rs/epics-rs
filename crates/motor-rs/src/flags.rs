@@ -115,65 +115,56 @@ impl MstaFlags {
     }
 }
 
-/// SPMG mode — command gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpmgMode {
-    Stop = 0,
-    Pause = 1,
-    Move = 2,
-    #[default]
-    Go = 3,
-}
+/// A motor menu field as C stores it: the raw `epicsEnum16` ordinal the
+/// put converter delivered, out-of-range values included (dbConvert.c
+/// `putDoubleEnum`). Each reader applies its own motorRecord.cc test, so no
+/// value is collapsed onto a choice here.
+macro_rules! menu_ordinal {
+    ($(#[$meta:meta])* $name:ident default $default:ident { $($choice:ident = $ord:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name(pub i16);
 
-impl SpmgMode {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            0 => Self::Stop,
-            1 => Self::Pause,
-            2 => Self::Move,
-            _ => Self::Go,
+        impl $name {
+            $(pub const $choice: Self = Self($ord);)+
         }
-    }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::$default
+            }
+        }
+    };
 }
 
-/// Motor direction for coordinate transform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MotorDir {
-    #[default]
-    Pos = 0,
-    Neg = 1,
+menu_ordinal! {
+    /// SPMG / LSPG — menu(motorSPMG). C tests each choice with `==`, so an
+    /// out-of-range ordinal matches none (motorRecord.cc:1097, 1487, 1810,
+    /// 1913) and takes the top block's `else` arm with Move (1927).
+    SpmgMode default GO { STOP = 0, PAUSE = 1, MOVE = 2, GO = 3 }
+}
+
+menu_ordinal! {
+    /// DIR — menu(motorDIR). C only ever tests `dir == motorDIR_Pos`
+    /// (motorRecord.cc:3662, 4336), so every other ordinal acts Neg.
+    MotorDir default POS { POS = 0, NEG = 1 }
 }
 
 impl MotorDir {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            1 => Self::Neg,
-            _ => Self::Pos,
-        }
-    }
-
     pub fn sign(&self) -> f64 {
-        match self {
-            Self::Pos => 1.0,
-            Self::Neg => -1.0,
-        }
+        if *self == Self::POS { 1.0 } else { -1.0 }
     }
 }
 
-/// Freeze offset mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FreezeOffset {
-    #[default]
-    Variable = 0,
-    Frozen = 1,
+menu_ordinal! {
+    /// FOFF — menu(motorFOFF). C tests it for truth (motorRecord.cc:2207,
+    /// 2770, 3782), so every nonzero ordinal acts Frozen.
+    FreezeOffset default VARIABLE { VARIABLE = 0, FROZEN = 1 }
 }
 
 impl FreezeOffset {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            1 => Self::Frozen,
-            _ => Self::Variable,
-        }
+    pub fn is_frozen(self) -> bool {
+        self != Self::VARIABLE
     }
 }
 
@@ -186,79 +177,38 @@ pub enum QueuedMotion {
     Home { forward: bool },
 }
 
-/// Restore mode for autosaved position at IOC startup.
-/// C: `2906f3d8` (2020-06) / PR #160 — `menu(motorRSTM)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RestoreMode {
-    Never = 0,
-    Always = 1,
-    #[default]
-    NearZero = 2,
-    Conditional = 3,
+menu_ordinal! {
+    /// RSTM — menu(motorRSTM). C: `2906f3d8` (2020-06) / PR #160.
+    RestoreMode default NEAR_ZERO { NEVER = 0, ALWAYS = 1, NEAR_ZERO = 2, CONDITIONAL = 3 }
 }
 
 impl RestoreMode {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            0 => Self::Never,
-            1 => Self::Always,
-            3 => Self::Conditional,
-            _ => Self::NearZero,
-        }
-    }
-
     /// Whether the device support should write the autosaved DVAL back to the
     /// driver at init. `use_rel` is true when the driver supports incremental
     /// (relative) moves only; `dval_non_zero_pos_near_zero` is true when the
     /// autosaved DVAL is non-zero and the driver's current readback is near
-    /// zero (matches C: `devMotorAsyn.c:199`).
+    /// zero (matches C: `devMotorAsyn.c:199`, whose switch has no default
+    /// arm, so an out-of-range ordinal restores nothing).
     pub fn should_restore(self, use_rel: bool, dval_non_zero_pos_near_zero: bool) -> bool {
         match self {
-            Self::Never => false,
-            Self::Always => true,
-            Self::NearZero => dval_non_zero_pos_near_zero,
-            Self::Conditional => use_rel || dval_non_zero_pos_near_zero,
+            Self::ALWAYS => true,
+            Self::NEAR_ZERO => dval_non_zero_pos_near_zero,
+            Self::CONDITIONAL => use_rel || dval_non_zero_pos_near_zero,
+            _ => false,
         }
     }
 }
 
-/// Which acceleration field drives motion — matches C motorRecord
-/// `menu(motorACCSused)`: `Accl` (time-to-velocity, sec) or `Accs` (EGU/sec²).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AccsUsed {
-    #[default]
-    Accl = 0,
-    Accs = 1,
+menu_ordinal! {
+    /// ACCU — menu(motorACCU): `Accl` (time-to-velocity, sec) or `Accs`
+    /// (EGU/sec²). C tests `accu == motorACCU_Accs` (motorRecord.cc:489,
+    /// 525), so every other ordinal acts Accl.
+    AccsUsed default ACCL { ACCL = 0, ACCS = 1 }
 }
 
-impl AccsUsed {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            1 => Self::Accs,
-            _ => Self::Accl,
-        }
-    }
-}
-
-/// Retry mode — matches C motorRecord RMOD enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RetryMode {
-    #[default]
-    Default = 0,
-    Arithmetic = 1,
-    Geometric = 2,
-    InPosition = 3,
-}
-
-impl RetryMode {
-    pub fn from_i16(v: i16) -> Self {
-        match v {
-            1 => Self::Arithmetic,
-            2 => Self::Geometric,
-            3 => Self::InPosition,
-            _ => Self::Default,
-        }
-    }
+menu_ordinal! {
+    /// RMOD — menu(motorRMOD).
+    RetryMode default DEFAULT { DEFAULT = 0, ARITHMETIC = 1, GEOMETRIC = 2, IN_POSITION = 3 }
 }
 
 /// Motor event — why was process() called?

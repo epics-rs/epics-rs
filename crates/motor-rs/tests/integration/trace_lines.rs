@@ -389,7 +389,7 @@ fn an_init_that_loads_no_position_says_so_under_flow() {
         rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
         rec.put_field(
             "RSTM",
-            EpicsValue::Short(motor_rs::flags::RestoreMode::Never as i16),
+            EpicsValue::Short(motor_rs::flags::RestoreMode::NEVER.0),
         )
         .unwrap();
         rec.put_field("DVAL", EpicsValue::Double(3.0)).unwrap();

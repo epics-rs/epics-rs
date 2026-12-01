@@ -374,7 +374,7 @@ impl MotorRecord {
     /// failed RDBL read leaves the readbacks as they were and syncs the
     /// targets to them anyway. DIFF and RDIF wait for the next callback.
     pub(crate) fn sync_target_position(&mut self) {
-        if !self.derive_readback(self.conv.urip) {
+        if !self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
             println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()
@@ -475,7 +475,7 @@ impl MotorRecord {
             self.limits.dllm
         };
         let user = coordinate::dial_to_user(dial, self.conv.dir, self.pos.off);
-        if high == (self.conv.dir == MotorDir::Pos) {
+        if high == (self.conv.dir == MotorDir::POS) {
             self.limits.hlm = user;
             self.mark(m::HLM);
         } else {
@@ -594,6 +594,13 @@ impl MotorRecord {
     /// CA DOL leaves the collection active even under closed loop.
     pub(crate) fn closed_loop_dol_collection(&self) -> bool {
         self.links.omsl == 1 && self.dol_type == LinkType::Db
+    }
+
+    /// Whether either C reader of RDBL reaches its dbGetLink:
+    /// process_motor_info tests `== Yes` (3676, 3682), syncTargetPosition
+    /// tests truth (4423, 4429).
+    fn rdbl_read_wanted(&self) -> bool {
+        (self.conv.urip == 1 && self.conv.ueip != 1) || (self.conv.urip != 0 && self.conv.ueip == 0)
     }
 
     /// The DOL under C init_record's `dol.type == CONSTANT` (677), the one
@@ -749,7 +756,7 @@ impl MotorRecord {
         if std::mem::take(&mut self.internal.ueip_posted) {
             bits |= m::UEIP_POSTED;
         }
-        let same = (self.conv.dir == MotorDir::Pos) == (self.conv.mres >= 0.0);
+        let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
         }
@@ -759,8 +766,8 @@ impl MotorRecord {
         // The MSTA block's position-maintenance readback (3541-3548).
         if bits & m::MSTA != 0 && self.stat.msta.contains(MstaFlags::GAIN_SUPPORT) {
             let pos_maint = self.stat.msta.contains(MstaFlags::POSITION);
-            if pos_maint != self.ctrl.cnen {
-                self.ctrl.cnen = pos_maint;
+            if i16::from(pos_maint) != self.ctrl.cnen {
+                self.ctrl.cnen = i16::from(pos_maint);
                 bits |= m::CNEN;
             }
         }
@@ -969,7 +976,7 @@ impl Record for MotorRecord {
         // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
-        if self.conv.urip && !self.conv.ueip {
+        if self.rdbl_read_wanted() {
             actions.push(ProcessAction::ReadDbLink {
                 link_field: "RDBL",
                 target_field: "RDBL_VAL",
@@ -1002,7 +1009,7 @@ impl Record for MotorRecord {
         if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
             self.internal.dol_udf = Some(!resolved.contains("DOL"));
         }
-        if self.conv.urip && !self.conv.ueip {
+        if self.rdbl_read_wanted() {
             self.conv.rdbl_error = !resolved.contains("RDBL");
         }
     }
@@ -1291,7 +1298,7 @@ mod tests {
         let mut rec = MotorRecord::new();
         rec.conv.mres = 0.01;
         rec.pos.dval = 5.0;
-        rec.conv.set = true;
+        rec.conv.set = 1;
         rec.put_field("VAL", EpicsValue::Double(100.0)).unwrap();
         let effects = rec.plan_motion(CommandSource::Val);
         // Offset should be updated, DVAL unchanged
@@ -1440,7 +1447,7 @@ mod tests {
     #[test]
     fn urip_pulls_rdbl_link_before_process() {
         let mut rec = MotorRecord::new();
-        rec.conv.urip = true;
+        rec.conv.urip = 1;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1459,7 +1466,7 @@ mod tests {
     fn no_rdbl_pull_when_urip_off() {
         let mut rec = MotorRecord::new();
         // Link configured, but URIP=No — C reads RRBV from the controller.
-        rec.conv.urip = false;
+        rec.conv.urip = 0;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1479,8 +1486,8 @@ mod tests {
         // C process_motor_info (3676-3709) else-if: UEIP=Yes takes the
         // encoder and the RDBL dbGetLink never executes.
         let mut rec = MotorRecord::new();
-        rec.conv.urip = true;
-        rec.conv.ueip = true;
+        rec.conv.urip = 1;
+        rec.conv.ueip = 1;
         rec.links.rdbl = "ext_readback.RBV".into();
         let actions = rec.pre_process_actions();
         assert!(
@@ -1647,7 +1654,7 @@ mod tests {
         };
         rec.initial_readback(&status);
         rec.post_init_finalize_undef(&mut 1).unwrap();
-        assert!(rec.ctrl.cnen, "CNEN follows EA_POSITION at init");
+        assert_eq!(rec.ctrl.cnen, 1, "CNEN follows EA_POSITION at init");
         assert_eq!(rec.internal.mmap, 0, "init monitor() drains the marks");
     }
 
@@ -1834,9 +1841,9 @@ mod tests {
             assert_eq!(rec.get_field(name), Some(val.clone()), "{name} round-trip");
         }
 
-        // OMSL/HHSV are menu indices and must clamp to their menu range.
+        // A DBF_MENU put stores the raw index (dbConvert.c putDoubleEnum).
         rec.put_field("OMSL", EpicsValue::Short(7)).unwrap();
-        assert_eq!(rec.get_field("OMSL"), Some(EpicsValue::Short(1)));
+        assert_eq!(rec.get_field("OMSL"), Some(EpicsValue::Short(7)));
 
         // Read-only last-value / monitor-map fields (SPC_NOMOD): present,
         // readable, and flagged read-only so the record layer rejects writes.

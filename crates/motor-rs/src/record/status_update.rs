@@ -141,8 +141,8 @@ impl MotorRecord {
         // what vets a .db-loaded UEIP=Yes: dbLoadRecords writes field()
         // values raw, and the first poll performs the encoder check.
         // C posts the change without MARKing M_UEIP, so no re-anchor.
-        if self.conv.ueip && !msta.contains(MstaFlags::ENCODER_PRESENT) {
-            self.conv.ueip = false;
+        if self.conv.ueip == 1 && !msta.contains(MstaFlags::ENCODER_PRESENT) {
+            self.conv.ueip = 0;
             self.internal.ueip_posted = true;
         }
         let (old_rrbv, old_drbv, old_rbv) = (self.pos.rrbv, self.pos.drbv, self.pos.rbv);
@@ -153,7 +153,9 @@ impl MotorRecord {
         // (3687-3697) flags the stop ahead of process()'s external-move
         // marking; the stop is consumed where the pass reaches do_work
         // (check_completion).
-        if !self.derive_readback(self.conv.urip && !initcall) && !self.stat.mip.is_empty() {
+        if !self.derive_readback(self.conv.ueip == 1, self.conv.urip == 1 && !initcall)
+            && !self.stat.mip.is_empty()
+        {
             self.clear_buttons();
             self.ctrl.stop = 1;
             self.mark(m::STOP);
@@ -212,7 +214,7 @@ impl MotorRecord {
         // hls = ((dir == Pos) == (mres >= 0)) ? rhls : rlls).
         self.limits.rhls = i16::from(high_limit);
         self.limits.rlls = i16::from(low_limit);
-        let same_polarity = (self.conv.dir == MotorDir::Pos) == (self.conv.mres >= 0.0);
+        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if same_polarity {
             self.limits.hls = self.limits.rhls;
             self.limits.lls = self.limits.rlls;
@@ -237,7 +239,7 @@ impl MotorRecord {
         // encoder's home signal when UEIP=Yes — on every poll. It is
         // pure switch readback, not a "has homed" latch (that is MSTA
         // bit 14, RA_HOMED).
-        self.stat.athm = i16::from(if self.conv.ueip {
+        self.stat.athm = i16::from(if self.conv.ueip != 0 {
             msta.contains(MstaFlags::EA_HOME)
         } else {
             msta.contains(MstaFlags::HOME_LS)
@@ -284,25 +286,23 @@ impl MotorRecord {
     }
 
     /// C's readback chain (process_motor_info 3676-3709, syncTargetPosition
-    /// 4423-4445): REP at ERES under UEIP, the RDBL read at RRES/MRES under
-    /// `urip`, else RMP at MRES. False when the RDBL read failed, which
-    /// leaves RRBV and DRBV as they were.
-    pub(crate) fn derive_readback(&mut self, urip: bool) -> bool {
-        let urip = urip && !self.conv.ueip;
+    /// 4423-4445): REP at ERES under `encoder`, the RDBL read at RRES/MRES
+    /// under `urip`, else RMP at MRES. The callers test UEIP and URIP as
+    /// their C site does: `== Yes` in process_motor_info, truth in
+    /// syncTargetPosition. False when the RDBL read failed, which leaves
+    /// RRBV and DRBV as they were.
+    pub(crate) fn derive_readback(&mut self, encoder: bool, urip: bool) -> bool {
+        let urip = urip && !encoder;
         if urip && self.conv.rdbl_error {
             return false;
         }
-        self.pos.rrbv = if self.conv.ueip {
-            self.pos.rep
-        } else {
-            self.pos.rmp
-        };
+        self.pos.rrbv = if encoder { self.pos.rep } else { self.pos.rmp };
         if let Some(rdbl_value) = self.conv.rdbl_value.filter(|_| urip) {
             self.pos.rrbv =
                 coordinate::to_long(((rdbl_value * self.conv.rres) / self.conv.mres).round());
         }
         let eres_valid = self.conv.eres.is_finite() && self.conv.eres != 0.0;
-        let resolution = if self.conv.ueip && eres_valid {
+        let resolution = if encoder && eres_valid {
             self.conv.eres
         } else {
             self.conv.mres
@@ -445,7 +445,7 @@ impl MotorRecord {
         // C sends the encoder and motor pulses per unit, whose ratio this
         // is, only for an encoder in use, defending the division in the
         // record's own fields.
-        if status.has_encoder && self.conv.ueip {
+        if status.has_encoder && self.conv.ueip != 0 {
             if self.conv.mres.abs() < 1e-9 {
                 self.conv.mres = 1.0;
             }

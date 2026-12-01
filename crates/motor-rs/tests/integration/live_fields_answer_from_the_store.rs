@@ -33,16 +33,16 @@ fn lspg_answers_the_store_once_it_leaves_the_initial() {
     let mut rec = MotorRecord::default();
     assert_eq!(
         rec.internal().lspg,
-        SpmgMode::Go,
+        SpmgMode::GO,
         "the store starts on the .dbd initial"
     );
-    rec.put_field("LSPG", EpicsValue::Short(SpmgMode::Pause as i16))
+    rec.put_field("LSPG", EpicsValue::Short(SpmgMode::PAUSE.0))
         .unwrap();
 
     let inst = instance_of(rec);
     assert_eq!(
         inst.client_field_value("LSPG"),
-        Some(EpicsValue::Enum(SpmgMode::Pause as u16)),
+        Some(EpicsValue::Enum(SpmgMode::PAUSE.0 as u16)),
         "LSPG answered the .dbd initial instead of the store"
     );
 }
@@ -55,7 +55,7 @@ fn lspg_on_the_initial_answers_the_initial() {
     let inst = instance_of(MotorRecord::default());
     assert_eq!(
         inst.client_field_value("LSPG"),
-        Some(EpicsValue::Enum(SpmgMode::Go as u16))
+        Some(EpicsValue::Enum(SpmgMode::GO.0 as u16))
     );
 }
 

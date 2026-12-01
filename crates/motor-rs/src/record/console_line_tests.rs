@@ -26,7 +26,7 @@ fn named_record() -> MotorRecord {
     rec.put_field("VELO", EpicsValue::Double(10.0)).unwrap();
     rec.put_field("ACCL", EpicsValue::Double(0.5)).unwrap();
     rec.stat.msta = MstaFlags::DONE;
-    rec.timing.ntm = true;
+    rec.timing.ntm = 1;
 
     let (poll_cmd_tx, poll_cmd_rx) = tokio::sync::mpsc::channel(16);
     let (motor_cmd_tx, motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -84,7 +84,7 @@ fn run(scenario: &str) {
         }
         "sync-rdbl-error" | "sync-rdbl-ok" => {
             let mut rec = named_record();
-            rec.conv.urip = true;
+            rec.conv.urip = 1;
             rec.set_rdbl_error(scenario == "sync-rdbl-error");
             rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
             rec.plan_motion(CommandSource::Sync);
@@ -92,7 +92,7 @@ fn run(scenario: &str) {
         }
         "stop-rdbl-error" => {
             let mut rec = named_record();
-            rec.conv.urip = true;
+            rec.conv.urip = 1;
             rec.set_rdbl_error(true);
             rec.stat.mip = MipFlags::JOG_REQ;
             rec.plan_motion(CommandSource::Stop);

@@ -139,23 +139,38 @@ impl CaTools {
         ])
     }
 
-    /// Run a tool to completion, returning stdout on success.
+    /// `cainfo`, stdout only: it prints the channel's own type, count and
+    /// access, and issues no data read that could time out behind an exit 0.
+    fn run_cainfo(&self, args: &[String]) -> Result<String, ToolError> {
+        self.run_with_stderr("cainfo", args)
+            .map(|(stdout, _)| stdout)
+    }
+
+    /// Every `caget` read. `caget` exits 0 after a read that never happened:
+    /// on a `ca_pend_io` timeout `caget.c:236` prints "Read operation timed
+    /// out" and then prints the zero-filled buffer as the value. So a run that
+    /// wrote anything to stderr is not a reading.
+    fn run_caget(&self, args: &[String]) -> Result<String, ToolError> {
+        let (stdout, stderr) = self.run_with_stderr("caget", args)?;
+        if !stderr.is_empty() {
+            return Err(self.err("caget", stderr));
+        }
+        Ok(stdout)
+    }
+
+    /// Run a tool to completion, returning (stdout, stderr) on exit 0.
     ///
     /// A non-zero exit is an error carrying stderr, because that is exactly how
     /// a rejected put or an unconnectable PV reports itself, and both are
     /// findings rather than absences.
-    fn run(&self, tool: &str, args: &[String]) -> Result<String, ToolError> {
-        self.run_with_stderr(tool, args).map(|(stdout, _)| stdout)
-    }
-
-    /// [`Self::run`], keeping stderr on the **success** path too.
     ///
-    /// Only [`Self::put`] needs it, and it needs it because `caput` can fail
-    /// while exiting 0: on a callback timeout `caput.c:567` prints "Write
-    /// callback operation timed out" but leaves `pvs[0].status` at its
-    /// `ECA_NORMAL` initialiser, falls through to the read-back `caget`, and
-    /// returns *that* status. Discarding stderr on success therefore turns a
-    /// put nobody ever confirmed into an accepted one.
+    /// Stderr is kept on the **success** path because `caput` and `caget` can
+    /// fail while exiting 0. For `caput`, on a callback timeout `caput.c:567`
+    /// prints "Write callback operation timed out" but leaves `pvs[0].status`
+    /// at its `ECA_NORMAL` initialiser, falls through to the read-back `caget`,
+    /// and returns *that* status. Discarding stderr on success therefore turns
+    /// a put nobody ever confirmed into an accepted one. For `caget`, see
+    /// [`Self::run_caget`].
     fn run_with_stderr(&self, tool: &str, args: &[String]) -> Result<(String, String), ToolError> {
         let mut cmd = Command::new(self.bin.join(tool));
         cmd.args(args)
@@ -198,15 +213,12 @@ impl CaTools {
     /// has to match; a port agreeing on the ordinal but not the string is
     /// observably wrong.
     pub fn caget_string(&self, pv: &str) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.trim().to_string())
     }
 
@@ -214,32 +226,26 @@ impl CaTools {
     /// their string. Diffing both forms separates "wrong number" from "right
     /// number, wrong label", which are different port defects.
     pub fn caget_numeric(&self, pv: &str) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-n".into(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-n".into(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.trim().to_string())
     }
 
     /// `caget -t -# <n> <pv>` — the first `n` elements of an array.
     pub fn caget_array(&self, pv: &str, count: u32) -> Result<String, ToolError> {
-        let out = self.run(
-            "caget",
-            &[
-                "-t".into(),
-                "-#".into(),
-                count.to_string(),
-                "-w".into(),
-                CA_TIMEOUT_SECS.into(),
-                pv.to_string(),
-            ],
-        )?;
+        let out = self.run_caget(&[
+            "-t".into(),
+            "-#".into(),
+            count.to_string(),
+            "-w".into(),
+            CA_TIMEOUT_SECS.into(),
+            pv.to_string(),
+        ])?;
         Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
@@ -263,7 +269,7 @@ impl CaTools {
             args.push("-n".into());
         }
         args.extend(pvs.iter().cloned());
-        let out = self.run("caget", &args)?;
+        let out = self.run_caget(&args)?;
         // `-t` prints exactly one line per PV (an empty field yields an empty
         // line), so a count mismatch means the mapping is unknown.
         let lines: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
@@ -303,10 +309,8 @@ impl CaTools {
     /// them; a defect there is invisible to every other surface.
     ///
     /// `-d` and `-t` are mutually exclusive in `caget.c`, so this reads the
-    /// per-PV block form; see [`parse_dbr_string`]. A timed-out read exits 0
-    /// with a zero-filled buffer and only says so on stderr, so stderr is
-    /// checked here. Same all-or-nothing connect contract as
-    /// [`CaTools::caget_batch`].
+    /// per-PV block form; see [`parse_dbr_string`]. Same all-or-nothing
+    /// connect contract as [`CaTools::caget_batch`].
     pub fn caget_dbr_string_batch(
         &self,
         pvs: &[String],
@@ -326,10 +330,7 @@ impl CaTools {
             args.push(n.to_string());
         }
         args.extend(pvs.iter().cloned());
-        let (out, stderr) = self.run_with_stderr("caget", &args)?;
-        if stderr.contains("Read operation timed out") {
-            return Err(self.err("caget", stderr));
-        }
+        let out = self.run_caget(&args)?;
         let vals = parse_dbr_string(&out).map_err(|e| self.err("caget", e))?;
         if vals.len() != pvs.len() {
             return Err(self.err(
@@ -358,7 +359,7 @@ impl CaTools {
         }
         let mut args: Vec<String> = vec!["-w".into(), CA_TIMEOUT_SECS.into()];
         args.extend(pvs.iter().cloned());
-        let out = self.run("cainfo", &args)?;
+        let out = self.run_cainfo(&args)?;
         let infos = parse_cainfo_batch(&out);
         if infos.len() != pvs.len() {
             return Err(self.err(
@@ -470,7 +471,7 @@ impl CaTools {
     }
 
     fn cainfo_waiting(&self, pv: &str, wait_secs: &str) -> Result<CaInfo, ToolError> {
-        let out = self.run("cainfo", &["-w".into(), wait_secs.into(), pv.to_string()])?;
+        let out = self.run_cainfo(&["-w".into(), wait_secs.into(), pv.to_string()])?;
         parse_cainfo(&out).ok_or_else(|| self.err("cainfo", format!("unparseable cainfo: {out:?}")))
     }
 }

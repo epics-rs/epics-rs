@@ -1836,6 +1836,142 @@ recordtype(ai) {
             "the .dbd forbids writing sel.VAL, so there is nothing to stimulate"
         );
     }
+
+    /// Stand-in C CA tools in their own directory. `caget` prints what the real
+    /// one prints for a double read (`-t` terse, or the `-d DBR_STRING` block)
+    /// and then runs `caget_stderr`; `cainfo` describes a connected double;
+    /// `caput` completes.
+    #[cfg(unix)]
+    fn fake_ca_tools(caget_stderr: &str) -> Workdir {
+        use std::os::unix::fs::PermissionsExt;
+        let caget = format!(
+            r#"#!/bin/sh
+d=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -d) d=1; shift 2 ;;
+    -w|-#) shift 2 ;;
+    -*) shift ;;
+    *) if [ -n "$d" ]; then
+         printf '%s\n    Native data type: DBF_DOUBLE\n    Request type:     DBR_STRING\n    Element count:    1\n    Value:            0\n' "$1"
+       else
+         echo 0
+       fi
+       shift ;;
+  esac
+done
+{caget_stderr}
+exit 0
+"#
+        );
+        let cainfo = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w) shift 2 ;;
+    *) printf '%s\n    State:            connected\n    Host:             127.0.0.1:5064\n    Access:           read, write\n    Native data type: DBF_DOUBLE\n    Request type:     DBR_DOUBLE\n    Element count:    1\n' "$1"
+       shift ;;
+  esac
+done
+"#;
+        let dir = workdir(None).expect("workdir");
+        for (name, body) in [
+            ("caget", caget.as_str()),
+            ("cainfo", cainfo),
+            ("caput", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).expect("write fake tool");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        dir
+    }
+
+    /// `caget` exits 0 after a `ca_pend_io` timeout and prints the zero-filled
+    /// buffer as the value; only stderr says the read never happened. Every
+    /// caget lane of the read and array phases must then hold no value and the
+    /// case must score ERROR, while the same output without the stderr line
+    /// stays a reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_caget_that_timed_out_with_exit_0_scores_error_not_a_value() {
+        let clean = fake_ca_tools("");
+        let timed_out =
+            fake_ca_tools("echo 'Read operation timed out: some PV data was not read.' >&2");
+        let tools = |dir: &Workdir, side: Side| {
+            let c = CTools {
+                bin: dir.path().to_path_buf(),
+                ioc_bin: PathBuf::new(),
+            };
+            CaTools::new(&c, 0, side)
+        };
+        let c = tools(&clean, Side::C);
+        let pvs = vec!["ORACLE:T.VAL".to_string()];
+        let plan = vec![ArrayCase {
+            prime: Vec::new(),
+            values: vec!["0".to_string()],
+            class: "array-single-element",
+        }];
+        let rec_of = |_: usize| "ORACLE:T".to_string();
+        let case = |phase: CasePhase, class: Option<&'static str>| CaseRef {
+            record_type: "ai",
+            phase,
+            field: "VAL",
+            dbf: DbfType::Double,
+            class,
+        };
+        let read = |r: &CaTools| {
+            let obs = read_observations(r, &pvs).remove(0);
+            let verdict = adjudicate(
+                case(CasePhase::Read, None),
+                repro(),
+                &read_observations(&c, &pvs)[0],
+                &obs,
+                &mut shipped(),
+            );
+            (obs, verdict)
+        };
+        let array = |r: &CaTools| {
+            let obs = drive_array(r, &plan, &rec_of, None).remove(0);
+            let verdict = adjudicate(
+                case(CasePhase::Array, Some("array-single-element")),
+                repro(),
+                &drive_array(&c, &plan, &rec_of, None)[0],
+                &obs,
+                &mut shipped(),
+            );
+            (obs, verdict)
+        };
+
+        let r = tools(&clean, Side::Rust);
+        let (obs, verdict) = read(&r);
+        assert_eq!(verdict.verdict, Verdict::Agreed, "{:?}", verdict.errors);
+        assert_eq!(obs.value_string.as_deref(), Some("0"));
+        assert_eq!(array(&r).1.verdict, Verdict::Agreed);
+
+        let r = tools(&timed_out, Side::Rust);
+        let (obs, verdict) = read(&r);
+        assert_eq!(
+            (obs.value_string, obs.value_numeric, obs.value_dbr_string),
+            (None, None, None),
+            "a timed-out read is not a value"
+        );
+        assert_eq!(verdict.verdict, Verdict::Errored);
+        let (obs, verdict) = array(&r);
+        assert_eq!(
+            (obs.value_string, obs.value_dbr_string),
+            (None, None),
+            "a timed-out array read is not a value"
+        );
+        assert_eq!(verdict.verdict, Verdict::Errored);
+        assert!(
+            verdict
+                .errors
+                .iter()
+                .all(|e| e.tool == "caget" && e.message.contains("Read operation timed out")),
+            "{:?}",
+            verdict.errors
+        );
+    }
 }
 
 #[cfg(test)]

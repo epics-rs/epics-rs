@@ -379,7 +379,10 @@ async fn p2_auto_reconnect_after_server_restart() {
     // port loses on every attempt and still fails here.
     let mut lost = Vec::new();
     for _ in 0..named_port::ATTEMPTS {
-        let held = (named_port::HeldPort::tcp(), named_port::HeldPort::udp());
+        let held = (
+            named_port::HeldPort::tcp_for_wildcard(),
+            named_port::HeldPort::udp(),
+        );
         if reconnects_across_a_restart(&source, &held).await.is_some() {
             return;
         }

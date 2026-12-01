@@ -1,5 +1,6 @@
-//! The `tests/*.rs` of `motor-rs` that need no process of their own, built as
-//! one binary: test `t` of the former binary `X` is `X::t` here, and
+//! The `tests/*.rs` of `motor-rs`, built as one binary; a test that reads
+//! state the process has one of reruns itself in a process of its own. Test
+//! `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran. Helpers several
 //! modules share are declared once below.
 

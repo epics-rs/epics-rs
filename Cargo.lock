@@ -2447,6 +2447,7 @@ dependencies = [
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "own-process",
  "parking_lot",
  "record-seam-gate",
  "tempfile",

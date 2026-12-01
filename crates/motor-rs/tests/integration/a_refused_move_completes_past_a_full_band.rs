@@ -114,6 +114,10 @@ impl AsynMotor for Parked {
 /// move's callback has run: until then the record waits for that move.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_refused_on_a_full_band_still_ends() {
+    // The callback bands are the process's, as C's callback.c statics are.
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     // `callbackSetQueueSize` and `callbackParallelThreads` before `callbackInit`.
     set_queue_size(1);
     set_parallel_threads(1, Some(CallbackPriority::Low));

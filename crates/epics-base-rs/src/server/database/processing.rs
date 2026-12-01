@@ -1691,7 +1691,7 @@ impl AsyncDbHandle {
                 self.ca_client(),
             ))
         });
-        Some(links.clone())
+        links.clone().downcast().ok()
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread

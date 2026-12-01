@@ -414,9 +414,7 @@ pub(crate) struct LinkPutQueue {
     state: std::sync::atomic::AtomicU8,
     /// The `dbCaLink` thread, joined by [`Self::shutdown`].
     owner: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Woken CP workers in wake order: `workList`'s links with a
-    /// `CA_DBPROCESS` (`dbCa.c:130-159`).
-    cp_ready: parking_lot::Mutex<VecDeque<Arc<CpSlot>>>,
+    cp_ready: Arc<CpReady>,
     /// The reactor the network half of this queue needs, captured where one is
     /// known to exist — construction time, which for an IOC is inside
     /// `IocApplication::run` and for a test is inside its `#[tokio::test]`.
@@ -437,13 +435,17 @@ pub(crate) struct LinkPutQueue {
 
 impl Default for LinkPutQueue {
     fn default() -> Self {
+        let work = Arc::new(tokio::sync::Notify::new());
         Self {
             inner: parking_lot::Mutex::new(QueueInner::default()),
-            work: Arc::new(tokio::sync::Notify::new()),
+            cp_ready: Arc::new(CpReady {
+                slots: parking_lot::Mutex::new(VecDeque::new()),
+                work: work.clone(),
+            }),
+            work,
             idle: tokio::sync::Notify::new(),
             state: std::sync::atomic::AtomicU8::new(owner_state::INIT),
             owner: parking_lot::Mutex::new(None),
-            cp_ready: parking_lot::Mutex::new(VecDeque::new()),
             reactor: crate::runtime::task::BlockingBridge::try_capture(),
         }
     }
@@ -939,14 +941,14 @@ impl LinkPutQueue {
             worker: parking_lot::Mutex::new(Some(Box::pin(worker))),
             queued: std::sync::atomic::AtomicBool::new(false),
             dropped: std::sync::atomic::AtomicBool::new(false),
-            queue: Arc::downgrade(self),
+            ready: Arc::downgrade(&self.cp_ready),
         });
         std::task::Wake::wake_by_ref(&slot);
         CpWorker(slot)
     }
 
     fn take_ready_cp(&self) -> Option<Arc<CpSlot>> {
-        self.cp_ready.lock().pop_front()
+        self.cp_ready.slots.lock().pop_front()
     }
 
     /// C `dbCaShutdown` (`dbCa.c:311-320`): tell the owner to exit once it
@@ -1132,6 +1134,13 @@ async fn owner_loop(
 
 type CpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// Woken CP workers in wake order: `workList`'s links with a
+/// `CA_DBPROCESS` (`dbCa.c:130-159`), and the owner's wake signal.
+struct CpReady {
+    slots: parking_lot::Mutex<VecDeque<Arc<CpSlot>>>,
+    work: Arc<tokio::sync::Notify>,
+}
+
 /// One link's CP worker. Only the owner polls it, so it never runs on the
 /// thread that woke it.
 struct CpSlot {
@@ -1140,7 +1149,9 @@ struct CpSlot {
     /// In `cp_ready`: `addAction`'s `link_action != 0` (`dbCa.c:135`).
     queued: std::sync::atomic::AtomicBool,
     dropped: std::sync::atomic::AtomicBool,
-    queue: Weak<LinkPutQueue>,
+    /// Not the queue: its link map holds database channels, and a slot's
+    /// `Send` proof through them overflows the recursion limit downstream.
+    ready: Weak<CpReady>,
 }
 
 impl CpSlot {
@@ -1174,9 +1185,9 @@ impl std::task::Wake for CpSlot {
         if self.queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        if let Some(queue) = self.queue.upgrade() {
-            queue.cp_ready.lock().push_back(self.clone());
-            queue.work.notify_one();
+        if let Some(ready) = self.ready.upgrade() {
+            ready.slots.lock().push_back(self.clone());
+            ready.work.notify_one();
         }
     }
 }

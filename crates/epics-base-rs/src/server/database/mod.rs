@@ -1016,7 +1016,9 @@ struct PvDatabaseInner {
     /// (`dbCa.c:1093-1260`). See [`link_put_queue`].
     link_puts: Arc<link_put_queue::LinkPutQueue>,
     /// `recDynInp` and `recDynOut`, made by the first `recDynLink` add.
-    rec_dyn_links: std::sync::OnceLock<Arc<crate::server::rec_dyn_link::RecDynLinks>>,
+    /// Opaque so `PvDatabase: Send` is not proved through its link channels,
+    /// which overflows the recursion limit downstream.
+    rec_dyn_links: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// True once the ScanScheduler has been started for this DB.
     /// Prevents duplicate scan tasks when multiple protocol servers (CA + PVA)
     /// both try to start scanning on the same DB.

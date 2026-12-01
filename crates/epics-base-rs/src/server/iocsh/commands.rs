@@ -14366,19 +14366,14 @@ record(mbboDirect, "MBD0") {{ }}
         assert_eq!(measured, ABSENT_DATABASE_COMMANDS);
     }
 
-    /// The knob is a process global, so a case that sets it takes this
-    /// lock for its whole body and puts it back.
-    fn once_only_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// `var dbRecordsOnceOnly 1` must reach the loader, not just echo: the
     /// name has to be in the variable table AND the value has to be what
     /// the install loop reads.
     #[test]
     fn the_once_only_var_is_registered_and_reaches_the_loader() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         // The table `var` lists and completes from is filled by
         // `register_builtins`, which `run_cmd` runs; read the knob back
@@ -14404,7 +14399,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// carries the two-line diagnostic asserted here.
     #[test]
     fn once_only_refuses_a_second_declaration_and_drops_its_body() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "1"]);
         let err = load_records(
@@ -14429,7 +14426,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// point of the knob having two settings.
     #[test]
     fn the_default_merges_the_second_declaration() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(
@@ -14447,7 +14446,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// sees it — a modify block still modifies with the knob set.
     #[test]
     fn once_only_does_not_reach_a_star_modify_block() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(&ctx, r#"record(ai, "D:ONE") { field(DESC, "first") }"#).expect("load");
@@ -14465,7 +14466,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// and its name-free check saw the first one.
     #[test]
     fn a_repeat_alias_is_silent_by_default_and_an_error_once_only() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(
@@ -14492,7 +14495,9 @@ record(mbboDirect, "MBD0") {{ }}
     /// stays an error at both settings (`dbLexRoutines.c:1461-1471`).
     #[test]
     fn an_alias_naming_a_different_record_is_still_rejected() {
-        let _g = once_only_guard();
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let (_db, ctx) = make_ctx();
         run_cmd(&ctx, "var", &["dbRecordsOnceOnly", "0"]);
         load_records(

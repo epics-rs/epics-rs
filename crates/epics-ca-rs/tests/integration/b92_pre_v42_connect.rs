@@ -12,7 +12,6 @@ use std::time::Duration;
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
-use serial_test::serial;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -53,29 +52,20 @@ async fn answer_searches(udp: UdpSocket, minor: u16, data_type: u16, count: u16,
 /// Point the next client's searches at `search` and its server port at
 /// `server`.
 fn point_client_at(search: u16, server: u16) {
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", server.to_string());
-    }
-}
-
-fn clear_client_env() {
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", server.to_string());
     }
 }
 
 /// A minor-1 reply naming a one-element DOUBLE connects its channel on the
 /// claim, from a server that never answers it.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_minor_1_channel_connects_on_its_claim() {
+    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+        return;
+    }
     let udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind UDP");
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind TCP");
     let search = udp.local_addr().unwrap().port();
@@ -95,7 +85,6 @@ async fn a_minor_1_channel_connects_on_its_claim() {
     let ch = client.create_channel("LEGACY:V41");
     let connected = ch.wait_connected(Duration::from_secs(5)).await;
     let info = ch.info().await;
-    clear_client_env();
     assert!(
         connected.is_ok(),
         "the minor-1 channel did not connect on its claim"

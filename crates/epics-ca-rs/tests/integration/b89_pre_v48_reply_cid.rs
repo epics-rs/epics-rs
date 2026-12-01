@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CaHeader};
-use serial_test::serial;
 use tokio::net::{TcpListener, UdpSocket};
 
 /// Answer every SEARCH that reaches `udp` as a server of `minor` would, with
@@ -49,29 +48,20 @@ async fn answer_searches(udp: UdpSocket, minor: u16, data_type: u16, count: u16,
 /// Point the next client's searches at `search` and its server port at
 /// `server`.
 fn point_client_at(search: u16, server: u16) {
-    // SAFETY: `#[serial(epics_env)]` keeps every env-touching test apart, and
-    // `CaClient::new` snapshots its configuration.
+    // SAFETY: the process reads its environment only through `std::env`.
     unsafe {
-        std::env::set_var("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
-        std::env::set_var("EPICS_CA_AUTO_ADDR_LIST", "NO");
-        std::env::set_var("EPICS_CA_SERVER_PORT", server.to_string());
-    }
-}
-
-fn clear_client_env() {
-    // SAFETY: `#[serial(epics_env)]`.
-    unsafe {
-        std::env::remove_var("EPICS_CA_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_AUTO_ADDR_LIST");
-        std::env::remove_var("EPICS_CA_SERVER_PORT");
+        own_process::set_in_own_process("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{search}"));
+        own_process::set_in_own_process("EPICS_CA_SERVER_PORT", server.to_string());
     }
 }
 
 /// A minor-7 reply whose `m_cid` holds 127.0.0.2 is dialled at its source,
 /// 127.0.0.1, where the server listens.
 #[tokio::test(flavor = "multi_thread")]
-#[serial(epics_env)]
 async fn a_minor_7_search_reply_is_dialled_at_its_source() {
+    if own_process::rerun_with_env(&[("EPICS_CA_AUTO_ADDR_LIST", "NO")]) {
+        return;
+    }
     let udp = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind UDP");
     let tcp = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind TCP");
     let search = udp.local_addr().unwrap().port();
@@ -83,7 +73,6 @@ async fn a_minor_7_search_reply_is_dialled_at_its_source() {
     let client = CaClient::new().await.expect("CA client");
     let _ch = client.create_channel("LEGACY:V47");
     let dialled = tokio::time::timeout(Duration::from_secs(5), tcp.accept()).await;
-    clear_client_env();
     assert!(
         dialled.is_ok(),
         "the minor-7 reply's m_cid was dialled as the server address"

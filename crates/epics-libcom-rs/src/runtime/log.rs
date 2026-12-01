@@ -2862,6 +2862,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_staged_stderr_line_is_one_write() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -2876,14 +2879,9 @@ mod tests {
         };
         let n = 512;
         let text = "x".repeat(n);
-        // SAFETY: fd 2 is swapped for the one `write!` and put back before
-        // anything can panic.
-        let wrote = unsafe {
-            let saved = OwnedFd::from_raw_fd(libc::dup(2));
-            libc::dup2(tx.as_raw_fd(), 2);
-            let wrote = writeln!(StagedStderr, "t: {text} n={n}");
-            libc::dup2(saved.as_raw_fd(), 2);
-            wrote
+        let wrote = {
+            let _fd2 = own_process::FdRedirect::new(2, &tx);
+            writeln!(StagedStderr, "t: {text} n={n}")
         };
         wrote.unwrap();
 

@@ -71,37 +71,30 @@ fn post_and_flush() {
 
 #[test]
 fn the_console_keeps_escapes_only_for_a_terminal_that_names_itself() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     errlog_init(0);
 
     // The default console, stderr, piped.
     let (mut reader, writer) = std::io::pipe().unwrap();
-    // SAFETY: fd 2 is pointed at the pipe and put back before anything can
-    // panic; nextest runs this test in its own process.
-    let saved = unsafe {
-        let saved = libc::dup(2);
-        libc::dup2(writer.as_raw_fd(), 2);
-        saved
-    };
+    let fd2 = own_process::FdRedirect::new(2, &writer);
     drop(writer);
     post_and_flush();
-    // SAFETY: restores the descriptor replaced above.
-    unsafe {
-        libc::dup2(saved, 2);
-        libc::close(saved);
-    }
+    drop(fd2);
     let mut piped = Vec::new();
     reader.read_to_end(&mut piped).unwrap();
     assert_eq!(piped, STRIPPED, "stderr a pipe");
 
     // SAFETY: this test is the only thread reading the environment here.
-    unsafe { std::env::set_var("TERM", "xterm") };
+    unsafe { own_process::set_in_own_process("TERM", "xterm") };
     let (master, slave) = raw_pty();
     errlog_set_console(slave);
     post_and_flush();
     assert_eq!(drain(&master), POSTED.as_bytes(), "a pty, TERM=xterm");
 
     // SAFETY: as above.
-    unsafe { std::env::set_var("TERM", "") };
+    unsafe { own_process::set_in_own_process("TERM", "") };
     let (master, slave) = raw_pty();
     errlog_set_console(slave);
     post_and_flush();

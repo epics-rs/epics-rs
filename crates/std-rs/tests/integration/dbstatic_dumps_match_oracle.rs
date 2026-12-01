@@ -15,7 +15,13 @@ use common::masked;
 // --all-features --test integration dbstatic_dumps_match_oracle::`). The
 // runtime only feeds `BlockingBridge::capture` for the shell; no CA server is
 // built.
-fn shell() -> IocShell {
+/// A shell on this process's `pdbbase`, which holds what every test of the
+/// process registered: `None` in the parent, whose test returns, and the
+/// shell in the process of its own the test runs again in.
+fn shell() -> Option<IocShell> {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return None;
+    }
     std_rs::register_std_dbd();
     // devTimeOfDay.dbd's ai/stringin lines arrive when its supports are
     // registered.
@@ -30,7 +36,7 @@ fn shell() -> IocShell {
         epics_base_rs::runtime::task::BlockingBridge::capture()
     };
     std::mem::forget(rt);
-    IocShell::new(Arc::new(PvDatabase::new()), bridge)
+    Some(IocShell::new(Arc::new(PvDatabase::new()), bridge))
 }
 
 fn run(shell: &IocShell, line: &str) -> String {
@@ -53,7 +59,9 @@ fn c_device_block(record_type: &str) -> String {
 
 #[test]
 fn std_device_rows_print_c_s_devsup_blocks_dbstaticlib_c_3444() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     for record_type in ["ai", "stringin", "epid"] {
         assert_eq!(
             masked(&run(&shell, &format!("dbDumpDevice pdbbase {record_type}"))),
@@ -66,7 +74,9 @@ fn std_device_rows_print_c_s_devsup_blocks_dbstaticlib_c_3444() {
 /// oracleIoc's block, since oracleStdIoc does not load the asyn record.
 #[test]
 fn the_asyn_record_device_prints_c_s_devsup_block_dbstaticlib_c_3444() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     assert_eq!(
         masked(&run(&shell, "dbDumpDevice pdbbase asyn")),
         "recordtype(asyn)
@@ -109,7 +119,9 @@ fn without_struct_layout(c: &str) -> String {
 
 #[test]
 fn a_std_record_type_dumps_its_field_table_dbstaticlib_c_3304() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     assert_eq!(
         run(&shell, "dbDumpRecordType pdbbase epid"),
         without_struct_layout(include_str!("../oracle/dbDumpRecordType_epid.txt"))
@@ -138,7 +150,9 @@ fn without_undeclared_lines(c: &str) -> String {
 
 #[test]
 fn a_std_record_type_dumps_its_fields_dbstaticlib_c_3346() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     for (field, c) in [
         ("KP", include_str!("../oracle/dbDumpField_epid_KP.txt")),
         ("INP", include_str!("../oracle/dbDumpField_epid_INP.txt")),
@@ -153,7 +167,9 @@ fn a_std_record_type_dumps_its_fields_dbstaticlib_c_3346() {
 
 #[test]
 fn std_menus_join_the_menu_dump_in_c_order_dbstaticlib_c_3295() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     assert_eq!(
         run(&shell, "dbDumpMenu pdbbase epidFeedbackMode"),
         "menu(epidFeedbackMode) {
@@ -177,7 +193,9 @@ fn std_menus_join_the_menu_dump_in_c_order_dbstaticlib_c_3295() {
 
 #[test]
 fn a_record_type_without_devices_prints_its_header_dbstaticlib_c_3452() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     // `printf("recordtype(%s)\n")` precedes the devList walk in C.
     for record_type in ["throttle", "timestamp", "calc", "fanout", "seq"] {
         assert_eq!(
@@ -211,7 +229,9 @@ fn of_c_types(rs: &str, c: &str, head: &str) -> String {
 
 #[test]
 fn the_whole_device_dump_walks_types_in_c_order_dbstaticlib_c_3444() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     let c = include_str!("../oracle/dbDumpDevice.txt");
     let rs = run(&shell, "dbDumpDevice pdbbase");
     assert_eq!(masked(&of_c_types(&rs, c, "recordtype(")), masked(c));
@@ -219,7 +239,9 @@ fn the_whole_device_dump_walks_types_in_c_order_dbstaticlib_c_3444() {
 
 #[test]
 fn the_whole_record_type_dump_walks_types_in_c_order_dbstaticlib_c_3304() {
-    let shell = shell();
+    let Some(shell) = shell() else {
+        return;
+    };
     let c = without_struct_layout(include_str!("../oracle/dbDumpRecordType.txt"));
     let rs = run(&shell, "dbDumpRecordType pdbbase");
     assert_eq!(of_c_types(&rs, &c, "name("), c);

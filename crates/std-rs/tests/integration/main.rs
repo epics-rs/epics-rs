@@ -1,7 +1,8 @@
-//! The `tests/*.rs` of `std-rs` that need no process of their own, built as one
-//! binary: test `t` of the former binary `X` is `X::t` here, and
-//! `binary(integration) & test(/^X::/)` selects what `X` ran. Helpers several
-//! modules share are declared once below.
+//! The `tests/*.rs` of `std-rs`, built as one binary: test `t` of the former
+//! binary `X` is `X::t` here, and `binary(integration) & test(/^X::/)` selects
+//! what `X` ran. A test of what a process holds once runs in a process of its
+//! own through `own_process::rerun_with_env`. Helpers several modules share
+//! are declared once below.
 
 mod common;
 

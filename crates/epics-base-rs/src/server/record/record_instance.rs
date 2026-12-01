@@ -12785,6 +12785,9 @@ mod device_menu_marking_tests {
     /// the menu was known.
     #[test]
     fn a_registered_device_menu_merges_after_the_base_declared_choices() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         // The list asyn's generated `dbd_generated::DEVICE_MENU_MBBO` carries.
         static ASYN_MBBO: &[crate::server::record::DevSup] =
             &[test_row("asynInt32"), test_row("asynUInt32Digital")];
@@ -12823,6 +12826,9 @@ mod device_menu_marking_tests {
     /// process.
     #[test]
     fn calc_stays_none_after_asyn_menus_are_registered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static ASYN_MBBO: &[crate::server::record::DevSup] =
             &[test_row("asynInt32"), test_row("asynUInt32Digital")];
         super::super::register_device_menu("mbbo", ASYN_MBBO);

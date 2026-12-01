@@ -56,6 +56,9 @@ record(aai, "WR") { field(DTYP, "Raw Soft Channel") field(INP, "A") field(NELM, 
 
 #[epics_macros_rs::epics_test]
 async fn the_row_decides_whether_a_soft_spelling_is_served_by_an_object() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     register_device_row("aai", &PLAIN_ROW);
     let (db, _) = IocBuilder::new()
         .register_device_support("waveform", &OBJECT_ROW, || Box::new(Probe))

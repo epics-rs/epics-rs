@@ -11242,6 +11242,9 @@ BO_REC
     /// leaving the soft helpers bound to a hardware DTYP.
     #[test]
     fn db_load_records_dtyp_macro_leaves_literal_dtyp_alone() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use std::io::Write;
         static ROW: crate::server::record::DevSup = crate::server::record::DevSup {
             name: "devScalerRs",
@@ -11437,6 +11440,9 @@ record(bo, "$(P)_calc_ctrl") {{
     /// scaler974-ioc's `dbpf scaler1.DTYP "Asyn Scaler"`.
     #[test]
     fn test_dbpf_dtyp_accepts_contributed_device_support_name() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         use crate::server::record::register_device_menu;
         // A record-type name + DTYP name no other test touches (the registry is
         // process-global and append-only).

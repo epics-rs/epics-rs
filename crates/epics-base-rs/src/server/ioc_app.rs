@@ -4742,6 +4742,9 @@ mod tests {
     /// `info()` tag the driver depends on (e.g. asyn `asyn:READBACK`).
     #[epics_macros_rs::epics_test]
     async fn wire_device_support_forwards_info_tags_to_driver() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static ROW: crate::server::record::DevSup = crate::server::record::DevSup {
             name: "devTest",
             choice: "TestRecording",
@@ -4837,6 +4840,9 @@ mod tests {
     /// stable across runs of the same binary.
     #[epics_macros_rs::epics_test]
     async fn wire_device_support_binds_in_database_load_order() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         static ROW: crate::server::record::DevSup = crate::server::record::DevSup {
             name: "devTest",
             choice: "SeqDev",

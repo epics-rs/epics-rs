@@ -75,6 +75,9 @@ fn f64_of(db: &PvDatabase, pv: &str) -> f64 {
 /// `ai`, the type the whole family was measured on.
 #[epics_macros_rs::epics_test]
 async fn an_ai_with_no_dset_seeds_no_tracker() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(ai, \"T:A\") { field(DTYP,\"asynInt32\") field(VAL,\"1.5\") }\n").await;
 
     assert_eq!(f64_of(&db, "T:A.VAL"), 1.5, "the `.db` field still loaded");
@@ -94,6 +97,9 @@ async fn an_ai_with_no_dset_seeds_no_tracker() {
 /// Soft Channel.
 #[epics_macros_rs::epics_test]
 async fn an_ai_with_a_dset_reaching_the_tail_seeds_its_trackers() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db =
         ioc("record(ai, \"T:S\") { field(DTYP,\"Soft Timestamp\") field(VAL,\"1.5\") }\n").await;
 
@@ -110,6 +116,9 @@ async fn an_ai_with_a_dset_reaching_the_tail_seeds_its_trackers() {
 /// with `oval = pval = val` at `:155-157`, all below the same return.
 #[epics_macros_rs::epics_test]
 async fn an_ao_with_no_dset_is_not_marked_initialised() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc("record(ao, \"T:O\") { field(DTYP,\"asynInt32\") field(VAL,\"1.5\") }\n").await;
 
     assert_eq!(
@@ -130,6 +139,9 @@ async fn an_ao_with_no_dset_is_not_marked_initialised() {
 /// any DTYP at all — the gate is the refusal table, not "has a device".
 #[epics_macros_rs::epics_test]
 async fn a_record_type_with_no_dset_test_still_runs_its_passes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let db = ioc(
         "record(calc, \"T:C\") { field(DTYP,\"asynInt32\") field(CALC,\"1\") field(INPA,\"3\") }\n",
     )

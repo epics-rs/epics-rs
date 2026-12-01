@@ -30,6 +30,7 @@ use epics_base_rs::server::records::ai::AiRecord;
 use epics_ca_rs::EpicsValue;
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
+use fact_budget::FACT_BUDGET;
 
 const PV: &str = "ADATTR:Temp";
 #[cfg(tokio_backend)]
@@ -132,7 +133,7 @@ async fn an_epics_pv_attribute_is_fed_from_another_ioc() {
     load_attributes(&mut drv, &xml).expect("a fed EPICS_PV attribute loads clean");
     assert_eq!(status(&drv), ATTR_STATUS_OK);
 
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         match attribute_value(&drv, "Temp") {
             NDAttrValue::Float64(v) => {
@@ -197,7 +198,7 @@ async fn an_epics_pv_attribute_is_fed_from_its_own_ioc() {
 }
 
 async fn temp_reaches(drv: &NDArrayDriverBase, want: f64) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     loop {
         let got = attribute_value(drv, "Temp");
         if got == NDAttrValue::Float64(want) {

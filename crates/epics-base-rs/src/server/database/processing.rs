@@ -2717,7 +2717,7 @@ impl PvDatabase {
         }
         // C `dbGetLink` on failure: `recGblSetSevrMsg(LINK_ALARM)` — for the
         // types whose fetch IS `dbGetLink`, and not for `S_db_noLSET`
-        // (`dbLink.c:335-336`).
+        // (`dbLink.c:334-337`).
         if read_failed && plan.multi_input_is_db_get_link {
             self.get_link_failed(common, link.parsed, link.link_field);
         }
@@ -5522,7 +5522,7 @@ impl PvDatabase {
             visited.claim(&rec);
             // Through the put owner: C `dbPutLinkAsync` raises the source's
             // LINK_ALARM/INVALID on a failed put exactly as the synchronous
-            // `dbPutLink` does (dbLink.c:469-471). The put runs under the
+            // `dbPutLink` does (dbLink.c:467-469). The put runs under the
             // source's set, as C's `processCallback` holds `dbScanLock`.
             // `processCallback` reads no status: sseq's `asyncFinish` returns 0.
             let _ = self.with_frame(&rec, |frame| {
@@ -5860,7 +5860,7 @@ impl PvDatabase {
         )
     }
 
-    /// C `dbGetTimeStampTag` (`dbLink.c:420-432`) — the single owner of "read
+    /// C `dbGetTimeStampTag` (`dbLink.c:418-430`) — the single owner of "read
     /// a link's source timestamp", dispatched to the target's lset.
     /// `dbDbGetTimeStampTag` (`dbDbLink.c`) copies the source record's `time`
     /// and `utag`; the CA lset answers from its cached monitor and the CA wire
@@ -5869,7 +5869,7 @@ impl PvDatabase {
     /// The tag is always returned; C's callers differ only in whether they ask
     /// for it. `recGbl.c:317` passes `&prec->utag`, while every `std/dev` soft
     /// input dset reaches this through the `dbGetTimeStamp` macro
-    /// (`dbLink.c:415-418`), which passes NULL — so those callers DROP the tag,
+    /// (`dbLink.c:413-416`), which passes NULL — so those callers DROP the tag,
     /// and this port drops it at the same call sites C does.
     ///
     /// `None` is C's non-zero return (`S_db_noLSET`, or an unresolvable
@@ -6730,7 +6730,7 @@ impl PvDatabase {
         // read the value reads the source's timestamp, under the source's lock
         // and gated on the read having succeeded — `if (!status && pvt->ptime)
         // dbGetTimeStamp(pinp, pvt->ptime)`. The tag half is dropped because
-        // `dbGetTimeStamp` passes NULL for it (`dbLink.c:415-418`); a `lnkCalc`
+        // `dbGetTimeStamp` passes NULL for it (`dbLink.c:413-416`); a `lnkCalc`
         // INP has already copied its own tag in the read.
         let inp_source_time = if let Some(inp_parsed) = inp.as_ref()
             && is_soft
@@ -7831,7 +7831,7 @@ impl PvDatabase {
                 {
                     // A soft-channel `read_xxx` is a plain `dbGetLink` on INP
                     // (`devAiSoft.c::read_ai` -> `dbGetLink(&prec->inp, ...)`), so a
-                    // failed read runs `setLinkAlarm` (dbLink.c:322) —
+                    // failed read runs `setLinkAlarm` (dbLink.c:320) —
                     // `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM, "field INP")`.
                     // Route it through the `setLinkAlarm` owner so it carries C's
                     // message: raising the severity without the AMSG text left the
@@ -8805,7 +8805,7 @@ impl PvDatabase {
                 // aoRecord.c:197) and at dfanout's push (`dfanoutRecord.c:128`).
                 // An output path that re-reads `nsev` after the writes have begun
                 // reads an alarm the writes THEMSELVES raised (a failed put's
-                // LINK_ALARM/INVALID, dbLink.c:444-446) and acts on a decision C
+                // LINK_ALARM/INVALID, dbLink.c:442-444) and acts on a decision C
                 // never made — e.g. overwriting VAL with IVOV on a cycle whose only
                 // INVALID came from the failed push.
                 //
@@ -9207,7 +9207,7 @@ impl PvDatabase {
                 // and `monitor()` is where `recGblResetAlarms` commits the cycle's
                 // alarm (aoRecord.c:196-232 → aoRecord.c `monitor`). A failed
                 // `dbPutLink` raises LINK_ALARM/INVALID from INSIDE the put
-                // (`setLinkAlarm`, dbLink.c:434-448) — so the write alarm must land
+                // (`setLinkAlarm`, dbLink.c:432-446) — so the write alarm must land
                 // in THIS cycle's committed SEVR and this cycle's monitor posts,
                 // not the next one. Every link-carried output of the cycle
                 // therefore runs here, before the commit below:
@@ -10042,7 +10042,7 @@ impl PvDatabase {
     /// Fire a non-DB (external) forward link — an FLNK or a
     /// fanout `LNKn`.
     ///
-    /// C `recGblFwdLink` → `dbScanFwdLink` (`dbLink.c:475-480`) dispatches
+    /// C `recGblFwdLink` → `dbScanFwdLink` (`dbLink.c:473-478`) dispatches
     /// every FLNK uniformly through `plink->lset->scanForward`: a DB lset
     /// runs `scanOnce(target)` — handled directly by the local FLNK §5
     /// path — while the pvalink/calink lset runs `pvaScanForward`, a
@@ -10113,7 +10113,7 @@ impl PvDatabase {
     /// read C calls successful. The multi-input fetch loop, reading the same
     /// links on the same records, always used C's rule.
     ///
-    /// On the `false` side C `dbGetLink` (`dbLink.c:316-323`) runs
+    /// On the `false` side C `dbGetLink` (`dbLink.c:316-321`) runs
     /// `setLinkAlarm(plink)`, i.e. `recGblSetSevrMsg(precord, LINK_ALARM,
     /// INVALID_ALARM, "%s", dbLinkFieldName(plink))` — so the failure raises
     /// LINK/INVALID carrying the link's field name as the AMSG, right here, as
@@ -10158,7 +10158,7 @@ impl PvDatabase {
         // A value the target field REJECTS is a failed read, not a
         // silent no-op: C `dbGetLink`'s conversion failure comes back as
         // a non-zero status and takes the `setLinkAlarm` path
-        // (`dbLink.c:316-323`) exactly like a dead target. Discarding it
+        // (`dbLink.c:316-321`) exactly like a dead target. Discarding it
         // left the target field holding its previous value with no
         // alarm to say so.
         let stored = instance
@@ -10403,7 +10403,7 @@ impl PvDatabase {
         // `TRIG`/`OUTL`); that field may resolve to a CA/PVA
         // link, which C `dbPutLink` routes through the link
         // set's `putValue` identically to a DB link
-        // (dbLink.c:434-448). The field is a `DBF_OUTLINK`, so its
+        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its
         // slot carries the OUT modifier mask
         // (`dbStaticLib.c:2382-2387`); a removed one is
         // `S_db_noLSET` with no alarm.
@@ -10893,7 +10893,7 @@ impl PvDatabase {
                 // commits the cycle's alarm — the async-completion re-entry runs
                 // that same `process()` body. A failed `dbPutLink` raises
                 // LINK_ALARM/INVALID inside the put (`setLinkAlarm`,
-                // dbLink.c:434-448), so the commit MUST follow the writes for the
+                // dbLink.c:432-446), so the commit MUST follow the writes for the
                 // alarm to land in this cycle's SEVR and monitor posts.
 
                 // IVOA check — on the PENDING severity, which is what C's
@@ -11061,7 +11061,7 @@ impl PvDatabase {
         // written in the pre-commit output stage above — C `process()` runs
         // `writeValue` before `monitor()`, and a failed `dbPutLink` must be
         // able to raise LINK_ALARM into the alarm this cycle commits
-        // (dbLink.c:434-448). Only the fanout/seq dispatch and the FLNK tail
+        // (dbLink.c:432-446). Only the fanout/seq dispatch and the FLNK tail
         // remain here.
 
         let plan = rec.process_plan();
@@ -11264,7 +11264,7 @@ impl PvDatabase {
         }
     }
 
-    /// **C `dbTryGetLink`** (`dbLink.c:307-315`) — the bare `lset->getValue`
+    /// **C `dbTryGetLink`** (`dbLink.c:305-313`) — the bare `lset->getValue`
     /// dispatch, classified into the three outcomes C's `(status, buffer)` pair
     /// can carry (see [`crate::server::recgbl::simm::LinkFetch`]) and carrying
     /// the source-alarm tail, but WITHOUT `setLinkAlarm`.
@@ -11352,7 +11352,7 @@ impl PvDatabase {
         (fetch, render)
     }
 
-    /// **C `dbGetLink`** (`dbLink.c:324-340`) — [`Self::db_try_get_link_rendered`] plus the
+    /// **C `dbGetLink`** (`dbLink.c:323-340`) — [`Self::db_try_get_link_rendered`] plus the
     /// failure effect C attaches to it, because in C the two are ONE function:
     ///
     /// ```c
@@ -12767,7 +12767,7 @@ impl PvDatabase {
         // runs, so a body-raised alarm maximizes against it exactly as in C.
         if input_stage {
             // C `swaitRecord.c:416` reads SIOL with a plain `dbGetLink`, so a
-            // FAILED read runs `setLinkAlarm` (dbLink.c:322) inside the read —
+            // FAILED read runs `setLinkAlarm` (dbLink.c:320) inside the read —
             // LINK_ALARM/INVALID with AMSG "field SIOL", raised BEFORE the
             // SIMM_ALARM below because that is swait's order (`dbGetLink` at
             // `swaitRecord.c:416`, then `recGblSetSevr(SIMM_ALARM, sims)` at
@@ -12846,7 +12846,7 @@ impl PvDatabase {
             // reads SIOL with `DBR_STRING` (`stringinRecord.c:208`), lsi via
             // `dbGetLinkLS` (`lsiRecord.c:244`).
             let fetch = self.db_get_link_in(rec, "SIOL", &siol_link, visited);
-            // The read itself raised C's `setLinkAlarm` (dbLink.c:321 ->
+            // The read itself raised C's `setLinkAlarm` (dbLink.c:319 ->
             // `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM, "field SIOL")`) on a
             // FAILED fetch. For a base record that is AFTER the SIMM_ALARM
             // above (`longinRecord.c:414` then `:416`), so with
@@ -14187,7 +14187,7 @@ mod ls_init_udf_tests {
 
 /// The actions `process()` queues that C makes inside `process()` itself —
 /// `dbPutLink` and `dbGetLink` — so they run in the cycle's link stage, before
-/// `monitor()` commits the alarm a failed one raises (`dbLink.c:316-323`).
+/// `monitor()` commits the alarm a failed one raises (`dbLink.c:316-321`).
 fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
     matches!(
         a,

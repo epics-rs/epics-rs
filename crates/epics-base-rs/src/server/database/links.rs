@@ -650,7 +650,7 @@ fn inherited(
 ///   `processTarget` carries to each target (dbDbLink.c:460-474).
 /// * `field` — the source's link FIELD name (`OUT`, `SIOL`, `OUTA`, …),
 ///   which C `setLinkAlarm` puts in the source's alarm message on a failed
-///   put (`dbLink.c:319-323`: `"field %s", dbLinkFieldName(plink)`).
+///   put (`dbLink.c:317-321`: `"field %s", dbLinkFieldName(plink)`).
 ///
 /// Bundled so the OUT-link write path threads one snapshot instead of
 /// four positional arguments. The FLNK process-trigger path keeps the
@@ -697,7 +697,7 @@ pub(crate) enum AsyncPutStatus {
     /// Nothing more to do this cycle: no value to put.
     Done,
     /// `putAsync` refused the put, alarmed; `dbPutLinkAsync` returns its
-    /// status (`dbLink.c:468-472`), which `write_ao` hands to `process()`.
+    /// status (`dbLink.c:466-470`), which `write_ao` hands to `process()`.
     Refused,
     /// `S_db_noLSET`: the write goes through `dbPutLink` as a plain one.
     NoLset,
@@ -1039,7 +1039,7 @@ fn forward_links(
 }
 
 /// `dbInitLink`'s warning for a CA forward link that will never forward
-/// (`dbLink.c:137-142`); the runtime `dbAddLink` sets the flag silently.
+/// (`dbLink.c:135-140`); the runtime `dbAddLink` sets the flag silently.
 fn warn_ca_forward_without_proc(name: &[u8], field: &str, ca: &crate::server::record::CaLink) {
     if !ca.fwd {
         let name = String::from_utf8_lossy(name);
@@ -2617,7 +2617,7 @@ impl PvDatabase {
     }
 
     /// `dbPutFieldLink`'s `dbAddLink` → `openLink` (`dbAccess.c:1208`,
-    /// `dbLink.c:194-199`) for the link a put just stored in `field`, under
+    /// `dbLink.c:192-197`) for the link a put just stored in `field`, under
     /// the put's hold, after its `special()` pass 1 and before its posts.
     pub(crate) fn open_put_link(
         &self,
@@ -2692,7 +2692,7 @@ impl PvDatabase {
     }
 
     /// C `dbRemoveLink`'s `removeLink` of an external link
-    /// (`dbLink.c:202-213`), a CA link's `dbCaRemoveLink` included
+    /// (`dbLink.c:200-211`), a CA link's `dbCaRemoveLink` included
     /// (`dbCa.c:403-417`). The link reads as removed before its lset hears
     /// of it, and the queue forgets it, so an open in flight leaves nothing
     /// behind: `dbCaTask` serves `CA_CLEAR_CHANNEL` first (`dbCa.c:1135`).
@@ -2778,7 +2778,7 @@ impl PvDatabase {
         Ok(())
     }
 
-    /// C `dbLinkOpen` (`dbLink.c:194-200`) of an init's or a put's `link`.
+    /// C `dbLinkOpen` (`dbLink.c:192-198`) of an init's or a put's `link`.
     fn open_link(
         &self,
         holder: super::LinkHolder<'_>,
@@ -2880,7 +2880,7 @@ impl PvDatabase {
         }
     }
 
-    /// C `dbGetLink`'s failure tail (`dbLink.c:335-339`): nothing for a link
+    /// C `dbGetLink`'s failure tail (`dbLink.c:333-337`): nothing for a link
     /// with no lset; otherwise the lset's own message, then `setLinkAlarm`,
     /// whose equal severity leaves that message in place (`recGbl.c:242`).
     #[cold]
@@ -3149,7 +3149,7 @@ impl PvDatabase {
     }
 
     /// C `dbGetControlLimits` / `dbGetGraphicLimits` / `dbGetAlarmLimits` /
-    /// `dbGetPrecision` / `dbGetUnits` (`dbLink.c:344-393`) — the five
+    /// `dbGetPrecision` / `dbGetUnits` (`dbLink.c:342-391`) — the five
     /// metadata slots a record fetches THROUGH one of its links.
     ///
     /// The single owner of "what does this link say about display/control/
@@ -3177,7 +3177,7 @@ impl PvDatabase {
     /// * **Constant link** — `None`, always. `dbConst_lset`
     ///   (`dbConstLink.c:234-248`) leaves all five slots `NULL`, so the
     ///   `!plset->getGraphicLimits` test in `dbGetGraphicLimits`
-    ///   (`dbLink.c:358-359`) short-circuits to `S_db_noLSET` and NOTHING is
+    ///   (`dbLink.c:356-357`) short-circuits to `S_db_noLSET` and NOTHING is
     ///   written. This is the case for the oracle's `field(INPA,"5")`
     ///   records: C's answer is *not* a propagated limit and *not* a
     ///   DBF-type-range default — the record's buffer keeps the seed it held
@@ -3189,7 +3189,7 @@ impl PvDatabase {
     ///   ([`Self::external_link_metadata`]); C installs `dbCa`/`pvalink`'s
     ///   own lset for these, not `dbDb_lset`.
     /// * **Everything else** (unset link, hardware link) — `None`. C leaves
-    ///   `plink->lset` NULL for these, so `dbLink.c:358` returns
+    ///   `plink->lset` NULL for these, so `dbLink.c:356` returns
     ///   `S_db_noLSET`.
     ///
     /// `visited` is the caller's chain state and carries C's
@@ -3839,7 +3839,7 @@ impl PvDatabase {
         src: super::field_io::PutSrc<'_>,
         out: &mut LinkWriteOut<'_>,
     ) -> DbLinkWrite {
-        // C `dbPutLinkLS` (`dbLink.c:527-538`): only a `DBF_CHAR`/`DBF_UCHAR`
+        // C `dbPutLinkLS` (`dbLink.c:525-536`): only a `DBF_CHAR`/`DBF_UCHAR`
         // field takes the characters; any other takes one `DBR_STRING`, lent
         // from the source's buffer up to its NUL.
         let ls_str = match src.long_string() {
@@ -3919,7 +3919,7 @@ impl PvDatabase {
         // C `dbDbPutValue` (`dbDbLink.c:382-383`) folds the source's PENDING
         // alarm into the destination after this put, whatever its status:
         // `psrce->nsta/nsev/namsg` read now, so an earlier link's
-        // `setLinkAlarm` (`dbLink.c:445`) in the same cycle is part of
+        // `setLinkAlarm` (`dbLink.c:443`) in the same cycle is part of
         // it. NMS (the common case) reads nothing.
         if switch != crate::server::record::MonitorSwitch::NoMaximize
             && let Some(rec) = &target
@@ -4134,7 +4134,7 @@ impl PvDatabase {
     }
 
     /// What an OUT put sends over an external link. A long string is C
-    /// `dbPutLinkLS`'s (`dbLink.c:527-538`), whose `dbGetLinkDBFtype` is the
+    /// `dbPutLinkLS`'s (`dbLink.c:525-536`), whose `dbGetLinkDBFtype` is the
     /// channel's native type, or -1 while it is down (`pcaGetCheck`,
     /// `dbCa.c:621-631`): then nothing is put and the status is 0. A
     /// `DBF_CHAR`/`DBF_UCHAR` channel takes the characters; any other one
@@ -4165,7 +4165,7 @@ impl PvDatabase {
     /// the input side dispatches a `ParsedLink::Ca`/`Pva` read through
     /// `lset.get_value`, this dispatches a record's OUT-link write
     /// through `lset.put_value`. Mirrors C `dbLink.c::dbPutLink`
-    /// (dbLink.c:434-448), which routes every link write — DB or CA —
+    /// (dbLink.c:432-446), which routes every link write — DB or CA —
     /// through `plink->lset->putValue` and raises a link alarm
     /// (`setLinkAlarm`) on failure.
     ///
@@ -4274,7 +4274,7 @@ impl PvDatabase {
             // network status — `dbCaPutLinkCallback` returns the conversion
             // status and reports wire failures only through the task
             // (`dbCa.c:1175-1179`), and `dbPutLink`'s `setLinkAlarm` gate
-            // therefore alarms on refusal to stage (`dbLink.c:434-448`).
+            // therefore alarms on refusal to stage (`dbLink.c:432-446`).
             Some(rx) => {
                 if let ExternalDone::Notify(waitset) = done {
                     let waitset = waitset.clone();
@@ -4319,7 +4319,7 @@ impl PvDatabase {
     }
 
     /// Fire a forward link whose target is an external PV, C `dbScanFwdLink`
-    /// → `plink->lset->scanForward` (`dbLink.c:475-480`). Returns the lset's
+    /// → `plink->lset->scanForward` (`dbLink.c:473-478`). Returns the lset's
     /// `Err` unchanged so the caller can raise LINK/INVALID on the owning
     /// record (pvxs `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM)`).
     ///
@@ -4640,7 +4640,7 @@ impl PvDatabase {
             // parsed the field under the OUT-link mask, whose NPP default
             // that is. An external CA or `{pva:…}` OUT link routes through
             // the link set's `putValue` (C `dbLink.c::dbPutLink`,
-            // dbLink.c:434-448).
+            // dbLink.c:432-446).
             // Device-support write-buffer switch: the resolved target's DBF
             // type / element count decides which of the record's buffers C
             // would actually put (`devsCalcoutSoft.c:66-144`,
@@ -4693,7 +4693,7 @@ impl PvDatabase {
     ///
     /// A `Constant`/`None` OUT link takes the put as a successful no-op
     /// (`dbConstPutValue`). A `Hw`/`Removed` one has no lset, so the put
-    /// fails `S_db_noLSET` without a `setLinkAlarm` (`dbLink.c:440-441`).
+    /// fails `S_db_noLSET` without a `setLinkAlarm` (`dbLink.c:438-439`).
     ///
     /// Returns C's `dbPutLink` status: a soft dset returns it from its
     /// `write_xxx`, and dfanout raises its own `LINK_ALARM`/`MAJOR` on top
@@ -4747,7 +4747,7 @@ impl PvDatabase {
             // C `lnkState_putValue` (`lnkState.c:153-203`) drives the named
             // bit; a DBR class it has no arm for is `S_db_badDbrtype`, which
             // `dbPutLink` turns into the link alarm and nothing printed
-            // (`dbLink.c:443-446`).
+            // (`dbLink.c:441-444`).
             crate::server::record::ParsedLink::State(st) => {
                 use crate::server::record::{StateLink, StatePut};
                 let owned;
@@ -4775,7 +4775,7 @@ impl PvDatabase {
             }
             // A constant link's `dbConstPutValue` answers 0
             // (`dbConstLink.c:228-232`). A hardware or removed link has no
-            // lset: `S_db_noLSET`, and no `setLinkAlarm` (`dbLink.c:440-441`).
+            // lset: `S_db_noLSET`, and no `setLinkAlarm` (`dbLink.c:438-439`).
             other => {
                 alarms = false;
                 match crate::server::recgbl::simm::has_no_lset(other) {
@@ -4790,13 +4790,13 @@ impl PvDatabase {
         status
     }
 
-    /// C `dbPutLinkAsync` (`dbLink.c:462-474`) of a `devXxxSoftCallback`
+    /// C `dbPutLinkAsync` (`dbLink.c:460-471`) of a `devXxxSoftCallback`
     /// write, under the record's guard. Only an external link has a
     /// `putAsync` — a CA or `{pva:…}` link, or a DB link whose target is not
     /// here — and it
     /// only stages the put, so no other record is locked. Any other link
     /// answers `S_db_noLSET` for the caller's `dbPutLink`. A refused
-    /// `putAsync` alarms as `dbPutLinkAsync` does (`:469-471`).
+    /// `putAsync` alarms as `dbPutLinkAsync` does (`:467-469`).
     #[cold]
     #[inline(never)]
     pub(crate) fn put_out_async(
@@ -5387,7 +5387,7 @@ impl PvDatabase {
                             }
                         }
                         // An external link goes to its lset's `scanForward`
-                        // (`dbLink.c:475-481`), the FLNK's own owner.
+                        // (`dbLink.c:473-479`), the FLNK's own owner.
                         None => self
                             .scan_forward_external(rec, super::processing::ForwardLink::Row(idx)),
                     }
@@ -5422,7 +5422,7 @@ impl PvDatabase {
                         // `dbPutLink`'s `setLinkAlarm`) — an external
                         // CA or `{pva:…}` OUTn goes through the link set's
                         // `putValue` exactly as a DB link does
-                        // (dbLink.c:434-448). `link_failed` additionally
+                        // (dbLink.c:432-446). `link_failed` additionally
                         // carries dfanout's OWN LINK_ALARM/MAJOR
                         // (`dfanoutRecord.c:311-312`), which C raises on top of
                         // (and is subsumed by) the put's INVALID.
@@ -5622,7 +5622,7 @@ impl PvDatabase {
         // is NOT processed. `parse_output_link_v2` applies that NPP default
         // (the dfanout arm open-codes the same downgrade). LNKn may be a local
         // DB link or an external CA or `{pva:…}` link — C `dbPutLink` routes
-        // both through the link set's `putValue` (dbLink.c:434-448). Only a
+        // both through the link set's `putValue` (dbLink.c:432-446). Only a
         // real LNK does anything; a constant LNK is a no-op.
         if lnk_real {
             let (src_putf, src_notify) = {
@@ -5631,7 +5631,7 @@ impl PvDatabase {
             };
             // Through the put owner: a failed LNKn `dbPutLink` raises the seq
             // record's LINK_ALARM/INVALID from inside the put (C
-            // `dbLink.c:444-446`). seq's `process()` returns 0.
+            // `dbLink.c:442-444`). seq's `process()` returns 0.
             let _ = self.write_out_link_value(
                 rec,
                 Arc::clone(&grp.lnk),
@@ -5750,8 +5750,8 @@ impl PvDatabase {
     /// `S_db_notFound` when no such record exists in this IOC
     /// (`dbDbLink.c:94-96`). Execution therefore falls through to
     /// `dbCaAddLink` (`dbLink.c:128`) and the link becomes a CA link. (Line
-    /// numbers in this paragraph are the `R7.0.10` pin; this machine's
-    /// checkout `R7.0.10-146-g8f5015b66` replaces that call with
+    /// numbers in this paragraph are the `R7.0.10` pin; `ef4829829`
+    /// replaces that call with
     /// `dbCaAddLinkCallbackOpt` at `:130` for the unreleased iocInit
     /// connection-wait — see `PvDatabase::external_link_targets`.)
     /// A link that already carries `CA`/`CP`/`CPP` skips
@@ -5800,7 +5800,7 @@ impl PvDatabase {
     }
 
     /// [`Self::db_init_link_locality`]'s rule, `None` when the link stays as
-    /// parsed. Also C `dbAddLink` (`dbLink.c:146-191`) for a runtime put of
+    /// parsed. Also C `dbAddLink` (`dbLink.c:145-190`) for a runtime put of
     /// a link field ([`PreparedLink::relink`](crate::server::record::PreparedLink::relink)),
     /// which decides locality the same way and sets `pvlOptFWD` silently.
     pub(crate) fn relink(
@@ -5848,7 +5848,7 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
-    /// C `dbAddLink` (`dbLink.c:146-191`) for a link put: [`Self::relink`],
+    /// C `dbAddLink` (`dbLink.c:145-190`) for a link put: [`Self::relink`],
     /// and a local forward that stays as parsed bound ([`Self::bind_forward`]).
     /// An external one gets its handle from the put's open
     /// ([`Self::open_put_link`]).
@@ -5868,7 +5868,7 @@ impl PvDatabase {
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
     /// link its lset just opened ([`Self::bind_opened`]): one it opens with no
-    /// lset is `Removed` and forwards nothing (`dbLink.c:479`).
+    /// lset is `Removed` and forwards nothing (`dbLink.c:477`).
     fn bind_external_forward(&self, parsed: &crate::server::record::ParsedLink) {
         use crate::server::record::ParsedLink;
         let (key, slot) = match parsed {
@@ -5994,7 +5994,7 @@ impl PvDatabase {
     /// be initialised. Only a genuine `Db` → `Ca` conversion is written back,
     /// so a stored link that legitimately differs from its raw text is left
     /// alone. A CA forward link that will never forward is warned here, in
-    /// field order, as `dbInitLink` does (`dbLink.c:137-142`); the runtime
+    /// field order, as `dbInitLink` does (`dbLink.c:135-140`); the runtime
     /// `dbAddLink` sets the flag silently.
     ///
     /// Returns the number of links converted.
@@ -6819,7 +6819,7 @@ mod nonlocal_db_link_write_tests {
         assert_eq!(inst.common.namsg, "Disconn");
     }
 
-    /// C `dbAddLink` opens a link put at runtime (`dbLink.c:146-191`): a
+    /// C `dbAddLink` opens a link put at runtime (`dbLink.c:145-190`): a
     /// `pva` FLNK written after the lset registered and after iocInit is
     /// bound by the put itself and dispatches on the next process.
     #[epics_macros_rs::epics_test]
@@ -6861,7 +6861,7 @@ mod nonlocal_db_link_write_tests {
 
     /// A forward whose slot no lset bound does nothing: with no `pva` lset
     /// registered nothing opens `{pva:"TARGET"}`, and C `dbScanFwdLink` skips a
-    /// link with no `lset` (`dbLink.c:475-481`) without an alarm.
+    /// link with no `lset` (`dbLink.c:473-479`) without an alarm.
     #[epics_macros_rs::epics_test]
     async fn unbound_external_forward_link_is_a_silent_no_op() {
         let db = PvDatabase::new();
@@ -7126,7 +7126,7 @@ mod nonlocal_db_link_read_tests {
 }
 
 /// C's link-side metadata fetch — `dbGetGraphicLimits` & siblings
-/// (`dbLink.c:344-393`) — one case per boundary the C code distinguishes,
+/// (`dbLink.c:342-391`) — one case per boundary the C code distinguishes,
 /// not one per narrative.
 #[cfg(test)]
 mod link_metadata_tests {
@@ -7142,7 +7142,7 @@ mod link_metadata_tests {
     /// `dbConst_lset` leaves all five metadata slots NULL
     /// (`dbConstLink.c:234-248`), so `dbGetGraphicLimits`'s
     /// `!plset->getGraphicLimits` test returns `S_db_noLSET` and writes
-    /// NOTHING (`dbLink.c:358-359`).
+    /// NOTHING (`dbLink.c:356-357`).
     ///
     /// This is the case that decides the oracle's `field(INPA,"5")` records:
     /// C's answer is neither a propagated limit nor a DBF-type-range default.

@@ -1,6 +1,6 @@
 //! Spec §5 test 11: a refused OUT put. The target keeps what `dbPut` stored
 //! before `special` refused, is not processed and posts nothing; the source
-//! takes LINK/INVALID "field OUT" (`dbLink.c:443-446`), and MS inherit runs
+//! takes LINK/INVALID "field OUT" (`dbLink.c:441-444`), and MS inherit runs
 //! on the failure too. The source's CA put result is not asserted (C
 //! answers ECA_PUTFAIL; carried, spec §2). Pinned to oracleStdIoc (C ground
 //! truth §5.11, its DB verbatim).

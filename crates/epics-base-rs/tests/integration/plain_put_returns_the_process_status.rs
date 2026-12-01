@@ -82,7 +82,7 @@ record(dfanout, "F:dfDol") { field(DOL, "NOPV:X CA") field(OMSL, "closed_loop") 
 const SUCCEEDS: &str = r#"
 record(ao, "S:sink") {}
 # Device support that drops dbPutLink's status (devLoSoft.c:45-46 and kin),
-# or whose LS put returns 0 on an unconnected link (dbLink.c:529-532).
+# or whose LS put returns 0 on an unconnected link (dbLink.c:527-530).
 record(longout, "S:lo") { field(OUT, "NOPV:X CA") }
 record(mbbo, "S:mbbo") { field(OUT, "NOPV:X CA") }
 record(mbboDirect, "S:mbboD") { field(OUT, "NOPV:X CA") }

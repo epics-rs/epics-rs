@@ -851,7 +851,7 @@ impl FieldDesc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedGuard {
     /// An unguarded `recGblInitConstantLink`: `dbLoadLink` runs the link's
-    /// `loadScalar`, so `lnkConst` loads too (`dbLink.c:234-242`).
+    /// `loadScalar`, so `lnkConst` loads too (`dbLink.c:232-240`).
     LoadLink,
     /// `if (plink->type == CONSTANT) recGblInitConstantLink(…)`.
     TypeConstant,
@@ -1015,7 +1015,7 @@ pub struct OutTarget {
     /// `sCalcoutRecord.c` `fetch_values` (:898, :903) size by. `1` when
     /// unresolved, matching C's `n_elements = 1` initializer.
     pub no_elements: i64,
-    /// C `dbGetNelements` (`dbLink.c:297`): `dbChannelFinalElements`, after the
+    /// C `dbGetNelements` (`dbLink.c:295`): `dbChannelFinalElements`, after the
     /// link's filters (`dbDbLink.c:157-162`), or `dbCaGetNelements` for an
     /// external link — the count `sseqRecord.c` sizes `DOLn` and `LNKn` by
     /// (:683, :760). `1` where C's call fails.
@@ -1050,7 +1050,7 @@ impl OutTarget {
 }
 
 /// The `dbrType` a record asks an INPUT link for — the second argument of C
-/// `dbGetLink(plink, dbrType, pbuffer, options, pnRequest)` (`dbLink.c:305`).
+/// `dbGetLink(plink, dbrType, pbuffer, options, pnRequest)` (`dbLink.c:323`).
 ///
 /// The READ twin of [`Record::typed_output_buffer`]'s destination switch. C's
 /// input-side switch is on the SOURCE's DBF class (`dbGetLinkDBFtype(&dol)`,
@@ -2917,7 +2917,7 @@ pub struct ProcessStatusRule {
     /// OUT link's status.
     pub soft: SoftStatus,
     /// The soft dset is `dbGetLinkLS`/`dbPutLinkLS`'s, which return 0 for an
-    /// unconnected link (`dbLink.c:504-505`).
+    /// unconnected link (`dbLink.c:502-503`).
     pub ls: bool,
     pub dol: DolStatus,
     /// The links of the [`ProcessAction::WriteDbLink`]s that assign
@@ -5593,7 +5593,7 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ///   `if (status && !pcommon->nsev) pcommon->nsta = LINK_ALARM;`
     ///   (`recGbl.c:454`). SEVR is left alone. A record reading SIML with a
     ///   plain `dbGetLink` (`busyRecord.c:399`, `swaitRecord.c:402`) instead
-    ///   gets `setLinkAlarm` (`dbLink.c:319-323`) →
+    ///   gets `setLinkAlarm` (`dbLink.c:317-321`) →
     ///   `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM)`, a full severity raise.
     ///
     /// The 21 base records that declare SSCN answer `true`; `busy` and `swait`
@@ -9705,7 +9705,7 @@ pub(crate) struct InitRead {
     pub(crate) failure: InitGetFailure,
 }
 
-/// What a failed `dbGetLink` raises (`dbLink.c:335-339`).
+/// What a failed `dbGetLink` raises (`dbLink.c:333-337`).
 #[derive(Clone, Copy)]
 pub(crate) enum InitGetFailure {
     /// `S_db_noLSET`: -1 with no `setLinkAlarm`.
@@ -9720,7 +9720,7 @@ pub(crate) enum InitGetFailure {
 impl InitRead {
     /// Raise on the reader of `link` what this read raises as its
     /// `dbGetLink` returns: LINK/INVALID for a failed read
-    /// (`dbLink.c:338-339`), the source's alarm by the link's MS flag for a
+    /// (`dbLink.c:336-337`), the source's alarm by the link's MS flag for a
     /// good one. The answer the record's step takes.
     pub(crate) fn land(
         self,

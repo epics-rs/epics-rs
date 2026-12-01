@@ -95,7 +95,7 @@ async fn the_old_links_late_answer_does_not_complete_the_next_cycle() {
         .await
         .unwrap();
     // The relink drops PACT (`dbAccess.c:1194`), and the put callback it
-    // completes runs `process()` later, from a callback (`dbLink.c:450-457`):
+    // completes runs `process()` later, from a callback (`dbLink.c:448-455`):
     // in C as here, a cycle started before that pass is the one it ends. The
     // pass commits cycle 1's alarm, so A leaves its init UDF/INVALID there.
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);

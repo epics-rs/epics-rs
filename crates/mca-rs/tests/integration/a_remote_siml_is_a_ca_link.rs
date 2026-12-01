@@ -1,5 +1,5 @@
 //! An mca `SIML` naming a record another IOC serves is a CA link from
-//! `iocInit` (`dbLink.c:118-130`). C oracleMcaIoc with `SIML "RSM"` and `RSM`
+//! `iocInit` (`dbLink.c:118-128`). C oracleMcaIoc with `SIML "RSM"` and `RSM`
 //! on a second softIoc: `dbcar` reads `Total 1 CA link, 1 connected`.
 //!
 //! mca leaves SIML/SIOL to the framework, so their text is on the instance,

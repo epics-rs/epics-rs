@@ -1,5 +1,5 @@
 //! Base calcout classifies a link by its `lset` (`calcoutRecord.c:166-189`):
-//! `dbLinkIsConstant` is `!plset || plset->isConstant` (`dbLink.c:220-225`),
+//! `dbLinkIsConstant` is `!plset || plset->isConstant` (`dbLink.c:218-223`),
 //! so a hardware link, which `dbInitLink` gives no `lset`, is `Constant`.
 //! So is an OUT naming a PV on a hardware DTYP: `dbCanSetLink` refuses it and
 //! the link stays the empty one of the device's type (`dbStaticLib.c:2192`,

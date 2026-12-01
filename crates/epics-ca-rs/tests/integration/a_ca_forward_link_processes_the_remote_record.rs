@@ -9,10 +9,10 @@
 //! after `dbpf FO.PROC 1; dbpf FL.PROC 1` three times, reads X 3, Y 3, Z 0,
 //! W 3, W2 0 and both sources NO_ALARM, iocInit having warned `FO.LNK2 => Z`
 //! then `FO.LNK4 => W2`: `dbInitLink` makes every non-local link field CA
-//! (`dbLink.c:118-130`), and dbCa's `scanForward` puts 1 only through a link
-//! whose field is PROC (`dbLink.c:131-136`, `dbCa.c:643-648`). A runtime
+//! (`dbLink.c:118-128`), and dbCa's `scanForward` puts 1 only through a link
+//! whose field is PROC (`dbLink.c:129-134`, `dbCa.c:643-648`). A runtime
 //! `dbpf FO2.LNK1 "R2.PROC"` on an empty fanout is made CA by `dbAddLink`
-//! (`dbLink.c:180-191`), without a warning, and `dbpf FR.FLNK "R1.PROC CA"`
+//! (`dbLink.c:179-189`), without a warning, and `dbpf FR.FLNK "R1.PROC CA"`
 //! on a calc opens its channel there (`dbCaAddLink`): two seconds later,
 //! three processes of each source read R2 3 and R1 3.
 

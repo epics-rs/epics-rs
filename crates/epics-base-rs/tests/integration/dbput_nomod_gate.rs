@@ -4,7 +4,7 @@
 //! `dbAccess.c:123-126` (`dbPutSpecial` pass 0, `SPC_NOMOD` → `S_db_noMod`) sit
 //! inside `dbPut` — under `dbPutField` (CA / `dbpf`) AND under `dbPutLink` (a
 //! record's OUT link). A refused `dbPutLink` then raises the WRITER's alarm
-//! (`dbLink.c:444-446` → `setLinkAlarm` → LINK_ALARM / INVALID_ALARM).
+//! (`dbLink.c:442-444` → `setLinkAlarm` → LINK_ALARM / INVALID_ALARM).
 //!
 //! softIoc (EPICS 7.0.10, linux-x86_64):
 //!
@@ -82,7 +82,7 @@ async fn out_link_write_to_a_nomod_field_is_refused_and_alarms_the_writer() {
     assert_eq!(
         ao.common.stat,
         alarm_status::LINK_ALARM,
-        "C `dbPutLink` (dbLink.c:444-446): a failed put alarms the WRITER"
+        "C `dbPutLink` (dbLink.c:442-444): a failed put alarms the WRITER"
     );
     assert_eq!(ao.common.sevr, AlarmSeverity::Invalid);
 }

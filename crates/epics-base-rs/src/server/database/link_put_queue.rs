@@ -44,7 +44,7 @@
 //!   `-1` refusal); the outcome of the wire write is reported only through
 //!   `errlogPrintf` on the task (`dbCa.c:1175-1179`) or, for the completion
 //!   flavour, through `putComplete` (`dbCa.c:994-1012`). C's
-//!   `dbPutLink` → `setLinkAlarm` gate (`dbLink.c:434-448`) therefore alarms
+//!   `dbPutLink` → `setLinkAlarm` gate (`dbLink.c:432-446`) therefore alarms
 //!   on *refusal to stage*, not on a failed transmission.
 //!
 //! # What this module owns

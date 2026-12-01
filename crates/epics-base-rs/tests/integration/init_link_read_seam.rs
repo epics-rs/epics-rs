@@ -5,9 +5,9 @@
 //! processing it and a PP link after `dbScanPassive` processes it
 //! (`dbDbLink.c:175-176`); a constant link succeeds and writes nothing; a link
 //! to a name no record serves is a CA link, not connected at init, so the read
-//! fails and raises LINK/INVALID (`dbLink.c:338-339`) — but only for a link
+//! fails and raises LINK/INVALID (`dbLink.c:336-337`) — but only for a link
 //! the record actually reads; a hardware link has no lset and fails with no
-//! alarm (`dbLink.c:336-337`).
+//! alarm (`dbLink.c:334-335`).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -189,7 +189,7 @@ record(calc, "AO") { field(CALC, "VAL+1") field(VAL, "7.5") field(HOPR, "9") }
     assert_eq!(alarm("CA"), (Some(14.0), Some(3.0)));
     assert_eq!(alarm("GATED"), (Some(0.0), Some(0.0)));
     // ...but as `S_db_noLSET`, which `dbGetLink` answers -1 with no alarm
-    // (`dbLink.c:336-337`).
+    // (`dbLink.c:334-335`).
     assert_eq!(alarm("HW"), (Some(0.0), Some(0.0)));
     assert_eq!(alarm("DB"), (Some(0.0), Some(0.0)));
     // A good read folds the source's LOLO/MAJOR by the link's MS flag
@@ -198,7 +198,7 @@ record(calc, "AO") { field(CALC, "VAL+1") field(VAL, "7.5") field(HOPR, "9") }
     assert_eq!(alarm("MSS"), (Some(5.0), Some(2.0)));
     // An INVALID inherit and then a failed read's LINK/INVALID tie on
     // severity, so the first one taken keeps STAT and AMSG: C applies each
-    // inline as its dbGetLink returns (dbDbLink.c:225-229, dbLink.c:337-338).
+    // inline as its dbGetLink returns (dbDbLink.c:225-229, dbLink.c:336-337).
     let namsg = |rec: &str| db.get_pv(format!("{rec}.NAMSG")).unwrap().text_g();
     assert_eq!(alarm("TIEMS"), (Some(14.0), Some(3.0)));
     assert_eq!(namsg("TIEMS"), "");

@@ -1,6 +1,6 @@
 //! An external forward link — an FLNK or a fanout `LNKn` — is dispatched from
 //! what its parse holds, as C `dbScanFwdLink` hands `plink` to
-//! `lset->scanForward` (`dbLink.c:475-481`): the cycle allocates nothing for
+//! `lset->scanForward` (`dbLink.c:473-479`): the cycle allocates nothing for
 //! it. Counted with the alloc binary's allocator on the calling thread,
 //! against the same record with the link left empty.
 

@@ -13,7 +13,7 @@ const MAX_STRING_SIZE: usize = 40;
 /// `menuPost_OnChange` (0).
 const MENU_POST_ALWAYS: i16 = 1;
 
-/// C `dbGetLinkLS` (`dbLink.c:497-525`) landing a link read in a SIZV buffer.
+/// C `dbGetLinkLS` (`dbLink.c:495-523`) landing a link read in a SIZV buffer.
 /// Any non-char source is a DBR_STRING read through a `MAX_STRING_SIZE`
 /// buffer, so it keeps at most 39 bytes whatever SIZV is. `Err` is a value no
 /// link read delivers, and leaves `val`.
@@ -34,7 +34,7 @@ pub(crate) fn link_ls_read(
     Ok(())
 }
 
-/// `dbGetLinkLS`'s char arm (`dbLink.c:507-522`): a CHAR/UCHAR source is
+/// `dbGetLinkLS`'s char arm (`dbLink.c:505-520`): a CHAR/UCHAR source is
 /// read as up to SIZV raw elements and `pbuffer[--len] = 0` then overwrites
 /// the last one read, so "hij" with no NUL lands as "hi". The empty read
 /// writes `pbuffer[-1]` and leaves the buffer, whose `strlen + 1` is LEN.
@@ -465,14 +465,14 @@ impl Record for LsiRecord {
     }
 
     /// C reads INP (`devLsiSoft.c:32`) and SIOL (`lsiRecord.c:244`) through
-    /// `dbGetLinkLS` (`dbLink.c:497-505`), whose switch is on the SOURCE
+    /// `dbGetLinkLS` (`dbLink.c:495-503`), whose switch is on the SOURCE
     /// class: a `DBF_CHAR`/`DBF_UCHAR` source is read as the bytes it
     /// spells (capped at SIZV), anything else as `DBR_STRING` — so an
     /// ENUM/MENU source delivers its state label (epics-base#183).
     ///
     /// Deliberate deviation: `dbGetLinkLS` returns 0 — success, nothing
     /// written — when the source type is unknown (`dtyp < 0`, a
-    /// disconnected CA source; `dbLink.c:504-505`), so C keeps stale VAL
+    /// disconnected CA source; `dbLink.c:502-503`), so C keeps stale VAL
     /// with no alarm. That silent success is the same wart family as
     /// `putStringUlong`'s accepted-but-writes-nothing (`c_parse.rs`); the
     /// port keeps its failed-read LINK alarm instead.

@@ -241,7 +241,7 @@ pub enum PutAdmission {
     /// for both because C has one outcome for both: `-1`, stage nothing
     /// (`dbCa.c:529-532`). The caller raises the owning record's
     /// LINK/INVALID through `dbPutLink`'s `setLinkAlarm`
-    /// (`dbLink.c:434-448`).
+    /// (`dbLink.c:432-446`).
     ///
     /// Named for the answer rather than for one of its two causes: the
     /// earlier name `Disconnected` was why an implementation of this trait
@@ -676,7 +676,7 @@ pub trait LinkSet: Send + Sync {
         false
     }
 
-    /// C `lset->openLink` (`dbLink.c:194-199`, from `dbJLinkInit`,
+    /// C `lset->openLink` (`dbLink.c:192-197`, from `dbJLinkInit`,
     /// `dbJLink.c:459`): where the lset settles what `name` is, asked of a
     /// link addressed to this lset (a CA name, `{pva:…}`), once per
     /// link at iocInit (`doResolveLinks`, ahead of `init_record` pass 1,
@@ -685,8 +685,8 @@ pub trait LinkSet: Send + Sync {
     /// Synchronous and MUST NOT perform I/O; it may allocate and post to
     /// errlog, as pvalink's open does (`pvalink_lset.cpp:64-75`).
     /// [`LinkOpen::NoLset`] leaves the link [`ParsedLink::Removed`], which
-    /// every path treats as C treats `plink->lset == NULL` (`dbLink.c:224`,
-    /// `:336`, `:440`, `:479`). A local-PV test answers through
+    /// every path treats as C treats `plink->lset == NULL` (`dbLink.c:222`,
+    /// `:334`, `:438`, `:477`). A local-PV test answers through
     /// [`PvDatabase::has_name_no_resolve`](super::PvDatabase::has_name_no_resolve).
     ///
     /// [`ParsedLink::Removed`]: crate::server::record::ParsedLink::Removed
@@ -695,7 +695,7 @@ pub trait LinkSet: Send + Sync {
         LinkOpen::Lset
     }
 
-    /// C `lset->removeLink` (`dbLink.c:202-213`), from `dbPutFieldLink`'s
+    /// C `lset->removeLink` (`dbLink.c:200-211`), from `dbPutFieldLink`'s
     /// `dbRemoveLink` (`dbAccess.c:1167`) and `doCloseLinks`: `holder` no
     /// longer carries `link`, which [`Self::open_link`] opened for it — or, for
     /// a `ca` link, which `dbCaAddLink` added with no open, and which
@@ -844,7 +844,7 @@ pub trait LinkSet: Send + Sync {
 
     /// Open `name` as a forward link: the handle its `scanForward` runs
     /// through, C `lset->openLink` at `dbInitLink`/`dbAddLink` time, so a
-    /// dispatch resolves nothing (`dbLink.c:475`, `scanForward(plink)`).
+    /// dispatch resolves nothing (`dbLink.c:478`, `scanForward(plink)`).
     ///
     /// Called off the cycle path only, by the database's binding owner
     /// (`PvDatabase::bind_external_forward`). Default: a handle that

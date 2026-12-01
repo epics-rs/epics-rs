@@ -1,4 +1,4 @@
-//! An lso OUT put allocates nothing. C `dbPutLinkLS` (`dbLink.c:527-538`)
+//! An lso OUT put allocates nothing. C `dbPutLinkLS` (`dbLink.c:525-536`)
 //! puts from the record's own VAL buffer, as one `DBR_STRING` into a field
 //! that is not `DBF_CHAR`/`DBF_UCHAR`. Counted with the alloc binary's
 //! allocator on the calling thread: a cycle with the OUT link against the

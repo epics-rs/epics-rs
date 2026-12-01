@@ -90,7 +90,7 @@ fn alarm(db: &PvDatabase, rec: &str) -> (AlarmSeverity, u16) {
 
 /// A link reads the attribute through the same `getAttrValue`
 /// (`dbDbLink.c:188`), so calc's `DBR_DOUBLE` fetch fails, `dbGetLink`
-/// raises LINK/INVALID (`dbLink.c:338-339`), and `A` and `VAL` keep their
+/// raises LINK/INVALID (`dbLink.c:336-337`), and `A` and `VAL` keep their
 /// values (`calcRecord.c:120`). A link to the declared field reads it.
 #[epics_macros_rs::epics_test]
 async fn a_numeric_link_read_of_an_attribute_raises_link_invalid() {

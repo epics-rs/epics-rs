@@ -483,8 +483,8 @@ async fn constant_link_is_not_converted() {
 
 /// Boundary — an external `FLNK`. `dbInitLink` reaches `dbCaAddLink` for
 /// `DBF_FWDLINK` exactly as for the other two directions
-/// (`dbLink.c:118-142` at the `R7.0.10` pin; `:118-144` in checkout
-/// `8f5015b66`, where the call is `dbCaAddLinkCallbackOpt`; either way the
+/// (`dbLink.c:118-142` at the `R7.0.10` pin; `:118-144` at
+/// `ef4829829`, where the call is `dbCaAddLinkCallbackOpt`; either way the
 /// `dbfType == DBF_FWDLINK` block sits *below* the call and only sets
 /// `pvlOptFWD` / warns about a non-`.PROC` target). The
 /// port already forwards a live external `FLNK`

@@ -1331,7 +1331,7 @@ impl Record for WaveformRecord {
     ///
     /// The call is unconditional — no `dbLinkIsConstant` gate — and only the
     /// CONSTANT lset supplies a `loadArray` (`dbConstLink.c:239`; `dbLoadLinkArray`
-    /// returns `S_db_noLSET` otherwise, `dbLink.c:255-264`), so a waveform whose
+    /// returns `S_db_noLSET` otherwise, `dbLink.c:253-262`), so a waveform whose
     /// INP is a real link, or unset, lands in the `else`: NORD = 0. That is why C
     /// serves NORD=0 on a bare `record(waveform,"X"){}` (NELM defaults to 1) while
     /// the identical `aai` serves 1 — `devAaiSoft.c:55` loads only

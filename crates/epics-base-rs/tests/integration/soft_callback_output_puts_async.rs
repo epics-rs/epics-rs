@@ -13,7 +13,7 @@
 //! (`devAoSoftCallback.c:41-54`). A CA/pva link's `putAsync` takes the put and
 //! the record stays PACT until `dbCaCallbackProcess` completes it; a link
 //! without one puts synchronously; a refused `putAsync` raises the link alarm
-//! (`dbLink.c:459-473`) and leaves PACT clear. The output used to be applied
+//! (`dbLink.c:457-471`) and leaves PACT clear. The output used to be applied
 //! synchronously on every link.
 
 use std::sync::{Arc, Mutex};

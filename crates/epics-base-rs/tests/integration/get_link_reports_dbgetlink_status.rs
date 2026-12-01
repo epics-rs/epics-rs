@@ -9,7 +9,7 @@
 //! decides the status: empty and CONSTANT return 0 having written nothing
 //! (`dbConstGetValue`, `dbConstLink.c:219-225`), a live DB link returns 0 with
 //! the value, a dead one is the non-zero status `setLinkAlarm` follows
-//! (`dbLink.c:316-323`).
+//! (`dbLink.c:316-321`).
 
 use std::sync::{Arc, Mutex};
 
@@ -285,7 +285,7 @@ async fn a_get_link_queued_by_special_reports_on_the_put() {
 }
 
 /// A hardware link has no lset (`dbLink.c:112-113`), so `dbPutLink` fails
-/// `S_db_noLSET` before `setLinkAlarm` (`dbLink.c:440-441`): a failed put,
+/// `S_db_noLSET` before `setLinkAlarm` (`dbLink.c:438-439`): a failed put,
 /// no alarm.
 #[epics_macros_rs::epics_test]
 async fn a_write_through_a_hardware_link_fails_without_an_alarm() {

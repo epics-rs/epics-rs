@@ -1,7 +1,7 @@
 //! A put through a CA link converts on the record thread, C
 //! `dbCaPutLinkCallback` into `pputNative` (`dbCa.c:560-579`), and a string
 //! that is not a number of the channel's type is that call's non-zero status,
-//! which `dbPutLink` turns into LINK/INVALID (`dbLink.c:443-446`).
+//! which `dbPutLink` turns into LINK/INVALID (`dbLink.c:441-444`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

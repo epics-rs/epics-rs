@@ -207,7 +207,7 @@ fn ca_create_with_an_unknown_filter_prints_the_line_once() {
     assert_eq!(filter_lines(&heard), 1, "heard:\n{heard:#?}");
 }
 
-/// The second line is the CA link's (`dbLink.c:128-130`): the dbCa thread
+/// The second line is the CA link's (`dbLink.c:183`): the dbCa thread
 /// prints it on its own clock, either side of the echo, in C as here.
 #[test]
 fn a_link_put_with_an_unknown_filter_prints_the_line_before_its_echo() {

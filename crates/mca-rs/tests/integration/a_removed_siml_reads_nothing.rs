@@ -1,7 +1,7 @@
 //! A refused `SIML` put removes the link before `SPC_NOMOD` refuses it
 //! (`dbAccess.c:1149`, `:1167-1174`). `mcaRecord.c:1106` reads SIML with
 //! `dbGetLink`, which answers a link with no lset with a silent -1
-//! (`dbLink.c:335-337`), so the record raises nothing and SIMM is never read
+//! (`dbLink.c:333-335`), so the record raises nothing and SIMM is never read
 //! again; the field reads back with the cleared `pvlMask` (`dbDbLink.c:138`).
 //!
 //! A scratch C IOC (base 8f5015b66 plus mca's `mcaRecord.c` and

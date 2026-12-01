@@ -1,7 +1,7 @@
 //! A put through a remote CA link converts on the record thread into the
 //! channel's native type, C `dbCaPutLinkCallback` (`dbCa.c:572-590`): a
 //! string that is not a number is the status `dbPutLink` turns into
-//! LINK/INVALID (`dbLink.c:443-446`), and the server gets no write.
+//! LINK/INVALID (`dbLink.c:441-444`), and the server gets no write.
 
 #![cfg(feature = "client-core")]
 #![cfg(tokio_backend)]

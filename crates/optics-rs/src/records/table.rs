@@ -166,7 +166,7 @@ struct LinkStatus {
 
 /// One link's resolved kind — C `plink->type` plus `dbCaIsLinkConnected`,
 /// the only two things `checkLinks` (tableRecord.c:2318-2352) ever asks a
-/// link. The link's TEXT answers neither: `dbLink.c:118-130` turns a name no
+/// link. The link's TEXT answers neither: `dbLink.c:118-128` turns a name no
 /// record on this IOC carries into a permanently unconnected `CA_LINK`, and a
 /// `CONSTANT` link is a non-empty string.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2493,7 +2493,7 @@ impl TableRecord {
     /// Reads only [`Self::link_kinds`]: the answer is the link's KIND, and a
     /// link's text cannot supply it. `table.db:145-156` declares a five-motor
     /// table by leaving the sixth axis's macro empty, which still expands to
-    /// link TEXT, and `dbLink.c:118-130` makes a name no local record carries
+    /// link TEXT, and `dbLink.c:118-128` makes a name no local record carries
     /// a `CA_LINK` that never connects — so both of C's "this axis is not
     /// there" cases are non-empty strings.
     fn check_links(&mut self) {

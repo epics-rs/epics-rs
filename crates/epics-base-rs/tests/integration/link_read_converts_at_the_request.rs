@@ -1,7 +1,7 @@
 //! C `dbGetLink(plink, dbrType, ...)` converts at the reader's `dbrType`
 //! inside the read, so a source that request cannot convert fails the read
 //! and `setLinkAlarm` raises LINK/INVALID with AMSG `field <link>`
-//! (`dbLink.c:335-339`). The source here is a stringin holding `"abc"`, which
+//! (`dbLink.c:333-337`). The source here is a stringin holding `"abc"`, which
 //! no numeric request converts; `"5"` is the live boundary.
 
 use epics_base_rs::server::ioc_builder::IocBuilder;

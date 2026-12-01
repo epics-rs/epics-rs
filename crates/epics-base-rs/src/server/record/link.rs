@@ -633,8 +633,8 @@ pub enum ParsedLink {
     Constant(std::sync::Arc<ConstantLink>),
     /// C `dbRemoveLink` left the field with no `lset` and nothing added it
     /// back (`dbAccess.c:1167-1188`): `dbLinkIsDefined` is false and
-    /// `dbLinkIsConstant` true (`dbLink.c:215-225`), a read is `dbGetLink`'s
-    /// silent -1 and a put `S_db_noLSET` (`dbLink.c:336-337`, `:440-441`).
+    /// `dbLinkIsConstant` true (`dbLink.c:213-223`), a read is `dbGetLink`'s
+    /// silent -1 and a put `S_db_noLSET` (`dbLink.c:334-335`, `:438-439`).
     /// The record keeps the text, and `plink->type` is what the remove left:
     /// `PV_LINK` for a DB or CA link (`dbDbLink.c:132`, `dbCa.c:412`), the
     /// parsed type for any other. No parse makes this. Declared beside
@@ -1975,8 +1975,8 @@ pub struct CaLink {
     /// CA"` is `pvlOptCA` alone (`dbStaticLib.c:2369-2373`): no CP policy.
     pub policy: LinkProcessPolicy,
     /// C `pvlOptFWD`: a `DBF_FWDLINK` whose PV names a PROC field, the only
-    /// CA forward link dbCa's `scanForward` puts through (`dbLink.c:131-136`,
-    /// `:186-191`; `dbCa.c:614-619`). See [`ca_forward_flag`].
+    /// CA forward link dbCa's `scanForward` puts through (`dbLink.c:129-134`,
+    /// `:184-189`; `dbCa.c:614-619`). See [`ca_forward_flag`].
     pub fwd: bool,
     pub open: OpenLatch,
     /// Spelled `{ca:…}`. That JSON link type is this port's only (C base
@@ -2012,7 +2012,7 @@ pub enum ExternalForward<'a> {
 /// when the link is opened (lset registration, `iocInit`, `dbAddLink`) and
 /// only read by a dispatch. Empty means no lset has opened the link, which
 /// a dispatch skips: C `dbScanFwdLink` calls `scanForward` only when
-/// `plink->lset` is set (`dbLink.c:475-481`), and raises nothing.
+/// `plink->lset` is set (`dbLink.c:473-479`), and raises nothing.
 ///
 /// Set once: C opens a link once (`DBLINK_FLAG_INITIALIZED`,
 /// `dbLink.c:96-100`), so the first bind wins, and every clone of the link
@@ -2551,7 +2551,7 @@ impl ParsedLink {
     }
 
     /// C `plink->type` after `dbInitLink` (`dbLink.c:92-128`) and after every
-    /// `dbAddLink` (`:146-191`): the one value every `plink->type` test and
+    /// `dbAddLink` (`:145-190`): the one value every `plink->type` test and
     /// `dbpr`'s type word (`dbTest.c:1205-1224`) read.
     ///
     /// `self` must be the stored link, past the database's locality pass
@@ -2644,7 +2644,7 @@ impl ParsedLink {
     }
 
     /// True iff this link's lset implements `putValue`, so C `dbPutLink`
-    /// (`dbLink.c:434-448`) reaches a put: a DB, CA or PVA link,
+    /// (`dbLink.c:432-446`) reaches a put: a DB, CA or PVA link,
     /// `lnkState_putValue` (`lnkState.c:153-203`) and `lnkCalc_putValue`
     /// (`lnkCalc.c:631-703`, slotted at `:781`). `Constant`/`Hw`/`None`
     /// are not writable targets. The OUT-link write stage in
@@ -2891,7 +2891,7 @@ pub fn parse_c_double(s: &str) -> Option<f64> {
     crate::runtime::stdlib::epics_parse_double(s).ok()
 }
 
-/// What C's `dbLoadLinkLS` (dbLink.c:244) delivers into a long-string VAL.
+/// What C's `dbLoadLinkLS` (dbLink.c:242) delivers into a long-string VAL.
 ///
 /// `loadLS` is a lset entry of its own — NOT `recGblInitConstantLink` — and only
 /// two lsets implement it, with different results:

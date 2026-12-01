@@ -1,4 +1,4 @@
-//! C `dbPutLinkLS` (`dbLink.c:527-538`) over a CA link: `dbGetLinkDBFtype`
+//! C `dbPutLinkLS` (`dbLink.c:525-536`) over a CA link: `dbGetLinkDBFtype`
 //! is the channel's native type (`dbCa.c:666-675`), so an lso into a
 //! `DBF_DOUBLE` channel sends one `DBR_STRING` and into a `DBF_CHAR` one the
 //! characters. While the channel is down the type is -1 (`pcaGetCheck`,

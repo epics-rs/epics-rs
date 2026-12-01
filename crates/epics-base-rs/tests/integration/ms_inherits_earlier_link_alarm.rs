@@ -1,7 +1,7 @@
 //! An MS OUT link inherits the source's PENDING alarm as it stands at that
 //! put (`dbDbLink.c:382-383` reads `psrce->nsta/nsev` after its `dbPut`),
 //! so an earlier link of the same cycle whose put failed (`setLinkAlarm`,
-//! `dbLink.c:445`) passes its LINK/INVALID on. oracleIoc (R7.0.10-146) on
+//! `dbLink.c:443`) passes its LINK/INVALID on. oracleIoc (R7.0.10-146) on
 //! this database, `dbpf DF.VAL 7`, `dbpf SQ.PROC 1`: DF, TB, SQ and SB all
 //! end LINK/INVALID.
 

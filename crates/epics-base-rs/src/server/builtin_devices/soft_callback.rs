@@ -23,7 +23,7 @@
 //! Two facts decide what this port owes.
 //!
 //! The first early return is DEAD at IOC init. `dbLinkIsDefined` is
-//! `plink->lset != 0` (`dbLink.c:215-218`), and `iocInit.c::doResolveLinks`
+//! `plink->lset != 0` (`dbLink.c:213-216`), and `iocInit.c::doResolveLinks`
 //! calls `add_record` BEFORE `dbInitLink` for that same link
 //! (`iocInit.c:546-559`), so `lset` is still NULL and the guard cannot fire.
 //! It exists for the other caller, `dbPutFieldLink` (`dbAccess.c:1196`) — a

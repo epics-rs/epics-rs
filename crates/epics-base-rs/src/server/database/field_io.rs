@@ -953,7 +953,7 @@ fn special_after_put(
     // re-runs the load into that input's value field and posts it. C's own load
     // is dead: `dbPutFieldLink` clears the lset (`dbAccess.c:1170`) and calls
     // `special(1)` (`:1181`) before `dbAddLink` sets the new one (`:1206-1208`),
-    // so `dbLoadLink` returns `S_db_noLSET` (`dbLink.c:238-241`) and only the
+    // so `dbLoadLink` returns `S_db_noLSET` (`dbLink.c:236-239`) and only the
     // post runs. That C defect is not copied: without the load a
     // constant link is load-once dead state — the link layer delivers nothing
     // for a constant at process time, so `caput CO.INPB 7` would store the text
@@ -1832,7 +1832,7 @@ pub(crate) enum PutSrc<'a> {
 }
 
 /// What [`PvDatabase::db_put_at`] stores: a [`PutSrc`], or C `dbPutLinkLS`'s
-/// one `DBR_STRING` (`dbLink.c:537`), lent from the source record's buffer up
+/// one `DBR_STRING` (`dbLink.c:535`), lent from the source record's buffer up
 /// to its NUL as C passes `prec->val`.
 pub(crate) enum PutReq<'a> {
     Src(PutSrc<'a>),

@@ -33,8 +33,8 @@ async fn a_dollar_put_to_a_double_is_field_not_found() {
 
 /// The link resolves to no local address, so the double is never written. C 8f5015b66 cannot run this db: `dbChannelTest`
 /// accepts the name (`dbChannel.c:331-343`), so `dbInitLink` makes a CA link
-/// that `iocInit` waits on (`dbLink.c:128-130`, `dbCa.c:376`), and the CA
-/// server never connects it.
+/// that `iocInit` waits on (`dbLink.c:128-130`, `dbCa.c:376` at
+/// `ef4829829`), and the CA server never connects it.
 #[epics_macros_rs::epics_test]
 async fn a_dollar_link_to_a_double_writes_nothing() {
     let db = ioc().await;
@@ -43,7 +43,7 @@ async fn a_dollar_link_to_a_double_writes_nothing() {
         .await;
     assert_eq!(db.get_pv("DST").unwrap().to_f64(), Some(1.0));
     // `dbCaPutLinkCallback` refuses an unconnected link and `dbPutLink`
-    // raises LINK/INVALID on the source (`dbCa.c:529-532`, `dbLink.c:443-446`).
+    // raises LINK/INVALID on the source (`dbCa.c:529-532`, `dbLink.c:441-444`).
     assert_eq!(db.get_pv("SRC.SEVR").unwrap().to_f64(), Some(3.0));
     assert_eq!(db.get_pv("SRC.STAT").unwrap().to_f64(), Some(14.0));
 }

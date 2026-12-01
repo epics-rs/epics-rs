@@ -8,7 +8,7 @@
 //! }
 //! ```
 //! (`dbCa.c:529-532`). `dbPutLink` folds that `-1` into the owning record's
-//! LINK/INVALID (`dbLink.c:443-446` → `setLinkAlarm` → `recGblSetSevrMsg`),
+//! LINK/INVALID (`dbLink.c:441-444` → `setLinkAlarm` → `recGblSetSevrMsg`),
 //! so a `record(ao,"HOLD") { field(OUT,"SEC:HOLD CA") }` pointed at a
 //! server that grants READ and denies WRITE alarms on every cycle.
 //!
@@ -355,7 +355,7 @@ async fn a_fully_granted_link_is_still_admitted_and_written() {
 
 /// Flavour one — plain put. C returns `-1` from `dbCaPutLink` and
 /// `dbPutLink` raises LINK/INVALID on the writing record IN THIS CYCLE
-/// (`dbLink.c:443-446`), staging nothing.
+/// (`dbLink.c:441-444`), staging nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_out_write_to_a_write_denied_link_alarms_the_record() {
     if own_process::rerun_with_env::<&str>(&[]) {

@@ -20,7 +20,7 @@
 //! must NOT push its stale VAL to the device / OUT target as if it were the new
 //! desired output, must not post it, and must not trigger the forward link.
 //! `fetchValue`'s `dbGetLink` has already raised LINK/INVALID
-//! (`dbLink.c:314-321` `setLinkAlarm`), and because the abort also skips the
+//! (`dbLink.c:316-321` `setLinkAlarm`), and because the abort also skips the
 //! `recGblResetAlarms` inside `monitor`, that alarm stays PENDING in nsta/nsev
 //! this cycle — it is not committed to STAT/SEVR.
 //!

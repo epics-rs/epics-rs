@@ -248,7 +248,7 @@ pub fn rec_gbl_set_sevr_msg(
     false
 }
 
-/// C `setLinkAlarm` (dbLink.c:318-323) — **the single owner of "a link
+/// C `setLinkAlarm` (dbLink.c:316-321) — **the single owner of "a link
 /// operation failed"**, and the failure path of every `dbGetLink`,
 /// `dbPutLink` and `dbPutLinkAsync`:
 ///

@@ -5918,7 +5918,7 @@ async fn define_val(db: &PvDatabase, name: &str) {
 ///
 /// * `dbPutLink` itself calls `setLinkAlarm` on a nonzero putValue status —
 ///   `recGblSetSevrMsg(LINK_ALARM, INVALID_ALARM)` (dbLink.c:316-321,
-///   434-448); an OUT link naming no local record is a (never-connected) CA
+///   432-446); an OUT link naming no local record is a (never-connected) CA
 ///   link, whose put fails exactly this way;
 /// * `push_values` then adds its own `recGblSetSevr(LINK_ALARM, MAJOR_ALARM)`
 ///   (dfanoutRecord.c:311-312), which `recGblSetSevr` drops because the

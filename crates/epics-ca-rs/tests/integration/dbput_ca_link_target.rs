@@ -2,7 +2,7 @@
 //! path. A local target named with `CA` is written in-process and
 //! processed with its own alarm; an unresolved one (`CA`, or
 //! a bare unknown name, which C makes a CA link) alarms the source
-//! LINK/INVALID "field OUT" (`dbCa.c:558-560`, `dbLink.c:443-446`). Pinned
+//! LINK/INVALID "field OUT" (`dbCa.c:558-560`, `dbLink.c:441-444`). Pinned
 //! to oracleStdIoc (C ground truth §5.15, its DB verbatim).
 #![cfg(feature = "client-core")]
 #![cfg(tokio_backend)]

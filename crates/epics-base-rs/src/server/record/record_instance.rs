@@ -1421,7 +1421,7 @@ mod link_cache {
             &self.parse
         }
 
-        /// C `dbLinkIsConstant` (`dbLink.c:215-225`).
+        /// C `dbLinkIsConstant` (`dbLink.c:213-223`).
         pub fn is_constant(&self) -> bool {
             self.facts.constant
         }
@@ -1762,7 +1762,7 @@ mod link_cache {
     /// C `dbRemoveLink` on `old`: the shared [`ParsedLink::Removed`] of the
     /// type `plink->type` keeps, or `None` for a link with no lset — a
     /// hardware link or one already removed — which it leaves as it is
-    /// (`dbLink.c:202-213`).
+    /// (`dbLink.c:200-211`).
     pub(super) fn removed(old: &ParsedLink) -> Option<Arc<ParsedLink>> {
         if has_no_lset(old) {
             return None;

@@ -1,7 +1,7 @@
 //! Spec §5 test 19: the OUT target goes away between cycles. The name map's
 //! revision moves, so the next write re-resolves the link instead of using
 //! the address it lent before: the target is no local record, the put
-//! fails, and the source takes LINK/INVALID "field OUT" (`dbLink.c:443-446`).
+//! fails, and the source takes LINK/INVALID "field OUT" (`dbLink.c:441-444`).
 //! Re-pointing OUT restores normal writes. C cannot delete a record; its
 //! closest analogue, re-pointing OUT to a missing name, is ground truth
 //! §5.19 and gives the same source alarm.

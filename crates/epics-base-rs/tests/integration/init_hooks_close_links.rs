@@ -108,7 +108,7 @@ impl epics_base_rs::server::database::LinkSet for Removals {
 }
 
 /// `doCloseLinks`' `dbRemoveLink` hands a JSON link to its lset's
-/// `removeLink` (`dbLink.c:202-213`), once, at the shutdown.
+/// `removeLink` (`dbLink.c:200-211`), once, at the shutdown.
 #[epics_macros_rs::epics_test]
 async fn close_links_removes_a_json_link_from_its_lset() {
     if own_process::rerun_with_env::<&str>(&[]) {

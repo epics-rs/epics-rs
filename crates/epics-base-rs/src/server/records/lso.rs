@@ -316,7 +316,7 @@ impl Record for LsoRecord {
     }
 
     /// C reads the closed-loop DOL through `dbGetLinkLS` (`lsoRecord.c:114`,
-    /// `dbLink.c:497-505`), whose switch is on the SOURCE class: a
+    /// `dbLink.c:495-503`), whose switch is on the SOURCE class: a
     /// `DBF_CHAR`/`DBF_UCHAR` source is read as the bytes it spells (capped
     /// at SIZV), anything else as `DBR_STRING` — so an ENUM/MENU source
     /// delivers its state label (epics-base#183).

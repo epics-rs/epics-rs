@@ -435,7 +435,7 @@ pub(crate) fn classify_parsed_link(
     if crate::server::recgbl::simm::is_constant(parsed) {
         return (LINK_CON, DBF_UNKNOWN);
     }
-    // Base calcout asks the lset (`dbLink.c:220-235`): a hardware link has
+    // Base calcout asks the lset (`dbLink.c:218-230`): a hardware link has
     // none, so it is constant; a state link's is neither constant nor
     // volatile (`lnkState.c:213-214`), so it is local.
     if rule == LinkRule::Volatile {

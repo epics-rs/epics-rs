@@ -189,7 +189,7 @@ async fn a_live_db_link_reads_as_a_successful_dbgetlink() {
 }
 
 /// Dead DB link: the one non-zero status, and the only one that may report a
-/// failure. C `dbLink.c:314-321` attaches `setLinkAlarm` to exactly this case.
+/// failure. C `dbLink.c:316-321` attaches `setLinkAlarm` to exactly this case.
 #[epics_macros_rs::epics_test]
 async fn a_dead_db_link_is_the_only_failed_read() {
     let (resolved, val, sevr) = cycle("NOSUCHREC.VAL").await;

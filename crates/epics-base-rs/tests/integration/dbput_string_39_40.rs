@@ -2,7 +2,7 @@
 //! (`dbConvert.c:916-926`) on both the lean `Str` arm (stringout VAL) and
 //! the general one (ao ASG, size 29), with no alarm on the cut. Only an lso
 //! source carries more than 39 bytes to a link, as one `DBR_STRING` into ao
-//! ASG (`dbPutLinkLS`, `dbLink.c:527-538`). Pinned to oracleStdIoc (C ground
+//! ASG (`dbPutLinkLS`, `dbLink.c:525-536`). Pinned to oracleStdIoc (C ground
 //! truth §5.4, its DB verbatim).
 
 use std::collections::HashMap;

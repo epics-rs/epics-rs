@@ -1,6 +1,6 @@
 #![cfg(all(feature = "pvalink", feature = "calink-core", tokio_backend))]
 //! A bare (CA) link is the `ca` lset's alone: C picks one lset per link and
-//! never searches across them (`dbLink.c:107-130`), so in softIocPVX, which
+//! never searches across them (`dbLink.c:107-128`), so in softIocPVX, which
 //! has both, a CA link that is down or still connecting is dbCa's and opens
 //! no pva channel for its name.
 

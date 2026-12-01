@@ -5410,9 +5410,13 @@ mod tests {
     /// A `tick()` that loses a `select!` race is dropped mid-wait. The ticker
     /// keeps its timer armed through that drop, so the next `tick()` arms
     /// nothing and the deadline stays put: the per-iteration cost of a loop
-    /// that selects on it.
+    /// that selects on it. The timer and its count are the process's, so this
+    /// runs in a process of its own.
     #[test]
     fn a_dropped_tick_leaves_its_timer_armed_for_the_next() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let timer = background().timer().handle();
         let mut cx = Context::from_waker(Waker::noop());
         let mut every = interval(Period::new(Duration::from_secs(180)).unwrap());
@@ -5524,10 +5528,14 @@ mod tests {
     /// Only a wait's last [`HANDOFF_LEAD`] reaches the shared wall-clock
     /// queue: a bounded wait whose future wins before then does not even start
     /// the background facility, and one that runs out queues one entry.
-    /// Relies on nextest's process-per-test isolation for the first half.
+    /// The facility and its count are the process's, so this runs in a
+    /// process of its own.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn only_a_wait_s_final_stretch_reaches_the_wall_clock_timer() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
         let won = timeout(
             Duration::from_secs(30),
             tokio::time::sleep(Duration::from_millis(5)),

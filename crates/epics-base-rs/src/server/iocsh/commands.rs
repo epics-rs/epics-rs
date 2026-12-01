@@ -2397,12 +2397,11 @@ const DBTGF_REQUEST_TYPES: [(&str, crate::types::DbFieldType); 12] = {
 ///
 /// Two C conversions live here and nowhere else on this path:
 ///
-/// * `getDoubleString` (`dbConvert.c:772-799`) and `getFloatString`
-///   (`:1601-1628`) format with `cvtDoubleToString(value, precision)`, taking
-///   `precision` from the record's own `get_precision` slot and 6 when the
-///   record type has none. This is why `dbtgf REC` on an `ai` with `PREC=3`
-///   and `VAL=3.5` prints `"3.500"` where `dbgf REC` — which never leaves the
-///   native type — prints `3.5`.
+/// * `getDoubleString` and `getFloatString` (`dbConvert.c:772-799`,
+///   `:731-758`) format with `cvtDoubleToString`/`cvtFloatToString` at the
+///   precision [`Snapshot::dbr_string_precision`] answers. This is why
+///   `dbtgf REC` on an `ai` with `PREC=3` and `VAL=3.5` prints `"3.500"`
+///   where `dbgf REC` — which never leaves the native type — prints `3.5`.
 /// * `getEnumString`/`getMenuString`/`getDeviceString` render the CHOICE, not
 ///   the index, so C prints `"Passive"` for `REC.SCAN`, both from `dbtgf` and
 ///   from `gft` (measured on `softIoc` R7.0.10-146). The out-of-range answer
@@ -2418,11 +2417,13 @@ const DBTGF_REQUEST_TYPES: [(&str, crate::types::DbFieldType); 12] = {
 /// [`dbtgf_string_elements`] and the row itself stays a pure conversion.
 ///
 /// [`EnumStringForm`]: crate::server::snapshot::EnumStringForm
-fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> Option<Vec<String>> {
-    use crate::types::cvt_double_to_string;
+/// [`Snapshot::dbr_string_precision`]: crate::server::snapshot::Snapshot::dbr_string_precision
+fn dbr_string_row(snap: &crate::server::snapshot::Snapshot) -> Option<Vec<String>> {
+    use crate::types::{cvt_double_to_string, cvt_float_to_string};
 
-    let prec = precision.max(0) as u16;
-    let text = |v: f64| cvt_double_to_string(v, prec);
+    let prec = snap.dbr_string_precision();
+    let double = |v: f64| cvt_double_to_string(v, prec);
+    let float = |v: f32| cvt_float_to_string(v, prec);
     let label = |idx: u16| {
         snap.enums
             .as_ref()
@@ -2430,10 +2431,10 @@ fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> O
             .unwrap_or_default()
     };
     match &snap.value {
-        EpicsValue::Double(v) => Some(vec![text(*v)]),
-        EpicsValue::Float(v) => Some(vec![text(*v as f64)]),
-        EpicsValue::DoubleArray(v) => Some(v.iter().map(|e| text(*e)).collect()),
-        EpicsValue::FloatArray(v) => Some(v.iter().map(|e| text(*e as f64)).collect()),
+        EpicsValue::Double(v) => Some(vec![double(*v)]),
+        EpicsValue::Float(v) => Some(vec![float(*v)]),
+        EpicsValue::DoubleArray(v) => Some(v.iter().map(|e| double(*e)).collect()),
+        EpicsValue::FloatArray(v) => Some(v.iter().map(|e| float(*e)).collect()),
         EpicsValue::Enum(v) => Some(vec![label(*v)]),
         EpicsValue::EnumArray(v) => Some(v.iter().map(|e| label(*e)).collect()),
         _ => None,
@@ -2441,12 +2442,9 @@ fn dbr_string_row(snap: &crate::server::snapshot::Snapshot, precision: i16) -> O
 }
 
 /// [`dbr_string_row`] through `printBuffer`'s quoting and escaping.
-fn dbtgf_string_elements(
-    snap: &crate::server::snapshot::Snapshot,
-    precision: i16,
-) -> Option<Vec<String>> {
+fn dbtgf_string_elements(snap: &crate::server::snapshot::Snapshot) -> Option<Vec<String>> {
     Some(
-        dbr_string_row(snap, precision)?
+        dbr_string_row(snap)?
             .into_iter()
             .map(|t| dbr_string_element(t.as_bytes()))
             .collect(),
@@ -2763,12 +2761,9 @@ fn cmd_dbtgf() -> CommandDef {
                 }
                 return Ok(CommandOutcome::Continue);
             };
-            // C `long precision = 6` before it asks the record
-            // (`dbConvert.c:778-784`).
-            let precision = snap.precision().unwrap_or(6);
             for (dbr, target) in DBTGF_REQUEST_TYPES {
                 let float_string = (target == crate::types::DbFieldType::String)
-                    .then(|| dbtgf_string_elements(&snap, precision))
+                    .then(|| dbtgf_string_elements(&snap))
                     .flatten();
                 let st_e = (target == crate::types::DbFieldType::Enum)
                     .then(|| crate::server::record::cvt_st_e_input(&snap.value))
@@ -3412,12 +3407,6 @@ struct CaChannel {
     /// C `dbChannelFieldSize(chan)`, or `(none)` where the C number is a fact
     /// about a C struct this port does not have (see [`c_field_size`]).
     field_size: Option<u16>,
-    /// The precision `getDoubleString`/`getFloatString` render a `DBR_STRING`
-    /// row with — the record's own `get_precision`, or C's initialiser 6 when
-    /// the record type has no such slot (`dbConvert.c:778-784`). This is NOT
-    /// the `DBR_PRECISION` option [`ca_dump_dbr`] prints, which `getOptions`
-    /// zeroes for a non-float field (`dbAccess.c:387-395`).
-    string_precision: i16,
 }
 
 impl CaChannel {
@@ -3466,7 +3455,6 @@ impl CaChannel {
                 let served = snap.value.db_field_type().dbf_code();
                 c_field_size(served, served_element_size(&*inst.record, fd, served))
             },
-            string_precision: snap.precision().unwrap_or(6),
             address: Arc::as_ptr(&rec) as *const () as usize,
             snap,
         })
@@ -3524,7 +3512,7 @@ impl CaChannel {
         // RECORD's precision, which a value-to-value conversion cannot see —
         // see [`dbr_string_row`], which `dbtgf` reaches through the same door.
         let precision_row = (family == DbFieldType::String)
-            .then(|| dbr_string_row(&self.snap, self.string_precision))
+            .then(|| dbr_string_row(&self.snap))
             .flatten();
         let converted = match precision_row {
             Some(texts) => {
@@ -3560,7 +3548,6 @@ impl CaChannel {
     fn refresh(&mut self, ctx: &CommandContext) {
         if let Some(fresh) = Self::create(ctx, &self.pv_name()) {
             self.snap = fresh.snap;
-            self.string_precision = fresh.string_precision;
         }
     }
 }
@@ -4309,9 +4296,7 @@ async fn dbtpn_lines(
         // (`dbNotify.c:550-551`), printed unquoted.
         let rendered = db.get_record(base).and_then(|rec| {
             let inst = rec.read();
-            let snap = inst.snapshot_for_field(&field)?;
-            let precision = snap.precision().unwrap_or(6);
-            Some(dbr_string_text(&snap.value, precision))
+            Some(dbr_string_text(&inst.snapshot_for_field(&field)?))
         });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
@@ -4348,12 +4333,13 @@ async fn dbtpn_lines(
 
 /// One value as C `dbChannelGet(.., DBR_STRING, ..)` renders it — the
 /// unquoted form of what `dbtgf`'s `DBF_STRING` row prints.
-fn dbr_string_text(value: &EpicsValue, precision: i16) -> String {
-    use crate::types::cvt_double_to_string;
+fn dbr_string_text(snap: &crate::server::snapshot::Snapshot) -> String {
+    use crate::types::{cvt_double_to_string, cvt_float_to_string};
 
-    match value {
-        EpicsValue::Double(v) => cvt_double_to_string(*v, precision.max(0) as u16),
-        EpicsValue::Float(v) => cvt_double_to_string(*v as f64, precision.max(0) as u16),
+    let prec = snap.dbr_string_precision();
+    match &snap.value {
+        EpicsValue::Double(v) => cvt_double_to_string(*v, prec),
+        EpicsValue::Float(v) => cvt_float_to_string(*v, prec),
         EpicsValue::String(s) => s.to_string(),
         other => match other.get_convert(crate::types::DbFieldType::String) {
             Ok(EpicsValue::String(s)) => s.to_string(),
@@ -13823,6 +13809,49 @@ record(ai, "SIM:C") { field(VAL, "1") }
         assert_eq!(
             run_cmd(&ctx, "dbtpn", &[]),
             "Usage: dbtpn \"name\", \"value\"\n"
+        );
+    }
+
+    /// `dbtgf` (`dbTest.c:539-542`), `gft` (`db_test.c:75`) and `dbtpn`
+    /// (`dbNotify.c:550`) all read `DBR_STRING` through `getDoubleString`
+    /// (`dbConvert.c:772-799`): `bo.SDLY`, which `boRecord.c:301-308` leaves
+    /// alone, keeps the seed 6, and `ai.VAL` at `PREC=-1` reaches
+    /// `cvtDoubleToString` as 65535.
+    #[test]
+    fn dbr_string_readers_take_the_snapshot_string_precision() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(bo, \"R:BO\") { field(DTYP, \"Soft Channel\") field(SDLY, \"1.5\") } \
+             record(ai, \"R:AI\") { field(DTYP, \"Soft Channel\") field(VAL, \"3.7\") \
+             field(PREC, \"-1\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let dbtgf_string = |pv: &str| {
+            let out = run_cmd(&ctx, "dbtgf", &[pv]);
+            out.lines()
+                .find(|l| l.starts_with("DBF_STRING:"))
+                .map(|l| l.trim_end().to_string())
+                .unwrap_or(out)
+        };
+        assert_eq!(
+            dbtgf_string("R:BO.SDLY"),
+            "DBF_STRING:         \"1.500000\""
+        );
+        assert_eq!(
+            dbtgf_string("R:AI"),
+            "DBF_STRING:         \" 3.70000000000000018e+00\""
+        );
+        let gft = run_cmd(&ctx, "gft", &["R:BO.SDLY"]);
+        assert!(gft.contains("\nDBR_STRING\t1.500000 \n"), "got:\n{gft}");
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:BO.SDLY", None)),
+            vec![
+                "dbtpn:getCallback value 1.500000",
+                "dbtpnCallback: success record=R:BO",
+            ]
         );
     }
 

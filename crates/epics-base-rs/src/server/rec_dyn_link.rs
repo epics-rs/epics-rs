@@ -34,8 +34,8 @@ use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
 use epics_base_rs::server::database::{
-    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot,
-    InProcessChannel, InProcessSubscription, IssuedGet, PutCompletion,
+    AsyncDbHandle, CaClientContext, ClientChannel, Connection, GetSlot, InProcessChannel,
+    InProcessOrderedSubscription, IssuedGet, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -152,12 +152,12 @@ pub enum LinkEvent {
     Down,
     /// `monitorCallback`.
     Monitor(Values),
-    /// `userGetCallback`, or the error C answers with `FATAL_ERROR`.
-    GetDone {
-        result: Result<Values, String>,
-        /// The link's count of applied monitors when the get was asked.
-        monitors: u64,
-    },
+    /// A get's read, in its place among the monitors: stored, with no
+    /// callback, as `dbContext` stores what `userGetCallback` copies.
+    Read(Values),
+    /// `userGetCallback`, after its read, or the error C answers with
+    /// `FATAL_ERROR`.
+    GetDone(Result<(), String>),
     /// `notifyCallback`, or the error C answers with `FATAL_ERROR`.
     PutDone(Result<(), String>),
 }
@@ -195,7 +195,7 @@ enum Cmd {
 enum Request {
     Put(EpicsValue),
     PutCallback(EpicsValue),
-    GetCallback { count: u32, monitors: u64 },
+    GetCallback { count: u32 },
 }
 
 /// `msgQCmd`.
@@ -303,10 +303,11 @@ enum Route {
     Network(OnceLock<Served>),
 }
 
-/// `dbContext`'s channel, and its monitor once added.
+/// `dbContext`'s channel, and its monitor once the search has tried to
+/// add it: `None` when it did not.
 struct Local {
     chan: InProcessChannel,
-    monitor: OnceLock<InProcessSubscription>,
+    monitor: OnceLock<Option<InProcessOrderedSubscription>>,
 }
 
 /// A network channel and the tasks delivering its events.
@@ -317,6 +318,8 @@ struct Served {
     /// cleared link's monitor ends with it, not when the aborted task is
     /// next polled.
     monitor: MonitorSlot,
+    /// Raised once the first connect's monitor is added or refused.
+    settled: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Drop for Served {
@@ -345,8 +348,6 @@ struct Pvt<K> {
     monitor_callback: Option<K>,
     notify_callback: Option<K>,
     user_get_callback: Option<K>,
-    /// Monitors applied in this lifetime.
-    monitors: u64,
     links: Arc<RecDynLinks>,
     chan: Arc<LinkChan>,
 }
@@ -453,7 +454,6 @@ impl<K: Copy> RecDynLink<K> {
             },
             notify_callback: None,
             user_get_callback: None,
-            monitors: 0,
             links,
             chan,
         });
@@ -567,7 +567,6 @@ impl<K: Copy> RecDynLink<K> {
         p.n_request = *n_request;
         let get = Request::GetCallback {
             count: *n_request as u32,
-            monitors: p.monitors,
         };
         if !p.request(get, "recDynLinkGetCallback") {
             return RINGBUFF_PUT_ERROR;
@@ -647,23 +646,20 @@ impl<K: Copy> RecDynLink<K> {
                 p.search_callback
             }
             LinkEvent::Monitor(values) => {
-                p.monitors += 1;
                 p.store(values);
                 p.monitor_callback
             }
-            LinkEvent::GetDone { result, monitors } => {
-                match result {
-                    // A get is read apart from its answer, as `dbContext`'s
-                    // is: once a monitor has landed since it was asked, the
-                    // read may be older than the buffer, and a read newer
-                    // than the buffer has its monitor still to come.
-                    Ok(values) if monitors == p.monitors => p.store(values),
-                    Ok(_) => {}
-                    // C's `userGetCallback` returns on a bad `eha.status`
-                    // without calling back, which leaves sscan waiting on a
-                    // get that never completes; answered as the queueing
-                    // failure is answered instead.
-                    Err(_) => self.status = FATAL_ERROR,
+            LinkEvent::Read(values) => {
+                p.store(values);
+                None
+            }
+            LinkEvent::GetDone(result) => {
+                // C's `userGetCallback` returns on a bad `eha.status`
+                // without calling back, which leaves sscan waiting on a get
+                // that never completes; answered as the queueing failure is
+                // answered instead.
+                if result.is_err() {
+                    self.status = FATAL_ERROR;
                 }
                 p.user_get_callback
             }
@@ -730,6 +726,30 @@ fn values_of(ca_type: CaType, snapshot: Snapshot) -> Values {
     }
 }
 
+/// A get's read and end, for a get read apart from the monitor.
+fn deliver_get(deliver: &dyn Fn(LinkEvent), ca_type: CaType, got: Result<Snapshot, String>) {
+    match got {
+        Ok(snapshot) => {
+            deliver(LinkEvent::Read(values_of(ca_type, snapshot)));
+            deliver(LinkEvent::GetDone(Ok(())));
+        }
+        Err(e) => deliver(LinkEvent::GetDone(Err(e))),
+    }
+}
+
+/// The monitor's callback, its reads among its events.
+fn ordered_events(
+    ca_type: CaType,
+    deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
+) -> impl Fn(Ordered) + Send + Sync + 'static {
+    move |event| match event {
+        Ordered::Event(Ok(snapshot)) => deliver(LinkEvent::Monitor(values_of(ca_type, snapshot))),
+        Ordered::Event(Err(_)) => {}
+        Ordered::Read(snapshot) => deliver(LinkEvent::Read(values_of(ca_type, snapshot))),
+        Ordered::ReadDone(done) => deliver(LinkEvent::GetDone(done)),
+    }
+}
+
 fn metadata_of(snapshot: &Snapshot) -> Metadata {
     let mut meta = Metadata::default();
     if let Some(d) = &snapshot.display {
@@ -751,7 +771,7 @@ impl Dispatcher {
         match (cmd, link.route.get()) {
             (Cmd::Search, _) => self.search(link),
             (Cmd::Request(request), Some(Route::Local(local))) => {
-                self.request(link, &local.chan, request)
+                self.request(link, local, request)
             }
             (cmd @ Cmd::Request(_), Some(Route::Network(_))) => self.forward(link, cmd),
             // The record makes no request on a link that has not connected.
@@ -794,24 +814,21 @@ impl Dispatcher {
             }
         };
         (link.deliver)(LinkEvent::Ctrl(meta));
-        if link.io == Io::Input {
+        let sub = (link.io == Io::Input).then(|| {
             let count = if link.scalar { 1 } else { nelem };
             let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-            let (ca_type, deliver) = (link.ca_type, link.deliver.clone());
-            let sub = chan.subscribe(ca_type.time_dbr(), count, mask, move |s| {
-                deliver(LinkEvent::Monitor(values_of(ca_type, s)))
-            });
-            match sub {
-                Ok(sub) => drop(monitor.set(sub)),
-                Err(e) => tracing::error!("ca_add_array_event: {e}"),
-            }
-        }
+            let callback = ordered_events(link.ca_type, link.deliver.clone());
+            chan.subscribe_ordered(link.ca_type.time_dbr(), count, mask, callback)
+                .inspect_err(|e| tracing::error!("ca_add_array_event: {e}"))
+                .ok()
+        });
+        let _ = monitor.set(sub.flatten());
     }
 
     /// A get or put on a channel served here, made on this thread as
     /// `dbContext` makes it on its caller's.
-    fn request(&self, link: &LinkChan, chan: &InProcessChannel, request: Request) {
-        let deliver = &link.deliver;
+    fn request(&self, link: &LinkChan, local: &Local, request: Request) {
+        let (deliver, chan) = (&link.deliver, &local.chan);
         match request {
             Request::Put(value) => {
                 if let Err(e) = chan.put(value) {
@@ -825,12 +842,19 @@ impl Dispatcher {
                     deliver(LinkEvent::PutDone(Err(e.to_string())));
                 }
             }
-            Request::GetCallback { count, monitors } => {
-                let got = chan.get(link.ca_type.time_dbr(), count);
-                deliver(LinkEvent::GetDone {
-                    result: got.map(|s| values_of(link.ca_type, s)),
-                    monitors,
-                });
+            Request::GetCallback { count } => {
+                // The search adds the monitor once the link is connected, as
+                // the get is asked; read among its events, the read lands in
+                // the order the record saw it.
+                let ordered = local
+                    .monitor
+                    .wait()
+                    .as_ref()
+                    .is_some_and(|sub| chan.read_in_order(sub).is_ok());
+                if !ordered {
+                    let got = chan.get(link.ca_type.time_dbr(), count);
+                    deliver_get(&**deliver, link.ca_type, got);
+                }
             }
         }
     }
@@ -885,6 +909,7 @@ async fn network(
                     continue;
                 };
                 let monitor = MonitorSlot::default();
+                let (settle, settled) = tokio::sync::watch::channel(false);
                 let connection = connection_task(
                     channel.clone(),
                     link.io,
@@ -892,11 +917,13 @@ async fn network(
                     link.scalar,
                     link.deliver.clone(),
                     monitor.clone(),
+                    settle,
                 );
                 let _ = served.set(Served {
                     _connection: AbortOnDrop(ctx.spawn(connection)),
                     channel,
                     monitor,
+                    settled,
                 });
             }
             Cmd::Request(request) => {
@@ -933,25 +960,29 @@ impl Served {
                     deliver(LinkEvent::PutDone(Err(e)));
                 }
             },
-            Request::GetCallback { count, monitors } => {
+            Request::GetCallback { count } => {
+                // Read among the monitor's events once the connect that let
+                // the record ask has added it; a sender gone is a link
+                // cleared, whose get answers nothing.
+                let mut settled = self.settled.clone();
+                let _ = settled.wait_for(|settled| *settled).await;
+                let monitor = self.monitor.lock().unwrap();
+                if monitor.as_ref().is_some_and(|sub| sub.read(count)) {
+                    return;
+                }
+                drop(monitor);
                 // Sent in the dispatcher's order; the answer is awaited off
                 // the dispatcher, so it holds up nothing.
                 match self
                     .channel
                     .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
                 {
-                    IssuedGet::Ready(got) => deliver(LinkEvent::GetDone {
-                        result: got.take().map(|s| values_of(ca_type, s)),
-                        monitors,
-                    }),
+                    IssuedGet::Ready(got) => deliver_get(&**deliver, ca_type, got.take()),
                     IssuedGet::Pending(reply) => {
                         let deliver = deliver.clone();
                         drop(ctx.spawn(async move {
                             let got = reply.await;
-                            deliver(LinkEvent::GetDone {
-                                result: got.map(|s| values_of(ca_type, s)),
-                                monitors,
-                            })
+                            deliver_get(&*deliver, ca_type, got)
                         }));
                     }
                 }
@@ -960,7 +991,7 @@ impl Served {
     }
 }
 
-type MonitorSlot = Arc<std::sync::Mutex<Option<ClientSubscription>>>;
+type MonitorSlot = Arc<std::sync::Mutex<Option<OrderedSubscription>>>;
 
 /// `connectCallback` → `getCallback` → `ca_add_array_event`, for every
 /// connection change. The monitor is added once per link: C adds another on
@@ -972,6 +1003,7 @@ async fn connection_task(
     scalar: bool,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     monitor: MonitorSlot,
+    settle: tokio::sync::watch::Sender<bool>,
 ) {
     while let Some(state) = channel.next_connection().await {
         match state {
@@ -996,20 +1028,16 @@ async fn connection_task(
                 if io == Io::Input && monitor.lock().unwrap().is_none() {
                     let count = if scalar { 1 } else { nelem };
                     let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-                    let deliver = deliver.clone();
-                    let callback = Box::new(move |event: crate::error::CaResult<_>| {
-                        if let Ok(snapshot) = event {
-                            deliver(LinkEvent::Monitor(values_of(ca_type, snapshot)))
-                        }
-                    });
+                    let callback = Box::new(ordered_events(ca_type, deliver.clone()));
                     match channel
-                        .subscribe(ca_type.time_dbr(), count, mask, callback)
+                        .subscribe_ordered(ca_type.time_dbr(), count, mask, callback)
                         .await
                     {
                         Ok(sub) => *monitor.lock().unwrap() = Some(sub),
                         Err(e) => tracing::error!("ca_add_array_event: {e}"),
                     }
                 }
+                settle.send_replace(true);
             }
         }
     }

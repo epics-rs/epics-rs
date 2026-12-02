@@ -44,8 +44,8 @@ use crate::protocol::*;
 use epics_libcom_rs::cfmt::CFloat;
 
 use super::types::{
-    Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadReply, ReadReplyMode,
-    ReplySetUp, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
+    Answer, CircuitIo, CircuitKey, DirectServerWriter, ReadClaim, ReadDone, ReadReply,
+    ReadReplyMode, ReplySetUp, SEND_BACKPRESSURE_FRAMES, TransportCommand, TransportEvent,
 };
 
 fn make_read_reply(
@@ -96,6 +96,13 @@ fn fail_read(
                 eca_status,
                 delivery: fence.forward(),
             });
+        }
+        Some(ReadClaim::Ordered(done)) => {
+            let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
+                done,
+                result: Err(epics_base_rs::error::CaError::ServerError(eca_status)),
+                delivery: fence.forward(),
+            })));
         }
         None => {}
     }
@@ -3703,6 +3710,20 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                                 make_read_reply(mode, hdr.data_type, hdr.actual_count(), data),
                                 fence.point(),
                             ));
+                        }
+                        Some(ReadClaim::Ordered(done)) if hdr.cid == ECA_NORMAL => {
+                            let data = &accumulated[data_start..data_start + actual_post];
+                            let result = make_read_reply(
+                                ReadReplyMode::Raw,
+                                hdr.data_type,
+                                hdr.actual_count(),
+                                data,
+                            );
+                            let _ = event_tx.send(TransportEvent::ReadDone(Box::new(ReadDone {
+                                done,
+                                result,
+                                delivery: fence.forward(),
+                            })));
                         }
                         // libca `cac::readNotifyRespAction` passes the
                         // server's exact ECA code to `pmiu->exception`

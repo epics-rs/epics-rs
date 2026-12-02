@@ -78,6 +78,9 @@ impl EventMask {
     pub const LOG: Self = Self(0x02);
     pub const ALARM: Self = Self(0x04);
     pub const PROPERTY: Self = Self(0x08);
+    /// Not a `DBE_*` bit: a consumer's read queued among its monitor's
+    /// entries, which no post made.
+    pub const READ: Self = Self(0x8000);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0

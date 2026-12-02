@@ -12495,6 +12495,20 @@ impl RecordInstance {
         }
     }
 
+    /// [`Subscriber::post_read`](crate::server::pv::Subscriber::post_read)
+    /// for the `field` subscriber holding slot `id`.
+    pub(crate) fn post_read(
+        &self,
+        field: &str,
+        id: crate::server::event_queue::AttachId,
+        snapshot: &crate::server::snapshot::Snapshot,
+    ) -> bool {
+        self.subscribers
+            .iter()
+            .find(|sub| sub.sub.id() == id && sub.watches_str(field))
+            .is_some_and(|entry| entry.sub.post_read(snapshot))
+    }
+
     /// Remove the subscriber holding slot `id` (its reader's
     /// [`EventReader::id`](crate::server::event_queue::EventReader::id)).
     pub fn remove_subscriber(&mut self, id: crate::server::event_queue::AttachId) {

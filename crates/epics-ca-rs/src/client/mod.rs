@@ -2629,6 +2629,47 @@ impl CaChannel {
         self.with_snapshot(|snap| self.read_raw(snap, dbr_type, count.into()))
     }
 
+    /// [`Self::get_callback`] answered on the coordinator, in this
+    /// channel's circuit order among the updates a callback subscription
+    /// ([`Self::subscribe_callback`]) takes there: `done` runs after the
+    /// callback of every update read before the answer and before any read
+    /// after it. Called exactly once, with the refusal when nothing was
+    /// sent and `Disconnected` when the get ends unanswered.
+    pub fn get_ordered(
+        &self,
+        dbr_type: u16,
+        count: impl Into<ReqCount>,
+        done: impl FnOnce(CaResult<Snapshot>) + Send + 'static,
+    ) {
+        let count = count.into();
+        let mut done = Some(types::OrderedRead::new(
+            move |reply: CaResult<ReadReply>| done(reply.and_then(Self::decode_raw_read_reply)),
+        ));
+        let sent = self.with_snapshot(|snap| {
+            let admit = admit_read(snap, dbr_type, count.resolve(snap.element_count))?;
+            let writer = &snap.writer;
+            let Some(read) = done.take() else {
+                return Ok(());
+            };
+            let waiter = ReadWaiter::Ordered {
+                cid: self.cid,
+                done: read,
+            };
+            let ioid = writer.io.register_read(&self.in_flight, waiter)?;
+            let sent = Self::build_read_notify_frame(snap, &admit, ioid)
+                .and_then(|frame| writer.send_frame(frame));
+            if let Err(e) = sent
+                && let Some(waiter) = writer.io.take_read(ioid)
+            {
+                waiter.send(types::Answer::local(Err(e)));
+            }
+            Ok(())
+        });
+        if let (Err(e), Some(done)) = (sent, done) {
+            done.answer(Err(e));
+        }
+    }
+
     /// The raw READ_NOTIFY of `request_type`, sent before this returns.
     fn read_raw(
         &self,
@@ -3068,6 +3109,34 @@ impl CaChannel {
     where
         F: FnMut(CaResult<Snapshot>) + Send + 'static,
     {
+        let kind = subscription::SubscribeType::derived(EnumReadback::Native, false, None);
+        self.subscribe_callback_as(mask, kind, Box::new(callback))
+            .await
+    }
+
+    /// [`Self::subscribe_callback`] in `dbr_type` for `count` elements, as
+    /// [`Self::subscribe_with_mask_dbr_type`] requests them.
+    pub async fn subscribe_callback_dbr_type<F>(
+        &self,
+        mask: u16,
+        dbr_type: DbrType,
+        count: u32,
+        callback: F,
+    ) -> CaResult<CallbackMonitor>
+    where
+        F: FnMut(CaResult<Snapshot>) + Send + 'static,
+    {
+        let kind = subscription::SubscribeType::Fixed { dbr_type, count };
+        self.subscribe_callback_as(mask, kind, Box::new(callback))
+            .await
+    }
+
+    async fn subscribe_callback_as(
+        &self,
+        mask: u16,
+        kind: subscription::SubscribeType,
+        callback: Box<dyn FnMut(CaResult<Snapshot>) + Send>,
+    ) -> CaResult<CallbackMonitor> {
         // Built before the request, so a subscribe whose future is dropped
         // still marks its callback gone and the coordinator cancels it.
         let mut monitor = CallbackMonitor {
@@ -3077,10 +3146,9 @@ impl CaChannel {
             _channel: self.clone(),
         };
         let consumer = subscription::Consumer::Callback {
-            callback: Box::new(callback),
+            callback,
             gone: monitor.gone.clone(),
         };
-        let kind = subscription::SubscribeType::derived(EnumReadback::Native, false, None);
         monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
         Ok(monitor)
     }
@@ -4113,6 +4181,11 @@ async fn run_coordinator(
                         }
                         // The update is in its subscription: a reply read
                         // after it may now resolve.
+                        drop(delivery);
+                    }
+                    TransportEvent::ReadDone(read) => {
+                        let types::ReadDone { done, result, delivery } = *read;
+                        done.answer(result);
                         drop(delivery);
                     }
                     TransportEvent::MonitorStatusError { subid, eca_status, delivery } => {
@@ -7030,7 +7103,7 @@ mod deadline_tests {
         let ioid = io.pending_reads().into_iter().next().expect("a waiter");
         match io.take_read(ioid).expect("the waiter") {
             ReadWaiter::OneShot { reply_tx, .. } => reply_tx,
-            ReadWaiter::Warm { .. } => panic!("a one-shot get"),
+            ReadWaiter::Warm { .. } | ReadWaiter::Ordered { .. } => panic!("a one-shot get"),
         }
     }
 
@@ -7124,6 +7197,45 @@ mod deadline_tests {
             Err(e) => Ok(Err(e)),
         };
         assert!(matches!(put, Ok(Err(CaError::Disconnected))), "{put:?}");
+    }
+
+    /// An ordered get answers exactly once however it fails: a circuit that
+    /// closes under it, one closed before it, and one retired before it.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordered_get_answers_once_however_it_fails() {
+        type Answers = Arc<std::sync::Mutex<Vec<Option<CaError>>>>;
+        fn ask(ch: &CaChannel) -> Answers {
+            let answers = Answers::default();
+            let to = answers.clone();
+            ch.get_ordered(epics_base_rs::types::DBR_TIME_DOUBLE, 1, move |got| {
+                to.lock().unwrap().push(got.err())
+            });
+            answers
+        }
+        fn once(answers: &Answers, how: &str) {
+            let answers = answers.lock().unwrap();
+            assert!(
+                matches!(answers[..], [Some(CaError::Disconnected)]),
+                "{how}: {answers:?}"
+            );
+        }
+
+        let (ch, mut frames) = connected();
+        let closed_under = ask(&ch);
+        assert_eq!(next_command(&mut frames), Some(CA_PROTO_READ_NOTIFY));
+        assert!(closed_under.lock().unwrap().is_empty());
+        circuit(&ch).close();
+        circuit(&ch).close();
+        once(&closed_under, "closed under it");
+
+        let (ch, _frames) = connected();
+        circuit(&ch).close();
+        once(&ask(&ch), "closed before it");
+
+        let (ch, frames) = connected();
+        drop(frames);
+        once(&ask(&ch), "retired before it");
+        assert!(circuit(&ch).pending_reads().is_empty());
     }
 
     /// The transport retired the channel's circuit before the coordinator

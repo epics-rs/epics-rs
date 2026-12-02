@@ -1057,6 +1057,35 @@ impl Subscriber {
         let head = LogHead::of(&snapshot);
         self.post(&mut PostBurst::new(), &head, Some(&snapshot.value), 0, mask);
     }
+
+    /// Queue the consumer's own read of the target as an
+    /// [`EventMask::READ`](crate::server::recgbl::EventMask::READ) entry, so
+    /// it reaches the consumer in its place among the posts. Not a post: no
+    /// pre chain, and `active` does not gate it. `false` when the
+    /// subscription is gone.
+    pub(crate) fn post_read(&self, snapshot: &Snapshot) -> bool {
+        let head = LogHead::of(snapshot);
+        let value = match self.sink.kind() {
+            crate::server::event_queue::LogKind::Val => {
+                NativeValue::of(&snapshot.value).map_or(LogData::Ref, LogData::Val)
+            }
+            crate::server::event_queue::LogKind::Ref => LogData::Ref,
+        };
+        let parts = LogParts {
+            head: &head,
+            value,
+            origin: 0,
+            mask: crate::server::recgbl::EventMask::READ,
+        };
+        match self.sink.post_parts(&mut PostBurst::new(), parts) {
+            PostOutcome::Closed => false,
+            PostOutcome::Replaced | PostOutcome::Collapsed => {
+                DROPPED_MONITOR_EVENTS.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            PostOutcome::Appended { .. } => true,
+        }
+    }
 }
 
 /// Monitors [`ProcessVariable::remove_subscriber`] took off the list. Its
@@ -1864,6 +1893,20 @@ impl ProcessVariable {
         if let Some(sub) = self.subscribers.load().of(0).find(|s| s.id() == id) {
             sub.post_single(Arc::new(self.snapshot_of(value.clone())));
         }
+    }
+
+    /// [`Subscriber::post_read`] of the value for the subscriber holding
+    /// slot `id`, in one value hold as [`Self::post_single_event`].
+    pub(crate) fn post_read(&self, id: AttachId) -> bool {
+        let value = self.value.read();
+        if self.is_pending() {
+            return false;
+        }
+        self.subscribers
+            .load()
+            .of(0)
+            .find(|s| s.id() == id)
+            .is_some_and(|sub| sub.post_read(&self.snapshot_of(value.clone())))
     }
 
     /// C `db_event_enable` (`true`) / `db_event_disable` (`false`) for the

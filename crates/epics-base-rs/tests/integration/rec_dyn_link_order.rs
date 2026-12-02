@@ -2,8 +2,8 @@
 //! added (`recDynLink.c:830-842`), and the one event context it creates
 //! hands every local link's monitors over in post order: a link held in
 //! its callback is not overtaken by another link. A link's clear comes
-//! after the commands queued before it, and a get's answer stores its read
-//! only when no monitor has landed since the get was asked.
+//! after the commands queued before it, and a get's read lands in its place
+//! among the link's monitors.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -254,26 +254,21 @@ async fn monitors_arrive_in_post_order() {
     assert_eq!(logged(&db, Cb::Monitor)[2..], [0, 1]);
 }
 
+/// A monitor posted after the get was read lands after the read.
 #[cfg_attr(
     tokio_backend,
     tokio::test(flavor = "multi_thread", worker_threads = 4)
 )]
 #[cfg_attr(exec_backend, epics_base_rs::epics_test)]
-async fn a_get_answer_does_not_overwrite_a_later_monitor() {
+async fn a_monitor_posted_after_a_get_lands_after_its_read() {
     let db = ioc().await;
-    let watch = db.clone();
     let read = Arc::new(AtomicBool::new(false));
-    let got_read = read.clone();
+    let posted = Arc::new(AtomicBool::new(false));
+    let (got_read, was_posted) = (read.clone(), posted.clone());
     add_both(&db, move |event| {
-        if matches!(event, LinkEvent::GetDone { .. }) {
+        if matches!(event, LinkEvent::Read(_)) {
             got_read.store(true, Ordering::SeqCst);
-            hold_until(|| {
-                logged(&watch, Cb::Monitor)
-                    .iter()
-                    .filter(|&&li| li == 0)
-                    .count()
-                    > 1
-            });
+            hold_until(|| was_posted.load(Ordering::SeqCst));
         }
     });
     wait_for(&db, Cb::Monitor, 2).await;
@@ -286,9 +281,12 @@ async fn a_get_answer_does_not_overwrite_a_later_monitor() {
     db.put_pv_and_post("M1", EpicsValue::Double(1.0))
         .await
         .unwrap();
+    posted.store(true, Ordering::SeqCst);
     wait_for(&db, Cb::Get, 1).await;
     wait_for(&db, Cb::Monitor, 3).await;
     with_t(&db, |t| {
+        let link0: Vec<_> = t.log.iter().filter(|(li, _)| *li == 0).collect();
+        assert_eq!(link0[link0.len() - 2..], [&(0, Cb::Get), &(0, Cb::Monitor)]);
         assert_eq!(t.links[0].get(1), Some(&[1.0][..]), "{:?}", t.log)
     });
 }
@@ -299,12 +297,49 @@ async fn a_get_answer_does_not_overwrite_a_later_monitor() {
     tokio::test(flavor = "multi_thread", worker_threads = 4)
 )]
 #[cfg_attr(exec_backend, epics_base_rs::epics_test)]
-async fn a_get_with_no_monitor_since_it_was_asked_stores_its_read() {
+async fn a_get_stores_a_change_made_without_a_post() {
     let db = ioc().await;
     add_both(&db, |_| {});
     wait_for(&db, Cb::Monitor, 2).await;
     db.put_pv("M1", EpicsValue::Double(2.0)).await.unwrap();
     assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+    wait_for(&db, Cb::Get, 1).await;
+    with_t(&db, |t| {
+        assert_eq!(t.links[0].get(1), Some(&[2.0][..]), "{:?}", t.log)
+    });
+}
+
+/// A get asked while an older monitor is still on its way keeps its read:
+/// the monitor lands first, and a change made since without a post (one
+/// inside the deadband) is not lost behind it.
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn a_get_asked_while_an_older_monitor_is_delivered_keeps_its_read() {
+    let db = ioc().await;
+    let held = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicBool::new(false));
+    let (is_held, was_asked) = (held.clone(), asked.clone());
+    add_both(&db, move |event| {
+        if matches!(event, LinkEvent::Monitor(v) if v.values.first() == Some(&1.0)) {
+            is_held.store(true, Ordering::SeqCst);
+            hold_until(|| was_asked.load(Ordering::SeqCst));
+        }
+    });
+    wait_for(&db, Cb::Monitor, 2).await;
+    db.put_pv_and_post("M1", EpicsValue::Double(1.0))
+        .await
+        .unwrap();
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !held.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the monitor never came");
+        sleep(Duration::from_millis(1)).await;
+    }
+    db.put_pv("M1", EpicsValue::Double(2.0)).await.unwrap();
+    assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+    asked.store(true, Ordering::SeqCst);
     wait_for(&db, Cb::Get, 1).await;
     with_t(&db, |t| {
         assert_eq!(t.links[0].get(1), Some(&[2.0][..]), "{:?}", t.log)

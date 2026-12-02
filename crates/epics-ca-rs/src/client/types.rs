@@ -792,6 +792,39 @@ pub(crate) enum ReadWaiter {
         mode: ReadReplyMode,
         reply_tx: Option<ReadReplyTx>,
     },
+    /// A raw get answered on the coordinator, in its circuit's order among
+    /// the subscription updates.
+    Ordered { cid: u32, done: OrderedRead },
+}
+
+/// The completion of a get answered in its circuit's order: called once,
+/// with `Disconnected` when the get ends unanswered.
+pub(crate) struct OrderedRead(Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>);
+
+impl OrderedRead {
+    pub(crate) fn new(done: impl FnOnce(CaResult<ReadReply>) + Send + 'static) -> Self {
+        Self(Some(Box::new(done)))
+    }
+
+    pub(crate) fn answer(mut self, result: CaResult<ReadReply>) {
+        self.complete(result);
+    }
+
+    fn complete(&mut self, result: CaResult<ReadReply>) {
+        let Some(done) = self.0.take() else {
+            return;
+        };
+        let call = std::panic::AssertUnwindSafe(move || done(result));
+        if epics_base_rs::runtime::background::facility::contain(call).is_err() {
+            tracing::error!("CA ordered get callback panicked");
+        }
+    }
+}
+
+impl Drop for OrderedRead {
+    fn drop(&mut self) {
+        self.complete(Err(CaError::Disconnected));
+    }
 }
 
 impl ReadWaiter {
@@ -799,6 +832,7 @@ impl ReadWaiter {
         match self {
             Self::OneShot { cid, .. } => *cid,
             Self::Warm { cid, .. } => *cid,
+            Self::Ordered { cid, .. } => *cid,
         }
     }
 
@@ -815,6 +849,7 @@ impl ReadWaiter {
                     let _ = tx.send(answer);
                 }
             }
+            Self::Ordered { done, .. } => done.answer(answer.result),
         }
     }
 }
@@ -958,6 +993,8 @@ impl ReadIo {
 /// The owner [`CircuitIo::claim_read`] found for a `READ_NOTIFY` reply.
 pub(crate) enum ReadClaim {
     Get(ReadReplyMode, ReadReplyTx),
+    /// A raw get the coordinator answers.
+    Ordered(OrderedRead),
     /// The reply is subscription `subid`'s post-recovery value.
     Subscription(u32),
 }
@@ -1117,6 +1154,14 @@ impl CircuitIo {
         }
     }
 
+    /// The get `ioid`, taken out unanswered.
+    pub(crate) fn take_read(&self, ioid: u32) -> Option<ReadWaiter> {
+        match &mut *self.table.lock() {
+            IoTable::Open(open) => open.reads.remove(&ioid)?.into_get(),
+            IoTable::Closed => None,
+        }
+    }
+
     pub(crate) fn remove_write(&self, ioid: u32) {
         if let IoTable::Open(open) = &mut *self.table.lock() {
             open.writes.remove(&ioid);
@@ -1142,6 +1187,7 @@ impl CircuitIo {
             ReadIo::Get(ReadWaiter::OneShot { mode, reply_tx, .. }) => {
                 Some(ReadClaim::Get(mode, reply_tx))
             }
+            ReadIo::Get(ReadWaiter::Ordered { done, .. }) => Some(ReadClaim::Ordered(done)),
             ReadIo::SubscriptionUpdate { subid, .. } => Some(ReadClaim::Subscription(subid)),
             ReadIo::Get(ReadWaiter::Warm { .. }) => None,
         }
@@ -1226,15 +1272,6 @@ impl CircuitIo {
     pub(crate) fn insert_write(&self, ioid: u32, cid: u32, reply_tx: WriteReplyTx) {
         if let IoTable::Open(open) = &mut *self.table.lock() {
             open.writes.insert(ioid, (cid, reply_tx));
-        }
-    }
-
-    /// Test-only: take the waiter under `ioid` out of the table.
-    #[cfg(all(test, tokio_backend))]
-    pub(crate) fn take_read(&self, ioid: u32) -> Option<ReadWaiter> {
-        match &mut *self.table.lock() {
-            IoTable::Open(open) => open.reads.remove(&ioid).and_then(ReadIo::into_get),
-            IoTable::Closed => None,
         }
     }
 }
@@ -1861,6 +1898,15 @@ pub(crate) enum TransportCommand {
     },
 }
 
+/// The answer to an ordered get, in its place among the updates. Boxed in
+/// its event, as [`ChannelCreated`] is: its `CaError` would double the size
+/// every update moves at.
+pub(crate) struct ReadDone {
+    pub(crate) done: OrderedRead,
+    pub(crate) result: CaResult<ReadReply>,
+    pub(crate) delivery: Delivery,
+}
+
 /// Boxed in its event: a channel is created once, but every event
 /// moves at the size of the largest variant.
 pub(crate) struct ChannelCreated {
@@ -1930,6 +1976,7 @@ pub(crate) enum TransportEvent {
         eca_status: u32,
         delivery: Delivery,
     },
+    ReadDone(Box<ReadDone>),
     AccessRightsChanged(Box<AccessRightsUpdate>),
     ChannelCreateFailed {
         cid: u32,

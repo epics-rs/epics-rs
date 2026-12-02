@@ -615,6 +615,25 @@ pub fn post_single_event(
     }
 }
 
+/// Queue a read of `target` for the subscriber holding slot `id`, among
+/// its posts: the read and the queue are one hold, as in
+/// [`post_single_event`]. `false` when the subscriber is gone or the PV is
+/// still pending.
+pub(crate) fn post_read(
+    db: &PvDatabase,
+    target: &ChannelTarget,
+    id: crate::server::event_queue::AttachId,
+) -> bool {
+    match target {
+        ChannelTarget::SimplePv(pv) => pv.post_read(id),
+        ChannelTarget::RecordField { record, field } => {
+            let _scan_lock = db.lock_instance(record);
+            db.channel_snapshot_for_field(record, field, false)
+                .is_some_and(|snap| record.read().post_read(field, id, &snap))
+        }
+    }
+}
+
 /// [`add_event`]'s attach without its first event, for a record `field`
 /// subscriber of client id 0 (a link's): it takes now the place on the
 /// record's monitor list C's `db_event_enable` gives it

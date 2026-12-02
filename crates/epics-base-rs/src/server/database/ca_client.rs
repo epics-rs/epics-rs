@@ -29,6 +29,7 @@ use crate::runtime::task::{
 };
 use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::MonitorEvent;
+use crate::server::recgbl::EventMask;
 use crate::server::snapshot::Snapshot;
 use crate::types::{DbFieldType, EpicsValue};
 use context_channel::ContextChannel;
@@ -84,6 +85,22 @@ pub trait ClientChannel: Send + Sync {
         mask: u16,
         callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
+
+    /// [`Self::subscribe`] whose callback also takes each read
+    /// [`OrderedSubscription::read`] makes, in its place among the events,
+    /// then that read's end. A channel that cannot place a read there makes
+    /// none: its subscription's `read` returns `false`.
+    async fn subscribe_ordered(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        mask: u16,
+        callback: Box<dyn Fn(Ordered) + Send + Sync>,
+    ) -> Result<OrderedSubscription, String> {
+        let callback = Box::new(move |event| callback(Ordered::Event(event)));
+        let subscription = self.subscribe(dbr_type, count, mask, callback).await?;
+        Ok(OrderedSubscription::new(subscription, None))
+    }
 
     /// `ca_array_put` (`callback == false`) or `ca_array_put_callback`: the
     /// put is issued when this returns, and its completion is the returned
@@ -185,6 +202,46 @@ impl ClientSubscription {
         Self {
             _held: Box::new(held),
         }
+    }
+}
+
+/// What an ordered subscription's callback takes, in the order its target
+/// saw it.
+pub enum Ordered {
+    /// A monitor event, as [`ClientChannel::subscribe`]'s callback takes it.
+    Event(CaResult<Snapshot>),
+    /// The value a read of the subscription read.
+    Read(Snapshot),
+    /// A read's end: after its value, or its failure instead.
+    ReadDone(Result<(), String>),
+}
+
+/// A [`ClientSubscription`] and the reads it places among its events.
+pub struct OrderedSubscription {
+    _subscription: ClientSubscription,
+    reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
+}
+
+impl OrderedSubscription {
+    /// `reads` issues a read of `count` elements whose value and end reach
+    /// `subscription`'s callback in their place; `None` when none can.
+    pub fn new(
+        subscription: ClientSubscription,
+        reads: Option<Box<dyn Fn(u32) + Send + Sync>>,
+    ) -> Self {
+        Self {
+            _subscription: subscription,
+            reads,
+        }
+    }
+
+    /// Issue a read of `count` elements, answered through the callback;
+    /// `false` when this subscription makes no reads.
+    pub fn read(&self, count: u32) -> bool {
+        self.reads.as_ref().is_some_and(|read| {
+            read(count);
+            true
+        })
     }
 }
 
@@ -393,7 +450,31 @@ impl InProcessChannel {
             }
         };
         self.chan
-            .subscribe(dbr_type, count, mask, Box::new(callback))
+            .subscribe(dbr_type, count, mask, Call::Events(Box::new(callback)))
+    }
+
+    /// [`Self::subscribe`] whose callback also takes each
+    /// [`Self::read_in_order`] of the subscription.
+    pub fn subscribe_ordered(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        mask: u16,
+        callback: impl Fn(Ordered) + Send + Sync + 'static,
+    ) -> Result<InProcessOrderedSubscription, String> {
+        self.chan
+            .subscribe(dbr_type, count, mask, Call::Ordered(Box::new(callback)))
+            .map(InProcessOrderedSubscription)
+    }
+
+    /// `dbChannelIO::read` queued on `sub`, a subscription of this channel,
+    /// among its events: its value reaches the callback as
+    /// [`Ordered::Read`] after every event posted before it and before any
+    /// posted after, then [`Ordered::ReadDone`]. A read merged into an
+    /// event still queued is delivered as that event. `Err` when nothing
+    /// was queued: the subscription is gone or the target cannot be read.
+    pub fn read_in_order(&self, sub: &InProcessOrderedSubscription) -> Result<(), String> {
+        self.chan.read_in_order(&sub.0)
     }
 
     /// `dbChannelIO::write`: `dbChannel_put`, done when this returns, run
@@ -462,12 +543,23 @@ impl InProcessEvents {
         values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>,
         callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
     ) -> Result<ClientSubscription, String> {
+        self.subscribe_route(NetworkRoute::Events(NetworkFlow::new(values, callback)))
+    }
+
+    /// [`Self::subscribe_network`] of a subscription whose `values` place
+    /// its reads among its events.
+    pub fn subscribe_network_ordered(
+        &self,
+        values: NetworkValues,
+        callback: Box<dyn Fn(Ordered) + Send + Sync>,
+    ) -> Result<ClientSubscription, String> {
+        self.subscribe_route(NetworkRoute::Ordered(NetworkFlow::new(values, callback)))
+    }
+
+    fn subscribe_route(&self, route: NetworkRoute) -> Result<ClientSubscription, String> {
         let events = &self.0.0;
         events.start_network()?;
-        let route = Arc::new(NetworkRoute {
-            values: parking_lot::Mutex::new(Some(values)),
-            callback: Callback::new(callback),
-        });
+        let route = Arc::new(route);
         events.network.routes.lock().push(Arc::downgrade(&route));
         // Its first poll is what registers the waker its values wake.
         events.network.thread.wake();
@@ -700,12 +792,23 @@ impl Events {
                 .poll_next_freeing(cx, &mut entry, taken)
                 .is_ready();
             // An ended producer's subscription ends when the client drops it.
-            if let Some(CircuitEvent::Event { context, event, .. }) = entry {
-                if let Some(route) = context.downcast_ref::<Route>() {
-                    self.running.wait(route.record);
-                    route.deliver(event);
+            match entry {
+                Some(CircuitEvent::Event { context, event, .. }) => {
+                    if let Some(route) = context.downcast_ref::<Route>() {
+                        self.running.wait(route.record);
+                        route.deliver(event);
+                    }
+                    taken.push(context);
                 }
-                taken.push(context);
+                Some(CircuitEvent::Reply {
+                    hold: Some(hold), ..
+                }) => {
+                    if let Ok(read) = hold.downcast::<ReadDone>() {
+                        read.0.read_done();
+                        taken.push(read.0);
+                    }
+                }
+                _ => {}
             }
             last.extend(taken.drain(..).filter_map(let_go));
             if !ready || !last.is_empty() {
@@ -832,15 +935,15 @@ impl Drop for Run<'_> {
 /// one running, and none runs after. Inside a callback it waits for none,
 /// so a waiter holds no callback's lock and nothing waits on it; C's
 /// `db_cancel_event` skips the wait only on its own event task.
-struct Callback {
+struct Callback<C> {
     /// Held across each call, and taken by the cancel.
     running: parking_lot::ReentrantMutex<()>,
     canceled: AtomicBool,
-    call: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
+    call: C,
 }
 
-impl Callback {
-    fn new(call: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>) -> Self {
+impl<C> Callback<C> {
+    fn new(call: C) -> Self {
         Self {
             running: parking_lot::ReentrantMutex::new(()),
             canceled: AtomicBool::new(false),
@@ -852,11 +955,11 @@ impl Callback {
         self.canceled.load(Ordering::Acquire)
     }
 
-    fn call(&self, event: CaResult<Snapshot>) {
+    fn call(&self, with: impl FnOnce(&C)) {
         let _running = self.running.lock();
         if !self.canceled() {
             let _in = InCallback::enter();
-            (self.call)(event);
+            with(&self.call);
         }
     }
 
@@ -867,13 +970,22 @@ impl Callback {
     }
 }
 
+/// An in-process subscription's callback: of its events alone, or of the
+/// reads queued among them too.
+enum Call {
+    Events(Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>),
+    Ordered(Box<dyn Fn(Ordered) + Send + Sync>),
+}
+
 /// One subscription's way from an entry to its callback.
 struct Route {
     record: RecordKey,
     notify: StateNotify,
     count: u32,
-    /// Called with an `Ok` only.
-    callback: Callback,
+    /// Called with no `Err` event.
+    callback: Callback<Call>,
+    /// A read failed since the last read's end.
+    read_failed: AtomicBool,
 }
 
 impl Route {
@@ -881,25 +993,85 @@ impl Route {
         if self.callback.canceled() {
             return;
         }
+        let read = event.mask() == EventMask::READ;
         // `callStateNotify`'s `ECA_GETFAIL` reaches no callback here.
-        if let Some(snapshot) = self.notify.state_notify(event, self.count) {
-            self.callback.call(Ok(snapshot));
+        match self.notify.state_notify(event, self.count) {
+            Some(snapshot) if read => self.read(Ordered::Read(snapshot)),
+            Some(snapshot) => self.callback.call(|call| match call {
+                Call::Events(call) => call(Ok(snapshot)),
+                Call::Ordered(call) => call(Ordered::Event(Ok(snapshot))),
+            }),
+            None if read => self.read_failed.store(true, Ordering::Relaxed),
+            None => {}
         }
+    }
+
+    fn read_done(&self) {
+        let done = match self.read_failed.swap(false, Ordering::Relaxed) {
+            true => Err("dbChannel_get failed".to_string()),
+            false => Ok(()),
+        };
+        self.read(Ordered::ReadDone(done));
+    }
+
+    /// Only an [`InProcessOrderedSubscription`] is read.
+    fn read(&self, read: Ordered) {
+        self.callback.call(|call| {
+            if let Call::Ordered(call) = call {
+                call(read)
+            }
+        })
     }
 }
 
+/// The hold of a read's reply: its subscription's route.
+struct ReadDone(Arc<Route>);
+
 /// A network subscription's events, as a stream's `poll_next`.
-type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>;
+pub type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Ordered>> + Send>;
 
 /// One network subscription's way from its values to its callback.
-struct NetworkRoute {
-    /// `None` once they end or the subscription drops.
-    values: parking_lot::Mutex<Option<NetworkValues>>,
-    callback: Callback,
+enum NetworkRoute {
+    Events(NetworkFlow<CaResult<Snapshot>>),
+    Ordered(NetworkFlow<Ordered>),
 }
 
 impl NetworkRoute {
     /// Its next value to its callback, if one is there; whether one was.
+    fn deliver(&self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Events(flow) => flow.deliver(cx),
+            Self::Ordered(flow) => flow.deliver(cx),
+        }
+    }
+
+    /// Cancels its callback and ends its values.
+    fn end(&self) {
+        match self {
+            Self::Events(flow) => flow.end(),
+            Self::Ordered(flow) => flow.end(),
+        }
+    }
+}
+
+/// A network subscription's values, each a `T`, and its callback of them.
+struct NetworkFlow<T> {
+    /// `None` once they end or the subscription drops.
+    values: parking_lot::Mutex<Option<Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>>>,
+    callback: Callback<Box<dyn Fn(T) + Send + Sync>>,
+}
+
+impl<T> NetworkFlow<T> {
+    fn new(
+        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>,
+        callback: Box<dyn Fn(T) + Send + Sync>,
+    ) -> Self {
+        Self {
+            values: parking_lot::Mutex::new(Some(values)),
+            callback: Callback::new(callback),
+        }
+    }
+
     fn deliver(&self, cx: &mut Context<'_>) -> bool {
         let next = {
             let mut values = self.values.lock();
@@ -915,8 +1087,14 @@ impl NetworkRoute {
         let Poll::Ready(Some(event)) = next else {
             return false;
         };
-        self.callback.call(event);
+        self.callback.call(|call| call(event));
         true
+    }
+
+    fn end(&self) {
+        self.callback.cancel();
+        let values = self.values.lock().take();
+        drop(values);
     }
 }
 
@@ -925,16 +1103,14 @@ struct NetworkSubscription(Arc<NetworkRoute>);
 
 impl Drop for NetworkSubscription {
     fn drop(&mut self) {
-        self.0.callback.cancel();
-        let values = self.0.values.lock().take();
-        drop(values);
+        self.0.end();
     }
 }
 
 /// A subscription on a context's [`InProcessEvents`]. Dropping it cancels
 /// the event (`db_cancel_event`) as dropping a [`ClientSubscription`] does.
 pub struct InProcessSubscription {
-    _reader: EventReader,
+    reader: EventReader,
     route: Arc<Route>,
 }
 
@@ -943,6 +1119,10 @@ impl Drop for InProcessSubscription {
         self.route.callback.cancel();
     }
 }
+
+/// An [`InProcessSubscription`] whose callback takes its reads
+/// ([`InProcessChannel::read_in_order`]) among its events.
+pub struct InProcessOrderedSubscription(InProcessSubscription);
 
 /// The context's way to its database's channels: no channel type reaches
 /// their put but through [`ContextChannel::run`].
@@ -998,7 +1178,7 @@ mod context_channel {
             dbr_type: u16,
             count: u32,
             mask: u16,
-            callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
+            callback: Call,
         ) -> Result<InProcessSubscription, String> {
             let events = &self.events.0.0;
             events.start()?;
@@ -1009,16 +1189,30 @@ mod context_channel {
                 notify,
                 count,
                 callback: Callback::new(callback),
+                read_failed: AtomicBool::new(false),
             });
             let context: DeliveryContext = route.clone();
             let reader = self
                 .channel
                 .add_event(&db, &events.user, mask, &context, pre_chain)
                 .map_err(|e| format!("{e:?}"))?;
-            Ok(InProcessSubscription {
-                _reader: reader,
-                route,
-            })
+            Ok(InProcessSubscription { reader, route })
+        }
+
+        /// A read of the target queued on `sub` among its events, and its
+        /// end as a reply due once the read is taken.
+        pub(super) fn read_in_order(&self, sub: &InProcessSubscription) -> Result<(), String> {
+            let db = self.channel.db().ok_or("database gone")?;
+            if !self.channel.post_read(&db, sub.reader.id()) {
+                return Err("dbChannel_get failed".to_string());
+            }
+            let done = ReadDone(sub.route.clone());
+            self.events
+                .0
+                .0
+                .user
+                .post_reply(Vec::new(), Some(Box::new(done)));
+            Ok(())
         }
 
         /// `dbChannelIO::write`, run as a put of its context: a plain put is
@@ -1210,7 +1404,7 @@ impl ClientChannel for LocalClientChannel {
     ) -> Result<ClientSubscription, String> {
         self.local
             .chan
-            .subscribe(dbr_type, count, mask, callback)
+            .subscribe(dbr_type, count, mask, Call::Events(callback))
             .map(ClientSubscription::new)
     }
 

@@ -277,6 +277,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_network_dyn_link_get_lands_among_its_monitors.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_put_callback_resolves_after_its_update.rs",
     ),
     (

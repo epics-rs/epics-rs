@@ -32,7 +32,7 @@ use super::{
 };
 use crate::runtime::sync::oneshot;
 use crate::runtime::task::{CallbackPriority, spawn_background};
-use crate::server::event_queue::{CircuitEvent, DeliveryContext, EventReader, EventUser};
+use crate::server::event_queue::{AttachId, CircuitEvent, DeliveryContext, EventReader, EventUser};
 use crate::server::pv::{MonitorEvent, PutStarted, SubscribeRefused, WriteContext, WriteEnd};
 use crate::server::record::{ProcessCompletion, RecordCell};
 use crate::server::snapshot::Snapshot;
@@ -1413,6 +1413,12 @@ impl LocalChannel {
             context,
             pre_chain,
         )
+    }
+
+    /// A read of the channel queued for the [`Self::add_event`] monitor
+    /// holding slot `id`, among its posts.
+    pub(super) fn post_read(&self, db: &PvDatabase, id: AttachId) -> bool {
+        channel_io::post_read(db, &self.chan.target, id)
     }
 
     /// `dbChannelIO::write` for a link: a plain put is `dbChannel_put`

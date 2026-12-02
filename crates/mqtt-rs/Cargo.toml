@@ -13,7 +13,7 @@ epics-libcom-rs = { workspace = true }
 rumqttc-v5-next = { version = "0.34", default-features = false }
 serde_json = { workspace = true }
 socket2 = "0.6"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["io-util", "sync", "time"] }
 tracing = "0.1"
 thiserror = "2"
 

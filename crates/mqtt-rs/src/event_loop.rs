@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use asyn_rs::param::ParamValue;
@@ -17,11 +18,12 @@ use rumqttc::{
     SubAck, SubscribeNoticeError, SubscribeReasonCode,
 };
 use socket2::{Domain, Socket, Type};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
 use crate::address::{PayloadFormat, TopicAddress, ValueType};
 use crate::config::MqttConfig;
-use crate::driver::{PublishRequest, SharedTopicMap, TopicMap};
+use crate::driver::{PublishRequest, SharedTopicMap, TEARDOWN_TIMEOUT, TopicMap};
 use crate::error::MqttError;
 use crate::payload::{DecodedValue, decode_payload, octet_bytes_cstr, octet_cstr};
 
@@ -125,7 +127,17 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // keepAlive, no will. rumqttc's v5 client uses `clean_start` (the v5
     // spelling) in place of v3.1.1's `clean_session`.
     mqttoptions.set_clean_start(config.clean_session);
-    mqttoptions.set_socket_connector(|host, _| paho_connect(host));
+    let handback = Handback::default();
+    let lender = handback.clone();
+    mqttoptions.set_socket_connector(move |host, _| {
+        let handback = lender.clone();
+        async move {
+            paho_connect(host).await.map(|stream| Link {
+                stream: Some(stream),
+                handback,
+            })
+        }
+    });
     // paho's `connectTimeout` in C's v5 connect options (MQTTAsync.h:1394).
     mqttoptions.set_connect_timeout(Duration::from_secs(30));
 
@@ -208,7 +220,7 @@ async fn run<T: RetryTimer, P: QueueProbe>(
     // proof the session is alive, so we use it as a fallback recovery signal.
     let mut session = Session::Booting;
     let mut backoff = Backoff::new(Instant::now());
-    loop {
+    let link = loop {
         match eventloop.poll().await {
             Ok(Event::Incoming(Incoming::Publish(publish))) => {
                 if session != Session::Up {
@@ -301,7 +313,7 @@ async fn run<T: RetryTimer, P: QueueProbe>(
             }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 tracing::info!("MQTT DISCONNECT sent; event loop exiting");
-                break;
+                break handback.take(eventloop);
             }
             Err(e) => {
                 // rumqttc ends the connection on every error. paho fails what
@@ -314,7 +326,7 @@ async fn run<T: RetryTimer, P: QueueProbe>(
                 // exit without reconnecting rather than sleeping and retrying.
                 if shutting_down.load(Ordering::Acquire) {
                     tracing::info!("MQTT event loop exiting while disconnected: {e}");
-                    break;
+                    break None;
                 }
                 let retry_at = if session == Session::Up {
                     backoff.lost(Instant::now())
@@ -359,23 +371,27 @@ async fn run<T: RetryTimer, P: QueueProbe>(
                     _ = T::sleep_until(retry_at) => {}
                     _ = abort.notified() => {
                         tracing::info!("MQTT event loop exiting while disconnected");
-                        break;
+                        break None;
                     }
                 }
             }
             _ => {}
         }
-    }
+    };
     // The loop breaks only after `Outgoing::Disconnect` — the packet is written
     // and flushed by then — or on an error while shutting down, where C sends
     // nothing at all because the session is already down (mqttClient.cpp:52).
     // Either way the goodbye this driver owed its broker is finished, so
     // release the `Drop` that may be blocked waiting for it. Dropping `done`
     // would release it too; sending first is what lets the far side tell a
-    // loop that ended from a task that died.
+    // loop that ended from a task that died, and `done` drops only once the
+    // socket below is closed, which `Drop` waits for next.
     end_session(&acks).await;
     commands.end();
     let _ = done.send(());
+    if let Some(stream) = link {
+        close_after_disconnect(stream).await;
+    }
 }
 
 /// How paho ends one SUBSCRIBE or PUBLISH: `onSuccess` on the granted SUBACK,
@@ -867,6 +883,126 @@ fn connect_pending(e: &io::Error) -> bool {
         return true;
     }
     e.kind() == io::ErrorKind::WouldBlock
+}
+
+/// paho shuts the socket down before it closes it (`Socket_close_only`,
+/// Socket.c:953-973). This also reads the broker's end to EOF: a socket
+/// closed with bytes still arriving, such as the PUBACK of the last PUBLISH,
+/// answers them with a reset, and Windows then discards what the broker had
+/// not read yet, the DISCONNECT included, so the broker publishes the Will.
+async fn close_after_disconnect(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let drained = async {
+        if stream.shutdown().await.is_ok() {
+            let mut sink = [0u8; 256];
+            while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+        }
+    };
+    tokio::select! {
+        () = drained => {}
+        () = sleep_until(deadline_after(Instant::now(), TEARDOWN_TIMEOUT)) => {}
+    }
+}
+
+/// The socket rumqttc reads and writes. Dropped while its [`Handback`] wants
+/// it, it hands the socket over instead of closing it.
+struct Link {
+    /// `None` only once `Drop` has handed it over.
+    stream: Option<tokio::net::TcpStream>,
+    handback: Handback,
+}
+
+impl Link {
+    fn stream(&mut self) -> Pin<&mut tokio::net::TcpStream> {
+        Pin::new(
+            self.stream
+                .as_mut()
+                .expect("the socket leaves a Link only in its Drop"),
+        )
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let mut handover = self.handback.lock();
+        if matches!(*handover, Handover::Wanted)
+            && let Some(stream) = self.stream.take()
+        {
+            *handover = Handover::Returned(stream);
+        }
+    }
+}
+
+impl AsyncRead for Link {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Link {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().stream().poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().stream().poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.is_write_vectored())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().stream().poll_shutdown(cx)
+    }
+}
+
+/// The run loop's claim on the live [`Link`]'s socket, for the close after
+/// its DISCONNECT. Every other `Link` rumqttc drops (a lost session, a
+/// reconnect) closes its socket.
+#[derive(Clone, Default)]
+struct Handback(Arc<std::sync::Mutex<Handover>>);
+
+#[derive(Default)]
+enum Handover {
+    #[default]
+    Close,
+    Wanted,
+    Returned(tokio::net::TcpStream),
+}
+
+impl Handback {
+    /// Drop `eventloop`, and with it the live `Link`, keeping its socket.
+    fn take(&self, eventloop: rumqttc::EventLoop) -> Option<tokio::net::TcpStream> {
+        *self.lock() = Handover::Wanted;
+        drop(eventloop);
+        match std::mem::take(&mut *self.lock()) {
+            Handover::Returned(stream) => Some(stream),
+            Handover::Close | Handover::Wanted => None,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Handover> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// paho's `automaticReconnect` retry with the v5 connect-option defaults C
@@ -1586,6 +1722,25 @@ mod tests {
         Some((first >> 4, body))
     }
 
+    /// A broker's end of the exit: the DISCONNECT, the client's FIN behind
+    /// it, and the broker's own close as `sock` drops. A reset from the
+    /// client is what makes Windows discard the DISCONNECT unread; Linux keeps
+    /// it and reports the reset only through `SO_ERROR`.
+    async fn read_disconnect_and_close(mut sock: tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        let eof = sock.read(&mut [0u8; 1]).await;
+        assert!(
+            matches!(eof, Ok(0)),
+            "the client's FIN after its DISCONNECT: {eof:?}"
+        );
+        let reset = sock.take_error().unwrap();
+        assert!(
+            reset.is_none(),
+            "the client reset the connection: {reset:?}"
+        );
+    }
+
     /// MQ4: at teardown the broker must receive an MQTT DISCONNECT packet
     /// (type 14), not a bare TCP close. C's `~MqttClient` calls `disconnect()`
     /// (mqttClient.cpp:37-41,51-55); here the driver's `Drop` raises the signal
@@ -2038,7 +2193,7 @@ mod tests {
         assert_eq!(text.lines().nth(fail + 1), Some("'"), "{text}");
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2136,7 +2291,7 @@ mod tests {
         drop(reader);
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2552,7 +2707,7 @@ mod tests {
         assert!(!log().contains("Subscribed to topic"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2687,7 +2842,7 @@ mod tests {
         assert!(!log().contains("onFailCb"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2849,7 +3004,7 @@ mod tests {
         publish("dev/exit");
         assert_eq!(read_packet_type(&mut sock).await, Some(3), "PUBLISH");
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -2953,7 +3108,7 @@ mod tests {
         }
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -3043,7 +3198,7 @@ mod tests {
         );
         assert!(text.contains("Published to topic 'dev/b'"), "{text}");
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -3121,10 +3276,9 @@ mod tests {
 
         // No PUBACK: the flow stays in flight through the exit.
         runtime.shutdown();
-        let seen = tokio::time::timeout(FACT_BUDGET, read_packet_type(&mut sock))
+        tokio::time::timeout(FACT_BUDGET, read_disconnect_and_close(sock))
             .await
             .expect("the DISCONNECT waited for the unacked PUBLISH");
-        assert_eq!(seen, Some(14), "DISCONNECT");
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -3225,10 +3379,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let seen = tokio::time::timeout(FACT_BUDGET, read_packet_type(&mut sock))
+        tokio::time::timeout(FACT_BUDGET, read_disconnect_and_close(sock))
             .await
             .expect("no DISCONNECT");
-        assert_eq!(seen, Some(14), "DISCONNECT");
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")
@@ -3499,7 +3652,7 @@ mod tests {
         assert!(!log().contains("'dev/a'"), "{}", log());
 
         runtime.shutdown();
-        assert_eq!(read_packet_type(&mut sock).await, Some(14), "DISCONNECT");
+        read_disconnect_and_close(sock).await;
         tokio::time::timeout(FACT_BUDGET, ev)
             .await
             .expect("event loop did not exit")

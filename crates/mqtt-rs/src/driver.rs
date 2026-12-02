@@ -109,7 +109,7 @@ pub struct MqttDriver {
 /// wait is bounded, and it sits under asyn's five-second
 /// `PORT_EXIT_STOP_TIMEOUT` so the driver reports its own failure rather than
 /// being cut off mid-wait by the port-level one.
-const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// C parity (MQ4): `~MqttClient` disconnects (mqttClient.cpp:37-41). The port
 /// actor owns the driver, so this is the teardown point; the event loop turns
@@ -140,15 +140,20 @@ impl Drop for MqttDriver {
         if !self.connected.load(Ordering::Acquire) {
             return;
         }
+        let start = std::time::Instant::now();
         let rx = self
             .teardown_rx
             .get_mut()
             .unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(TEARDOWN_TIMEOUT) {
-            // The loop ended properly (`Ok`), or its task died with the runtime
-            // before it could say so (`Disconnected`). Either way nothing more
-            // is coming and there is nothing left to wait for.
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            // The DISCONNECT is out. The loop drops its sender once it has
+            // closed the socket behind it, within the same bound.
+            Ok(()) => {
+                let _ = rx.recv_timeout(TEARDOWN_TIMEOUT.saturating_sub(start.elapsed()));
+            }
+            // The loop's task died with the runtime before it could say so:
+            // nothing more is coming.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
             // Loud, and on stderr, for the reason asyn's own timeout is: this
             // is the report that the broker was NOT told, and it happens on the
             // way out of a process whose `tracing` subscriber may already be

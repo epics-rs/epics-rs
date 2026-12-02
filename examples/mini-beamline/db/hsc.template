@@ -10,12 +10,19 @@
 #
 # A write to any setpoint of an axis rewrites the other pair of that axis
 # (xiahsc.st:893-897); asyn:READBACK carries the rewrite to these records.
+#
+# Each setpoint's HOPR/LOPR are its soft limits: a move of its axis is
+# refused when it would take the setpoint outside them, and a put to either
+# field takes effect on the next move (xiahsc.st:125-154, :899-905). The
+# values are xiahsc.db's.
 
 record(ao, "$(P)$(HSC)width") {
     field(DTYP, "asynFloat64")
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
     info(asyn:READBACK, "1")
 }
 
@@ -32,6 +39,8 @@ record(ao, "$(P)$(HSC)h0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))H_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
     info(asyn:READBACK, "1")
 }
 
@@ -48,6 +57,8 @@ record(ao, "$(P)$(HSC)height") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_GAP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
     info(asyn:READBACK, "1")
 }
 
@@ -64,6 +75,8 @@ record(ao, "$(P)$(HSC)v0") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))V_CENTER")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
     info(asyn:READBACK, "1")
 }
 
@@ -82,6 +95,8 @@ record(ao, "$(P)$(HSC)t") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))TOP")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
     info(asyn:READBACK, "1")
 }
 
@@ -98,6 +113,8 @@ record(ao, "$(P)$(HSC)b") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))BOTTOM")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
     info(asyn:READBACK, "1")
 }
 
@@ -114,6 +131,8 @@ record(ao, "$(P)$(HSC)l") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))LEFT")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
     info(asyn:READBACK, "1")
 }
 
@@ -130,6 +149,8 @@ record(ao, "$(P)$(HSC)r") {
     field(OUT,  "@asyn($(PORT),$(ADDR=0),$(TIMEOUT=1))RIGHT")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
     info(asyn:READBACK, "1")
 }
 

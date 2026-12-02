@@ -11,8 +11,13 @@ use std::time::{Duration, Instant};
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::param::ParamType;
 use asyn_rs::port::InterfaceMask;
-use asyn_rs::port::{PortDriverBase, PortFlags};
+use asyn_rs::port::{DrvUserRequest, PortDriverBase, PortFlags};
+use asyn_rs::port_handle::PortHandle;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::task::BlockingBridge;
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::types::EpicsValue;
 
 // ---------------------------------------------------------------------------
 // Slit geometry calculations (pure functions)
@@ -56,17 +61,27 @@ pub fn blades_from_height_center(height: f64, v_center: f64) -> (f64, f64) {
 // Parameter indices
 // ---------------------------------------------------------------------------
 
+/// A setpoint param and the two holding the `LOPR`/`HOPR` of the record that
+/// writes it: the soft limits `xiahsc.st:125-154` monitors and `:899-905`
+/// tests a move against.
+#[derive(Debug, Clone, Copy)]
+pub struct SetpointParams {
+    pub value: usize,
+    pub lopr: usize,
+    pub hopr: usize,
+}
+
 /// Parameter index constants for the HSC driver.
 #[derive(Debug, Clone, Copy)]
 pub struct HscParams {
-    pub h_gap: usize,
-    pub h_center: usize,
-    pub v_gap: usize,
-    pub v_center: usize,
-    pub top: usize,
-    pub bottom: usize,
-    pub left: usize,
-    pub right: usize,
+    pub h_gap: SetpointParams,
+    pub h_center: SetpointParams,
+    pub v_gap: SetpointParams,
+    pub v_center: SetpointParams,
+    pub top: SetpointParams,
+    pub bottom: SetpointParams,
+    pub left: SetpointParams,
+    pub right: SetpointParams,
     pub top_rbv: usize,
     pub bottom_rbv: usize,
     pub left_rbv: usize,
@@ -89,15 +104,22 @@ pub struct HscParams {
 impl HscParams {
     /// Create all parameters on the given port driver base.
     fn create(base: &mut PortDriverBase) -> AsynResult<Self> {
+        let mut setpoint = |name: &str| -> AsynResult<SetpointParams> {
+            Ok(SetpointParams {
+                value: base.create_param(name, ParamType::Float64)?,
+                lopr: base.create_param(&format!("{name}_LOPR"), ParamType::Float64)?,
+                hopr: base.create_param(&format!("{name}_HOPR"), ParamType::Float64)?,
+            })
+        };
         Ok(Self {
-            h_gap: base.create_param("H_GAP", ParamType::Float64)?,
-            h_center: base.create_param("H_CENTER", ParamType::Float64)?,
-            v_gap: base.create_param("V_GAP", ParamType::Float64)?,
-            v_center: base.create_param("V_CENTER", ParamType::Float64)?,
-            top: base.create_param("TOP", ParamType::Float64)?,
-            bottom: base.create_param("BOTTOM", ParamType::Float64)?,
-            left: base.create_param("LEFT", ParamType::Float64)?,
-            right: base.create_param("RIGHT", ParamType::Float64)?,
+            h_gap: setpoint("H_GAP")?,
+            h_center: setpoint("H_CENTER")?,
+            v_gap: setpoint("V_GAP")?,
+            v_center: setpoint("V_CENTER")?,
+            top: setpoint("TOP")?,
+            bottom: setpoint("BOTTOM")?,
+            left: setpoint("LEFT")?,
+            right: setpoint("RIGHT")?,
             top_rbv: base.create_param("TOP_RBV", ParamType::Float64)?,
             bottom_rbv: base.create_param("BOTTOM_RBV", ParamType::Float64)?,
             left_rbv: base.create_param("LEFT_RBV", ParamType::Float64)?,
@@ -118,7 +140,14 @@ impl HscParams {
     fn axis_of(&self, reason: usize) -> Option<AxisParams> {
         self.axes()
             .into_iter()
-            .find(|a| [a.gap, a.center, a.minus, a.plus].contains(&reason))
+            .find(|a| a.setpoints().iter().any(|s| s.value == reason))
+    }
+
+    fn setpoint(&self, reason: usize) -> Option<SetpointParams> {
+        self.axes()
+            .iter()
+            .flat_map(AxisParams::setpoints)
+            .find(|s| s.value == reason)
     }
 
     fn axes(&self) -> [AxisParams; 2] {
@@ -152,11 +181,26 @@ enum Axis {
 #[derive(Debug, Clone, Copy)]
 struct AxisParams {
     axis: Axis,
-    gap: usize,
-    center: usize,
+    gap: SetpointParams,
+    center: SetpointParams,
     /// The blade a positive center moves away from: left, or bottom.
-    minus: usize,
-    plus: usize,
+    minus: SetpointParams,
+    plus: SetpointParams,
+}
+
+impl AxisParams {
+    fn setpoints(&self) -> [SetpointParams; 4] {
+        [self.gap, self.center, self.minus, self.plus]
+    }
+
+    fn with_values(&self, sp: AxisSetpoints) -> [(SetpointParams, f64); 4] {
+        [
+            (self.gap, sp.gap),
+            (self.center, sp.center),
+            (self.minus, sp.minus),
+            (self.plus, sp.plus),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,23 +229,7 @@ impl AxisSetpoints {
             plus: gap / 2.0 + center,
         }
     }
-
-    /// The soft limits `xiahsc.st:555-574` derives from a blade's travel,
-    /// tested as `:899-905` tests them.
-    fn within_limits(&self) -> bool {
-        let blade = BLADE_LO..=BLADE_HI;
-        blade.contains(&self.minus)
-            && blade.contains(&self.plus)
-            && ((BLADE_LO - BLADE_HI) / 2.0..=(BLADE_HI - BLADE_LO) / 2.0).contains(&self.center)
-            && (BLADE_LO.max(0.0)..=2.0 * BLADE_HI).contains(&self.gap)
-    }
 }
-
-/// A blade's travel in mm: steps 0 to the outer limit, counted from the
-/// origin at 400 steps/mm, with the HSC-1 defaults (`xiahsc.st:239`, `:310`,
-/// `:376-377`).
-const BLADE_LO: f64 = (0.0 - 400.0) / 400.0;
-const BLADE_HI: f64 = (4400.0 - 400.0) / 400.0;
 
 /// The `error` codes of `xiahsc.st:246-247`.
 const NO_ERROR: i32 = 0;
@@ -405,14 +433,11 @@ impl HscDriver {
         let params = HscParams::create(&mut base)?;
 
         // Initialize all params to 0
-        base.set_float64_param(params.h_gap, 0, 0.0)?;
-        base.set_float64_param(params.h_center, 0, 0.0)?;
-        base.set_float64_param(params.v_gap, 0, 0.0)?;
-        base.set_float64_param(params.v_center, 0, 0.0)?;
-        base.set_float64_param(params.top, 0, 0.0)?;
-        base.set_float64_param(params.bottom, 0, 0.0)?;
-        base.set_float64_param(params.left, 0, 0.0)?;
-        base.set_float64_param(params.right, 0, 0.0)?;
+        for sp in params.axes().iter().flat_map(AxisParams::setpoints) {
+            for index in [sp.value, sp.lopr, sp.hopr] {
+                base.set_float64_param(index, 0, 0.0)?;
+            }
+        }
         base.set_float64_param(params.top_rbv, 0, 0.0)?;
         base.set_float64_param(params.bottom_rbv, 0, 0.0)?;
         base.set_float64_param(params.left_rbv, 0, 0.0)?;
@@ -488,15 +513,23 @@ impl HscDriver {
         addr: i32,
         sp: AxisSetpoints,
     ) -> AsynResult<()> {
-        for (index, v) in [
-            (ax.gap, sp.gap),
-            (ax.center, sp.center),
-            (ax.minus, sp.minus),
-            (ax.plus, sp.plus),
-        ] {
-            self.base.set_float64_param(index, addr, v)?;
+        for (param, v) in ax.with_values(sp) {
+            self.base.set_float64_param(param.value, addr, v)?;
         }
         Ok(())
+    }
+
+    /// `LIMIT_TEST` on each of the axis's setpoints, against the limits of
+    /// the record that writes it (`xiahsc.st:899-905`, `:942-948`).
+    fn within_limits(&self, ax: &AxisParams, addr: i32, sp: AxisSetpoints) -> AsynResult<bool> {
+        for (param, v) in ax.with_values(sp) {
+            let lo = self.base.get_float64_param(param.lopr, addr)?;
+            let hi = self.base.get_float64_param(param.hopr, addr)?;
+            if !(lo..=hi).contains(&v) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn set_error(&mut self, addr: i32, code: i32, message: &str) -> AsynResult<()> {
@@ -514,12 +547,12 @@ impl HscDriver {
         addr: i32,
         value: f64,
     ) -> AsynResult<AxisSetpoints> {
-        let get = |index| self.base.get_float64_param(index, addr);
-        Ok(if reason == ax.gap {
+        let get = |param: SetpointParams| self.base.get_float64_param(param.value, addr);
+        Ok(if reason == ax.gap.value {
             AxisSetpoints::from_gap_center(value, get(ax.center)?)
-        } else if reason == ax.center {
+        } else if reason == ax.center.value {
             AxisSetpoints::from_gap_center(get(ax.gap)?, value)
-        } else if reason == ax.minus {
+        } else if reason == ax.minus.value {
             AxisSetpoints::from_blades(value, get(ax.plus)?)
         } else {
             AxisSetpoints::from_blades(get(ax.minus)?, value)
@@ -546,7 +579,7 @@ impl asyn_rs::port::PortDriver for HscDriver {
                     return Ok(());
                 }
                 let sp = self.axis_setpoints(&ax, reason, addr, value)?;
-                if !sp.within_limits() {
+                if !self.within_limits(&ax, addr, sp)? {
                     let message = format!("{:?} soft limits exceeded", ax.axis);
                     self.set_error(addr, ERROR_SOFT_LIMITS, &message)?;
                     // Repost the unchanged setpoint so its record reverts, as
@@ -606,23 +639,71 @@ pub enum HscPollCommand {
 /// locking the driver behind the actor's back.
 pub struct HscPollLoop {
     cmd_rx: tokio::sync::mpsc::Receiver<HscPollCommand>,
-    port: asyn_rs::port_handle::PortHandle,
-    poll_reason: usize,
+    port: PortHandle,
+    params: HscParams,
     poll_interval: Duration,
+    db: Arc<PvDatabase>,
+    bridge: BlockingBridge,
 }
 
 impl HscPollLoop {
     pub fn new(
         cmd_rx: tokio::sync::mpsc::Receiver<HscPollCommand>,
-        port: asyn_rs::port_handle::PortHandle,
-        poll_reason: usize,
+        port: PortHandle,
+        params: HscParams,
         poll_interval: Duration,
+        db: Arc<PvDatabase>,
+        bridge: BlockingBridge,
     ) -> Self {
         Self {
             cmd_rx,
             port,
-            poll_reason,
+            params,
             poll_interval,
+            db,
+            bridge,
+        }
+    }
+
+    /// Bind each setpoint's limit params to the `LOPR`/`HOPR` of the record
+    /// whose asyn link writes it, and keep them following those fields, as
+    /// `xiahsc.st:125-154` monitors them.
+    async fn bind_limits(&self) {
+        for name in self.db.all_record_names() {
+            let Ok(EpicsValue::String(out)) = self.db.get_pv(format!("{name}.OUT")) else {
+                continue;
+            };
+            let Ok(link) = asyn_rs::adapter::parse_asyn_link(&out.as_str_lossy()) else {
+                continue;
+            };
+            if link.port_name != self.port.port_name() {
+                continue;
+            }
+            let req = DrvUserRequest::new(link.drv_info, link.addr);
+            let Some(sp) = (self.port.drv_user_create(&req).await.ok())
+                .and_then(|reason| self.params.setpoint(reason))
+            else {
+                continue;
+            };
+            for (field, param) in [("LOPR", sp.lopr), ("HOPR", sp.hopr)] {
+                let pv = format!("{name}.{field}");
+                let Ok(sub) = DbSubscription::subscribe(&self.db, &pv).await else {
+                    continue;
+                };
+                let Some(value) = self.db.get_pv(&pv).ok().and_then(|v| v.to_f64()) else {
+                    continue;
+                };
+                if self
+                    .port
+                    .write_float64(param, link.addr, value)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                self.bridge
+                    .spawn(follow_limit(sub, self.port.clone(), param, link.addr));
+            }
         }
     }
 
@@ -637,6 +718,7 @@ impl HscPollLoop {
             Some(HscPollCommand::StartPolling) => {}
             Some(HscPollCommand::Shutdown) | None => return,
         }
+        self.bind_limits().await;
 
         // Active polling loop
         loop {
@@ -651,9 +733,17 @@ impl HscPollLoop {
                     if self.port.is_closed() {
                         return;
                     }
-                    let _ = self.port.write_int32(self.poll_reason, 0, 1).await;
+                    let _ = self.port.write_int32(self.params.poll, 0, 1).await;
                 }
             }
+        }
+    }
+}
+
+async fn follow_limit(mut sub: DbSubscription, port: PortHandle, param: usize, addr: i32) {
+    while let Some(value) = sub.recv_f64().await {
+        if port.write_float64(param, addr, value).await.is_err() {
+            return;
         }
     }
 }
@@ -719,51 +809,65 @@ impl HscHolder {
                     ArgValue::Missing => 100,
                     _ => return Err("pollMs must be an integer".into()),
                 };
-
-                let claim = asyn_rs::asyn_record::claim_port(&port)
-                    .map_err(|e| format!("failed to register HSC port: {e}"))?;
-                let sim = Arc::new(Mutex::new(SimHsc::new()));
-                let driver = match HscDriver::new(&port, sim) {
-                    Ok(d) => d,
-                    Err(e) => return Err(format!("failed to create HscDriver: {e}")),
-                };
-                let poll_reason = driver.params.poll;
-
-                let (runtime, _actor) = match asyn_rs::runtime::port::create_port_runtime(
-                    &claim,
-                    driver,
-                    asyn_rs::runtime::config::RuntimeConfig::default(),
-                ) {
-                    Ok(pair) => pair,
-                    Err(e) => return Err(format!("failed to start HSC port: {e}")),
-                };
-                let port_handle = runtime.port_handle().clone();
-                let owner = ctx.db().scan_control().interrupt_gate();
-                if let Err(e) = claim.publish(port_handle.clone(), owner) {
-                    runtime.shutdown();
-                    return Err(format!("failed to register HSC port: {e}"));
-                }
-
-                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
-                let poll_loop = HscPollLoop::new(
-                    cmd_rx,
-                    port_handle.clone(),
-                    poll_reason,
-                    Duration::from_millis(poll_ms),
-                );
-
-                ctx.bridge().spawn(poll_loop.run());
-
-                holder.poll_senders.lock().unwrap().push(cmd_tx);
-                holder
-                    .ports
-                    .lock()
-                    .unwrap()
-                    .insert(port.clone(), port_handle);
+                holder.create_sim(&port, poll_ms, ctx.db(), ctx.bridge())?;
                 println!("simHscCreate: port={port} poll={poll_ms}ms");
                 Ok(CommandOutcome::Continue)
             },
         )
+    }
+
+    /// What `simHscCreate(port, pollMs)` does: register a SimHsc-backed port
+    /// on `db` and spawn its poll loop, which binds the soft limits to the
+    /// setpoint records once [`Self::start_all_polling`] starts it.
+    pub fn create_sim(
+        &self,
+        port: &str,
+        poll_ms: u64,
+        db: &Arc<PvDatabase>,
+        bridge: &BlockingBridge,
+    ) -> Result<(), String> {
+        let claim = asyn_rs::asyn_record::claim_port(port)
+            .map_err(|e| format!("failed to register HSC port: {e}"))?;
+        let sim = Arc::new(Mutex::new(SimHsc::new()));
+        let driver = match HscDriver::new(port, sim) {
+            Ok(d) => d,
+            Err(e) => return Err(format!("failed to create HscDriver: {e}")),
+        };
+        let params = driver.params;
+
+        let (runtime, _actor) = match asyn_rs::runtime::port::create_port_runtime(
+            &claim,
+            driver,
+            asyn_rs::runtime::config::RuntimeConfig::default(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return Err(format!("failed to start HSC port: {e}")),
+        };
+        let port_handle = runtime.port_handle().clone();
+        let owner = db.scan_control().interrupt_gate();
+        if let Err(e) = claim.publish(port_handle.clone(), owner) {
+            runtime.shutdown();
+            return Err(format!("failed to register HSC port: {e}"));
+        }
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let poll_loop = HscPollLoop::new(
+            cmd_rx,
+            port_handle.clone(),
+            params,
+            Duration::from_millis(poll_ms),
+            db.clone(),
+            bridge.clone(),
+        );
+
+        bridge.spawn(poll_loop.run());
+
+        self.poll_senders.lock().unwrap().push(cmd_tx);
+        self.ports
+            .lock()
+            .unwrap()
+            .insert(port.to_owned(), port_handle);
+        Ok(())
     }
 
     /// Get a port handle by port name.
@@ -792,9 +896,24 @@ mod tests {
 
     /// The driver as registration leaves it: its port starts down and the
     /// registration connect brings it up (asynManager.c:523, :2133-2137).
+    /// Its limits are those `xiahsc.db` gives the setpoint records.
     fn registered(port_name: &str, sim: Arc<Mutex<SimHsc>>) -> HscDriver {
         let mut driver = HscDriver::new(port_name, sim).unwrap();
         driver.connect(&AsynUser::default()).unwrap();
+        let p = driver.params;
+        for (sp, lo, hi) in [
+            (p.h_gap, 0.0, 20.0),
+            (p.v_gap, 0.0, 20.0),
+            (p.h_center, -5.5, 5.5),
+            (p.v_center, -5.5, 5.5),
+            (p.top, -1.0, 10.0),
+            (p.bottom, -1.0, 10.0),
+            (p.left, -1.0, 10.0),
+            (p.right, -1.0, 10.0),
+        ] {
+            driver.base.set_float64_param(sp.lopr, 0, lo).unwrap();
+            driver.base.set_float64_param(sp.hopr, 0, hi).unwrap();
+        }
         driver
     }
 
@@ -926,8 +1045,11 @@ mod tests {
 
         // Write H_CENTER first, then H_GAP
         let p = driver.params;
-        driver.base.set_float64_param(p.h_center, 0, 0.5).unwrap();
-        let mut user = AsynUser::new(p.h_gap);
+        driver
+            .base
+            .set_float64_param(p.h_center.value, 0, 0.5)
+            .unwrap();
+        let mut user = AsynUser::new(p.h_gap.value);
         driver.write_float64(&mut user, 2.0).unwrap();
 
         // Sim should have been commanded to move
@@ -947,12 +1069,15 @@ mod tests {
 
         let p = driver.params;
         // Pre-set the target params so individual blade writes pick them up
-        driver.base.set_float64_param(p.top, 0, 1.0).unwrap();
-        driver.base.set_float64_param(p.bottom, 0, 2.0).unwrap();
-        driver.base.set_float64_param(p.left, 0, 3.0).unwrap();
+        driver.base.set_float64_param(p.top.value, 0, 1.0).unwrap();
+        driver
+            .base
+            .set_float64_param(p.bottom.value, 0, 2.0)
+            .unwrap();
+        driver.base.set_float64_param(p.left.value, 0, 3.0).unwrap();
 
         // Write RIGHT blade
-        let mut user = AsynUser::new(p.right);
+        let mut user = AsynUser::new(p.right.value);
         driver.write_float64(&mut user, 4.0).unwrap();
 
         let s = sim.lock().unwrap();
@@ -961,8 +1086,8 @@ mod tests {
         assert_eq!((s.top.target, s.bottom.target), (0.0, 0.0));
     }
 
-    fn write(driver: &mut HscDriver, reason: usize, value: f64) -> AsynResult<()> {
-        driver.write_float64(&mut AsynUser::new(reason), value)
+    fn write(driver: &mut HscDriver, sp: SetpointParams, value: f64) -> AsynResult<()> {
+        driver.write_float64(&mut AsynUser::new(sp.value), value)
     }
 
     fn setpoints(driver: &HscDriver) -> [f64; 8] {
@@ -970,7 +1095,7 @@ mod tests {
         [
             p.h_gap, p.h_center, p.v_gap, p.v_center, p.left, p.right, p.top, p.bottom,
         ]
-        .map(|i| driver.base.get_float64_param(i, 0).unwrap())
+        .map(|sp| driver.base.get_float64_param(sp.value, 0).unwrap())
     }
 
     /// Each axis's blade pair and gap/center pair stay one position: a write
@@ -1025,9 +1150,9 @@ mod tests {
                     status: AsynStatus::Error,
                     message,
                 }) => assert_eq!(message, format!("{axis} soft limits exceeded")),
-                other => panic!("write {value} to {reason}: {other:?}"),
+                other => panic!("write {value} to {reason:?}: {other:?}"),
             }
-            assert_eq!(setpoints(&driver), before, "write {value} to {reason}");
+            assert_eq!(setpoints(&driver), before, "write {value} to {reason:?}");
         }
         {
             let s = sim.lock().unwrap();
@@ -1073,7 +1198,7 @@ mod tests {
 
         for reason in [p.h_gap, p.h_center, p.left, p.right] {
             write(&mut driver, reason, 0.0).unwrap();
-            assert!(!sim.lock().unwrap().is_moving(), "write 0 to {reason}");
+            assert!(!sim.lock().unwrap().is_moving(), "write 0 to {reason:?}");
         }
         write(&mut driver, p.left, 1.0).unwrap();
         assert!(sim.lock().unwrap().is_moving());

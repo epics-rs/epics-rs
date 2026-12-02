@@ -2,10 +2,12 @@
 //! added (`recDynLink.c:830-842`), and the one event context it creates
 //! hands every local link's monitors over in post order: a link held in
 //! its callback is not overtaken by another link. A link's clear comes
-//! after the commands queued before it.
+//! after the commands queued before it, and a get's answer stores its read
+//! only when no monitor has landed since the get was asked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::error::{CaError, CaResult};
@@ -22,6 +24,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, RecordName};
 enum Cb {
     Search,
     Monitor,
+    Get,
 }
 
 static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false)];
@@ -249,4 +252,61 @@ async fn monitors_arrive_in_post_order() {
         .unwrap();
     wait_for(&db, Cb::Monitor, 4).await;
     assert_eq!(logged(&db, Cb::Monitor)[2..], [0, 1]);
+}
+
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn a_get_answer_does_not_overwrite_a_later_monitor() {
+    let db = ioc().await;
+    let watch = db.clone();
+    let read = Arc::new(AtomicBool::new(false));
+    let got_read = read.clone();
+    add_both(&db, move |event| {
+        if matches!(event, LinkEvent::GetDone { .. }) {
+            got_read.store(true, Ordering::SeqCst);
+            hold_until(|| {
+                logged(&watch, Cb::Monitor)
+                    .iter()
+                    .filter(|&&li| li == 0)
+                    .count()
+                    > 1
+            });
+        }
+    });
+    wait_for(&db, Cb::Monitor, 2).await;
+    assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while !read.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the get was never read");
+        sleep(Duration::from_millis(1)).await;
+    }
+    db.put_pv_and_post("M1", EpicsValue::Double(1.0))
+        .await
+        .unwrap();
+    wait_for(&db, Cb::Get, 1).await;
+    wait_for(&db, Cb::Monitor, 3).await;
+    with_t(&db, |t| {
+        assert_eq!(t.links[0].get(1), Some(&[1.0][..]), "{:?}", t.log)
+    });
+}
+
+/// A change made without a post reaches the buffer only through a get.
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn a_get_with_no_monitor_since_it_was_asked_stores_its_read() {
+    let db = ioc().await;
+    add_both(&db, |_| {});
+    wait_for(&db, Cb::Monitor, 2).await;
+    db.put_pv("M1", EpicsValue::Double(2.0)).await.unwrap();
+    assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+    wait_for(&db, Cb::Get, 1).await;
+    with_t(&db, |t| {
+        assert_eq!(t.links[0].get(1), Some(&[2.0][..]), "{:?}", t.log)
+    });
 }

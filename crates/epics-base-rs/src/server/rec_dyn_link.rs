@@ -153,7 +153,11 @@ pub enum LinkEvent {
     /// `monitorCallback`.
     Monitor(Values),
     /// `userGetCallback`, or the error C answers with `FATAL_ERROR`.
-    GetDone(Result<Values, String>),
+    GetDone {
+        result: Result<Values, String>,
+        /// The link's count of applied monitors when the get was asked.
+        monitors: u64,
+    },
     /// `notifyCallback`, or the error C answers with `FATAL_ERROR`.
     PutDone(Result<(), String>),
 }
@@ -191,7 +195,7 @@ enum Cmd {
 enum Request {
     Put(EpicsValue),
     PutCallback(EpicsValue),
-    GetCallback(u32),
+    GetCallback { count: u32, monitors: u64 },
 }
 
 /// `msgQCmd`.
@@ -341,6 +345,8 @@ struct Pvt<K> {
     monitor_callback: Option<K>,
     notify_callback: Option<K>,
     user_get_callback: Option<K>,
+    /// Monitors applied in this lifetime.
+    monitors: u64,
     links: Arc<RecDynLinks>,
     chan: Arc<LinkChan>,
 }
@@ -447,6 +453,7 @@ impl<K: Copy> RecDynLink<K> {
             },
             notify_callback: None,
             user_get_callback: None,
+            monitors: 0,
             links,
             chan,
         });
@@ -558,7 +565,10 @@ impl<K: Copy> RecDynLink<K> {
         p.user_get_callback = Some(callback);
         *n_request = (*n_request).min(p.nelem as usize);
         p.n_request = *n_request;
-        let get = Request::GetCallback(*n_request as u32);
+        let get = Request::GetCallback {
+            count: *n_request as u32,
+            monitors: p.monitors,
+        };
         if !p.request(get, "recDynLinkGetCallback") {
             return RINGBUFF_PUT_ERROR;
         }
@@ -637,12 +647,18 @@ impl<K: Copy> RecDynLink<K> {
                 p.search_callback
             }
             LinkEvent::Monitor(values) => {
+                p.monitors += 1;
                 p.store(values);
                 p.monitor_callback
             }
-            LinkEvent::GetDone(result) => {
+            LinkEvent::GetDone { result, monitors } => {
                 match result {
-                    Ok(values) => p.store(values),
+                    // A get is read apart from its answer, as `dbContext`'s
+                    // is: once a monitor has landed since it was asked, the
+                    // read may be older than the buffer, and a read newer
+                    // than the buffer has its monitor still to come.
+                    Ok(values) if monitors == p.monitors => p.store(values),
+                    Ok(_) => {}
                     // C's `userGetCallback` returns on a bad `eha.status`
                     // without calling back, which leaves sscan waiting on a
                     // get that never completes; answered as the queueing
@@ -809,9 +825,12 @@ impl Dispatcher {
                     deliver(LinkEvent::PutDone(Err(e.to_string())));
                 }
             }
-            Request::GetCallback(count) => {
+            Request::GetCallback { count, monitors } => {
                 let got = chan.get(link.ca_type.time_dbr(), count);
-                deliver(LinkEvent::GetDone(got.map(|s| values_of(link.ca_type, s))));
+                deliver(LinkEvent::GetDone {
+                    result: got.map(|s| values_of(link.ca_type, s)),
+                    monitors,
+                });
             }
         }
     }
@@ -914,21 +933,25 @@ impl Served {
                     deliver(LinkEvent::PutDone(Err(e)));
                 }
             },
-            Request::GetCallback(count) => {
+            Request::GetCallback { count, monitors } => {
                 // Sent in the dispatcher's order; the answer is awaited off
                 // the dispatcher, so it holds up nothing.
                 match self
                     .channel
                     .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
                 {
-                    IssuedGet::Ready(got) => deliver(LinkEvent::GetDone(
-                        got.take().map(|s| values_of(ca_type, s)),
-                    )),
+                    IssuedGet::Ready(got) => deliver(LinkEvent::GetDone {
+                        result: got.take().map(|s| values_of(ca_type, s)),
+                        monitors,
+                    }),
                     IssuedGet::Pending(reply) => {
                         let deliver = deliver.clone();
                         drop(ctx.spawn(async move {
                             let got = reply.await;
-                            deliver(LinkEvent::GetDone(got.map(|s| values_of(ca_type, s))))
+                            deliver(LinkEvent::GetDone {
+                                result: got.map(|s| values_of(ca_type, s)),
+                                monitors,
+                            })
                         }));
                     }
                 }

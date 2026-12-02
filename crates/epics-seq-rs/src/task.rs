@@ -209,7 +209,7 @@ impl<V: ProgramVars> Program<V> {
             prev = Some(cur);
             ss.prev_state.store(cur as i32, Ordering::Relaxed);
             cur = next;
-            ss.current_state.store(cur as i32, Ordering::Relaxed);
+            ss.current_state.store(cur as i32, Ordering::Release);
         }
         drop(watched);
         if nss != 0 {

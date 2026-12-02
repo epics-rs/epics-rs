@@ -10,7 +10,7 @@ use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::seq;
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state};
 use optics_rs::snl::ml_mono_ctl::ml_monoCtl;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -153,6 +153,20 @@ async fn wait_near(ioc: &PvDatabase, pv: &str, want: f64) {
         task::sleep(Duration::from_millis(50)).await;
     }
     panic!("{pv} = {}, want {want}", f64_of(ioc, pv).await);
+}
+
+async fn reaches(tid: SeqThreadId, state: &str) {
+    let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+    loop {
+        if seq_current_state(tid) == Some(state) {
+            return;
+        }
+        assert!(
+            task::Instant::now() < deadline,
+            "ml_monoCtl never reached {state}"
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Write `pv` and post it as a C client's put would.
@@ -996,12 +1010,17 @@ async fn debug_prints_c_lines() {
         );
         return;
     }
-    let (ioc, _scan) = boot([10.0, 10.0, 35.0, 100.0]).await;
+    let (ioc, _scan) = ioc_with([10.0, 10.0, 35.0, 100.0], &[]).await;
+    let tid = seq(&ml_monoCtl, MACROS, 0, &ioc).expect("ml_monoCtl starts");
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
+    // The enter puts opAck = 0 before it reads the flag (ml_monoCtl.st:674-679).
+    reaches(tid, "waitForCmnd").await;
     post(&ioc, "M:ml_monoCtlDebug", EpicsValue::Long(1));
-    task::sleep(Duration::from_millis(200)).await;
+    // In-process monitors reach the program in post order: the flag before E.
     let e = f64_of(&ioc, "M:ml_monoE").await;
     post(&ioc, "M:ml_monoE", EpicsValue::Double(e * 1.01));
-    task::sleep(Duration::from_millis(500)).await;
+    // eChanged's lambda put raises Moving: the pass has left waitForCmnd.
+    wait_near(&ioc, "M:ml_monoMoving", 1.0).await;
+    reaches(tid, "waitForCmnd").await;
 }

@@ -234,6 +234,15 @@ pub fn seq_show(tid: Option<SeqThreadId>) {
     }
 }
 
+/// The current state of the state set running on `tid`, `None` while no
+/// instance runs it. A state becomes current only after the action that
+/// left the previous one has returned, so everything that action did
+/// happens before a read that sees it.
+pub fn seq_current_state(tid: SeqThreadId) -> Option<&'static str> {
+    let (sp, ss) = seq_find_state_set(tid)?;
+    sp.current_state(ss)
+}
+
 /// `seqChanShow(tid, "str")`.
 pub fn seq_chan_show(tid: Option<SeqThreadId>, chan: Option<&str>) {
     if let Some((sp, ss)) = qry_find(tid) {

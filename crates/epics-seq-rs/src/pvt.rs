@@ -359,6 +359,9 @@ pub trait ProgInstance: Send + Sync {
     /// State set `ss`'s thread, `None` until it starts.
     fn thread_id(&self, ss: usize) -> Option<SeqThreadId>;
 
+    /// State set `ss`'s current state, `seqShow`'s "Current state".
+    fn current_state(&self, ss: usize) -> Option<&'static str>;
+
     /// `seqStop`'s `seq_exit(sp->ss)`.
     fn stop(&self);
 
@@ -397,6 +400,13 @@ impl<V: ProgramVars> ProgInstance for Program<V> {
 
     fn thread_id(&self, ss: usize) -> Option<SeqThreadId> {
         self.ss[ss].thread_id.get().copied()
+    }
+
+    fn current_state(&self, ss: usize) -> Option<&'static str> {
+        let ss = &self.ss[ss];
+        let cur = ss.current_state.load(Ordering::Acquire);
+        let st = ss.def.states.get(usize::try_from(cur).ok()?)?;
+        Some(st.state_name)
     }
 
     fn stop(&self) {

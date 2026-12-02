@@ -27,3 +27,4 @@ motor-rs = { workspace = true }
 # Dev-only, path-only: the re-run that gives a test of what a process holds
 # once a process of its own under `cargo test`, as under nextest.
 own-process = { path = "../own-process" }
+fact-budget = { path = "../fact-budget" }

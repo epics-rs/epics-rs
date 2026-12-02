@@ -695,26 +695,114 @@ fn client_marked(value: &PvStructure, field_name: &str) -> bool {
     }
 }
 
-/// pvxs `marked = leafNode.isMarked(true,true) && field.value`: a
-/// Structure/Const member has no dbChannel, so it is never marked whatever
-/// the client sent.
-fn member_marked(m: &GroupMember, value: &PvStructure) -> bool {
-    !m.channel.is_empty() && client_marked(value, &m.field_name)
+/// pvxs `leafNode.isMarked(true, true)` for one member, as `putGroupField`
+/// sees it after `Field::findIn` (groupsource.cpp:554-556).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafMark {
+    Unmarked,
+    /// The client sent the leaf, a field under it, or a field above it.
+    Client,
+    /// Marked only by an earlier member's `findIn`, which stores into every
+    /// struct array it walks (field.cpp:63-77): the leaf holds no client data.
+    FindIn,
+}
+
+/// A field of a group PUT value as pvxs stores it: every struct-array element
+/// is its own storage, so a field is the element holding it (`top`, the path
+/// through that element's index; empty for the root value) and the names
+/// below it. `isMarked(true, true)` reads marks within one storage only.
+struct ValueSite {
+    top: Vec<FieldNameComponent>,
+    names: Vec<String>,
+}
+
+impl ValueSite {
+    fn of(path: &[FieldNameComponent]) -> Self {
+        let split = path
+            .iter()
+            .rposition(|c| c.index.is_some())
+            .map_or(0, |i| i + 1);
+        Self {
+            top: path[..split].to_vec(),
+            names: path[split..].iter().map(|c| c.name.clone()).collect(),
+        }
+    }
+
+    /// `isMarked(true, true)` here sees a mark at `mark`: the field itself, a
+    /// field under it, or a field above it.
+    fn sees(&self, mark: &ValueSite) -> bool {
+        self.top == mark.top
+            && (self.names.starts_with(&mark.names) || mark.names.starts_with(&self.names))
+    }
+}
+
+/// One group PUT's marks: pvxs `putGroupField`'s `marked` per member, and the
+/// root mark its "No fields changed" test reads (groupsource.cpp:656), both
+/// after the member walk. The walk itself marks the value: `Field::findIn`
+/// stores into the struct array of every `[N]` component it passes, so a
+/// member like `dimension[0].size` marks the root even when the client sent
+/// nothing — the reason pvxs fails such a PUT instead of accepting it.
+struct PutMarks {
+    /// Indexed like `channels`, which are in pvxs's `group.fields` order.
+    leaves: Vec<LeafMark>,
+    root: bool,
+}
+
+fn put_marks(channels: &[MemberChannel], value: &PvStructure, atomic: bool) -> PutMarks {
+    let mut walked: Vec<ValueSite> = Vec::new();
+    let leaves = channels
+        .iter()
+        .map(|m| {
+            // The non-atomic loop skips a channel-less field before `findIn`
+            // (groupsource.cpp:638-640); the atomic loop walks every field.
+            if !atomic && !m.has_channel() {
+                return LeafMark::Unmarked;
+            }
+            let path = parse_field_path(&m.def.field_name);
+            let mark = if !m.has_channel() {
+                LeafMark::Unmarked
+            } else if client_marked(value, &m.def.field_name) {
+                LeafMark::Client
+            } else if !walked.is_empty() && {
+                let leaf = ValueSite::of(&path);
+                walked.iter().any(|mark| leaf.sees(mark))
+            } {
+                LeafMark::FindIn
+            } else {
+                LeafMark::Unmarked
+            };
+            for (k, c) in path.iter().enumerate() {
+                if c.index.is_some() {
+                    let mut array = ValueSite::of(&path[..k]);
+                    array.names.push(c.name.clone());
+                    walked.push(array);
+                }
+            }
+            mark
+        })
+        .collect();
+    PutMarks {
+        leaves,
+        root: client_marked(value, "") || !walked.is_empty(),
+    }
 }
 
 /// The one classifier. Both PUT loops (atomic and non-atomic) and the
-/// per-member ACF pass ask it; none of them re-derives "is this member
-/// writable / marked / participating" on its own.
-fn member_put_action(m: &GroupMember, value: &PvStructure) -> MemberPutAction {
-    let marked = member_marked(m, value);
+/// per-member ACF pass take its result; none of them re-derives "is this
+/// member writable / marked / participating" on its own.
+fn member_put_action(m: &GroupMember, mark: LeafMark) -> MemberPutAction {
+    let marked = mark != LeafMark::Unmarked;
     let putable = m.put_order.is_some();
     let changing = marked && putable;
 
-    if changing && m.mapping.is_client_writable() {
+    // A `FindIn` leaf carries no client data; pvxs would write the leaf's
+    // unsent default there, so it only post-processes here.
+    if changing && mark == LeafMark::Client && m.mapping.is_client_writable() {
         MemberPutAction::Write
     } else if changing {
         // Marked, putable, but `IOCSource::put` writes nothing for this mapping
-        // (Meta). C still runs the write-ACF gate and still post-processes.
+        // (Meta), or nothing was sent for it (`FindIn`). C still runs the
+        // write-ACF gate and still post-processes.
         MemberPutAction::ProcessOnly { acf_checked: true }
     } else if m.mapping == FieldMapping::Proc {
         // A `proc` trigger runs on every group PUT regardless of marks and of
@@ -1659,22 +1747,40 @@ impl GroupChannel {
         // cannot warn for is a member with no `dbChannel` (`field.value` null ⇒
         // `marked` false): Structure and Const members, whose `channel` is
         // empty here.
-        for m in &self.def.members {
-            if m.put_order.is_none() && member_marked(m, value) {
+        //
+        // pvRequest can override the group default atomicity
+        // (`record._options.atomic = true|false`). Falls back to the
+        // group default when the option is absent.
+        let atomic = atomic_override.unwrap_or(self.def.atomic);
+        let marks = put_marks(&self.def.channels, value, atomic);
+        for (m, mark) in self.def.channels.iter().zip(&marks.leaves) {
+            if m.def.put_order.is_none() && *mark != LeafMark::Unmarked {
                 // pvxs prints the root `FieldName` as "/" (fieldname.cpp:89-90).
-                let name = if m.field_name.is_empty() {
+                let name = if m.def.field_name.is_empty() {
                     "/"
                 } else {
-                    m.field_name.as_str()
+                    m.def.field_name.as_str()
                 };
                 log.warn(format!("{name}: no putorder, ignore write"));
             }
         }
 
-        // pvRequest can override the group default atomicity
-        // (`record._options.atomic = true|false`). Falls back to the
-        // group default when the option is absent.
-        let atomic = atomic_override.unwrap_or(self.def.atomic);
+        // What this PUT does with each member — one classifier, every pass.
+        //
+        // On the native PVA path the value is pruned to the client's marked
+        // members, so presence == marked; a whole-value in-process caller
+        // supplies every member and marks them all. An absent (unmarked) value
+        // member must not be link-rejected, access-checked, or written — the
+        // up-front per-member pre-checks would otherwise let an unmarked,
+        // unwritable or link-targeting member reject a partial PUT to an
+        // unrelated marked member.
+        let actions: Vec<MemberPutAction> = self
+            .def
+            .channels
+            .iter()
+            .zip(&marks.leaves)
+            .map(|(m, &mark)| member_put_action(&m.def, mark))
+            .collect();
 
         // Build the PUT apply order. A *value* member is putable only
         // with an explicit `+putorder`: pvxs's sentinel `i64::MIN`
@@ -1690,29 +1796,22 @@ impl GroupChannel {
         // position (first), matching the absent-putOrder ordering. Before
         // this fix the `filter_map` dropped them, so a proc-only save/apply
         // hook without `+putorder` silently never ran.
-        let mut ordered: Vec<(&MemberChannel, i64)> = self
+        let mut ordered: Vec<(&MemberChannel, MemberPutAction, i64)> = self
             .def
             .channels
             .iter()
-            .filter_map(|m| match m.def.put_order {
-                Some(po) => Some((m, po)),
-                None if m.def.mapping == FieldMapping::Proc => Some((m, i64::MIN)),
+            .zip(&actions)
+            .filter_map(|(m, &action)| match m.def.put_order {
+                Some(po) => Some((m, action, po)),
+                None if m.def.mapping == FieldMapping::Proc => Some((m, action, i64::MIN)),
                 None => None,
             })
             .collect();
-        ordered.sort_by_key(|(_, po)| *po);
-        let ordered: Vec<&MemberChannel> = ordered.into_iter().map(|(m, _)| m).collect();
-
-        // What this PUT does with each member — one classifier, both loops.
-        //
-        // On the native PVA path the value is pruned to the client's marked
-        // members, so presence == marked; a whole-value in-process caller
-        // supplies every member and marks them all. An absent (unmarked) value
-        // member must not be link-rejected, access-checked, or written — the
-        // up-front per-member pre-checks would otherwise let an unmarked,
-        // unwritable or link-targeting member reject a partial PUT to an
-        // unrelated marked member.
-        let classify = |m: &MemberChannel| -> MemberPutAction { member_put_action(&m.def, value) };
+        ordered.sort_by_key(|&(_, _, po)| po);
+        let ordered: Vec<(&MemberChannel, MemberPutAction)> = ordered
+            .into_iter()
+            .map(|(m, action, _)| (m, action))
+            .collect();
 
         // pvxs's group PUT preparation pass (groupsource.cpp:597-609)
         // iterates EVERY backing field before any marked/putable filtering
@@ -1736,7 +1835,7 @@ impl GroupChannel {
         // through the canonical classifier rather than a member-name
         // heuristic (a name list re-opens the bypass for any record that
         // spells a link field outside it).
-        for m in self.def.channels.iter() {
+        for (m, &action) in self.def.channels.iter().zip(&actions) {
             // A Structure/Const member has no backing dbChannel — pvxs's
             // prep pass gates each check on `field.value` being non-null
             // (groupsource.cpp:599), so skip those members here.
@@ -1757,9 +1856,7 @@ impl GroupChannel {
             // the `Force`/`Inhibit` group routes go through `put_pv`, which
             // does not itself gate DISP.
             super::put_status::check_preconditions(&self.db, record_name, field_name).await?;
-            if matches!(classify(m), MemberPutAction::Write)
-                && self.member_targets_link_field(m).await
-            {
+            if action == MemberPutAction::Write && self.member_targets_link_field(m).await {
                 return Err(super::put_status::links_not_supported(&format!(
                     "group {} PUT: member '{}' targets link field '{}'",
                     self.def.name,
@@ -1799,8 +1896,8 @@ impl GroupChannel {
         // proc member's DISP prep gate (`doPreProcessing`) still ran in the
         // precondition pass above.
         let mut member_grants: HashMap<String, super::provider::WriteGrant> = HashMap::new();
-        for m in &ordered {
-            let acf_checked = match classify(m) {
+        for &(m, action) in &ordered {
+            let acf_checked = match action {
                 MemberPutAction::Write => true,
                 MemberPutAction::ProcessOnly { acf_checked } => acf_checked,
                 MemberPutAction::Skip => false,
@@ -1870,8 +1967,7 @@ impl GroupChannel {
                 Option<(usize, epics_base_rs::types::EpicsValue)>,
             )> = Vec::new();
 
-            for member in &ordered {
-                let action = classify(member);
+            for &(member, action) in &ordered {
                 let epics_val = match action {
                     MemberPutAction::Skip => continue,
                     MemberPutAction::ProcessOnly { .. } => None,
@@ -1998,9 +2094,8 @@ impl GroupChannel {
             // lookup because they have no value to read — process_record()
             // must run regardless of whether the request contains that field
             // (matches C++ pdbgroup.cpp:300+ allowProc semantics).
-            for member in ordered {
+            for (member, action) in ordered {
                 // Same classifier as the atomic loop, same three outcomes.
-                let action = classify(member);
                 match action {
                     MemberPutAction::Skip => continue,
                     MemberPutAction::ProcessOnly { .. } => {
@@ -2074,8 +2169,9 @@ impl GroupChannel {
 
         // pvxs `!didSomething && value.isMarked(true, true)`
         // (groupsource.cpp:656-659): any client mark counts, including one
-        // that no member maps (`alarm.*`, `record._options.*`).
-        if !did_something && client_marked(value, "") {
+        // that no member maps (`alarm.*`, `record._options.*`), and so does
+        // the mark the member walk leaves on a struct array.
+        if !did_something && marks.root {
             return Err(super::put_status::no_fields_changed(&format!(
                 "group {} PUT",
                 self.def.name
@@ -4469,6 +4565,93 @@ mod tests {
         match db.get_pv("NOCHG:a.VAL").unwrap() {
             EpicsValue::Double(v) => assert!((v - 5.0).abs() < 1e-9, "VAL={v}"),
             other => panic!("unexpected VAL type: {other:?}"),
+        }
+    }
+
+    /// `pvxput G 'dimension[0].size=5'` arrives with an empty changed set, and
+    /// pvxs fails it "No fields changed" only because `Field::findIn` stores
+    /// into the struct array it walks, which marks the root (field.cpp:63-77,
+    /// groupsource.cpp:656). That mark also reaches a member visited later
+    /// whose leaf holds the array: a meta member ordered after the array
+    /// members makes the PUT succeed writing nothing, one ordered before them
+    /// does not. Both outcomes measured on softIocPVX.
+    #[epics_base_rs::epics_test]
+    async fn group_put_walking_a_struct_array_marks_it_like_pvxs() {
+        use super::super::put_status::wire_message;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::server::records::longout::LongoutRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        fn sizes(db: &PvDatabase) -> [i32; 2] {
+            ["SA:d0.VAL", "SA:d1.VAL"].map(|pv| match db.get_pv(pv).unwrap() {
+                EpicsValue::Long(v) => v,
+                other => panic!("unexpected {pv} type: {other:?}"),
+            })
+        }
+
+        for atomic in [true, false] {
+            for meta_putorder in [None, Some(-1), Some(1)] {
+                let db = Arc::new(PvDatabase::new());
+                for (rec, v) in [("SA:d0", 3), ("SA:d1", 2)] {
+                    db.add_record(rec, Box::new(LongoutRecord::new(v)))
+                        .await
+                        .unwrap();
+                }
+                db.add_record("SA:m", Box::new(AiRecord::new(0.0)))
+                    .await
+                    .unwrap();
+                let po = meta_putorder.map_or(String::new(), |p| format!(r#", "+putorder": {p}"#));
+                let cfg = format!(
+                    r#"{{ "SA:G": {{
+                        "dimension[0].size": {{ "+type": "plain", "+channel": "SA:d0.VAL", "+putorder": 0 }},
+                        "dimension[1].size": {{ "+type": "plain", "+channel": "SA:d1.VAL", "+putorder": 0 }},
+                        "": {{ "+type": "meta", "+channel": "SA:m.VAL"{po} }}
+                    }} }}"#
+                );
+                let mut defs = super::super::group_config::parse_group_config(&cfg).unwrap();
+                let channel = GroupChannel::new(db.clone(), defs.pop().unwrap());
+                let put = |value: PvStructure| {
+                    let channel = channel.clone();
+                    async move {
+                        channel
+                            .put_with_options(
+                                &value,
+                                super::super::channel::PutOptions::default(),
+                                Some(atomic),
+                                &RemoteLog::default(),
+                            )
+                            .await
+                    }
+                };
+                let case = format!("atomic={atomic} meta putorder={meta_putorder:?}");
+
+                let unsent = put(PvStructure::new("structure")).await;
+                if meta_putorder == Some(1) {
+                    unsent.unwrap_or_else(|e| {
+                        panic!("{case}: the walk marks the later meta member: {e}")
+                    });
+                } else {
+                    let err = unsent.expect_err("a walked struct array marks the root");
+                    assert_eq!(wire_message(&err), "No fields changed", "{case}");
+                }
+                assert_eq!(sizes(&db), [3, 2], "{case}: nothing was sent");
+
+                let element = |size: i32| {
+                    let mut e = PvStructure::new("structure");
+                    e.set("size", PvField::Scalar(ScalarValue::Int(size)));
+                    Some(e)
+                };
+                let mut sent = PvStructure::new("structure");
+                sent.set(
+                    "dimension",
+                    PvField::StructureArray(vec![element(5), element(7)]),
+                );
+                put(sent)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: sent elements write: {e}"));
+                assert_eq!(sizes(&db), [5, 7], "{case}");
+            }
         }
     }
 

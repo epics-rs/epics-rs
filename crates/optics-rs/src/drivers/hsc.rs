@@ -17,6 +17,7 @@ use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
 use epics_base_rs::types::EpicsValue;
 
 // ---------------------------------------------------------------------------
@@ -642,8 +643,6 @@ pub struct HscPollLoop {
     port: PortHandle,
     params: HscParams,
     poll_interval: Duration,
-    db: Arc<PvDatabase>,
-    bridge: BlockingBridge,
 }
 
 impl HscPollLoop {
@@ -652,58 +651,12 @@ impl HscPollLoop {
         port: PortHandle,
         params: HscParams,
         poll_interval: Duration,
-        db: Arc<PvDatabase>,
-        bridge: BlockingBridge,
     ) -> Self {
         Self {
             cmd_rx,
             port,
             params,
             poll_interval,
-            db,
-            bridge,
-        }
-    }
-
-    /// Bind each setpoint's limit params to the `LOPR`/`HOPR` of the record
-    /// whose asyn link writes it, and keep them following those fields, as
-    /// `xiahsc.st:125-154` monitors them.
-    async fn bind_limits(&self) {
-        for name in self.db.all_record_names() {
-            let Ok(EpicsValue::String(out)) = self.db.get_pv(format!("{name}.OUT")) else {
-                continue;
-            };
-            let Ok(link) = asyn_rs::adapter::parse_asyn_link(&out.as_str_lossy()) else {
-                continue;
-            };
-            if link.port_name != self.port.port_name() {
-                continue;
-            }
-            let req = DrvUserRequest::new(link.drv_info, link.addr);
-            let Some(sp) = (self.port.drv_user_create(&req).await.ok())
-                .and_then(|reason| self.params.setpoint(reason))
-            else {
-                continue;
-            };
-            for (field, param) in [("LOPR", sp.lopr), ("HOPR", sp.hopr)] {
-                let pv = format!("{name}.{field}");
-                let Ok(sub) = DbSubscription::subscribe(&self.db, &pv).await else {
-                    continue;
-                };
-                let Some(value) = self.db.get_pv(&pv).ok().and_then(|v| v.to_f64()) else {
-                    continue;
-                };
-                if self
-                    .port
-                    .write_float64(param, link.addr, value)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                self.bridge
-                    .spawn(follow_limit(sub, self.port.clone(), param, link.addr));
-            }
         }
     }
 
@@ -718,7 +671,6 @@ impl HscPollLoop {
             Some(HscPollCommand::StartPolling) => {}
             Some(HscPollCommand::Shutdown) | None => return,
         }
-        self.bind_limits().await;
 
         // Active polling loop
         loop {
@@ -740,11 +692,60 @@ impl HscPollLoop {
     }
 }
 
-async fn follow_limit(mut sub: DbSubscription, port: PortHandle, param: usize, addr: i32) {
-    while let Some(value) = sub.recv_f64().await {
-        if port.write_float64(param, addr, value).await.is_err() {
+/// Bind each setpoint's limit params to the `LOPR`/`HOPR` of the record
+/// whose asyn link writes it, and keep them following those fields, as
+/// `xiahsc.st:125-154` monitors them. Run at `initHookAfterScanInit`, so
+/// no record can move the slit before its limits are bound.
+fn bind_limits(
+    db: &Arc<PvDatabase>,
+    port: &PortHandle,
+    params: &HscParams,
+    bridge: &BlockingBridge,
+) {
+    for name in db.all_record_names() {
+        let Ok(EpicsValue::String(out)) = db.get_pv(format!("{name}.OUT")) else {
+            continue;
+        };
+        let Ok(link) = asyn_rs::adapter::parse_asyn_link(&out.as_str_lossy()) else {
+            continue;
+        };
+        if link.port_name != port.port_name() {
+            continue;
+        }
+        let req = DrvUserRequest::new(link.drv_info, link.addr);
+        let Some(sp) = (port.drv_user_create_blocking(&req).ok())
+            .and_then(|info| params.setpoint(info.reason))
+        else {
+            continue;
+        };
+        for (field, param) in [("LOPR", sp.lopr), ("HOPR", sp.hopr)] {
+            let pv = format!("{name}.{field}");
+            let Some(value) = db.get_pv(&pv).ok().and_then(|v| v.to_f64()) else {
+                continue;
+            };
+            if port
+                .write_float64_blocking(param, link.addr, value)
+                .is_err()
+            {
+                return;
+            }
+            bridge.spawn(follow_limit(db.clone(), pv, port.clone(), param, link.addr));
+        }
+    }
+}
+
+async fn follow_limit(db: Arc<PvDatabase>, pv: String, port: PortHandle, param: usize, addr: i32) {
+    let Ok(mut sub) = DbSubscription::subscribe(&db, &pv).await else {
+        return;
+    };
+    // Read after subscribing: a put between the bind's read and the
+    // subscription is in this value, not in any event.
+    let mut value = db.get_pv(&pv).ok().and_then(|v| v.to_f64());
+    while let Some(v) = value {
+        if port.write_float64(param, addr, v).await.is_err() {
             return;
         }
+        value = sub.recv_f64().await;
     }
 }
 
@@ -817,8 +818,9 @@ impl HscHolder {
     }
 
     /// What `simHscCreate(port, pollMs)` does: register a SimHsc-backed port
-    /// on `db` and spawn its poll loop, which binds the soft limits to the
-    /// setpoint records once [`Self::start_all_polling`] starts it.
+    /// on `db`, spawn its poll loop for [`Self::start_all_polling`] to start,
+    /// and bind the soft limits to the setpoint records when the IOC build
+    /// announces `initHookAfterScanInit`.
     pub fn create_sim(
         &self,
         port: &str,
@@ -856,11 +858,16 @@ impl HscHolder {
             port_handle.clone(),
             params,
             Duration::from_millis(poll_ms),
-            db.clone(),
-            bridge.clone(),
         );
 
         bridge.spawn(poll_loop.run());
+
+        let (db, limits_port, bridge) = (db.clone(), port_handle.clone(), bridge.clone());
+        init_hook_register(Arc::new(move |state| {
+            if state == InitHookState::AfterScanInit {
+                bind_limits(&db, &limits_port, &params, &bridge);
+            }
+        }));
 
         self.poll_senders.lock().unwrap().push(cmd_tx);
         self.ports

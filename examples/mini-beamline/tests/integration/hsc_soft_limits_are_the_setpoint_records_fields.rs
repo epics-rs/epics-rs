@@ -14,6 +14,7 @@ use asyn_rs::port_handle::PortHandle;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task::{BlockingBridge, sleep};
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::ioc_app::BuildMode;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use optics_rs::drivers::hsc::HscHolder;
@@ -87,37 +88,41 @@ async fn a_put_to_a_setpoint_records_limit_bounds_the_next_move() {
         ("PORT".to_owned(), PORT.to_owned()),
     ]);
     let template = concat!(env!("CARGO_MANIFEST_DIR"), "/db/hsc.template");
-    let (db, _) = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new())
+    let ioc = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new())
         .with_database(db)
         .db_file(template, &macros)
         .unwrap()
-        .build()
+        .build_mode(BuildMode::Isolated)
+        .build_ioc()
         .await
         .unwrap();
-    db.scan_control().run();
-    holder.start_all_polling();
+    let db = Arc::clone(ioc.database());
     let port = holder.get_port(PORT).unwrap();
 
-    for (record, lo, hi) in [
-        ("width", 0.0, 20.0),
-        ("height", 0.0, 20.0),
-        ("h0", -5.5, 5.5),
-        ("v0", -5.5, 5.5),
-        ("t", -1.0, 10.0),
-        ("b", -1.0, 10.0),
-        ("l", -1.0, 10.0),
-        ("r", -1.0, 10.0),
+    // Bound by the build, before any record can move the slit.
+    for (record, param_name, lo, hi) in [
+        ("width", "H_GAP", 0.0, 20.0),
+        ("height", "V_GAP", 0.0, 20.0),
+        ("h0", "H_CENTER", -5.5, 5.5),
+        ("v0", "V_CENTER", -5.5, 5.5),
+        ("t", "TOP", -1.0, 10.0),
+        ("b", "BOTTOM", -1.0, 10.0),
+        ("l", "LEFT", -1.0, 10.0),
+        ("r", "RIGHT", -1.0, 10.0),
     ] {
         let limits = (
             get(&db, &format!("{record}.LOPR")).to_f64(),
             get(&db, &format!("{record}.HOPR")).to_f64(),
         );
         assert_eq!(limits, (Some(lo), Some(hi)), "{record}");
+        let bound = (
+            param(&port, &format!("{param_name}_LOPR")).await,
+            param(&port, &format!("{param_name}_HOPR")).await,
+        );
+        assert_eq!(bound, (lo, hi), "{param_name}");
     }
-    assert!(
-        eventually(|| async { param(&port, "LEFT_LOPR").await == -1.0 }).await,
-        "the limits never bound to the setpoint records"
-    );
+    assert!(ioc.run().await, "iocRun");
+    holder.start_all_polling();
 
     set_limit(&db, &port, "width", "HOPR", "H_GAP_HOPR", 3.0).await;
     assert!(put(&db, "width", "VAL", 4.0).await.is_err());

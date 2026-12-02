@@ -559,7 +559,7 @@ pub(super) enum OnStall {
     /// `restart`, taken while the receive thread is busy.
     Resume,
     /// The stall is reported (`sendTimeoutNotify`, `tcpiiu.cpp:879-940`):
-    /// the watchdog is spent until the peer takes a byte. C's `noRestart`.
+    /// the watchdog is spent until the next chunk. C's `noRestart`.
     Wait,
     /// Stop trying: whatever owns the death verdict on this circuit has
     /// already reached it, or there is no such owner yet.
@@ -572,7 +572,7 @@ pub(super) trait SendWatch {
     /// The send watchdog expired.
     fn stalled(&mut self) -> OnStall;
 
-    /// The peer took bytes the writer had been blocked on: C
+    /// The peer took a whole chunk the writer had been blocked on: C
     /// `sendBacklogProgressNotify` (`tcpiiu.cpp:1694-1698`).
     fn backlog_moved(&mut self) {}
 }
@@ -583,11 +583,12 @@ impl<F: FnMut() -> OnStall> SendWatch for F {
     }
 }
 
-/// The most [`send_on_circuit`] offers its writer in one poll: libca's
-/// `comBufSize` (`comBuf.h:37`), which `flushToWire` sends one buffer at a
-/// time (`tcpiiu.cpp:1670-1698`). The thread backend's writer queues whatever
-/// it is offered whole, so one large put offered at once would never be seen
-/// to back up and would report no backlog progress.
+/// The most [`send_on_circuit`] offers its writer in one poll, and the span of
+/// one send watchdog: libca's `comBufSize` (`comBuf.h:37`), which
+/// `flushToWire` sends one buffer at a time (`tcpiiu.cpp:1670-1698`). The
+/// thread backend's writer queues whatever it is offered whole, so one large
+/// put offered at once would never be seen to back up and would report no
+/// backlog progress.
 const SEND_CHUNK_BYTES: usize = 0x4000;
 
 /// Hand `bytes` to a circuit's write half and return only once they have
@@ -611,7 +612,7 @@ const SEND_CHUNK_BYTES: usize = 0x4000;
 /// been told nothing, so it said nothing, so the reader parked until the echo
 /// watchdog's own write happened to drain the buffer.
 ///
-/// *A slow peer is not a dead one.* Every poll carries the
+/// *A slow peer is not a dead one.* Every chunk carries the
 /// `EPICS_CA_CONN_TMO` send watchdog, and an expiry is handed to the caller's
 /// [`SendWatch`] rather than decided here, because the two circuits recover differently:
 /// the data circuit marks [`UnresponsiveGate`] and emits
@@ -636,55 +637,72 @@ where
     W: AsyncWrite + Unpin,
     S: SendWatch,
 {
+    use epics_base_rs::runtime::task::sleep;
+    use std::task::Poll;
     let mut written = 0usize;
-    // C starts the watchdog afresh for each `::send` (`tcpiiu.cpp:238`); here
-    // that is each byte the peer takes.
-    let mut watched = true;
-    // The writer has refused bytes since the peer last took some. C infers
-    // the same backlog from `unacknowledgedSendBytes` passing `SO_SNDBUF`
-    // (`tcpiiu.cpp:1694-1695`); a `Pending` poll observes it.
-    let mut blocked = false;
+    // One chunk per pass, then the flush as a last, empty one.
     loop {
-        let poll = std::future::poll_fn(|cx| {
-            let ready = if written < bytes.len() {
-                let end = bytes.len().min(written + SEND_CHUNK_BYTES);
-                std::pin::Pin::new(&mut *writer)
-                    .poll_write(cx, &bytes[written..end])
-                    .map_ok(SendStep::Accepted)
-            } else {
-                std::pin::Pin::new(&mut *writer)
-                    .poll_flush(cx)
-                    .map_ok(|()| SendStep::Flushed)
-            };
-            blocked |= ready.is_pending();
-            ready
-        });
-        let step = if watched {
-            epics_base_rs::runtime::task::timeout(send_timeout, poll).await
-        } else {
-            Ok(poll.await)
-        };
-        match step {
-            // A peer that will take no more bytes, or a real socket error:
-            // a dead socket, not a slow one.
-            Ok(Ok(SendStep::Accepted(0))) | Ok(Err(_)) => return SendEnd::Dead,
-            Ok(Ok(step)) => {
-                if std::mem::take(&mut blocked) {
-                    watch.backlog_moved();
+        let chunk_end = bytes.len().min(written + SEND_CHUNK_BYTES);
+        // C arms the watchdog for each `comBuf` it hands one blocking `::send`
+        // (`tcpiiu.cpp:238`), which returns only once the whole buffer is
+        // taken: bytes the peer takes mid-chunk do not restart it. Polled only
+        // while the writer is `Pending`, so a chunk taken at once never reads
+        // the clock. `None` once a stall has been reported, until the next
+        // chunk.
+        let mut watchdog = std::pin::pin!(Some(sleep(send_timeout)));
+        // The writer refused bytes during this chunk. C infers the same
+        // backlog from `unacknowledgedSendBytes` passing `SO_SNDBUF` after
+        // each `comBuf` (`tcpiiu.cpp:1694-1695`); a `Pending` poll observes it.
+        let mut blocked = false;
+        let flushed = loop {
+            let step = std::future::poll_fn(|cx| {
+                let ready = if written < chunk_end {
+                    std::pin::Pin::new(&mut *writer)
+                        .poll_write(cx, &bytes[written..chunk_end])
+                        .map_ok(SendStep::Accepted)
+                } else {
+                    std::pin::Pin::new(&mut *writer)
+                        .poll_flush(cx)
+                        .map_ok(|()| SendStep::Flushed)
+                };
+                if ready.is_ready() {
+                    return ready.map(Some);
                 }
-                match step {
-                    SendStep::Accepted(n) => {
-                        written += n;
-                        watched = true;
+                blocked = true;
+                if watchdog
+                    .as_mut()
+                    .as_pin_mut()
+                    .is_some_and(|dog| dog.poll(cx).is_ready())
+                {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            match step {
+                // A peer that will take no more bytes, or a real socket error:
+                // a dead socket, not a slow one.
+                Some(Ok(SendStep::Accepted(0))) | Some(Err(_)) => return SendEnd::Dead,
+                Some(Ok(SendStep::Accepted(n))) => {
+                    written += n;
+                    if written == chunk_end {
+                        break false;
                     }
-                    SendStep::Flushed => return SendEnd::OnWire,
                 }
+                Some(Ok(SendStep::Flushed)) => break true,
+                None => match watch.stalled() {
+                    OnStall::Resume => watchdog.set(Some(sleep(send_timeout))),
+                    OnStall::Wait => watchdog.set(None),
+                    OnStall::Stop => return SendEnd::Abandoned,
+                },
             }
-            Err(_) => match watch.stalled() {
-                OnStall::Resume => {}
-                OnStall::Wait => watched = false,
-                OnStall::Stop => return SendEnd::Abandoned,
-            },
+        };
+        if blocked {
+            watch.backlog_moved();
+        }
+        if flushed {
+            return SendEnd::OnWire;
         }
     }
 }
@@ -7053,38 +7071,65 @@ mod write_loop_timeout_tests {
         }
     }
 
-    /// `OnStall::Wait` spends the watchdog until the peer takes a byte, as
-    /// C's `noRestart` does until the next `::send` (`tcpiiu.cpp:232-298`).
+    /// Counts what `send_on_circuit` tells its caller, and waits on a stall.
+    #[derive(Clone, Default)]
+    struct CountingWatch {
+        asked: Arc<AtomicUsize>,
+        moved: Arc<AtomicUsize>,
+    }
+
+    impl SendWatch for CountingWatch {
+        fn stalled(&mut self) -> OnStall {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            OnStall::Wait
+        }
+
+        fn backlog_moved(&mut self) {
+            self.moved.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `OnStall::Wait` spends the watchdog until the next chunk, as C's
+    /// `noRestart` does until the next `::send` (`tcpiiu.cpp:232-298`). That
+    /// blocking send returns only once its whole `comBuf` is taken, so bytes a
+    /// peer takes mid-chunk neither re-arm the watchdog nor count as backlog
+    /// progress; a peer trickling less than a chunk per `EPICS_CA_CONN_TMO`
+    /// is a stalled one.
     #[tokio::test(start_paused = true)]
-    async fn a_waiting_policy_is_asked_again_only_after_progress() {
+    async fn a_waiting_policy_is_asked_again_only_after_a_whole_chunk() {
         let peer = GrantedWriter::default();
-        let asked = Arc::new(AtomicUsize::new(0));
+        let watch = CountingWatch::default();
         let send = tokio::spawn({
-            let (mut writer, asked) = (peer.clone(), asked.clone());
+            let (mut writer, mut watch) = (peer.clone(), watch.clone());
             async move {
-                send_on_circuit(&mut writer, &[0xAAu8; 32], TEST_CONN_TMO, &mut || {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    OnStall::Wait
-                })
-                .await
+                let batch = vec![0xAAu8; 2 * SEND_CHUNK_BYTES];
+                send_on_circuit(&mut writer, &batch, TEST_CONN_TMO, &mut watch).await
             }
         });
+        let seen = || {
+            (
+                watch.asked.load(Ordering::SeqCst),
+                watch.moved.load(Ordering::SeqCst),
+            )
+        };
 
         // absence-window: paused clock; three watchdog periods in which a second ask would come.
         tokio::time::sleep(TEST_CONN_TMO * 3).await;
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            1,
-            "no progress, no second ask"
-        );
+        assert_eq!(seen(), (1, 0), "no progress, no second ask");
 
         peer.grant(4);
+        // absence-window: paused clock; three watchdog periods in which a re-armed ask would come.
+        tokio::time::sleep(TEST_CONN_TMO * 3).await;
+        assert_eq!(seen(), (1, 0), "part of a chunk re-arms nothing");
+
+        peer.grant(SEND_CHUNK_BYTES - 4);
         // absence-window: paused clock; three watchdog periods hold one re-armed ask and no more.
         tokio::time::sleep(TEST_CONN_TMO * 3).await;
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "progress re-arms it once");
+        assert_eq!(seen(), (2, 1), "a whole chunk re-arms it once");
 
-        peer.grant(28);
+        peer.grant(SEND_CHUNK_BYTES);
         assert!(matches!(send.await.unwrap(), SendEnd::OnWire));
+        assert_eq!(seen(), (2, 2));
     }
 }
 

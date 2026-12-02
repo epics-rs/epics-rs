@@ -1907,15 +1907,11 @@ impl SharedProcessorInner {
                 .map(|v| v as i32)
         };
         let color_mode = attr("ColorMode").unwrap_or(array.info().color_mode as i32);
-        // An uncompressed array carries an empty codec name and a compressed
-        // size equal to its byte count.
-        let (codec, compressed) = match &array.codec {
-            Some(codec) => (codec.name.octet(), codec.compressed_size as i32),
-            None => (
-                crate::codec::CodecName::None.octet(),
-                array.info().total_bytes as i32,
-            ),
+        let codec = match &array.codec {
+            Some(codec) => codec.name.octet(),
+            None => crate::codec::CodecName::None.octet(),
         };
+        let compressed = array.compressed_size() as i32;
         [
             (p.array_counter, 0, ParamValue::Int32(self.array_counter)),
             (
@@ -5409,7 +5405,6 @@ mod tests {
     fn level_five_lz4() -> crate::codec::Codec {
         crate::codec::Codec {
             name: crate::codec::CodecName::LZ4,
-            compressed_size: 4,
             level: 5,
             shuffle: 1,
             compressor: 2,
@@ -10873,10 +10868,10 @@ mod tests {
             const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
             const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
             fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-                let mut out = NDArray::clone(array);
+                let mut out = NDArray::new(vec![NDDimension::new(7)], NDDataType::UInt8);
+                out.unique_id = array.unique_id;
                 out.codec = Some(crate::codec::Codec {
                     name: crate::codec::CodecName::JPEG,
-                    compressed_size: 7,
                     level: 0,
                     shuffle: 0,
                     compressor: 0,
@@ -11049,7 +11044,6 @@ mod tests {
         compressed.unique_id = 1;
         compressed.codec = Some(crate::codec::Codec {
             name: crate::codec::CodecName::JPEG,
-            compressed_size: 16,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -11591,7 +11585,6 @@ mod tests {
             a.unique_id = id;
             a.codec = Some(crate::codec::Codec {
                 name: crate::codec::CodecName::JPEG,
-                compressed_size: 16,
                 level: 0,
                 shuffle: 0,
                 compressor: 0,

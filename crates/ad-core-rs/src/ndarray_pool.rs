@@ -1517,7 +1517,6 @@ mod tests {
             );
             a.codec = Some(Codec {
                 name: crate::codec::CodecName::Blosc,
-                compressed_size: bytes,
                 level: 5,
                 shuffle: 1,
                 compressor: 0,
@@ -2369,7 +2368,6 @@ mod tests {
         let mut src = make_4x4_u8();
         src.codec = Some(Codec {
             name: crate::codec::CodecName::Blosc,
-            compressed_size: 4,
             level: 5,
             shuffle: 1,
             compressor: 2,
@@ -2377,12 +2375,12 @@ mod tests {
         });
         let fields = |a: NDArray| {
             let c = a.codec.clone().unwrap();
-            let kept = (c.name, c.compressed_size, c.original_data_type);
+            let kept = (c.name, c.original_data_type);
             (kept, c.level, c.shuffle, c.compressor)
         };
         let unset = Codec::UNSET;
         let want = (
-            (crate::codec::CodecName::Blosc, 4, NDDataType::UInt16),
+            (crate::codec::CodecName::Blosc, NDDataType::UInt16),
             unset,
             unset,
             unset,
@@ -2405,7 +2403,6 @@ mod tests {
         let mut src = make_4x4_u8();
         src.codec = Some(crate::codec::Codec {
             name: crate::codec::CodecName::LZ4,
-            compressed_size: 4,
             level: 0,
             shuffle: 0,
             compressor: 0,

@@ -90,11 +90,11 @@ fn codec_output_with(
 /// C's `allocArray(input, -1, bound)` for an encoder: `bound` `UInt8` bytes
 /// under the input's dims, all charged to the pool as C charges them, which
 /// `encode` fills from the start, returning the length the array is cut to
-/// and `codec` records (C `compressedSize`).
+/// (C `compressedSize`).
 fn encoded_output(
     src: &NDArray,
     bound: usize,
-    mut codec: Codec,
+    codec: Codec,
     alloc_failure: &'static str,
     encode: impl FnOnce(&mut [u8]) -> Result<usize, CodecFailure>,
 ) -> Result<NDArray, CodecFailure> {
@@ -111,7 +111,6 @@ fn encoded_output(
         },
     )?;
     arr.data_mut().resize(len);
-    codec.compressed_size = len;
     arr.codec = Some(codec);
     Ok(arr)
 }
@@ -178,7 +177,6 @@ pub fn compress_lz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
     let original_size = raw.len();
     let codec = Codec {
         name: CodecName::LZ4,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -251,7 +249,6 @@ pub fn compress_zlib(src: &NDArray, level: i32) -> Result<NDArray, CodecFailure>
 
     let codec = Codec {
         name: CodecName::Zlib,
-        compressed_size: 0,
         level,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -370,7 +367,6 @@ pub fn compress_lz4hdf5(src: &NDArray, block_size: usize) -> Result<NDArray, Cod
 
     let codec = Codec {
         name: CodecName::LZ4HDF5,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1276,7 +1272,6 @@ pub fn compress_bslz4(src: &NDArray) -> Result<NDArray, CodecFailure> {
         .split_at((total_elems - total_elems % BSHUF_BLOCKED_MULT) * elem_size);
     let codec = Codec {
         name: CodecName::BSLZ4,
-        compressed_size: 0,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1461,7 +1456,6 @@ pub fn compress_jpeg(src: &NDArray, quality: u8) -> Result<NDArray, JpegCompress
 
     let codec = Codec {
         name: CodecName::JPEG,
-        compressed_size,
         level: Codec::UNSET,
         shuffle: Codec::UNSET,
         compressor: Codec::UNSET,
@@ -1670,11 +1664,9 @@ pub fn compress_blosc(src: &NDArray, config: &BloscConfig) -> Result<NDArray, Co
     let compressed =
         apply_filters(&pipeline, raw).map_err(|_| CodecFailure::from("Internal Blosc error"))?;
 
-    let compressed_size = compressed.len();
     let original_data_type = src.data().data_type();
     let codec = Codec {
         name: CodecName::Blosc,
-        compressed_size,
         // C records the real Blosc params in the codec (NDPluginCodec.cpp:
         // 400-402: codec.level = clevel; shuffle; compressor), not zeros.
         level: config.clevel as i32,
@@ -2713,7 +2705,7 @@ mod tests {
         let original_size = arr.data().as_u8_slice().len();
 
         let compressed = compress_lz4(&arr).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "compressed ({}) should be smaller than original ({})",
@@ -2983,10 +2975,7 @@ mod tests {
             let compressed = compress_bslz4(&arr).unwrap();
             let expected = serial_bslz4(raw, data_type.element_size());
             assert_eq!(compressed.data().as_u8_slice(), expected, "{data_type:?}");
-            assert_eq!(
-                compressed.codec.as_ref().unwrap().compressed_size,
-                expected.len()
-            );
+            assert_eq!(compressed.compressed_size(), expected.len());
             let decompressed = decompress_bslz4(&compressed).unwrap();
             assert_eq!(decompressed.data().as_u8_slice(), raw, "{data_type:?}");
         }
@@ -3178,7 +3167,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_bslz4(&arr).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "bslz4 compressed ({compressed_size}) should be < original ({original_size})"
@@ -3656,8 +3645,8 @@ mod tests {
         let arr = make_u8_array(64, 64);
         let high = compress_jpeg(&arr, 95).unwrap();
         let low = compress_jpeg(&arr, 10).unwrap();
-        let high_size = high.codec.as_ref().unwrap().compressed_size;
-        let low_size = low.codec.as_ref().unwrap().compressed_size;
+        let high_size = high.compressed_size();
+        let low_size = low.compressed_size();
         assert!(
             high_size > low_size,
             "high quality ({}) should produce larger output than low quality ({})",
@@ -3731,7 +3720,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_zlib(&arr, 6).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "zlib compressed ({compressed_size}) should be < original ({original_size})"
@@ -3860,7 +3849,7 @@ mod tests {
         );
         let original_size = arr.data().as_u8_slice().len();
         let compressed = compress_lz4hdf5(&arr, 0).unwrap();
-        let compressed_size = compressed.codec.as_ref().unwrap().compressed_size;
+        let compressed_size = compressed.compressed_size();
         assert!(
             compressed_size < original_size,
             "lz4hdf5 compressed ({compressed_size}) should be < original ({original_size})"
@@ -3983,14 +3972,7 @@ mod tests {
                 *x = (i / 7 % 13) as u8;
             }
         }
-        let size = |level| {
-            compress_zlib(&arr, level)
-                .unwrap()
-                .codec
-                .as_ref()
-                .unwrap()
-                .compressed_size
-        };
+        let size = |level| compress_zlib(&arr, level).unwrap().compressed_size();
         assert!(size(0) > size(9), "level 0 stores, level 9 compresses");
     }
 
@@ -4237,7 +4219,6 @@ mod tests {
         let mut arr = make_u8_array(8, 8);
         arr.codec = Some(Codec {
             name: CodecName::from_name("szip"),
-            compressed_size: 64,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -4675,10 +4656,6 @@ mod tests {
                 let src = pooled_frame(&pool, data_type, incompressible);
                 let before = pool.allocated_bytes();
                 let out = encode(&src);
-                assert_eq!(
-                    out.data().len(),
-                    out.codec.as_ref().unwrap().compressed_size
-                );
                 ((pool.allocated_bytes() - before) as usize, out.data().len())
             };
             let n = 64 * 64 * 2;

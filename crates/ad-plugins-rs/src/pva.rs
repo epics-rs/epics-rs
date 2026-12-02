@@ -207,13 +207,12 @@ fn ndarray_to_pv_field(array: &Arc<NDArray>, layout: NtNdArrayLayout) -> PvField
     // element size of the original type), and `codec.parameters` always records
     // the original scalar type (NDDataTypeToScalar[dataType]) so a consumer can
     // recover it once the value union can no longer carry it. Only the value
-    // union arm, `compressedSize`, and `codec.name` differ by branch: a
-    // compressed array publishes its raw byte stream under `ubyteValue` with the
-    // codec's own `compressedSize`; an uncompressed array uses its type-specific
-    // arm, has an empty `codec.name`, and `compressedSize == dataSize`
-    // (NDArray.h:136) — which is the pool's requested allocation size, NOT the
-    // recomputed `totalBytes`, and is larger whenever a driver over-allocates
-    // (`NDArrayPool.cpp:238` sets `compressedSize = dataSize`).
+    // union arm and `codec.name` differ by branch: a compressed array publishes
+    // its raw byte stream under `ubyteValue`, an uncompressed array its
+    // type-specific arm with an empty `codec.name`. `compressedSize` is the
+    // bytes published either way. C reports a reused buffer's stale size
+    // there, its allocation's `dataSize` or the last one copied in
+    // (NDArrayPool.cpp:238,297), which is not followed.
     let original_type = crate::codec::original_data_type(array);
     let num_elements: i64 = if array.dims.is_empty() {
         0
@@ -225,24 +224,14 @@ fn ndarray_to_pv_field(array: &Arc<NDArray>, layout: NtNdArrayLayout) -> PvField
         nd_data_type_to_scalar(original_type),
     )));
 
-    let (value, compressed_size, codec_name) = match &array.codec {
+    let (value, codec_name) = match &array.codec {
         Some(c) => (
             NdArrayBuffer::UByte(PvArray::from_owner(Arc::new(FrameBytes(Arc::clone(array))))),
-            c.compressed_size as i64,
             codec_name_to_string(&c.name),
         ),
-        None => (
-            frame_pixels(array),
-            // C reads `src->compressedSize` on both branches — there is no
-            // uncompressed special case (`ntndArrayConverter.cpp:407,410`).
-            // `data_size` is the port's `NDArray::dataSize`, which the pool
-            // keeps at the larger of the requested and the reused buffer's
-            // size, so an over-allocating driver publishes a `compressedSize`
-            // above `uncompressedSize` exactly as C does.
-            array.data_size() as i64,
-            String::new(),
-        ),
+        None => (frame_pixels(array), String::new()),
     };
+    let compressed_size = array.compressed_size() as i64;
     let codec = NdCodec {
         name: codec_name,
         parameters: codec_parameters,
@@ -598,7 +587,7 @@ mod tests {
         let uncompressed_bytes = (arr.data().len() * 2) as i64; // 8 elems * 2 bytes
 
         let compressed = crate::codec::compress_lz4(&arr).unwrap();
-        let comp_size = compressed.codec.as_ref().unwrap().compressed_size as i64;
+        let comp_size = compressed.compressed_size() as i64;
         assert!(
             matches!(compressed.data().view(), NDDataView::U8(_)),
             "compressed buffer must hold raw bytes"
@@ -661,34 +650,23 @@ mod tests {
         );
     }
 
-    /// ADP-85. C reads `src->compressedSize` for BOTH branches — there is no
-    /// uncompressed special case (`ntndArrayConverter.cpp:407,410`) — and the
-    /// pool sets `compressedSize = dataSize`, the requested allocation size
-    /// (`NDArrayPool.cpp:238`, contract at `NDArray.h:136`). When a driver
-    /// over-allocates, that exceeds the recomputed `totalBytes` and C publishes
-    /// a wire `compressedSize` LARGER than `uncompressedSize`. The port used to
-    /// emit `uncompressedSize` on the uncompressed branch, so the two were
-    /// always equal and the over-allocation was invisible to a client.
+    /// C publishes a reused pool buffer's stale size, here its larger
+    /// `dataSize`, as an uncompressed frame's `compressedSize`
+    /// (NDArrayPool.cpp:238,297); the port publishes the bytes the frame
+    /// carries.
     #[test]
-    fn uncompressed_compressed_size_is_the_arrays_data_size() {
+    fn reused_larger_pool_buffer_publishes_its_own_byte_count() {
         use ad_core_rs::ndarray_pool::NDArrayPool;
 
         let pool = NDArrayPool::new(0);
-        // Allocate 100 bytes, hand it back, then ask for 80. The pool reuses
-        // the 100-byte buffer and keeps the larger tracked `data_size`, which
-        // is the port's `NDArray::dataSize` — the over-allocating-driver case.
         let big = pool
-            .alloc(vec![NDDimension::new(100)], NDDataType::UInt8)
+            .alloc(vec![NDDimension::new(50)], NDDataType::UInt16)
             .unwrap();
         pool.release(big);
         let arr = pool
-            .alloc(vec![NDDimension::new(80)], NDDataType::UInt8)
+            .alloc(vec![NDDimension::new(40)], NDDataType::UInt16)
             .unwrap();
-        assert_eq!(
-            arr.data_size(),
-            100,
-            "pool must keep the reused buffer size"
-        );
+        assert_eq!(arr.data_size(), 100, "the 100-byte buffer is reused");
         assert!(arr.codec.is_none());
 
         let arr = Arc::new(arr);
@@ -696,15 +674,13 @@ mod tests {
         let PvField::Structure(s) = &payload else {
             panic!("expected structure, got {payload:?}");
         };
-        // uncompressedSize is the recomputed original byte count: 80 * 1.
         assert_eq!(
             s.get_field("uncompressedSize"),
             Some(&PvField::Scalar(ScalarValue::Long(80)))
         );
-        // compressedSize is the NDArray's own dataSize, which is larger.
         assert_eq!(
             s.get_field("compressedSize"),
-            Some(&PvField::Scalar(ScalarValue::Long(100)))
+            Some(&PvField::Scalar(ScalarValue::Long(80)))
         );
     }
 

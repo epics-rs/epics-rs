@@ -402,17 +402,10 @@ pub(crate) fn write_array_params(
     port_base.set_int32_param(params.epics_ts_sec, 0, array.timestamp.sec as i32)?;
     port_base.set_int32_param(params.epics_ts_nsec, 0, array.timestamp.nsec as i32)?;
 
-    // G6: codec name and compressed size, published from NDArray.codec.
-    match &array.codec {
-        Some(codec) => {
-            port_base.set_string_param(params.codec, 0, codec.name.as_str())?;
-            port_base.set_int32_param(params.compressed_size, 0, codec.compressed_size as i32)?;
-        }
-        None => {
-            port_base.set_string_param(params.codec, 0, String::new())?;
-            port_base.set_int32_param(params.compressed_size, 0, info.total_bytes as i32)?;
-        }
-    }
+    // G6: codec name and compressed size.
+    let codec = array.codec.as_ref().map_or("", |c| c.name.as_str());
+    port_base.set_string_param(params.codec, 0, codec)?;
+    port_base.set_int32_param(params.compressed_size, 0, array.compressed_size() as i32)?;
     Ok(())
 }
 
@@ -3221,13 +3214,12 @@ pub(crate) mod tests {
         let mut arr = drv
             .pool
             .alloc(
-                vec![crate::ndarray::NDDimension::new(16)],
+                vec![crate::ndarray::NDDimension::new(9)],
                 crate::ndarray::NDDataType::UInt8,
             )
             .unwrap();
         arr.fill().set_codec(Some(crate::codec::Codec {
             name: crate::codec::CodecName::BSLZ4,
-            compressed_size: 9,
             level: 0,
             shuffle: 0,
             compressor: 0,

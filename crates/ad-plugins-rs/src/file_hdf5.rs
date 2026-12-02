@@ -1135,7 +1135,6 @@ impl Hdf5Settings {
         };
         Some(Codec {
             name,
-            compressed_size: 0,
             level,
             shuffle,
             compressor,
@@ -13696,7 +13695,6 @@ mod tests {
         // block bytes.
         let codec = Codec {
             name: CodecName::LZ4,
-            compressed_size: 4,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -13720,7 +13718,6 @@ mod tests {
         for name in [CodecName::Blosc, CodecName::JPEG] {
             let codec = Codec {
                 name,
-                compressed_size: 3,
                 level: 0,
                 shuffle: 0,
                 compressor: 0,
@@ -13735,7 +13732,6 @@ mod tests {
     fn test_codecs_match() {
         let a = Codec {
             name: CodecName::LZ4,
-            compressed_size: 1,
             level: 0,
             shuffle: 0,
             compressor: 0,
@@ -13802,7 +13798,6 @@ mod tests {
         let s = Hdf5Settings::default();
         let mk = |name| Codec {
             name,
-            compressed_size: 0,
             level: 5,
             shuffle: 1,
             compressor: 2,
@@ -13940,7 +13935,6 @@ mod tests {
         // `NDFileHDF5Dataset::writeFile` (`NDFileHDF5Dataset.cpp:316-328`).
         let codec = Codec {
             name: CodecName::BSLZ4,
-            compressed_size: 0,
             level: 0,
             shuffle: 0,
             compressor: 0,

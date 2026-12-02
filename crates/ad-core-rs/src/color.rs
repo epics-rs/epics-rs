@@ -1819,7 +1819,6 @@ mod tests {
         );
         src.codec = Some(crate::codec::Codec {
             name: crate::codec::CodecName::Blosc,
-            compressed_size: 12,
             level: 5,
             shuffle: 1,
             compressor: 2,

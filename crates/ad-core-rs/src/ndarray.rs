@@ -894,6 +894,13 @@ impl NDArray {
         self.data_size
     }
 
+    /// C++ `compressedSize`: the bytes the array carries, its encoded stream
+    /// under a codec, its pixels otherwise. Never [`Self::data_size`], which a
+    /// reused pool buffer leaves larger.
+    pub fn compressed_size(&self) -> usize {
+        self.data.total_bytes()
+    }
+
     /// The buffer itself, for the pool to fill or take back.
     pub(crate) fn buffer_mut(&mut self, _: PoolOnly) -> &mut NDDataBuffer {
         &mut self.data
@@ -1108,7 +1115,8 @@ impl NDArray {
         match &self.codec {
             Some(c) => out.push_str(&format!(
                 "  codec={:?}, compressedSize={}\n",
-                c.name, c.compressed_size
+                c.name,
+                self.compressed_size()
             )),
             None => out.push_str("  codec=none\n"),
         }
@@ -1327,14 +1335,17 @@ mod tests {
         let mut arr = NDArray::new(vec![NDDimension::new(10)], NDDataType::UInt8);
         arr.codec = Some(Codec {
             name: crate::codec::CodecName::JPEG,
-            compressed_size: 42,
             level: 0,
             shuffle: 0,
             compressor: 0,
             original_data_type: NDDataType::UInt8,
         });
         let cloned = arr.clone();
-        assert_eq!(cloned.codec.as_ref().unwrap().compressed_size, 42);
+        assert_eq!(
+            cloned.codec.as_ref().unwrap().name,
+            crate::codec::CodecName::JPEG
+        );
+        assert_eq!(cloned.compressed_size(), 10);
     }
 
     /// `to_f64_vec` is `get_as_f64` over every index, and `from_f64` is

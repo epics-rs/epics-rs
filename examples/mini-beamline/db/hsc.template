@@ -14,7 +14,8 @@
 # Each setpoint's HOPR/LOPR are its soft limits: a move of its axis is
 # refused when it would take the setpoint outside them, and a put to either
 # field takes effect on the next move (xiahsc.st:125-154, :899-905). The
-# values are xiahsc.db's.
+# values are xiahsc.db's, which gives each readback the same HOPR/LOPR as
+# its display range only.
 
 record(ao, "$(P)$(HSC)width") {
     field(DTYP, "asynFloat64")
@@ -32,6 +33,8 @@ record(ai, "$(P)$(HSC)widthRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
 }
 
 record(ao, "$(P)$(HSC)h0") {
@@ -50,6 +53,8 @@ record(ai, "$(P)$(HSC)h0RB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
 }
 
 record(ao, "$(P)$(HSC)height") {
@@ -68,6 +73,8 @@ record(ai, "$(P)$(HSC)heightRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "20")
+    field(LOPR, "0")
 }
 
 record(ao, "$(P)$(HSC)v0") {
@@ -86,6 +93,8 @@ record(ai, "$(P)$(HSC)v0RB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "5.5")
+    field(LOPR, "-5.5")
 }
 
 # --- Individual blade setpoints and readbacks ---
@@ -106,6 +115,8 @@ record(ai, "$(P)$(HSC)tRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)b") {
@@ -124,6 +135,8 @@ record(ai, "$(P)$(HSC)bRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)l") {
@@ -142,6 +155,8 @@ record(ai, "$(P)$(HSC)lRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 record(ao, "$(P)$(HSC)r") {
@@ -160,6 +175,8 @@ record(ai, "$(P)$(HSC)rRB") {
     field(SCAN, "I/O Intr")
     field(PREC, "4")
     field(EGU,  "mm")
+    field(HOPR, "10")
+    field(LOPR, "-1")
 }
 
 # --- Status ---

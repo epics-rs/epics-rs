@@ -110,11 +110,13 @@ async fn a_put_to_a_setpoint_records_limit_bounds_the_next_move() {
         ("l", "LEFT", -1.0, 10.0),
         ("r", "RIGHT", -1.0, 10.0),
     ] {
-        let limits = (
-            get(&db, &format!("{record}.LOPR")).to_f64(),
-            get(&db, &format!("{record}.HOPR")).to_f64(),
-        );
-        assert_eq!(limits, (Some(lo), Some(hi)), "{record}");
+        for record in [record.to_owned(), format!("{record}RB")] {
+            let limits = (
+                get(&db, &format!("{record}.LOPR")).to_f64(),
+                get(&db, &format!("{record}.HOPR")).to_f64(),
+            );
+            assert_eq!(limits, (Some(lo), Some(hi)), "{record}");
+        }
         let bound = (
             param(&port, &format!("{param_name}_LOPR")).await,
             param(&port, &format!("{param_name}_HOPR")).await,

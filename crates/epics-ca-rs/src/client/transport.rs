@@ -407,20 +407,91 @@ pub(super) type CaCircuit = TcpStream;
 #[cfg(any(exec_backend, ca_blocking_client))]
 pub(super) type CaCircuit = PumpedCircuit;
 
-/// Pins a test circuit's send buffer, so whether a bulk send blocks on a slow
-/// peer is the test's choice: left to the kernel the buffer grows with the
-/// traffic (Windows' dynamic send backlog, Darwin's autotuning).
-#[cfg(all(test, not(any(exec_backend, ca_blocking_client))))]
-pub(super) fn pin_send_buffer(stream: &CaCircuit, bytes: usize) {
-    socket2::SockRef::from(stream)
-        .set_send_buffer_size(bytes)
-        .expect("pin the circuit's send buffer");
+/// A test peer's receive window, kept above the socket: the write half it
+/// gates runs at most this many bytes ahead of what the peer has read. The
+/// macOS and Windows kernels keep taking bytes from a loopback peer that reads
+/// nothing past any `SO_SNDBUF`/`SO_RCVBUF` a test pins, so a stall scripted
+/// through the socket buffers comes when the kernel decides, not the test.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct PeerWindow(std::sync::Arc<std::sync::Mutex<WindowState>>);
+
+#[cfg(test)]
+struct WindowState {
+    open: usize,
+    writer: Option<std::task::Waker>,
 }
 
-/// The pumped transport keeps its socket inside its pumps, so there only the
-/// peer's receive buffer is pinned.
-#[cfg(all(test, any(exec_backend, ca_blocking_client)))]
-pub(super) fn pin_send_buffer(_: &CaCircuit, _: usize) {}
+#[cfg(test)]
+impl PeerWindow {
+    pub(super) fn new(bytes: usize) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(WindowState {
+            open: bytes,
+            writer: None,
+        })))
+    }
+
+    /// The peer read `n` bytes, so the writer may send `n` more.
+    pub(super) fn read(&self, n: usize) {
+        let mut state = self.0.lock().unwrap();
+        state.open += n;
+        if let Some(writer) = state.writer.take() {
+            writer.wake();
+        }
+    }
+
+    pub(super) fn gate<W>(&self, writer: W) -> WindowedWriter<W> {
+        WindowedWriter {
+            inner: writer,
+            window: self.clone(),
+        }
+    }
+}
+
+/// A write half behind a [`PeerWindow`].
+#[cfg(test)]
+pub(super) struct WindowedWriter<W> {
+    inner: W,
+    window: PeerWindow,
+}
+
+#[cfg(test)]
+impl<W: AsyncWrite + Unpin> AsyncWrite for WindowedWriter<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let open = {
+            let mut state = this.window.0.lock().unwrap();
+            if state.open == 0 {
+                state.writer = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            state.open.min(buf.len())
+        };
+        let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, &buf[..open]);
+        if let std::task::Poll::Ready(Ok(n)) = written {
+            this.window.0.lock().unwrap().open -= n;
+        }
+        written
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Split a dialled circuit into the halves `read_loop` / `write_loop` take, and
 /// the [`CircuitWatchdog`] that decides when its peer has stopped answering.
@@ -9812,43 +9883,42 @@ mod send_timeout_watchdog_tests {
     }
 
     /// The same over a real socket and both backends' writers: one 16 MiB put
-    /// to a peer that reads it in about seven seconds and never answers. Both
-    /// ends' buffers are pinned at 64 KiB, so the 2.5 s echo window holds only
-    /// if the put's own progress restarts it.
+    /// to a peer that reads it in about seven seconds and never answers. The
+    /// writer runs at most 64 KiB ahead of the peer's reads, so the 2.5 s echo
+    /// window holds only if the put's own progress restarts it.
     #[cfg(not(target_os = "rtems"))]
     #[epics_macros_rs::epics_test]
     async fn one_large_put_over_a_real_circuit_keeps_it_responsive() {
         use std::io::Read;
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
-        let sock =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        sock.set_recv_buffer_size(64 << 10).unwrap();
-        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-            .unwrap();
-        sock.listen(1).unwrap();
-        let listener: std::net::TcpListener = sock.into();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server_addr = listener.local_addr().unwrap();
         const PUT: usize = 16 << 20;
+        let window = PeerWindow::new(64 << 10);
         let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<std::time::Instant>();
-        let _server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 64 << 10];
-            let mut taken = 0;
-            let mut drained_tx = Some(drained_tx);
-            while let Ok(n @ 1..) = s.read(&mut buf) {
-                taken += n;
-                if taken >= PUT
-                    && let Some(tx) = drained_tx.take()
-                {
-                    let _ = tx.send(std::time::Instant::now());
+        let _server = std::thread::spawn({
+            let window = window.clone();
+            move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 64 << 10];
+                let mut taken = 0;
+                let mut drained_tx = Some(drained_tx);
+                while let Ok(n @ 1..) = s.read(&mut buf) {
+                    window.read(n);
+                    taken += n;
+                    if taken >= PUT
+                        && let Some(tx) = drained_tx.take()
+                    {
+                        let _ = tx.send(std::time::Instant::now());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
             }
         });
         let (stream, probe) = dial_ca(server_addr, TEST_CONN_TMO).await.expect("dialled");
-        pin_send_buffer(&stream, 64 << 10);
         let (client_r, client_w, _) = split_circuit(stream, TEST_CONN_TMO);
+        let client_w = window.gate(client_w);
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();

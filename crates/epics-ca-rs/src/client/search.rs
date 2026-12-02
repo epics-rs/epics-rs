@@ -1292,10 +1292,14 @@ async fn run_nameserver_connection(
             continue;
         };
 
+        // The watchdog arrives with the halves — see
+        // `transport::CircuitWatchdog`. This circuit is retired on the same
+        // `echo_idle_secs(conn_tmo) + ECHO_TIMEOUT_SECS` bound a data circuit is,
+        // because it is the same rule object, not a second copy of the rule.
         match serve_nameserver_circuit(
             &reactor,
             addr,
-            stream,
+            super::transport::split_circuit(stream, conn_tmo),
             &mut outgoing_rx,
             &response_tx,
             conn_tmo,
@@ -1350,20 +1354,18 @@ enum NameserverCircuitEnd {
 /// `transport::close::store`'s pumps' `CircuitDeathGuard` reports the first half
 /// to exit, and the transport manager drops the whole `ServerConnection`, which
 /// aborts the other half.
-async fn serve_nameserver_circuit(
+async fn serve_nameserver_circuit<R, W>(
     reactor: &epics_base_rs::runtime::task::Reactor,
     addr: SocketAddr,
-    stream: super::transport::CaCircuit,
+    (mut reader, mut writer, mut watchdog): (R, W, super::transport::CircuitWatchdog),
     outgoing_rx: &mut mpsc::Receiver<Vec<u8>>,
     response_tx: &mpsc::UnboundedSender<ParsedDatagram>,
     conn_tmo: Duration,
-) -> NameserverCircuitEnd {
-    // The watchdog arrives with the halves — see
-    // `transport::CircuitWatchdog`. This circuit is retired on the same
-    // `echo_idle_secs(conn_tmo) + ECHO_TIMEOUT_SECS` bound a data circuit is,
-    // because it is the same rule object, not a second copy of the rule.
-    let (mut reader, mut writer, mut watchdog) = super::transport::split_circuit(stream, conn_tmo);
-
+) -> NameserverCircuitEnd
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     // Send initial VERSION + HOST_NAME + CLIENT_NAME so the nameserver
     // accepts our search frames (mirrors transport.rs handshake).
     // libca handshake order (`tcpiiu.cpp:755-762`):
@@ -3864,25 +3866,11 @@ mod tests {
         );
     }
 
-    /// Socket buffers for the name-server tests that preload 32 MiB of
-    /// searches, pinned far below it on both ends so the pump blocks when the
-    /// peer stops reading. Left to the kernel they grow with the traffic
-    /// (Windows' dynamic send backlog, Darwin's autotuning), and on Windows
-    /// Server 2025 and macOS x86_64 the scripted stall never came.
-    const PINNED_BUFFER: usize = 64 << 10;
-
-    /// A mock name server's listener, its receive buffer pinned before
-    /// `listen` so the accepted socket inherits it.
-    fn pinned_name_server() -> std::net::TcpListener {
-        let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-            .expect("mock name-server socket");
-        sock.set_recv_buffer_size(PINNED_BUFFER)
-            .expect("pin the peer's receive buffer");
-        sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
-            .expect("mock name-server listener bind");
-        sock.listen(1).expect("mock name-server listen");
-        sock.into()
-    }
+    /// How far the name-server tests that preload 32 MiB of searches let the
+    /// pump run ahead of their peer's reads, so the pump blocks when the peer
+    /// stops reading whatever the kernel buffers; see
+    /// `transport::PeerWindow`.
+    const PEER_WINDOW: usize = 64 << 10;
 
     /// A send stall on the name-service circuit puts its receive watchdog on
     /// the echo window and requests a probe then, as C's
@@ -3903,12 +3891,15 @@ mod tests {
         use std::io::{Read, Write};
 
         let conn_tmo = Duration::from_secs(3);
-        let ns_listener = pinned_name_server();
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let window = crate::client::transport::PeerWindow::new(PEER_WINDOW);
 
         // The peer's verdict: when the ECHO arrived, and the idle deadline the
         // header it sent set.
         let (verdict_tx, mut verdict_rx) = mpsc::unbounded_channel::<(Instant, Instant)>();
+        let peer_window = window.clone();
         let peer = std::thread::spawn(move || {
             let (mut stream, _peer) = ns_listener.accept().expect("accept");
             let accepted = Instant::now();
@@ -3950,6 +3941,7 @@ mod tests {
                     }
                     Err(e) => panic!("read: {e}"),
                 };
+                peer_window.read(n);
                 let chunk = &buf[..n];
                 if chunk.iter().all(|&b| b == 0xFF) {
                     seen.clear();
@@ -3980,11 +3972,12 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
-            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
+            let (reader, writer, watchdog) =
+                crate::client::transport::split_circuit(stream, conn_tmo);
             serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
-                stream,
+                (reader, window.gate(writer), watchdog),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -4018,8 +4011,10 @@ mod tests {
         use epics_base_rs::runtime::task::{Reactor, timeout};
 
         let conn_tmo = Duration::from_secs(1);
-        let ns_listener = pinned_name_server();
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let window = crate::client::transport::PeerWindow::new(PEER_WINDOW);
 
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
         for _ in 0..32 {
@@ -4034,11 +4029,12 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
-            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
+            let (reader, writer, watchdog) =
+                crate::client::transport::split_circuit(stream, conn_tmo);
             serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
-                stream,
+                (reader, window.gate(writer), watchdog),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -4071,8 +4067,11 @@ mod tests {
         use std::io::Read;
 
         let conn_tmo = Duration::from_secs(1);
-        let ns_listener = pinned_name_server();
+        let ns_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("mock name-server listener bind");
         let ns_addr = ns_listener.local_addr().expect("mock name-server addr");
+        let window = crate::client::transport::PeerWindow::new(PEER_WINDOW);
+        let peer_window = window.clone();
 
         const BACKLOG: usize = 32 << 20;
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -4088,11 +4087,12 @@ mod tests {
             let (stream, _probe) = crate::client::transport::dial_ca(ns_addr, conn_tmo)
                 .await
                 .expect("dial the mock name server");
-            crate::client::transport::pin_send_buffer(&stream, PINNED_BUFFER);
+            let (reader, writer, watchdog) =
+                crate::client::transport::split_circuit(stream, conn_tmo);
             let end = serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
-                stream,
+                (reader, window.gate(writer), watchdog),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -4112,7 +4112,10 @@ mod tests {
             loop {
                 match stream.read(&mut buf) {
                     Ok(0) | Err(_) => return,
-                    Ok(n) => taken += n,
+                    Ok(n) => {
+                        peer_window.read(n);
+                        taken += n;
+                    }
                 }
                 if taken >= BACKLOG
                     && let Some(tx) = drained_tx.take()
@@ -4172,7 +4175,7 @@ mod tests {
             let end = serve_nameserver_circuit(
                 &circuit_reactor,
                 ns_addr,
-                stream,
+                crate::client::transport::split_circuit(stream, conn_tmo),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,

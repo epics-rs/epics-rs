@@ -309,8 +309,9 @@ impl CaTools {
     /// them; a defect there is invisible to every other surface.
     ///
     /// `-d` and `-t` are mutually exclusive in `caget.c`, so this reads the
-    /// per-PV block form; see [`parse_dbr_string`]. Same all-or-nothing
-    /// connect contract as [`CaTools::caget_batch`].
+    /// per-PV block form and takes each block's `Value:` line, or its `***`
+    /// status line. Same all-or-nothing connect contract as
+    /// [`CaTools::caget_batch`].
     pub fn caget_dbr_string_batch(
         &self,
         pvs: &[String],

@@ -310,6 +310,23 @@ struct Local {
     monitor: OnceLock<Option<InProcessOrderedSubscription>>,
 }
 
+/// A local search's monitor slot, set on every exit as the network route's
+/// `settle` sender closes on drop: a search that unwinds leaves no monitor,
+/// so a get waiting on the slot reads alone instead of for good.
+struct Settle<'a>(&'a OnceLock<Option<InProcessOrderedSubscription>>);
+
+impl Settle<'_> {
+    fn to(self, monitor: Option<InProcessOrderedSubscription>) {
+        let _ = self.0.set(monitor);
+    }
+}
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set(None);
+    }
+}
+
 /// A network channel and the tasks delivering its events.
 struct Served {
     channel: Arc<dyn ClientChannel>,
@@ -798,6 +815,7 @@ impl Dispatcher {
         let Route::Local(Local { chan, monitor }) = route else {
             return;
         };
+        let settle = Settle(monitor);
         let nelem = chan.element_count();
         (link.deliver)(LinkEvent::Up {
             nelem,
@@ -822,7 +840,7 @@ impl Dispatcher {
                 .inspect_err(|e| tracing::error!("ca_add_array_event: {e}"))
                 .ok()
         });
-        let _ = monitor.set(sub.flatten());
+        settle.to(sub.flatten());
     }
 
     /// A get or put on a channel served here, made on this thread as

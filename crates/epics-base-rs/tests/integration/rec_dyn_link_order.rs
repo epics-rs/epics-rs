@@ -345,3 +345,42 @@ async fn a_get_asked_while_an_older_monitor_is_delivered_keeps_its_read() {
         assert_eq!(t.links[0].get(1), Some(&[2.0][..]), "{:?}", t.log)
     });
 }
+
+/// A search that panics after the link connects leaves it without a
+/// monitor: its get reads alone instead of waiting on one for good.
+#[cfg_attr(
+    tokio_backend,
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(exec_backend, epics_base_rs::epics_test)]
+async fn a_get_after_a_search_that_panicked_is_answered() {
+    let db = ioc().await;
+    with_t(&db, |t| {
+        let handle = t.handle.clone().unwrap();
+        let spec = LinkSpec {
+            io: Io::Input,
+            ca_type: CaType::Double,
+            scalar: true,
+            search_callback: Some(Cb::Search),
+            monitor_callback: Some(Cb::Monitor),
+        };
+        let applied = deliver(handle.clone(), 0, |_| {});
+        let deliver: Deliver = Arc::new(move |generation, event| {
+            let ctrl = matches!(event, LinkEvent::Ctrl(_));
+            applied(generation, event);
+            assert!(!ctrl, "the search panics once the link is connected");
+        });
+        let host = LinkHost {
+            handle: &handle,
+            record: b"T",
+        };
+        assert_eq!(t.links[0].add(host, "M1", spec, deliver), 0);
+    });
+    wait_for(&db, Cb::Search, 1).await;
+    db.put_pv("M1", EpicsValue::Double(2.0)).await.unwrap();
+    assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+    wait_for(&db, Cb::Get, 1).await;
+    with_t(&db, |t| {
+        assert_eq!(t.links[0].get(1), Some(&[2.0][..]), "{:?}", t.log)
+    });
+}

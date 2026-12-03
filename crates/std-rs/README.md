@@ -103,7 +103,7 @@ std-rs/
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.35", features = ["std"] }
+epics-rs = { version = "0.36", features = ["std"] }
 ```
 
 ### Register All Record Types

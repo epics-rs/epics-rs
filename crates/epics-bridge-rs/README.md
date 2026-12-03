@@ -221,14 +221,14 @@ epics-bridge-rs/src/
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.35", features = ["bridge"] }
+epics-rs = { version = "0.36", features = ["bridge"] }
 ```
 
 Or directly:
 
 ```toml
 [dependencies]
-epics-bridge-rs = "0.35"
+epics-bridge-rs = "0.36"
 ```
 
 ### Example

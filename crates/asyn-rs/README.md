@@ -112,9 +112,9 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-asyn-rs = "0.35"
+asyn-rs = "0.36"
 # Driver framework only, no record system:
-# asyn-rs = { version = "0.35", default-features = false }
+# asyn-rs = { version = "0.36", default-features = false }
 ```
 
 ### Implementing a Driver

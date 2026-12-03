@@ -69,7 +69,7 @@ scaler-rs/
 
 ```toml
 [dependencies]
-epics-rs = { version = "0.35", features = ["scaler"] }
+epics-rs = { version = "0.36", features = ["scaler"] }
 ```
 
 ### Register the Record Type
